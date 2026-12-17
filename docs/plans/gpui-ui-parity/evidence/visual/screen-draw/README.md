@@ -1,0 +1,17 @@
+# Screen Draw visual evidence
+
+## Paired Start entry without desktop readback
+
+Explicit egui and GPUI ran `24204E0DCFA6E9477ECE25596126A2AA9040027342BE586DE73A86C5169B8FF8` with matched disposable Screen Draw profiles and both Paste Sequence shortcuts unset. `sd start` published the stock Screen Draw result in both modes. `sd toolbar` separately opened the idle native toolbar. A matching saved origin of `450,400` made both toolbar bodies addressable for the captures. After the GPUI layout correction, both showed the enabled, compact left-aligned Start / New Capture above Defaults and Close Toolbar. The orientation control placement and exact native chrome still differ. Stock closed through the native title, and GPUI Close Toolbar removed the related window. [Stock Search](egui/p217-draw-egui-start-search.jpg) · [GPUI Search](gpui/p217-draw-gpui-start-search.jpg) · [Stock toolbar](egui/p217-draw-egui-start-toolbar.jpg) · [GPUI toolbar](gpui/p217-draw-gpui-start-toolbar.jpg)
+
+This replay did not activate Start. Positive drawing, capture exclusion and retirement with a real canvas still need a controlled desktop for the whole-desktop readback. New Capture, Ghost and export remain open.
+
+## Stock independent toolbar preflight
+
+December 13, 2026. Stable SHA-256 `01F71828C40D55C89BEDCDC27CED381972F26E6FBAD66E17B3B38C7AEBE7AE91`. The [vertical idle toolbar](egui/p215-screen-draw-egui-idle-preflight.jpg) was 266 × 732 physical pixels. The [expanded Defaults](egui/p215-screen-draw-egui-defaults-preflight.jpg) show its Pen, 3.0 thickness and Frozen background. Both exact routes opened the toolbar. Close Toolbar and title Close retired it independently of the launcher. [Validation](../../../VALIDATION_LOG.md#p215-stock-screen-draw-idle-toolbar-preflight)
+
+The stock follow-up on `2FF2B3505D4B1E1EE7934B16599AB06EB0982A30F1E377F3C7337A4BDAB5B41B` rotated the same toolbar from 266 × 732 to 702 × 296 physical pixels. The [horizontal toolbar](egui/p215-screen-draw-egui-horizontal-preflight.jpg) and [expanded Defaults](egui/p215-screen-draw-egui-horizontal-defaults-preflight.jpg) show the stock horizontal arrangement. Choosing [Highlighter](egui/p215-screen-draw-egui-highlighter-preflight.jpg) persisted the tool and orientation with thickness and existing hotkeys preserved. On stock, Close Toolbar can clip while horizontal Defaults is expanded. Title Close remained available.
+
+## Paired fixed idle toolbar and canonical preferences
+
+December 13, 2026. Stable SHA-256 `75D978C6BE2A43D110C3F2E77927C4E6CAD207A166CE10D1EF42DBFA857497A4`. The [stock default](egui/p215-screen-draw-egui-default.jpg) uses the same physical outer bounds as GPUI. The saved-position [stock](egui/p215-screen-draw-egui-vertical.jpg) and [GPUI](gpui/p215-screen-draw-gpui-vertical.jpg) toolbars rotated to [stock](egui/p215-screen-draw-egui-horizontal.jpg) and [GPUI](gpui/p215-screen-draw-gpui-horizontal.jpg) horizontal layouts, selected Highlighter in [stock](egui/p215-screen-draw-egui-tool.jpg) and [GPUI](gpui/p215-screen-draw-gpui-tool.jpg), and ended the same real title-bar move in [stock](egui/p215-screen-draw-egui-moved.jpg) and [GPUI](gpui/p215-screen-draw-gpui-moved.jpg). [GPUI reopen](gpui/p215-screen-draw-gpui-reopened.jpg) and [stock cold readback](egui/p215-screen-draw-egui-readback.jpg) show the saved position and orientation. [Validation](../../../VALIDATION_LOG.md#p215-screen-draw-idle-toolbar-and-native-placement)

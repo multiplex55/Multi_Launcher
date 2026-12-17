@@ -1,0 +1,2454 @@
+//! Typed sparse edits shared by the Settings frontends.
+use super::*;
+use crate::plugin::Plugin as _;
+use crate::plugins::color_picker::ColorPickerPlugin;
+use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
+use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
+use crate::plugins::note::{NoteExternalOpen, NotePluginSettings};
+use crate::plugins::screenshot::ScreenshotPluginSettings;
+use crate::settings::{ClipboardModifyPluginSettings, NoteViewMode};
+use std::collections::HashSet;
+use std::io::Write;
+
+const SCREENSHOT_KEYS: [&str; 4] = [
+    "screenshot_dir",
+    "screenshot_save_file",
+    "screenshot_use_editor",
+    "screenshot_auto_save",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotPreference {
+    Directory,
+    SaveFileOnCopy,
+    UseEditor,
+    AutoSave,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenshotPreferencesError {
+    Cancelled,
+    Conflict(ScreenshotPreference),
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for ScreenshotPreferencesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Screenshot Settings save was canceled"),
+            Self::Conflict(field) => {
+                write!(f, "Screenshot {field:?} changed since Settings was opened")
+            }
+            Self::Store(message) => f.write_str(message),
+            Self::CommittedUnverified(message) => write!(
+                f,
+                "Screenshot Settings were written but could not be verified; reload before retrying: {message}"
+            ),
+        }
+    }
+}
+impl std::error::Error for ScreenshotPreferencesError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScreenshotMirrorShape {
+    Missing,
+    Object([Option<String>; SCREENSHOT_KEYS.len()]),
+    Other(String),
+}
+
+/// A canonical Screenshot Settings draft baseline plus the legacy plugin leaves
+/// that the stock Settings editor still projects back into those canonical fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotPreferencesSnapshot {
+    pub values: ScreenshotPluginSettings,
+    canonical_directory: Option<String>,
+    mirror: ScreenshotMirrorShape,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotPreferencesAcknowledgement {
+    pub snapshot: ScreenshotPreferencesSnapshot,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScopedSetting {
+    PreserveCommand,
+    RequireConfirmDestructive,
+    ClearQueryAfterRun,
+    HideAfterRun,
+    EnableToasts,
+    ToastDuration,
+    ShowInlineErrors,
+    ShowErrorToasts,
+    QueryAutocomplete,
+    FuzzyWeight,
+    UsageWeight,
+    MatchExact,
+    PageJump,
+    GridEnabled,
+    GridRows,
+    GridColumns,
+    GridRespectCapability,
+    GridPluginOptOut,
+    LauncherIcon,
+    LauncherTitle,
+    FollowMouse,
+    StaticLocationEnabled,
+    StaticPosition,
+    StaticSize,
+    MouseGesturesEnabled,
+    MouseGesturesPracticeMode,
+    MouseGesturesDebugLogging,
+    MouseGesturesShowTrail,
+    MouseGesturesTrailColor,
+    MouseGesturesTrailWidth,
+    MouseGesturesTrailStartMove,
+    MouseGesturesTrailInterval,
+    MouseGesturesRecognitionInterval,
+    MouseGesturesShowHint,
+    MouseGesturesHintOffset,
+    MouseGesturesCancelBehavior,
+    MouseGesturesNoMatchBehavior,
+    MouseGesturesWheelCycleGate,
+    MouseGesturesIgnoreTitles,
+    ClipboardModifyHideAfterApply,
+    ColorPickerColor,
+    CalculatorSaveOnEnter,
+    FileSearchConfiguration,
+    NoteSaveOnClose,
+    NoteConfirmDiscard,
+    NoteAlwaysOverwrite,
+    NoteImagesAsLinks,
+    NoteRichMarkdownEnabled,
+    NoteSplitViewEnabled,
+    NoteTaskListsEnabled,
+    NoteInteractiveCheckboxesEnabled,
+    NoteCollapsibleSectionsEnabled,
+    NoteCollapsedSectionsPersist,
+    NoteCalloutsEnabled,
+    NoteDefaultViewMode,
+    NoteExternalOpen,
+    NoteShowDetails,
+    NoteOutlineSidebarEnabled,
+    NoteOutlineSidebarDefaultOpen,
+    NoteMaxOutlineDepth,
+    PasteSequencesKeepDialogVisible,
+    PasteSequencesEscapeCancelEnabled,
+}
+
+/// Path equality normalizes components. Settings edits, conflicts and
+/// acknowledgements must also distinguish the original spelling on disk.
+#[derive(Clone, Debug)]
+pub struct FileSearchConfiguration(pub Box<crate::file_search::settings::FileSearchSettings>);
+
+impl FileSearchConfiguration {
+    pub fn matches(
+        left: &crate::file_search::settings::FileSearchSettings,
+        right: &crate::file_search::settings::FileSearchSettings,
+    ) -> bool {
+        left == right
+            && left.ripgrep_executable_path.as_os_str() == right.ripgrep_executable_path.as_os_str()
+            && left.everything_executable_path.as_os_str() == right.everything_executable_path.as_os_str()
+            && left.global_search_roots.iter().zip(&right.global_search_roots)
+                .all(|(a, b)| a.as_os_str() == b.as_os_str())
+    }
+}
+
+impl PartialEq for FileSearchConfiguration {
+    fn eq(&self, other: &Self) -> bool { Self::matches(&self.0, &other.0) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScopedSettingValue {
+    FileSearch(FileSearchConfiguration),
+    Bool(bool),
+    Float(f32),
+    Count(usize),
+    Strings(Vec<String>),
+    OptionalPair(Option<(i32, i32)>),
+    Color([u8; 4]),
+    Milliseconds(u64),
+    FloatPair((f32, f32)),
+    CancelBehavior(CancelBehavior),
+    NoMatchBehavior(NoMatchBehavior),
+    WheelCycleGate(WheelCycleGate),
+    NoteViewMode(NoteViewMode),
+    NoteExternalOpen(NoteExternalOpen),
+}
+
+// Keep the durable and live setting field lists in sync.
+macro_rules! define_mouse_gesture_fields {
+    ($($field:ident, $member:ident, $value:ident;)*) => {
+        const MOUSE_GESTURE_FIELDS: &[ScopedSetting] = &[$(ScopedSetting::$field),*];
+
+        impl ScopedSetting {
+            fn mouse_key(self) -> Option<&'static str> {
+                match self {
+                    $(Self::$field => Some(stringify!($member)),)*
+                    _ => None,
+                }
+            }
+
+            fn mouse_value(self, settings: &MouseGestureSettings) -> ScopedSettingValue {
+                match self {
+                    $(Self::$field => ScopedSettingValue::$value(settings.$member.clone()),)*
+                    _ => unreachable!("Expected a Mouse Gestures field"),
+                }
+            }
+
+            fn copy_mouse_value(self, from: &MouseGestureSettings, to: &mut MouseGestureSettings) {
+                match self {
+                    $(Self::$field => to.$member = from.$member.clone(),)*
+                    _ => unreachable!("Expected a Mouse Gestures field"),
+                }
+            }
+        }
+    };
+}
+define_mouse_gesture_fields! {
+    MouseGesturesEnabled, enabled, Bool;
+    MouseGesturesPracticeMode, practice_mode, Bool;
+    MouseGesturesDebugLogging, debug_logging, Bool;
+    MouseGesturesShowTrail, show_trail, Bool;
+    MouseGesturesTrailColor, trail_color, Color;
+    MouseGesturesTrailWidth, trail_width, Float;
+    MouseGesturesTrailStartMove, trail_start_move_px, Float;
+    MouseGesturesTrailInterval, trail_interval_ms, Milliseconds;
+    MouseGesturesRecognitionInterval, recognition_interval_ms, Milliseconds;
+    MouseGesturesShowHint, show_hint, Bool;
+    MouseGesturesHintOffset, hint_offset, FloatPair;
+    MouseGesturesCancelBehavior, cancel_behavior, CancelBehavior;
+    MouseGesturesNoMatchBehavior, no_match_behavior, NoMatchBehavior;
+    MouseGesturesWheelCycleGate, wheel_cycle_gate, WheelCycleGate;
+    MouseGesturesIgnoreTitles, ignore_window_titles, Strings;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedSettingChange {
+    pub field: ScopedSetting,
+    pub baseline: ScopedSettingValue,
+    pub desired: ScopedSettingValue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedSettingsAcknowledgement {
+    pub values: Vec<(ScopedSetting, ScopedSettingValue)>,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScopedSettingsError {
+    Cancelled,
+    Conflict(ScopedSetting),
+    Invalid(ScopedSetting),
+    Store(String),
+    CommittedUnverified(String),
+}
+impl std::fmt::Display for ScopedSettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "Settings save was canceled"),
+            Self::Conflict(field) => write!(f, "{field:?} changed since the editor was opened"),
+            Self::Invalid(field) => write!(f, "{field:?} has an invalid value"),
+            Self::Store(message) => f.write_str(message),
+            Self::CommittedUnverified(message) => write!(f, "Settings were written but could not be verified; reload before retrying: {message}"),
+        }
+    }
+}
+impl std::error::Error for ScopedSettingsError {}
+
+impl ScopedSetting {
+    fn keys(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::PreserveCommand => ("preserve_command", None),
+            Self::RequireConfirmDestructive => ("require_confirm_destructive", None),
+            Self::ClearQueryAfterRun => ("clear_query_after_run", None),
+            Self::HideAfterRun => ("hide_after_run", None),
+            Self::EnableToasts => ("enable_toasts", None),
+            Self::ToastDuration => ("toast_duration", None),
+            Self::ShowInlineErrors => ("show_inline_errors", None),
+            Self::ShowErrorToasts => ("show_error_toasts", None),
+            Self::QueryAutocomplete => ("query_autocomplete", None),
+            Self::FuzzyWeight => ("fuzzy_weight", None),
+            Self::UsageWeight => ("usage_weight", None),
+            Self::MatchExact => ("match_exact", None),
+            Self::PageJump => ("page_jump", None),
+            Self::GridEnabled => ("query_results_layout", Some("enabled")),
+            Self::GridRows => ("query_results_layout", Some("rows")),
+            Self::GridColumns => ("query_results_layout", Some("cols")),
+            Self::GridRespectCapability => {
+                ("query_results_layout", Some("respect_plugin_capability"))
+            }
+            Self::GridPluginOptOut => ("query_results_layout", Some("plugin_opt_out")),
+            Self::LauncherIcon => ("show_launcher_icon", None),
+            Self::LauncherTitle => ("show_launcher_title", None),
+            Self::FollowMouse => ("follow_mouse", None),
+            Self::StaticLocationEnabled => ("static_location_enabled", None),
+            Self::StaticPosition => ("static_pos", None),
+            Self::StaticSize => ("static_size", None),
+            Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
+            Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
+            Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::FileSearchConfiguration => ("plugin_settings", Some("file_search")),
+            Self::NoteSaveOnClose => ("note_save_on_close", None),
+            Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
+            Self::NoteAlwaysOverwrite => ("note_always_overwrite", None),
+            Self::NoteImagesAsLinks => ("note_images_as_links", None),
+            Self::NoteRichMarkdownEnabled => ("note", Some("rich_markdown_enabled")),
+            Self::NoteSplitViewEnabled => ("note", Some("split_view_enabled")),
+            Self::NoteTaskListsEnabled => ("note", Some("task_lists_enabled")),
+            Self::NoteInteractiveCheckboxesEnabled => ("note", Some("interactive_checkboxes_enabled")),
+            Self::NoteCollapsibleSectionsEnabled => ("note", Some("collapsible_sections_enabled")),
+            Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
+            Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
+            Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
+            Self::NoteExternalOpen => ("plugin_settings", Some("note")),
+            Self::NoteShowDetails => ("note_show_details", None),
+            Self::NoteOutlineSidebarEnabled => ("note", Some("outline_sidebar_enabled")),
+            Self::NoteOutlineSidebarDefaultOpen => ("note", Some("outline_sidebar_default_open")),
+            Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
+            Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
+            Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
+            mouse => ("plugin_settings", mouse.mouse_key()),
+        }
+    }
+    pub fn value(self, settings: &Settings) -> ScopedSettingValue {
+        use ScopedSettingValue::*;
+        match self {
+            Self::PreserveCommand => Bool(settings.preserve_command),
+            Self::RequireConfirmDestructive => Bool(settings.require_confirm_destructive),
+            Self::ClearQueryAfterRun => Bool(settings.clear_query_after_run),
+            Self::HideAfterRun => Bool(settings.hide_after_run),
+            Self::EnableToasts => Bool(settings.enable_toasts),
+            Self::ToastDuration => Float(settings.toast_duration),
+            Self::ShowInlineErrors => Bool(settings.show_inline_errors),
+            Self::ShowErrorToasts => Bool(settings.show_error_toasts),
+            Self::QueryAutocomplete => Bool(settings.query_autocomplete),
+            Self::FuzzyWeight => Float(settings.fuzzy_weight),
+            Self::UsageWeight => Float(settings.usage_weight),
+            Self::MatchExact => Bool(settings.match_exact),
+            Self::PageJump => Count(settings.page_jump),
+            Self::GridEnabled => Bool(settings.query_results_layout.enabled),
+            Self::GridRows => Count(settings.query_results_layout.rows),
+            Self::GridColumns => Count(settings.query_results_layout.cols),
+            Self::GridRespectCapability => {
+                Bool(settings.query_results_layout.respect_plugin_capability)
+            }
+            Self::GridPluginOptOut => Strings(settings.query_results_layout.plugin_opt_out.clone()),
+            Self::LauncherIcon => Bool(settings.show_launcher_icon),
+            Self::LauncherTitle => Bool(settings.show_launcher_title),
+            Self::FollowMouse => Bool(settings.follow_mouse),
+            Self::StaticLocationEnabled => Bool(settings.static_location_enabled),
+            Self::StaticPosition => OptionalPair(settings.static_pos),
+            Self::StaticSize => OptionalPair(settings.static_size),
+            Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
+            Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
+            Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
+            Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::FileSearchConfiguration => {
+                // The search window owns ui_preferences, including changes during editing.
+                let mut config = settings.plugin_settings.get("file_search")
+                    .and_then(|value| serde_json::from_value::<crate::file_search::settings::FileSearchSettings>(value.clone()).ok())
+                    .unwrap_or_default();
+                config.ui_preferences = Default::default();
+                FileSearch(FileSearchConfiguration(Box::new(config)))
+            }
+            Self::NoteSaveOnClose => Bool(settings.note_save_on_close),
+            Self::NoteConfirmDiscard => Bool(settings.note_confirm_discard_unsaved_changes),
+            Self::NoteAlwaysOverwrite => Bool(settings.note_always_overwrite),
+            Self::NoteImagesAsLinks => Bool(settings.note_images_as_links),
+            Self::NoteRichMarkdownEnabled => Bool(settings.note.rich_markdown_enabled),
+            Self::NoteSplitViewEnabled => Bool(settings.note.split_view_enabled),
+            Self::NoteTaskListsEnabled => Bool(settings.note.task_lists_enabled),
+            Self::NoteInteractiveCheckboxesEnabled => Bool(settings.note.interactive_checkboxes_enabled),
+            Self::NoteCollapsibleSectionsEnabled => Bool(settings.note.collapsible_sections_enabled),
+            Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
+            Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
+            Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
+            Self::NoteShowDetails => Bool(settings.note_show_details),
+            Self::NoteExternalOpen => NoteExternalOpen(settings.plugin_settings.get("note")
+                .and_then(|value| serde_json::from_value::<NotePluginSettings>(value.clone()).ok()).unwrap_or_default().external_open),
+            Self::NoteOutlineSidebarEnabled => Bool(settings.note.outline_sidebar_enabled),
+            Self::NoteOutlineSidebarDefaultOpen => Bool(settings.note.outline_sidebar_default_open),
+            Self::NoteMaxOutlineDepth => Count(settings.note.max_outline_depth),
+            Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
+            Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
+            mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
+        }
+    }
+    fn valid(self, value: &ScopedSettingValue) -> bool {
+        use ScopedSettingValue::*;
+        match (self, value) {
+            (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
+            (Self::FuzzyWeight | Self::UsageWeight, Float(v)) => {
+                v.is_finite() && (0.0..=5.0).contains(v)
+            }
+            (Self::PageJump | Self::GridRows | Self::GridColumns, Count(v)) => {
+                (1..=100).contains(v)
+            }
+            (Self::GridPluginOptOut, Strings(_)) => true,
+            (Self::StaticPosition | Self::StaticSize, OptionalPair(_)) => true,
+            (
+                Self::PreserveCommand
+                | Self::RequireConfirmDestructive
+                | Self::ClearQueryAfterRun
+                | Self::HideAfterRun
+                | Self::EnableToasts
+                | Self::ShowInlineErrors
+                | Self::ShowErrorToasts
+                | Self::QueryAutocomplete
+                | Self::MatchExact
+                | Self::GridEnabled
+                | Self::GridRespectCapability
+                | Self::LauncherIcon
+                | Self::LauncherTitle
+                | Self::PasteSequencesEscapeCancelEnabled
+                | Self::PasteSequencesKeepDialogVisible
+                | Self::CalculatorSaveOnEnter
+                | Self::NoteSaveOnClose
+                | Self::NoteConfirmDiscard
+                | Self::NoteAlwaysOverwrite
+                | Self::NoteImagesAsLinks
+                | Self::NoteRichMarkdownEnabled
+                | Self::NoteSplitViewEnabled
+                | Self::NoteTaskListsEnabled
+                | Self::NoteInteractiveCheckboxesEnabled
+                | Self::NoteCollapsibleSectionsEnabled
+                | Self::NoteCollapsedSectionsPersist
+                | Self::NoteCalloutsEnabled
+                | Self::NoteOutlineSidebarEnabled
+                | Self::NoteOutlineSidebarDefaultOpen
+                | Self::NoteShowDetails,
+                Bool(_),
+            ) => true,
+            (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
+                Bool(_),
+            ) => true,
+            (Self::ColorPickerColor, Color(_)) => true,
+            (Self::FileSearchConfiguration, FileSearch(FileSearchConfiguration(config))) => {
+                config.validate_max_values().is_empty()
+                    && config.max_search_results <= 10_000
+                    && config.max_matches_per_content_file <= 1_000
+                    && config.ui_preferences == Default::default()
+            }
+            (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
+            (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
+            (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
+            (Self::MouseGesturesTrailColor, Color(_))
+            | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
+            | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
+            | (Self::MouseGesturesWheelCycleGate, WheelCycleGate(_)) => true,
+            (Self::MouseGesturesTrailWidth, Float(v)) => (1.0..=20.0).contains(v),
+            (Self::MouseGesturesTrailStartMove, Float(v)) => v.is_finite() && *v >= 0.0,
+            (Self::MouseGesturesTrailInterval, Milliseconds(v)) => (4..=250).contains(v),
+            (Self::MouseGesturesRecognitionInterval, Milliseconds(v)) => (4..=500).contains(v),
+            (Self::MouseGesturesHintOffset, FloatPair((x, y))) => {
+                (-200.0..=200.0).contains(x) && (-200.0..=200.0).contains(y)
+            }
+            (Self::MouseGesturesIgnoreTitles, Strings(titles)) => {
+                !normalize_ignore_window_titles(&mut titles.clone())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ScopedSettingValue {
+    fn raw(&self) -> Result<Box<serde_json::value::RawValue>, ScopedSettingsError> {
+        let text = match self {
+            Self::Bool(value) => serde_json::to_string(value),
+            Self::FileSearch(value) => serde_json::to_string(&value.0),
+            Self::Float(value) => serde_json::to_string(value),
+            Self::Count(value) => serde_json::to_string(value),
+            Self::Strings(value) => serde_json::to_string(value),
+            Self::OptionalPair(value) => serde_json::to_string(value),
+            Self::Color(value) => serde_json::to_string(value),
+            Self::Milliseconds(value) => serde_json::to_string(value),
+            Self::FloatPair(value) => serde_json::to_string(value),
+            Self::CancelBehavior(value) => serde_json::to_string(value),
+            Self::NoMatchBehavior(value) => serde_json::to_string(value),
+            Self::WheelCycleGate(value) => serde_json::to_string(value),
+            Self::NoteViewMode(value) => serde_json::to_string(value),
+            Self::NoteExternalOpen(value) => serde_json::to_string(value),
+        }
+        .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        serde_json::value::RawValue::from_string(text)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+    }
+}
+
+fn effective_color_picker_color(settings: &Settings) -> [u8; 4] {
+    let default = || {
+        ColorPickerPlugin::default()
+            .default_settings()
+            .and_then(|settings| {
+                serde_json::from_value(settings.get("color")?.clone()).ok()
+            })
+            .unwrap_or([255, 0, 0, 255])
+    };
+    settings
+        .plugin_settings
+        .get("color_picker")
+        .and_then(|settings| settings.get("color"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_else(default)
+}
+
+fn effective_mouse_gesture_settings(settings: &Settings) -> Result<MouseGestureSettings, ScopedSettingsError> {
+    settings
+        .plugin_settings
+        .get("mouse_gestures")
+        .map(|value| serde_json::from_value(value.clone())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Mouse Gestures settings: {error}"))))
+        .unwrap_or_else(|| Ok(MouseGestureSettings::default()))
+}
+
+fn mouse_gesture_changes(
+    baseline: &MouseGestureSettings,
+    desired: &MouseGestureSettings,
+) -> Vec<ScopedSettingChange> {
+    MOUSE_GESTURE_FIELDS.iter().copied().filter_map(|field| {
+        let baseline = field.mouse_value(baseline);
+        let desired = field.mouse_value(desired);
+        (baseline != desired).then_some(ScopedSettingChange { field, baseline, desired })
+    }).collect()
+}
+
+fn unique_mouse_settings_root(bytes: &[u8]) -> Result<RawSettingsObject, ScopedSettingsError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+    super::omni_preferences::unique_object(text)
+        .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+}
+
+fn is_positional_settings(bytes: &[u8]) -> bool {
+    bytes.iter().copied().find(|byte| !byte.is_ascii_whitespace()) == Some(b'[')
+}
+
+fn positional_settings_object(
+    slots: &[Box<serde_json::value::RawValue>],
+    fields: &[(String, Box<serde_json::value::RawValue>)],
+) -> RawSettingsObject {
+    fields.iter().zip(slots)
+        .map(|((name, _), value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn mouse_gestures_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    mouse_gestures_objects_inner(root, false)
+}
+
+fn mouse_gestures_objects_inner(root: &RawSettingsObject, strict: bool) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let decode = |value: &serde_json::value::RawValue, label: &str| {
+        if strict {
+            super::omni_preferences::unique_object(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid {label}: {error}")))
+        } else {
+            serde_json::from_str(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid {label}: {error}")))
+        }
+    };
+    let plugins = match root.get("plugin_settings") {
+        None => RawSettingsObject::new(),
+        Some(value) => decode(value, "plugin_settings")?,
+    };
+    let mouse = match plugins.get("mouse_gestures") {
+        None => RawSettingsObject::new(),
+        Some(value) => decode(value, "Mouse Gestures settings")?,
+    };
+    for key in ["enabled", "practice_mode"] {
+        if let Some(value) = mouse.get(key) {
+            serde_json::from_str::<bool>(value.get()).map_err(|error| ScopedSettingsError::Store(format!("Invalid Mouse Gestures {key}: {error}")))?;
+        }
+    }
+    Ok((plugins, mouse))
+}
+
+fn color_picker_objects(
+    root: &RawSettingsObject,
+) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = match root.get("plugin_settings") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?,
+    };
+    let color_picker = match plugins.get("color_picker") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker settings: {error}")))?,
+    };
+    if let Some(value) = color_picker.get("color") {
+        serde_json::from_str::<[u8; 4]>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker RGBA channels: {error}")))?;
+    }
+    Ok((plugins, color_picker))
+}
+
+fn file_search_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let object = |value: Option<&Box<serde_json::value::RawValue>>| {
+        value.map(|value| super::omni_preferences::unique_object(value.get()))
+            .transpose().map(Option::unwrap_or_default)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+    };
+    let plugins = object(root.get("plugin_settings"))?;
+    let config = object(plugins.get("file_search"))?;
+    if let Some(raw) = plugins.get("file_search") {
+        serde_json::from_str::<crate::file_search::settings::FileSearchSettings>(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid File Search settings: {error}")))?;
+    }
+    Ok((plugins, config))
+}
+
+fn calculator_objects(
+    root: &RawSettingsObject,
+) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = match root.get("plugin_settings") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?,
+    };
+    let calculator = match plugins.get("calculator") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator settings: {error}")))?,
+    };
+    if let Some(value) = calculator.get("save_on_enter") {
+        serde_json::from_str::<bool>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator save_on_enter: {error}")))?;
+    }
+    Ok((plugins, calculator))
+}
+
+fn note_external_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject, NoteExternalOpen), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|raw| super::omni_preferences::unique_object(raw.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let (note, external_open) = if let Some(raw) = plugins.get("note") {
+        let note = super::omni_preferences::unique_object(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Notes options: {error}")))?;
+        let typed = serde_json::from_str::<NotePluginSettings>(raw.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Notes options: {error}")))?;
+        (note, typed.external_open)
+    } else { (RawSettingsObject::new(), NotePluginSettings::default().external_open) };
+    Ok((plugins, note, external_open))
+}
+
+pub(super) fn note_external_open_from_raw(settings: &Settings, bytes: &[u8]) -> Option<NoteExternalOpen> {
+    let root = if bytes.iter().all(u8::is_ascii_whitespace) {
+        RawSettingsObject::new()
+    } else if is_positional_settings(bytes) {
+        let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(bytes).ok()?;
+        let fields = super::omni_preferences::ordered_fields(settings).ok()?;
+        positional_settings_object(&slots, &fields)
+    } else {
+        super::omni_preferences::unique_object(std::str::from_utf8(bytes).ok()?).ok()?
+    };
+    note_external_objects(&root).ok().map(|(_, _, choice)| choice)
+}
+
+fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let object = |raw: Option<&Box<serde_json::value::RawValue>>, name: &str| -> Result<RawSettingsObject, ScopedSettingsError> {
+        match raw {
+            None => Ok(RawSettingsObject::new()),
+            Some(value) => super::omni_preferences::unique_object(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid {name}: {error}"))),
+        }
+    };
+    let plugins = object(root.get("plugin_settings"), "plugin_settings")?;
+    let clipboard = object(plugins.get("clipboard_modify"), "clipboard_modify")?;
+    if let Some(value) = plugins.get("clipboard_modify") {
+        serde_json::from_str::<ClipboardModifyPluginSettings>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid clipboard settings: {error}")))?;
+    }
+    Ok((plugins, clipboard))
+}
+
+fn screenshot_error(message: impl ToString) -> ScreenshotPreferencesError {
+    ScreenshotPreferencesError::Store(message.to_string())
+}
+
+fn screenshot_optional_source(path: &Path) -> Result<Option<Vec<u8>>, ScreenshotPreferencesError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(screenshot_error(error)),
+    }
+}
+
+fn screenshot_root_object(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<
+    (
+        Settings,
+        RawSettingsObject,
+        bool,
+        Vec<Box<serde_json::value::RawValue>>,
+        Vec<(String, Box<serde_json::value::RawValue>)>,
+    ),
+    ScreenshotPreferencesError,
+> {
+    let source = bytes.unwrap_or_default();
+    let settings = parse_effective_settings(path, source).map_err(screenshot_error)?;
+    let positional = is_positional_settings(source);
+    let (root, slots, fields) = if positional {
+        let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(source)
+            .map_err(screenshot_error)?;
+        let fields =
+            super::omni_preferences::ordered_fields(&settings).map_err(screenshot_error)?;
+        let root = positional_settings_object(&slots, &fields);
+        (root, slots, fields)
+    } else if source.iter().all(u8::is_ascii_whitespace) {
+        (RawSettingsObject::new(), Vec::new(), Vec::new())
+    } else {
+        let root = serde_json::from_slice::<RawSettingsObject>(source).map_err(screenshot_error)?;
+        (root, Vec::new(), Vec::new())
+    };
+    Ok((settings, root, positional, slots, fields))
+}
+
+fn screenshot_mirror(
+    root: &RawSettingsObject,
+) -> Result<ScreenshotMirrorShape, ScreenshotPreferencesError> {
+    let plugins = match root.get("plugin_settings") {
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| screenshot_error(format!("Invalid plugin_settings: {error}")))?,
+        None => RawSettingsObject::new(),
+    };
+    let Some(value) = plugins.get("screenshot") else {
+        return Ok(ScreenshotMirrorShape::Missing);
+    };
+    if !value.get().trim_start().starts_with('{') {
+        return Ok(ScreenshotMirrorShape::Other(value.get().to_owned()));
+    }
+    let object = super::omni_preferences::unique_object(value.get()).map_err(|error| {
+        screenshot_error(format!("Invalid Screenshot plugin settings: {error}"))
+    })?;
+    let leaves = std::array::from_fn(|index| {
+        object
+            .get(SCREENSHOT_KEYS[index])
+            .map(|value| value.get().to_owned())
+    });
+    Ok(ScreenshotMirrorShape::Object(leaves))
+}
+
+fn screenshot_field_value(
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> serde_json::Value {
+    match field {
+        ScreenshotPreference::Directory => serde_json::Value::String(values.screenshot_dir.clone()),
+        ScreenshotPreference::SaveFileOnCopy => {
+            serde_json::Value::Bool(values.screenshot_save_file)
+        }
+        ScreenshotPreference::UseEditor => serde_json::Value::Bool(values.screenshot_use_editor),
+        ScreenshotPreference::AutoSave => serde_json::Value::Bool(values.screenshot_auto_save),
+    }
+}
+
+fn screenshot_fields_changed(
+    baseline: &ScreenshotPluginSettings,
+    desired: &ScreenshotPluginSettings,
+) -> Vec<ScreenshotPreference> {
+    [
+        ScreenshotPreference::Directory,
+        ScreenshotPreference::SaveFileOnCopy,
+        ScreenshotPreference::UseEditor,
+        ScreenshotPreference::AutoSave,
+    ]
+    .into_iter()
+    .filter(|field| {
+        screenshot_field_value(baseline, *field) != screenshot_field_value(desired, *field)
+    })
+    .collect()
+}
+
+fn screenshot_field_key(field: ScreenshotPreference) -> &'static str {
+    match field {
+        ScreenshotPreference::Directory => "screenshot_dir",
+        ScreenshotPreference::SaveFileOnCopy => "screenshot_save_file",
+        ScreenshotPreference::UseEditor => "screenshot_use_editor",
+        ScreenshotPreference::AutoSave => "screenshot_auto_save",
+    }
+}
+
+fn screenshot_mirror_leaf(
+    mirror: &ScreenshotMirrorShape,
+    field: ScreenshotPreference,
+) -> Option<&str> {
+    let ScreenshotMirrorShape::Object(leaves) = mirror else {
+        return None;
+    };
+    let index = match field {
+        ScreenshotPreference::Directory => 0,
+        ScreenshotPreference::SaveFileOnCopy => 1,
+        ScreenshotPreference::UseEditor => 2,
+        ScreenshotPreference::AutoSave => 3,
+    };
+    leaves[index].as_deref()
+}
+
+fn screenshot_mirror_projected_values(
+    mirror: &ScreenshotMirrorShape,
+    changed: &[ScreenshotPreference],
+    desired: &ScreenshotPluginSettings,
+) -> Option<ScreenshotPluginSettings> {
+    let mut object = RawSettingsObject::new();
+    for field in [
+        ScreenshotPreference::Directory,
+        ScreenshotPreference::SaveFileOnCopy,
+        ScreenshotPreference::UseEditor,
+        ScreenshotPreference::AutoSave,
+    ] {
+        let raw = if changed.contains(&field) {
+            screenshot_raw_value(desired, field).ok()?
+        } else {
+            serde_json::value::RawValue::from_string(
+                screenshot_mirror_leaf(mirror, field)?.to_owned(),
+            )
+            .ok()?
+        };
+        object.insert(screenshot_field_key(field).to_owned(), raw);
+    }
+    let bytes = serde_json::to_vec(&object).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn screenshot_raw_value(
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> Result<Box<serde_json::value::RawValue>, ScreenshotPreferencesError> {
+    let value = screenshot_field_value(values, field);
+    serde_json::value::to_raw_value(&value).map_err(screenshot_error)
+}
+
+fn screenshot_set_canonical(
+    root: &mut RawSettingsObject,
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> Result<(), ScreenshotPreferencesError> {
+    let value = match field {
+        ScreenshotPreference::Directory if values.screenshot_dir.trim().is_empty() => {
+            serde_json::Value::Null
+        }
+        _ => screenshot_field_value(values, field),
+    };
+    root.insert(
+        screenshot_field_key(field).to_owned(),
+        serde_json::value::to_raw_value(&value).map_err(screenshot_error)?,
+    );
+    Ok(())
+}
+
+fn screenshot_snapshot_from_parts(
+    settings: Settings,
+    root: &RawSettingsObject,
+) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+    let mirror = screenshot_mirror(root)?;
+    Ok(ScreenshotPreferencesSnapshot {
+        values: ScreenshotPluginSettings {
+            screenshot_dir: settings.screenshot_dir.clone().unwrap_or_default(),
+            screenshot_save_file: settings.screenshot_save_file,
+            screenshot_use_editor: settings.screenshot_use_editor,
+            screenshot_auto_save: settings.screenshot_auto_save,
+        },
+        canonical_directory: settings.screenshot_dir,
+        mirror,
+    })
+}
+
+fn screenshot_canonical_field_matches(
+    actual: &ScreenshotPreferencesSnapshot,
+    baseline: &ScreenshotPreferencesSnapshot,
+    field: ScreenshotPreference,
+) -> bool {
+    match field {
+        ScreenshotPreference::Directory => {
+            actual.canonical_directory == baseline.canonical_directory
+        }
+        _ => {
+            screenshot_field_value(&actual.values, field)
+                == screenshot_field_value(&baseline.values, field)
+        }
+    }
+}
+
+fn screenshot_snapshot_from_bytes(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+    let (settings, root, _, _, _) = screenshot_root_object(path, bytes)?;
+    screenshot_snapshot_from_parts(settings, &root)
+}
+
+impl Settings {
+    /// Read Screenshot's canonical fields and the legacy plugin leaves that
+    /// the stock Settings editor projects back into them.
+    pub fn screenshot_preferences_snapshot(
+        path: impl AsRef<Path>,
+    ) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = screenshot_optional_source(path)?;
+        screenshot_snapshot_from_bytes(path, bytes.as_deref())
+    }
+
+    pub fn save_screenshot_preferences_checked(
+        path: impl AsRef<Path>,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        Self::save_screenshot_preferences_inner(path.as_ref(), baseline, desired, None)
+    }
+
+    pub(crate) fn save_screenshot_preferences_cancellable(
+        path: &Path,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+        token: &SettingsBooleanSaveToken,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(ScreenshotPreferencesError::Cancelled);
+        }
+        Self::save_screenshot_preferences_inner(path, baseline, desired, Some(token))
+    }
+
+    fn save_screenshot_preferences_inner(
+        path: &Path,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+        token: Option<&SettingsBooleanSaveToken>,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        let _transaction = transaction_guard();
+        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+            return Err(ScreenshotPreferencesError::Cancelled);
+        }
+        let original = screenshot_optional_source(path)?;
+        let (settings, root, positional, mut slots, fields) =
+            screenshot_root_object(path, original.as_deref())?;
+        let actual = screenshot_snapshot_from_parts(settings.clone(), &root)?;
+
+        let mut normalized = desired.clone();
+        if normalized.screenshot_dir != baseline.values.screenshot_dir
+            && normalized.screenshot_dir.trim().is_empty()
+        {
+            normalized.screenshot_dir.clear();
+        }
+        let changed = screenshot_fields_changed(&baseline.values, &normalized);
+        if changed.is_empty() {
+            if screenshot_optional_source(path)? != original {
+                return Err(screenshot_error(
+                    "Settings changed while reading Screenshot preferences; reload and retry",
+                ));
+            }
+            return Ok(ScreenshotPreferencesAcknowledgement {
+                snapshot: actual,
+                persisted: false,
+            });
+        }
+        if matches!(baseline.mirror, ScreenshotMirrorShape::Other(_))
+            || matches!(actual.mirror, ScreenshotMirrorShape::Other(_))
+        {
+            return Err(screenshot_error(
+                "Screenshot plugin settings are not a JSON object; repair the Screenshot entry before saving",
+            ));
+        }
+
+        let mut mirror_write = changed.clone();
+        if let Some(projected) =
+            screenshot_mirror_projected_values(&baseline.mirror, &changed, &normalized)
+        {
+            for field in [
+                ScreenshotPreference::Directory,
+                ScreenshotPreference::SaveFileOnCopy,
+                ScreenshotPreference::UseEditor,
+                ScreenshotPreference::AutoSave,
+            ] {
+                if screenshot_field_value(&projected, field)
+                    != screenshot_field_value(&normalized, field)
+                    && !mirror_write.contains(&field)
+                {
+                    mirror_write.push(field);
+                }
+            }
+        }
+
+        for field in &mirror_write {
+            if !screenshot_canonical_field_matches(&actual, baseline, *field)
+                || screenshot_mirror_leaf(&actual.mirror, *field)
+                    != screenshot_mirror_leaf(&baseline.mirror, *field)
+            {
+                return Err(ScreenshotPreferencesError::Conflict(*field));
+            }
+        }
+
+        let mut root = if positional {
+            root
+        } else if original
+            .as_ref()
+            .is_none_or(|bytes| bytes.iter().all(u8::is_ascii_whitespace))
+        {
+            RawSettingsObject::new()
+        } else {
+            let text = std::str::from_utf8(original.as_deref().unwrap_or_default())
+                .map_err(screenshot_error)?;
+            super::omni_preferences::unique_object(text)
+                .map_err(|error| screenshot_error(format!("Invalid Settings object: {error}")))?
+        };
+
+        let mut plugins = match root.get("plugin_settings") {
+            Some(value) => super::omni_preferences::unique_object(value.get())
+                .map_err(|error| screenshot_error(format!("Invalid plugin_settings: {error}")))?,
+            None => RawSettingsObject::new(),
+        };
+        let mut screenshot = match plugins.get("screenshot") {
+            Some(value) if value.get().trim_start().starts_with('{') => {
+                super::omni_preferences::unique_object(value.get()).map_err(|error| {
+                    screenshot_error(format!("Invalid Screenshot plugin settings: {error}"))
+                })?
+            }
+            Some(_) => {
+                return Err(screenshot_error(
+                    "Screenshot plugin settings are not a JSON object; repair the Screenshot entry before saving",
+                ));
+            }
+            None => RawSettingsObject::new(),
+        };
+
+        for field in &mirror_write {
+            screenshot.insert(
+                screenshot_field_key(*field).to_owned(),
+                screenshot_raw_value(&normalized, *field)?,
+            );
+        }
+        plugins.insert(
+            "screenshot".into(),
+            super::raw_value(&screenshot).map_err(screenshot_error)?,
+        );
+        root.insert(
+            "plugin_settings".into(),
+            super::raw_value(&plugins).map_err(screenshot_error)?,
+        );
+
+        for field in &changed {
+            screenshot_set_canonical(&mut root, &normalized, *field)?;
+        }
+
+        let candidate = if positional {
+            for key in changed
+                .iter()
+                .map(|field| screenshot_field_key(*field))
+                .chain(std::iter::once("plugin_settings"))
+            {
+                let Some(index) = fields.iter().position(|(name, _)| name == key) else {
+                    return Err(screenshot_error(format!(
+                        "Settings schema has no {key} field"
+                    )));
+                };
+                while slots.len() <= index {
+                    slots.push(fields[slots.len()].1.clone());
+                }
+                if let Some(value) = root.get(key) {
+                    slots[index] = value.clone();
+                }
+            }
+            serde_json::to_vec(&slots).map_err(screenshot_error)?
+        } else {
+            serde_json::to_vec(&root).map_err(screenshot_error)?
+        };
+        let next = screenshot_snapshot_from_bytes(path, Some(&candidate))?;
+        if next.values != normalized {
+            return Err(screenshot_error(
+                "Screenshot Settings verification did not match the requested values",
+            ));
+        }
+
+        let claimed = std::cell::Cell::new(false);
+        let changed_while_saving = std::cell::Cell::new(false);
+        let cancelled = std::cell::Cell::new(false);
+        let current = || {
+            if screenshot_optional_source(path).ok().as_ref() != Some(&original) {
+                changed_while_saving.set(true);
+                return false;
+            }
+            if !claimed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) {
+                cancelled.set(true);
+                return false;
+            }
+            claimed.set(true);
+            true
+        };
+        if original.is_some() {
+            let result = crate::common::atomic_file::save_atomic_if(path, &candidate, current);
+            if cancelled.get() {
+                return Err(ScreenshotPreferencesError::Cancelled);
+            }
+            if changed_while_saving.get() {
+                return Err(screenshot_error(
+                    "Settings changed while saving Screenshot preferences; reload and retry",
+                ));
+            }
+            result.map_err(screenshot_error)?;
+        } else {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(screenshot_error)?;
+            staged.write_all(&candidate).map_err(screenshot_error)?;
+            staged.flush().map_err(screenshot_error)?;
+            staged.as_file().sync_all().map_err(screenshot_error)?;
+            if !current() {
+                if cancelled.get() {
+                    return Err(ScreenshotPreferencesError::Cancelled);
+                }
+                return Err(screenshot_error(
+                    "Settings changed while saving Screenshot preferences; reload and retry",
+                ));
+            }
+            staged
+                .persist_noclobber(path)
+                .map_err(|error| screenshot_error(error.error))?;
+        }
+        let verified = (|| {
+            let bytes = screenshot_optional_source(path)?
+                .ok_or_else(|| screenshot_error("Settings disappeared after Screenshot save"))?;
+            if bytes != candidate {
+                return Err(screenshot_error("Settings changed after Screenshot save"));
+            }
+            let readback = screenshot_snapshot_from_bytes(path, Some(&bytes))?;
+            if readback != next {
+                return Err(screenshot_error(
+                    "Screenshot Settings readback differs from the committed values",
+                ));
+            }
+            Ok(readback)
+        })()
+        .map_err(|error: ScreenshotPreferencesError| {
+            ScreenshotPreferencesError::CommittedUnverified(error.to_string())
+        })?;
+        Ok(ScreenshotPreferencesAcknowledgement {
+            snapshot: verified,
+            persisted: true,
+        })
+    }
+}
+
+impl Settings {
+    pub fn read_mouse_gesture_settings(
+        path: impl AsRef<Path>,
+    ) -> Result<MouseGestureSettings, ScopedSettingsError> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = read_exact_bytes(path)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        let settings = parse_effective_settings(path, &bytes)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let raw = if is_positional_settings(&bytes) {
+                let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(&bytes)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                let fields = super::omni_preferences::ordered_fields(&settings)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                positional_settings_object(&slots, &fields)
+            } else {
+                unique_mouse_settings_root(&bytes)?
+            };
+            mouse_gestures_objects_inner(&raw, true)?;
+        }
+        effective_mouse_gesture_settings(&settings)
+    }
+
+    pub fn save_mouse_gesture_settings_checked(
+        path: impl AsRef<Path>,
+        baseline: &MouseGestureSettings,
+        desired: &MouseGestureSettings,
+    ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        Self::save_scoped_preferences_inner(path.as_ref(), &mouse_gesture_changes(baseline, desired), None, true)
+    }
+
+    pub(crate) fn merge_mouse_gesture_settings(
+        current: &MouseGestureSettings,
+        baseline: &MouseGestureSettings,
+        desired: &MouseGestureSettings,
+    ) -> Result<MouseGestureSettings, ScopedSettingsError> {
+        let mut merged = current.clone();
+        for change in mouse_gesture_changes(baseline, desired) {
+            if !change.field.valid(&change.desired) {
+                return Err(ScopedSettingsError::Invalid(change.field));
+            }
+            let actual = change.field.mouse_value(current);
+            if actual != change.baseline && actual != change.desired {
+                return Err(ScopedSettingsError::Conflict(change.field));
+            }
+            change.field.copy_mouse_value(desired, &mut merged);
+        }
+        Ok(merged)
+    }
+
+    pub fn read_mouse_gesture_preferences(path: impl AsRef<Path>) -> Result<(bool, bool), String> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = read_exact_bytes(path).map_err(|error| error.to_string())?;
+        let settings = parse_effective_settings(path, &bytes).map_err(|error| error.to_string())?;
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let raw: RawSettingsObject = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            mouse_gestures_objects(&raw).map_err(|error| error.to_string())?;
+        }
+        let ScopedSettingValue::Bool(enabled) = ScopedSetting::MouseGesturesEnabled.value(&settings) else { unreachable!() };
+        let ScopedSettingValue::Bool(practice) = ScopedSetting::MouseGesturesPracticeMode.value(&settings) else { unreachable!() };
+        Ok((enabled, practice))
+    }
+
+    /// Validate durable gesture leaves under the Settings transaction through
+    /// the caller's live application step, without rewriting the file.
+    pub fn with_checked_mouse_gesture_preferences<T>(
+        path: impl AsRef<Path>, enabled: Option<bool>, practice: Option<bool>,
+        apply: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = read_exact_bytes(path).map_err(|error| error.to_string())?;
+        let settings = parse_effective_settings(path, &bytes).map_err(|error| error.to_string())?;
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let raw: RawSettingsObject = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            mouse_gestures_objects(&raw).map_err(|error| error.to_string())?;
+        }
+        if enabled.is_some_and(|value| ScopedSetting::MouseGesturesEnabled.value(&settings) != ScopedSettingValue::Bool(value))
+            || practice.is_some_and(|value| ScopedSetting::MouseGesturesPracticeMode.value(&settings) != ScopedSettingValue::Bool(value)) {
+            return Err("Mouse Gestures settings changed; reload before applying.".into());
+        }
+        apply()
+    }
+
+    pub fn save_scoped_preferences_checked(
+        path: impl AsRef<Path>,
+        changes: &[ScopedSettingChange],
+    ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        Self::save_scoped_preferences_inner(path.as_ref(), changes, None, false)
+    }
+    pub(crate) fn save_scoped_preferences_cancellable(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        token: &SettingsBooleanSaveToken,
+    ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(ScopedSettingsError::Cancelled);
+        }
+        Self::save_scoped_preferences_inner(path, changes, Some(token), false)
+    }
+    fn save_scoped_preferences_inner(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        token: Option<&SettingsBooleanSaveToken>,
+        dedicated_mouse: bool,
+    ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        let mut seen = HashSet::new();
+        for change in changes {
+            if !seen.insert(change.field)
+                || !change.field.valid(&change.desired)
+                || std::mem::discriminant(&change.baseline)
+                    != std::mem::discriminant(&change.desired)
+            {
+                return Err(ScopedSettingsError::Invalid(change.field));
+            }
+        }
+        let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
+        let grouped = placement.iter().any(|field| seen.contains(field));
+        let branding_field = [ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
+            .into_iter().find(|field| seen.contains(field));
+        let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
+        let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
+        let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
+        let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
+        let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
+            ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
+            ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
+            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode,
+            ScopedSetting::NoteOutlineSidebarEnabled, ScopedSetting::NoteOutlineSidebarDefaultOpen, ScopedSetting::NoteMaxOutlineDepth]
+            .into_iter().find(|field| seen.contains(field));
+        let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
+        let note_field = [ScopedSetting::NoteSaveOnClose, ScopedSetting::NoteConfirmDiscard,
+            ScopedSetting::NoteAlwaysOverwrite, ScopedSetting::NoteImagesAsLinks]
+            .into_iter().find(|field| seen.contains(field)).or(note_preview_field)
+            .or(note_external.then_some(ScopedSetting::NoteExternalOpen))
+            .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
+        let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
+            .into_iter().find(|field| seen.contains(field));
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+            || seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::RequireConfirmDestructive);
+        let strict_conflict_field = if dedicated_mouse {
+            changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
+        } else if clipboard_group {
+            ScopedSetting::ClipboardModifyHideAfterApply
+        } else if color_picker_group {
+            ScopedSetting::ColorPickerColor
+        } else if calculator_group {
+            ScopedSetting::CalculatorSaveOnEnter
+        } else if file_search_group {
+            ScopedSetting::FileSearchConfiguration
+        } else if let Some(field) = branding_field {
+            field
+        } else if let Some(field) = note_field {
+            field
+        } else if let Some(field) = paste_field {
+            field
+        } else if seen.contains(&ScopedSetting::PreserveCommand) {
+            ScopedSetting::PreserveCommand
+        } else {
+            ScopedSetting::RequireConfirmDestructive
+        };
+        let mouse_group = dedicated_mouse || seen.iter().any(|field| field.mouse_key().is_some());
+        let typed_mouse_group = dedicated_mouse || seen.iter().any(|field| field.mouse_key().is_some()
+            && !matches!(field, ScopedSetting::MouseGesturesEnabled | ScopedSetting::MouseGesturesPracticeMode));
+        if grouped && !placement.iter().all(|field| seen.contains(field)) {
+            return Err(ScopedSettingsError::Invalid(ScopedSetting::FollowMouse));
+        }
+        let _transaction = transaction_guard();
+        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+            return Err(ScopedSettingsError::Cancelled);
+        }
+        let original = if strict_group {
+            match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(ScopedSettingsError::Store(error.to_string())),
+            }
+        } else { Some(read_exact_bytes(path).map_err(|error| ScopedSettingsError::Store(error.to_string()))?) };
+        let bytes = original.clone().unwrap_or_default();
+        let settings = parse_effective_settings(path, &bytes)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        let positional = if strict_group && is_positional_settings(&bytes) {
+            Some(serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(&bytes)
+                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+        } else { None };
+        let fields = if positional.is_some() {
+            Some(super::omni_preferences::ordered_fields(&settings).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+        } else { None };
+        let positional_root = positional.as_ref().zip(fields.as_ref())
+            .map(|(values, fields)| positional_settings_object(values, fields));
+        if (branding_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::RequireConfirmDestructive))
+            && !bytes.iter().all(u8::is_ascii_whitespace)
+        {
+            let root = if let Some(root) = &positional_root { root.clone() } else {
+                super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+            };
+            if note_external { note_external_objects(&root)?; }
+            if note_preview_field.is_some() && let Some(note) = root.get("note") {
+                super::omni_preferences::unique_object(note.get())
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            }
+        }
+        if clipboard_group {
+            let root = if let Some(root) = &positional_root { root.clone() }
+                else if bytes.iter().all(u8::is_ascii_whitespace) { RawSettingsObject::new() }
+                else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            clipboard_objects(&root)?;
+        }
+        if color_picker_group && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root = if let Some(root) = &positional_root { root.clone() }
+                else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            color_picker_objects(&root)?;
+        }
+        if (calculator_group || file_search_group) && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root = if let Some(root) = &positional_root { root.clone() }
+                else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            if calculator_group { calculator_objects(&root)?; }
+            if file_search_group { file_search_objects(&root)?; }
+        }
+        if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() }
+            else if dedicated_mouse {
+                unique_mouse_settings_root(&bytes)?
+            } else {
+                serde_json::from_slice(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+            };
+            mouse_gestures_objects_inner(&root, dedicated_mouse)?;
+        }
+        if typed_mouse_group {
+            effective_mouse_gesture_settings(&settings)?;
+        }
+        let mut pending = Vec::new();
+        for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply) {
+            let actual = change.field.value(&settings);
+            if actual == change.desired && change.desired != change.baseline && change.field != ScopedSetting::ClipboardModifyHideAfterApply {
+                continue;
+            }
+            if actual != change.baseline {
+                return Err(ScopedSettingsError::Conflict(change.field));
+            }
+            if change.desired != change.baseline { pending.push(change); }
+        }
+        if pending.is_empty() {
+            if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+                return Err(ScopedSettingsError::Cancelled);
+            }
+            if strict_group {
+                let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => return Err(ScopedSettingsError::Store(error.to_string())) };
+                if now != original { return Err(ScopedSettingsError::Store("Settings changed while reading; reload and retry".into())); }
+            }
+            return Ok(ScopedSettingsAcknowledgement {
+                values: changes
+                    .iter()
+                    .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+                    .map(|change| (change.field, change.desired.clone()))
+                    .collect(),
+                persisted: false,
+            });
+        }
+        let raw_source = if bytes.iter().all(u8::is_ascii_whitespace) {
+            serde_json::to_vec(&settings)
+                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+        } else {
+            bytes.clone()
+        };
+        let mut root: RawSettingsObject = if let Some(root) = positional_root { root } else if strict_group && bytes.iter().all(u8::is_ascii_whitespace) { RawSettingsObject::new() } else { match serde_json::from_slice(&raw_source) {
+            Ok(root) => root,
+            Err(_) => raw_object(
+                raw_value(&settings)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+                    .as_ref(),
+            )
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
+        }};
+        for change in pending {
+            if change.field == ScopedSetting::ClipboardModifyHideAfterApply {
+                let (mut plugins, mut clipboard) = clipboard_objects(&root)?;
+                clipboard.insert("hide_launcher_after_apply".into(), change.desired.raw()?);
+                plugins.insert("clipboard_modify".into(), raw_value(&clipboard).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::ColorPickerColor {
+                let (mut plugins, mut color_picker) = color_picker_objects(&root)?;
+                color_picker.insert("color".into(), change.desired.raw()?);
+                plugins.insert("color_picker".into(), raw_value(&color_picker).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::NoteExternalOpen {
+                let (mut plugins, mut note, _) = note_external_objects(&root)?;
+                note.insert("external_open".into(), change.desired.raw()?);
+                plugins.insert("note".into(), raw_value(&note).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::FileSearchConfiguration {
+                let (mut plugins, mut config) = file_search_objects(&root)?;
+                let fields = |value: &ScopedSettingValue| {
+                    serde_json::from_str::<RawSettingsObject>(value.raw()?.get())
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+                };
+                let baseline = fields(&change.baseline)?;
+                for (key, value) in fields(&change.desired)? {
+                    if key == "ui_preferences" || baseline.get(&key).is_some_and(|old| old.get() == value.get()) { continue; }
+                    if key == "global_search_roots" { config.remove("global_content_search_roots"); }
+                    config.insert(key, value);
+                }
+                plugins.insert("file_search".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::CalculatorSaveOnEnter {
+                let (mut plugins, mut calculator) = calculator_objects(&root)?;
+                calculator.insert("save_on_enter".into(), change.desired.raw()?);
+                plugins.insert("calculator".into(), raw_value(&calculator).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if let Some(member) = change.field.mouse_key() {
+                let (mut plugins, mut mouse) = mouse_gestures_objects(&root)?;
+                mouse.insert(member.to_owned(), change.desired.raw()?);
+                plugins.insert("mouse_gestures".to_owned(), raw_value(&mouse).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".to_owned(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            let (key, member) = change.field.keys();
+            if let Some(member) = member {
+                let mut nested: RawSettingsObject = match root.get(key) {
+                    Some(value) if matches!(key, "paste_sequence" | "note") => super::omni_preferences::unique_object(value.get())
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
+                    Some(value) => match serde_json::from_str(value.get()) {
+                        Ok(object) => object,
+                        Err(_) => raw_object(
+                            raw_value(&settings.query_results_layout)
+                                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+                                .as_ref(),
+                        )
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
+                    },
+                    None => RawSettingsObject::new(),
+                };
+                nested.insert(member.to_owned(), change.desired.raw()?);
+                let raw = serde_json::to_string(&nested)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                root.insert(
+                    key.to_owned(),
+                    serde_json::value::RawValue::from_string(raw)
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
+                );
+            } else {
+                root.insert(key.to_owned(), change.desired.raw()?);
+            }
+        }
+        let candidate = if let (Some(mut values), Some(fields)) = (positional, fields) {
+            for (index, (name, _)) in fields.iter().enumerate() {
+                if let Some(value) = root.get(name) {
+                    while values.len() <= index { values.push(fields[values.len()].1.clone()); }
+                    values[index] = value.clone();
+                }
+            }
+            serde_json::to_vec(&values)
+        } else { serde_json::to_vec(&root) }
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        let candidate_settings = parse_effective_settings(path, &candidate)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        if changes
+            .iter()
+            .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+            .any(|change| change.field.value(&candidate_settings) != change.desired)
+        {
+            return Err(ScopedSettingsError::Store(
+                "Settings patch did not produce the requested values".into(),
+            ));
+        }
+        if strict_group {
+            use std::io::Write;
+            let claimed = std::cell::Cell::new(false);
+            let failure = std::cell::RefCell::new(None);
+            let current = || {
+                if !claimed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) {
+                    *failure.borrow_mut() = Some(ScopedSettingsError::Cancelled);
+                    return false;
+                }
+                claimed.set(true);
+                let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => { *failure.borrow_mut() = Some(ScopedSettingsError::Store(error.to_string())); return false; } };
+                if now != original { *failure.borrow_mut() = Some(ScopedSettingsError::Conflict(strict_conflict_field)); return false; }
+                true
+            };
+            let result = if original.is_some() {
+                crate::common::atomic_file::save_atomic_if(path, &candidate, current).map_err(|error| error.to_string())
+            } else {
+                let parent = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                (|| -> std::io::Result<()> {
+                    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                    staged.write_all(&candidate)?;
+                    staged.flush()?;
+                    staged.as_file().sync_all()?;
+                    if !current() { return Err(std::io::Error::other("Settings save superseded")); }
+                    staged.persist_noclobber(path).map_err(|error| error.error)?;
+                    Ok(())
+                })().map_err(|error| error.to_string())
+            };
+            if let Some(error) = failure.into_inner() { return Err(error); }
+            result.map_err(ScopedSettingsError::Store)?;
+            match std::fs::read(path) {
+                Ok(readback) if readback == candidate => {},
+                Ok(_) => return Err(ScopedSettingsError::CommittedUnverified("Settings changed after installation".into())),
+                Err(error) => return Err(ScopedSettingsError::CommittedUnverified(error.to_string())),
+            }
+        } else if grouped || mouse_group {
+            let failure = std::cell::RefCell::new(None);
+            let committed = std::cell::Cell::new(false);
+            let result = crate::common::atomic_file::save_atomic_if(path, &candidate, || {
+                let error = match read_exact_bytes(path) {
+                    Ok(current) if current == bytes => if !committed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) { Some(ScopedSettingsError::Cancelled) } else { committed.set(true); None },
+                    Ok(current) => match parse_effective_settings(path, &current) {
+                        Ok(settings) => changes.iter().find(|change| (placement.contains(&change.field) || change.field.mouse_key().is_some() || change.field == ScopedSetting::ClipboardModifyHideAfterApply) && change.field.value(&settings) != change.baseline).map(|change| ScopedSettingsError::Conflict(change.field)).or_else(|| Some(ScopedSettingsError::Store("Settings changed while saving; retry the save".into()))),
+                        Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
+                    },
+                    Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
+                };
+                if let Some(error) = error { *failure.borrow_mut() = Some(error); false } else { true }
+            });
+            if let Some(error) = failure.into_inner() { return Err(error); }
+            result.map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        } else {
+            if token.is_some_and(|token| !token.begin_irrevocable_commit()) { return Err(ScopedSettingsError::Cancelled); }
+            save_json_atomic(path, &root).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        }
+        Ok(ScopedSettingsAcknowledgement {
+            values: changes
+                .iter()
+                .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+                .map(|change| (change.field, change.desired.clone()))
+                .collect(),
+            persisted: true,
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
+    };
+
+    #[test]
+    fn file_search_configuration_checked_patch_preserves_live_ui_and_opaque_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"file_search":{"global_content_search_roots":["old"]}}}"#).unwrap();
+        let field = Field::FileSearchConfiguration;
+        let baseline = field.value(&Settings::read_current(&path).unwrap());
+        let Value::FileSearch(FileSearchConfiguration(mut config)) = baseline.clone() else { panic!() };
+        config.global_search_roots = vec!["new".into()];
+        config.max_search_results = 17;
+        let change = Change { field, baseline, desired: Value::FileSearch(FileSearchConfiguration(config)) };
+        std::fs::write(&path, br#"{"plugin_settings":{"file_search":{"global_content_search_roots":["old"],"ui_preferences":{"whole_word":true,"future":3},"future":7},"other":4}}"#).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).unwrap();
+        assert_eq!(ack.values, vec![(field, change.desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.plugin_settings["file_search"], serde_json::json!({
+            "global_search_roots":["new"],"max_search_results":17,"future":7,
+            "ui_preferences":{"whole_word":true,"future":3}
+        }));
+        assert_eq!(saved.plugin_settings["other"], 4);
+        for invalid in [r#"{"max_search_results":18}"#, r#"{"max_search_results":"bad"}"#, r#"{"case_sensitive":true,"case_sensitive":false}"#] {
+            let source = format!(r#"{{"plugin_settings":{{"file_search":{invalid}}}}}"#);
+            std::fs::write(&path, &source).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn file_search_configuration_preserves_spelling_for_dirty_conflict_and_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let field = Field::FileSearchConfiguration;
+        for key in ["ripgrep_executable_path", "everything_executable_path", "global_search_roots"] {
+            let source = |spelling: &str| {
+                let value = if key == "global_search_roots" { serde_json::json!([spelling]) } else { serde_json::json!(spelling) };
+                serde_json::json!({"plugin_settings":{"file_search":{(key):value}}}).to_string()
+            };
+            let read = || field.value(&Settings::read_current(&path).unwrap());
+            std::fs::write(&path, source("dir/item")).unwrap();
+            let baseline = read();
+            std::fs::write(&path, source("dir//item")).unwrap();
+            let desired = read();
+            assert_ne!(baseline, desired);
+            let change = Change { field, baseline, desired: desired.clone() };
+            let concurrent = source("dir/./item");
+            std::fs::write(&path, &concurrent).unwrap();
+            assert_eq!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)),
+                Err(ScopedSettingsError::Conflict(field)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+            std::fs::write(&path, source("dir/item")).unwrap();
+            let ack = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+            assert!(ack.persisted);
+            assert_eq!(ack.values, vec![(field, desired.clone())]);
+            assert_eq!(read(), desired);
+            let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw, serde_json::from_str::<serde_json::Value>(&source("dir//item")).unwrap());
+        }
+    }
+
+    #[test]
+    fn launcher_branding_persists_only_changed_keys_and_rejects_invalid_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"show_launcher_icon":true,"show_launcher_title":false,"opaque":{"wide":123456789012345678901}}"#;
+        std::fs::write(&path, original).unwrap();
+        let icon = change(Field::LauncherIcon, Value::Bool(true), Value::Bool(false));
+        let token = SettingsBooleanSaveToken::new(555);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, std::slice::from_ref(&icon), &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &[icon.clone()]).unwrap();
+        assert_eq!(ack.values, vec![(Field::LauncherIcon, Value::Bool(false))]);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""opaque":{"wide":123456789012345678901}"#));
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.show_launcher_icon && !saved.show_launcher_title);
+        let title = change(Field::LauncherTitle, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[title.clone()]).unwrap();
+        assert_eq!(ack.values, vec![(Field::LauncherTitle, Value::Bool(true))]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.show_launcher_icon && saved.show_launcher_title);
+        let duplicate = br#"{"show_launcher_icon":true,"show_launcher_icon":false}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &[icon]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+    }
+
+    #[test]
+    fn launcher_branding_preserves_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let original = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &original).unwrap();
+        let changes = [
+            change(Field::LauncherIcon, Value::Bool(defaults.show_launcher_icon), Value::Bool(!defaults.show_launcher_icon)),
+            change(Field::LauncherTitle, Value::Bool(defaults.show_launcher_title), Value::Bool(!defaults.show_launcher_title)),
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values.len(), 2);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.show_launcher_icon, !defaults.show_launcher_icon);
+        assert_eq!(saved.show_launcher_title, !defaults.show_launcher_title);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(is_positional_settings(&raw));
+    }
+
+    #[test]
+    fn note_save_policy_writes_only_the_requested_top_level_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"note_save_on_close":true,"note_confirm_discard_unsaved_changes":true,"note_always_overwrite":false,"note":{"opaque":{"wide":123456789012345678901}},"note_images_as_links":true}"#).unwrap();
+        let changes = [
+            change(Field::NoteSaveOnClose, Value::Bool(true), Value::Bool(false)),
+            change(Field::NoteConfirmDiscard, Value::Bool(true), Value::Bool(false)),
+            change(Field::NoteAlwaysOverwrite, Value::Bool(false), Value::Bool(true)),
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, changes.iter().map(|change| (change.field, change.desired.clone())).collect::<Vec<_>>());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""note":{"opaque":{"wide":123456789012345678901}}"#));
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(!saved.note_save_on_close && !saved.note_confirm_discard_unsaved_changes);
+        assert!(saved.note_always_overwrite && saved.note_images_as_links);
+        let matched = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(!matched.persisted);
+        assert_eq!(matched.values, ack.values);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let duplicate = br#"{"note_always_overwrite":false,"opaque":1,"opaque":2}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &changes[2..]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+    }
+
+    #[test]
+    fn typed_mouse_gesture_save_is_sparse_and_rejects_stale_changed_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"mouse_gestures":{"custom":{"wide":123456789012345678901},"practice_mode":true},"other":{"opaque":[1,2,3]}}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings {
+            trail_width: 4.0,
+            ..baseline.clone()
+        };
+        Settings::save_scoped_preferences_checked(
+            &path,
+            &[change(Field::MouseGesturesPracticeMode, Value::Bool(true), Value::Bool(false))],
+        )
+        .unwrap();
+        let ack = Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::MouseGesturesTrailWidth, Value::Float(4.0))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let raw = unique_mouse_settings_root(&bytes).unwrap();
+        let (plugins, mouse) = mouse_gestures_objects(&raw).unwrap();
+        assert_eq!(plugins["other"].get(), r#"{"opaque":[1,2,3]}"#);
+        assert_eq!(mouse["custom"].get(), r#"{"wide":123456789012345678901}"#);
+        assert!(!Settings::read_mouse_gesture_settings(&path).unwrap().practice_mode);
+        let stale = MouseGestureSettings { trail_width: 6.0, ..baseline.clone() };
+        assert_eq!(
+            Settings::save_mouse_gesture_settings_checked(&path, &baseline, &stale),
+            Err(ScopedSettingsError::Conflict(Field::MouseGesturesTrailWidth))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn typed_mouse_gesture_live_merge_preserves_unchanged_leaves() {
+        let baseline = MouseGestureSettings::default();
+        let current = MouseGestureSettings { practice_mode: true, ..baseline.clone() };
+        let desired = MouseGestureSettings { show_trail: false, ..baseline.clone() };
+        let merged = Settings::merge_mouse_gesture_settings(&current, &baseline, &desired).unwrap();
+        assert!(merged.practice_mode);
+        assert!(!merged.show_trail);
+        let invalid = MouseGestureSettings { recognition_interval_ms: 501, ..desired };
+        assert_eq!(
+            Settings::merge_mouse_gesture_settings(&current, &baseline, &invalid),
+            Err(ScopedSettingsError::Invalid(Field::MouseGesturesRecognitionInterval))
+        );
+    }
+
+    #[test]
+    fn typed_mouse_gesture_settings_roundtrip_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let positional = super::super::legacy_positional_settings(&defaults);
+        let mut before: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&positional).unwrap();
+        let fields = super::super::omni_preferences::ordered_fields(&defaults).unwrap();
+        let plugin_index = fields.iter().position(|(name, _)| name == "plugin_settings").unwrap();
+        before[plugin_index] = serde_json::value::RawValue::from_string(
+            r#"{"mouse_gestures":{"enabled":true,"custom":{"wide":123456789012345678901}},"other":{"opaque":[1,2,3]}}"#.into(),
+        ).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings { enabled: false, ..baseline.clone() };
+        let ack = Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).unwrap();
+        assert_eq!(ack.values, vec![(Field::MouseGesturesEnabled, Value::Bool(false))]);
+        assert!(!Settings::read_mouse_gesture_settings(&path).unwrap().enabled);
+
+        let after: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (index, (prior, saved)) in before.iter().zip(&after).enumerate() {
+            if index != plugin_index {
+                assert_eq!(prior.get(), saved.get());
+            }
+        }
+        let (plugins, mouse) =
+            mouse_gestures_objects(&positional_settings_object(&after, &fields)).unwrap();
+        assert_eq!(plugins["other"].get(), r#"{"opaque":[1,2,3]}"#);
+        assert_eq!(mouse["custom"].get(), r#"{"wide":123456789012345678901}"#);
+    }
+
+    #[test]
+    fn typed_mouse_gesture_bool_save_rejects_malformed_external_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings { enabled: false, ..baseline.clone() };
+        let malformed = br#"{"plugin_settings":{"mouse_gestures":{"trail_width":"wrong"}}}"#;
+        std::fs::write(&path, malformed).unwrap();
+
+        assert!(Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).is_err());
+        assert!(Settings::read_mouse_gesture_settings(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+        Settings::save_scoped_preferences_checked(
+            &path,
+            &[change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false))],
+        ).unwrap();
+        assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, false));
+    }
+
+    fn change(field: Field, baseline: Value, desired: Value) -> Change {
+        Change {
+            field,
+            baseline,
+            desired,
+        }
+    }
+    #[test]
+    fn preserve_command_sparse_roundtrip_retains_opaque_siblings_and_exact_ack() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"opaque":{"number":123456789012345678901},"hide_after_run":true}"#).unwrap();
+        assert!(!Settings::read_current(&path).unwrap().preserve_command);
+        let enable = change(Field::PreserveCommand, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable.clone()]).unwrap();
+        assert!(ack.persisted); assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(true))]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901")); assert!(Settings::read_current(&path).unwrap().hide_after_run);
+        let no_op = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(!no_op.persisted); assert_eq!(no_op.values, vec![(Field::PreserveCommand, Value::Bool(true))]);
+        let disable = change(Field::PreserveCommand, Value::Bool(true), Value::Bool(false));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
+        assert!(ack.persisted); assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(false))]);
+        assert!(!Settings::read_current(&path).unwrap().preserve_command);
+    }
+
+    #[test]
+    fn require_confirm_destructive_sparse_roundtrip_preserves_siblings_and_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"opaque":{"number":123456789012345678901},"preserve_command":false}"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let settings = Settings::read_current(&path).unwrap();
+        assert!(settings.require_confirm_destructive);
+        assert_eq!(
+            Field::RequireConfirmDestructive.value(&settings),
+            Value::Bool(true)
+        );
+
+        let disable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(true),
+            Value::Bool(false),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(false))]
+        );
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(true))]
+        );
+        assert!(Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        assert!(saved.contains("\"preserve_command\":false"));
+    }
+
+    #[test]
+    fn require_confirm_destructive_legacy_false_is_retained_and_positional_save_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"require_confirm_destructive":false,"opaque":7}"#)
+            .unwrap();
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let mut legacy_settings = Settings::default();
+        legacy_settings.require_confirm_destructive = false;
+        let positional = super::super::legacy_positional_settings(&legacy_settings);
+        std::fs::write(&path, &positional).unwrap();
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(true))]
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.is_array());
+        assert!(Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+    }
+
+    #[test]
+    fn require_confirm_destructive_rejects_duplicate_keys_conflicts_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let duplicate = br#"{"require_confirm_destructive":true,"require_confirm_destructive":false,"opaque":1}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        assert!(Settings::save_scoped_preferences_checked(&path, &[enable]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+
+        let raw = br#"{"require_confirm_destructive":true,"toast_duration":2.0,"opaque":123456789012345678901}"#;
+        std::fs::write(&path, raw).unwrap();
+        let disable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(true),
+            Value::Bool(false),
+        );
+        let stale_sibling = change(
+            Field::ToastDuration,
+            Value::Float(1.0),
+            Value::Float(3.0),
+        );
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(
+                &path,
+                &[disable.clone(), stale_sibling],
+            ),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+
+        let token = SettingsBooleanSaveToken::new(909);
+        assert!(token.request_cancel());
+        assert_eq!(
+            Settings::save_scoped_preferences_cancellable(&path, &[disable], &token),
+            Err(ScopedSettingsError::Cancelled)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn preserve_command_refuses_duplicate_opaque_keys_without_rewrite() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("settings.json");
+        let raw = br#"{"preserve_command":false,"opaque":1,"opaque":2}"#;
+        std::fs::write(&path, raw).unwrap();
+        let edit = change(Field::PreserveCommand, Value::Bool(false), Value::Bool(true));
+        assert!(Settings::save_scoped_preferences_checked(&path, &[edit]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn preserve_command_legacy_and_mixed_conflict_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        assert!(!defaults.preserve_command);
+        let positional = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &positional).unwrap();
+        let enable = change(Field::PreserveCommand, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(true))]);
+        assert!(Settings::read_current(&path).unwrap().preserve_command);
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(json.is_array());
+        let before = std::fs::read(&path).unwrap();
+        let disable = change(Field::PreserveCommand, Value::Bool(true), Value::Bool(false));
+        let other = change(Field::ToastDuration, Value::Float(4.0), Value::Float(2.0));
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[disable.clone(), other]),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let token = SettingsBooleanSaveToken::new(42);
+        assert!(token.request_cancel());
+        assert_eq!(
+            Settings::save_scoped_preferences_cancellable(&path, &[disable], &token),
+            Err(ScopedSettingsError::Cancelled)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn mixed_conflict_keeps_exact_source_and_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{ "clear_query_after_run": false, "toast_duration": 2.0, "opaque": 123456789012345678901 }"#;
+        std::fs::write(&path, raw).unwrap();
+        let result = Settings::save_scoped_preferences_checked(
+            &path,
+            &[
+                change(
+                    Field::ClearQueryAfterRun,
+                    Value::Bool(false),
+                    Value::Bool(true),
+                ),
+                change(Field::ToastDuration, Value::Float(1.0), Value::Float(3.0)),
+            ],
+        );
+        assert_eq!(
+            result,
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+    #[test]
+    fn nested_and_top_level_patches_keep_opaque_siblings_and_ack_without_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"query_results_layout":{"enabled":false,"custom":123456789012345678901},"opaque":{"n":123456789012345678901}}"#).unwrap();
+        let changes = [
+            change(Field::GridEnabled, Value::Bool(false), Value::Bool(true)),
+            change(Field::EnableToasts, Value::Bool(true), Value::Bool(false)),
+        ];
+        assert!(
+            Settings::save_scoped_preferences_checked(&path, &changes)
+                .unwrap()
+                .persisted
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        assert!(
+            Settings::read_current(&path)
+                .unwrap()
+                .query_results_layout
+                .enabled
+        );
+        assert!(!Settings::read_current(&path).unwrap().enable_toasts);
+        assert!(
+            !Settings::save_scoped_preferences_checked(&path, &changes)
+                .unwrap()
+                .persisted
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+    #[test]
+    fn absent_grid_object_writes_only_the_owned_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"opaque":{"n":123456789012345678901}}"#).unwrap();
+        let change = change(Field::GridEnabled, Value::Bool(false), Value::Bool(true));
+        assert!(
+            Settings::save_scoped_preferences_checked(&path, &[change])
+                .unwrap()
+                .persisted
+        );
+        let raw: super::RawSettingsObject =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let nested: super::RawSettingsObject =
+            serde_json::from_str(raw["query_results_layout"].get()).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested["enabled"].get(), "true");
+        assert!(raw["opaque"].get().contains("123456789012345678901"));
+    }
+
+    #[test]
+    fn checked_patch_accepts_valid_legacy_positional_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        std::fs::write(&path, super::super::legacy_positional_settings(&defaults)).unwrap();
+        let change = change(
+            Field::HideAfterRun,
+            Value::Bool(defaults.hide_after_run),
+            Value::Bool(!defaults.hide_after_run),
+        );
+        assert!(
+            Settings::save_scoped_preferences_checked(&path, &[change])
+                .unwrap()
+                .persisted
+        );
+        assert_eq!(
+            Settings::read_current(path).unwrap().hide_after_run,
+            !defaults.hide_after_run
+        );
+    }
+
+    #[test]
+    fn missing_defaults_and_cancel_preserve_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::read_current(&path).unwrap();
+        let changes = [change(
+            Field::HideAfterRun,
+            Value::Bool(defaults.hide_after_run),
+            Value::Bool(!defaults.hide_after_run),
+        )];
+        let token = SettingsBooleanSaveToken::new(99);
+        assert!(token.request_cancel());
+        assert_eq!(
+            Settings::save_scoped_preferences_cancellable(&path, &changes, &token),
+            Err(ScopedSettingsError::Cancelled)
+        );
+        assert!(!path.exists());
+        assert!(
+            Settings::save_scoped_preferences_checked(&path, &changes)
+                .unwrap()
+                .persisted
+        );
+        assert_eq!(
+            Settings::read_current(path).unwrap().hide_after_run,
+            !defaults.hide_after_run
+        );
+    }
+
+    #[test]
+    fn placement_group_checks_untouched_dependencies_and_keeps_opaque_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"follow_mouse":false,"static_location_enabled":true,"static_pos":[-40,20],"static_size":[600,400],"opaque":123456789012345678901}"#;
+        std::fs::write(&path, raw).unwrap();
+        let changes = [
+            change(Field::FollowMouse, Value::Bool(false), Value::Bool(true)),
+            change(Field::StaticLocationEnabled, Value::Bool(true), Value::Bool(false)),
+            change(Field::StaticPosition, Value::OptionalPair(Some((-40, 20))), Value::OptionalPair(None)),
+            change(Field::StaticSize, Value::OptionalPair(Some((600, 400))), Value::OptionalPair(None)),
+        ];
+        let token = SettingsBooleanSaveToken::new(123);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, &changes, &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values.len(), 4);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert!(settings.follow_mouse);
+        assert!(!settings.static_location_enabled);
+        assert_eq!(settings.static_pos, None);
+        assert_eq!(settings.static_size, None);
+        std::fs::write(&path, raw).unwrap();
+        let mut changed = changes.clone();
+        changed[3].desired = changed[3].baseline.clone();
+        std::fs::write(&path, br#"{"follow_mouse":false,"static_location_enabled":true,"static_pos":[-40,20],"static_size":[601,400]}"#).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &changed), Err(ScopedSettingsError::Conflict(Field::StaticSize)));
+    }
+
+    #[test]
+    fn mouse_gesture_leaves_preserve_raw_siblings_and_reject_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"plugin_settings":{"mouse_gestures":{"custom":{"wide":123456789012345678901}},"other":{"opaque":[1,2,3]}},"extra":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let changes = [
+            change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false)),
+            change(Field::MouseGesturesPracticeMode, Value::Bool(false), Value::Bool(true)),
+        ];
+        let token = SettingsBooleanSaveToken::new(444);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, &changes, &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values.len(), 2);
+        let raw: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let (plugins, mouse) = mouse_gestures_objects(&raw).unwrap();
+        assert_eq!(mouse["enabled"].get(), "false");
+        assert_eq!(mouse["practice_mode"].get(), "true");
+        assert_eq!(mouse["custom"].get(), "{\"wide\":123456789012345678901}");
+        assert_eq!(plugins["other"].get(), "{\"opaque\":[1,2,3]}");
+        assert_eq!(raw["extra"].get(), "123456789012345678901");
+        for invalid in [br#"{"plugin_settings":{"mouse_gestures":false}}"#.as_slice(), br#"{"plugin_settings":{"mouse_gestures":{"enabled":"yes"}}}"#.as_slice()] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, &changes).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn paste_playback_escape_checked_save_preserves_all_other_bindings_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"paste_sequence":{"keep_dialog_visible_during_playback":false,"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":true,"opaque":123456789012345678901},"opaque_root":[1,2]}"#;
+        std::fs::write(&path, original).unwrap();
+        let field = Field::PasteSequencesEscapeCancelEnabled;
+        let change = Change { field, baseline: Value::Bool(true), desired: Value::Bool(false) };
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, [(field, Value::Bool(false))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let before: RawSettingsObject = serde_json::from_slice(original).unwrap();
+        let after: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let original_paste = raw_object(&before["paste_sequence"]).unwrap();
+        let written_paste = raw_object(&after["paste_sequence"]).unwrap();
+        for sibling in ["next_hotkey", "cancel_hotkey", "keep_dialog_visible_during_playback", "opaque"] {
+            assert_eq!(original_paste[sibling].get(), written_paste[sibling].get());
+        }
+        assert_eq!(before["opaque_root"].get(), after["opaque_root"].get());
+        let repeated = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(repeated.values, [(field, Value::Bool(false))]);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn paste_playback_visibility_checked_save_preserves_sparse_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"paste_sequence":{"keep_dialog_visible_during_playback":false,"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":false,"opaque":{"wide":123456789012345678901}},"opaque_root":[1,2]}"#;
+        std::fs::write(&path, original).unwrap();
+        let field = Field::PasteSequencesKeepDialogVisible;
+        let change = Change { field, baseline: Value::Bool(false), desired: Value::Bool(true) };
+        let cancelled = SettingsBooleanSaveToken::new(778);
+        assert!(cancelled.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, &[change.clone()], &cancelled), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(field, Value::Bool(true))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let before: RawSettingsObject = serde_json::from_slice(original).unwrap();
+        let after: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let paste_before = raw_object(&before["paste_sequence"]).unwrap();
+        let paste_after = raw_object(&after["paste_sequence"]).unwrap();
+        for sibling in ["next_hotkey", "cancel_hotkey", "escape_cancel_enabled", "opaque"] {
+            assert_eq!(paste_after[sibling].get(), paste_before[sibling].get());
+        }
+        assert_eq!(after["opaque_root"].get(), before["opaque_root"].get());
+        assert_eq!(field.value(&parse_effective_settings(&path, &bytes).unwrap()), Value::Bool(true));
+        let invalid = br#"{"paste_sequence":{"keep_dialog_visible_during_playback":false,"opaque":1,"opaque":2}}"#;
+        std::fs::write(&path, invalid).unwrap();
+        let change = Change { field, baseline: Value::Bool(false), desired: Value::Bool(true) };
+        assert!(Settings::save_scoped_preferences_checked(&path, &[change]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn clipboard_visibility_checked_sparse_and_positional_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let change = Change { field: Field::ClipboardModifyHideAfterApply, baseline: Value::Bool(true), desired: Value::Bool(false) };
+        let original = br#"{"plugin_settings":{"clipboard_modify":{"opaque":{"wide":123456789012345678901}},"other":{"v":1}},"opaque":7}"#;
+        std::fs::write(&path, original).unwrap();
+        let token = SettingsBooleanSaveToken::new(777);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, &[change.clone()], &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::ClipboardModifyHideAfterApply, Value::Bool(false))]);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("123456789012345678901"));
+        assert_eq!(Field::ClipboardModifyHideAfterApply.value(&parse_effective_settings(&path, &bytes).unwrap()), Value::Bool(false));
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change.clone()]), Err(ScopedSettingsError::Conflict(Field::ClipboardModifyHideAfterApply)));
+        for invalid in [br#"{"plugin_settings":{"clipboard_modify":{"hide_launcher_after_apply":"bad"}}}"#.as_slice(), br#"{"plugin_settings":{"clipboard_modify":{"dialog_width":"bad"}}}"#.as_slice(), br#"{"plugin_settings":{"clipboard_modify":{"hide_launcher_after_apply":true,"hide_launcher_after_apply":false}}}"#.as_slice()] {
+            std::fs::write(&path, invalid).unwrap();
+            let no_op = Change { desired: Value::Bool(true), ..change.clone() };
+            assert!(Settings::save_scoped_preferences_checked(&path, &[no_op]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+        let defaults = Settings::default();
+        let positional = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &positional).unwrap();
+        let before: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&positional).unwrap();
+        let fields = super::super::omni_preferences::ordered_fields(&defaults).unwrap();
+        let plugin_index = fields.iter().position(|(name, _)| name == "plugin_settings").unwrap();
+        let mouse = Change { field: Field::MouseGesturesEnabled, baseline: Value::Bool(true), desired: Value::Bool(false) };
+        Settings::save_scoped_preferences_checked(&path, &[change.clone(), mouse]).unwrap();
+        let after: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for index in 0..before.len() { if index != plugin_index { assert_eq!(before[index].get(), after[index].get()); } }
+        let parsed = parse_effective_settings(&path, &std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(Field::ClipboardModifyHideAfterApply.value(&parsed), Value::Bool(false));
+        assert_eq!(Field::MouseGesturesEnabled.value(&parsed), Value::Bool(false));
+        std::fs::remove_file(&path).unwrap();
+        Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        let missing_created = std::fs::read(&path).unwrap();
+        let root: RawSettingsObject = serde_json::from_slice(&missing_created).unwrap();
+        assert_eq!(root.len(), 1);
+        std::fs::write(&path, b" ").unwrap();
+        Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        let root: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(root.len(), 1);
+    }
+
+    #[test]
+    fn mouse_gesture_apply_checks_current_durable_leaves_without_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bytes = br#"{"plugin_settings":{"mouse_gestures":{"enabled":false,"practice_mode":true}},"opaque":7}"#;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, true));
+        assert_eq!(Settings::with_checked_mouse_gesture_preferences(&path, Some(false), Some(true), || Ok(42)).unwrap(), 42);
+        assert!(Settings::with_checked_mouse_gesture_preferences(&path, Some(true), None, || -> Result<(), String> { panic!("stale preferences must not apply") }).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod color_picker_preferences_tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+        ScopedSettingsError, Settings,
+    };
+
+    #[test]
+    fn color_picker_save_preserves_exact_translucent_srgba_and_sibling_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"color_picker":{"color":[40,80,120,128],"future":{"keep":1}},"sibling":{"keep":true}},"opaque":{"keep":7}}"#,
+        )
+        .unwrap();
+
+        let baseline = Field::ColorPickerColor.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Color([40, 80, 120, 128]));
+        let desired = Value::Color([17, 93, 201, 96]);
+        let acknowledgement = Settings::save_scoped_preferences_checked(
+            &path,
+            &[Change {
+                field: Field::ColorPickerColor,
+                baseline,
+                desired: desired.clone(),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(acknowledgement.values, vec![(Field::ColorPickerColor, desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::ColorPickerColor.value(&saved), desired);
+        assert_eq!(
+            saved.plugin_settings.get("color_picker"),
+            Some(&serde_json::json!({"color":[17,93,201,96],"future":{"keep":1}})),
+        );
+        assert_eq!(
+            saved.plugin_settings.get("sibling"),
+            Some(&serde_json::json!({"keep":true})),
+        );
+    }
+
+    #[test]
+    fn color_picker_save_rejects_a_concurrent_default_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"color_picker":{"color":[40,80,120,128]}}}"#).unwrap();
+        let baseline = Field::ColorPickerColor.value(&Settings::read_current(&path).unwrap());
+        std::fs::write(&path, br#"{"plugin_settings":{"color_picker":{"color":[1,2,3,96]}}}"#).unwrap();
+
+        let result = Settings::save_scoped_preferences_checked(
+            &path,
+            &[Change {
+                field: Field::ColorPickerColor,
+                baseline,
+                desired: Value::Color([17, 93, 201, 96]),
+            }],
+        );
+
+        assert_eq!(result, Err(ScopedSettingsError::Conflict(Field::ColorPickerColor)));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            br#"{"plugin_settings":{"color_picker":{"color":[1,2,3,96]}}}"#,
+        );
+    }
+}
+
+#[cfg(test)]
+mod calculator_preferences_tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+        Settings,
+    };
+
+    #[test]
+    fn calculator_save_on_enter_is_sparse_checked_and_preserves_siblings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"calculator":{"future":{"keep":1}},"sibling":{"keep":true}},"opaque":{"keep":7}}"#,
+        ).unwrap();
+        let baseline = Field::CalculatorSaveOnEnter.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Bool(false));
+        let desired = Value::Bool(true);
+        let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field: Field::CalculatorSaveOnEnter, baseline, desired: desired.clone(),
+        }]).unwrap();
+        assert_eq!(acknowledgement.values, vec![(Field::CalculatorSaveOnEnter, desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::CalculatorSaveOnEnter.value(&saved), desired);
+        assert_eq!(saved.plugin_settings.get("calculator"), Some(&serde_json::json!({"save_on_enter":true,"future":{"keep":1}})));
+        assert_eq!(saved.plugin_settings.get("sibling"), Some(&serde_json::json!({"keep":true})));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw.get("opaque"), Some(&serde_json::json!({"keep":7})));
+    }
+
+    #[test]
+    fn calculator_save_on_enter_rejects_malformed_and_accepts_idempotent_save_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let change = |baseline, desired| Change {
+            field: Field::CalculatorSaveOnEnter, baseline, desired,
+        };
+        std::fs::write(&path, br#"{"plugin_settings":{"calculator":{"save_on_enter":false,"future":1}}}"#).unwrap();
+        let baseline = Field::CalculatorSaveOnEnter.value(&Settings::read_current(&path).unwrap());
+        let malformed = br#"{"plugin_settings":{"calculator":{"save_on_enter":"yes","future":1}}}"#;
+        std::fs::write(&path, malformed).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &[change(baseline.clone(), Value::Bool(true))]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+
+        std::fs::write(&path, br#"{"plugin_settings":{"calculator":{"save_on_enter":true}}}"#).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[change(Value::Bool(false), Value::Bool(true))]).unwrap();
+        assert!(!acknowledgement.persisted);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}

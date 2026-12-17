@@ -1,0 +1,2046 @@
+//! Profile-scoped, read-only Dashboard source. Rendering is owned separately.
+use super::*;
+use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
+use multi_launcher::dashboard::widgets::{
+    ClipboardSnippetsConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
+    TempfilesConfig, WeatherSiteConfig, project_recent_notes,
+    recent_note_modified_ts,
+};
+use multi_launcher::plugins::note::{self, Note};
+use multi_launcher::dashboard::{
+    ActiveTimersConfig, DashboardLayout, QuickToolsConfig, WidgetAction, WidgetRegistry,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
+mod active_timers;
+mod calendar;
+pub(super) use calendar::OpenOrigin as CalendarOpenOrigin;
+mod todo;
+mod tempfiles;
+mod weather;
+pub(super) use weather::WeatherOrigin;
+mod recent_commands;
+mod command_history;
+mod pinned_commands;
+mod pinned_query_results;
+mod query_list;
+pub(super) use pinned_query_results::Origin as PinnedResultOrigin;
+use multi_launcher::dashboard::widgets::{PinnedQueryResultsConfig, QueryListConfig};
+mod quick_tools;
+pub(super) use pinned_commands::Draft as DashboardJumpDraft;
+mod frequent_commands;
+pub(super) use frequent_commands::SavedOrigin as FrequentSavedOrigin;
+mod clipboard_snippets;
+mod clipboard_history;
+mod system_snapshot;
+pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
+pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
+pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
+pub(super) use pinned_commands::{DocumentOrigin, SavedPinOrigin};
+pub(super) use tempfiles::Origin as TempfilesOrigin;
+
+/// Only the target classifier is shared. Each card still proves its own exact
+/// saved catalog row and source (configured pin or usage-ranked command).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedActionKind {
+    Application,
+    Folder,
+    Url,
+}
+
+impl SavedActionKind {
+    fn classify(action: &Action) -> Option<(Self, multi_launcher::commands::ExternalCommand)> {
+        if let Some(url) = external_launch::saved_url(action) {
+            return Some((Self::Url, url));
+        }
+        if let Some(application) = external_launch::saved_local_application(action) {
+            return Some((Self::Application, application));
+        }
+        super::saved_folder::candidate(action).map(|folder| (Self::Folder, folder))
+    }
+
+    fn available(self, action: &Action, verified_folders: &[Action]) -> bool {
+        self != Self::Folder || verified_folders.contains(action)
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) enum SlotIdentity {
+    Id {
+        id: String,
+        widget: String,
+        occurrence: usize,
+    },
+    Position {
+        widget: String,
+        row: usize,
+        col: usize,
+        occurrence: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Widget {
+    Calendar(calendar::Config),
+    Timers(ActiveTimersConfig),
+    ClipboardRecent { count: usize, valid: bool },
+    ClipboardSnippets(ClipboardSnippetsConfig),
+    RecentNotes(RecentNotesConfig),
+    RecentCommands(RecentCommandsConfig),
+    CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
+    PinnedCommands(PinnedCommandsConfig),
+    PinnedResults(PinnedQueryResultsConfig),
+    QueryList(QueryListConfig),
+    FrequentCommands(FrequentCommandsConfig),
+    Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
+    Tempfiles(TempfilesConfig),
+    Weather(WeatherSiteConfig),
+    QuickTools {
+        config: QuickToolsConfig,
+        actions: Vec<QuickTool>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct QuickTool {
+    pub index: usize,
+    pub occurrence: usize,
+    pub action: WidgetAction,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Slot {
+    pub identity: SlotIdentity,
+    pub widget: Widget,
+    pub overflow: OverflowMode,
+    pub row: usize,
+    pub col: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Snapshot {
+    pub generation: u64,
+    pub layout: DashboardLayout,
+    pub slots: Vec<Slot>,
+    pinned_favorites: Option<Arc<Vec<multi_launcher::plugins::fav::FavEntry>>>,
+    pinned_favorites_stamp: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+pub(super) struct UiState {
+    slots: HashMap<SlotIdentity, ScrollHandle>,
+    clipboard_scrollbar_dragging: HashMap<SlotIdentity, Rc<Cell<bool>>>,
+    clipboard_history_scroll: HashMap<SlotIdentity, ScrollHandle>,
+    focuses: HashMap<(SlotIdentity, usize, usize), ToolFocus>,
+    recent_notes_request: u64,
+    recent_notes_target: Option<(u64, u64)>,
+    recent_notes: Option<RecentNotesSnapshot>,
+    todo: todo::UiState,
+    calendar: calendar::UiState,
+    tempfiles: tempfiles::UiState,
+    pinned_commands: pinned_commands::UiState,
+    command_history: command_history::UiState,
+    pinned_results: pinned_query_results::UiState,
+    quick_tool_echo: Option<quick_tools::SearchEcho>,
+}
+
+struct RecentNotesSnapshot {
+    layout: u64,
+    version: u64,
+    request: u64,
+    rows: Result<HashMap<SlotIdentity, Vec<RecentNoteRow>>, String>,
+}
+
+#[derive(Clone)]
+pub(super) struct RecentNoteOrigin {
+    slot: SlotIdentity,
+    layout: u64,
+    version: u64,
+    request: u64,
+    epoch: u64,
+    revision: u64,
+    index: usize,
+    mode: NoteOpenMode,
+    note: Arc<Note>,
+}
+
+fn matching_recent_note(snapshot: &RecentNotesSnapshot, origin: &RecentNoteOrigin) -> bool {
+    snapshot.layout == origin.layout
+        && snapshot.version == origin.version
+        && snapshot.request == origin.request
+        && snapshot.rows.as_ref().ok()
+            .and_then(|slots| slots.get(&origin.slot))
+            .and_then(|rows| rows.get(origin.index))
+            .is_some_and(|row| row.note == origin.note)
+}
+
+struct ToolFocus {
+    handle: FocusHandle,
+    _subscription: Subscription,
+    stamp: (u64, u64, u64, usize),
+}
+
+fn body_visible(enabled: bool, show_empty: bool, query: &str) -> bool {
+    enabled && show_empty && query.trim().is_empty()
+}
+
+fn current_slot(snapshot: &Snapshot, generation: u64, identity: &SlotIdentity) -> bool {
+    snapshot.generation == generation
+        && snapshot.slots.iter().any(|slot| &slot.identity == identity)
+}
+
+fn manual_outcome(action: &Action) -> Option<CommandOutcome> {
+    let invocation = parse_command(action.clone(), None, ActivationSource::Dashboard).ok()?;
+    let Command::Query(command @ QueryCommand::Set { .. }) = invocation.command else {
+        return None;
+    };
+    let outcome = handle_query(&command, ActivationSource::Dashboard);
+    query_set_outcome_text(&outcome)?;
+    Some(outcome)
+}
+
+fn matching_tool(
+    snapshot: &Snapshot,
+    generation: u64,
+    identity: &SlotIdentity,
+    index: usize,
+    occurrence: usize,
+    action: &Action,
+) -> bool {
+    current_slot(snapshot, generation, identity)
+        && snapshot
+            .slots
+            .iter()
+            .find(|slot| &slot.identity == identity)
+            .is_some_and(|slot| match &slot.widget {
+                Widget::QuickTools { actions, .. } => actions.iter().any(|tool| {
+                    tool.index == index
+                        && tool.occurrence == occurrence
+                        && &tool.action.action == action
+                }),
+                _ => false,
+            })
+}
+
+fn timer_recent_limit(slots: &[Slot]) -> Option<usize> {
+    slots.iter().filter_map(|slot| match &slot.widget {
+        // The stock heading appears for a nonempty queue even if a raw
+        // configured count of zero hides its rows.
+        Widget::Timers(config) if config.show_completed_recently => Some(config.count.max(1)),
+        _ => None,
+    }).max()
+}
+
+fn running_rows(
+    rows: &[multi_launcher::plugins::timer_session::TimerRow],
+    count: usize,
+) -> Vec<multi_launcher::plugins::timer_session::TimerRow> {
+    let mut running: Vec<_> = rows.iter()
+        .filter(|row| !row.paused && !row.remaining.is_zero()).cloned().collect();
+    running.sort_by_key(|row| row.remaining);
+    running.truncate(count);
+    running
+}
+
+fn format_remaining(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 3600 {
+        format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn command_viewport(
+    overflow: OverflowMode,
+    scroll: &ScrollHandle,
+    slot_index: usize,
+) -> Stateful<Div> {
+    let viewport = div()
+        .id(SharedString::from(format!("dashboard-command-viewport-{slot_index}")))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0));
+    match overflow {
+        OverflowMode::Clip => viewport.overflow_hidden(),
+        OverflowMode::Scroll | OverflowMode::Auto => viewport
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .vertical_scrollbar(scroll),
+    }
+}
+
+fn runtime_key(slot: &SlotIdentity) -> (&str, Option<&str>, usize, usize) {
+    match slot {
+        SlotIdentity::Id { id, widget, .. } => (widget.as_str(), Some(id.as_str()), 0, 0),
+        SlotIdentity::Position { widget, row, col, .. } => (widget.as_str(), None, *row, *col),
+    }
+}
+
+fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(SlotIdentity, SlotIdentity)> {
+    // Timers and Clipboard + Snippets retain constructor settings. Recent
+    // Clipboard accepts live settings but ignores malformed updates.
+    let mut reusable: HashMap<_, _> = previous.iter()
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. }))
+        .map(|slot| (runtime_key(&slot.identity), slot))
+        .collect();
+    let mut retained_clipboard = Vec::new();
+    for slot in next {
+        let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
+        match (&mut slot.widget, &previous.widget) {
+            (Widget::Calendar(config), Widget::Calendar(old)) if !config.valid
+                || (config.settings == old.settings && slot.row == previous.row
+                    && slot.col == previous.col && slot.row_span == previous.row_span
+                    && slot.col_span == previous.col_span && slot.overflow == previous.overflow) => {
+                config.runtime = old.runtime.clone();
+            }
+            (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
+            (Widget::ClipboardRecent { count, valid: false }, Widget::ClipboardRecent { count: old, .. }) => *count = *old,
+            (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
+                *config = old.clone();
+                retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
+            }
+            _ => {}
+        }
+    }
+    retained_clipboard
+}
+
+fn project(layout: &DashboardLayout) -> Vec<Slot> {
+    let mut occurrences = HashMap::new();
+    layout
+        .slots
+        .iter()
+        .filter_map(|slot| {
+            let widget = match slot.widget.as_str() {
+                "calendar" => Widget::Calendar(calendar::Config::new(&slot.settings)),
+                "timers" => Widget::Timers(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "clipboard_snippets" => Widget::ClipboardSnippets(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
+                "recent_notes" => Widget::RecentNotes(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "command_history" => Widget::CommandHistory(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "recent_commands" => Widget::RecentCommands(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "pinned_commands" => Widget::PinnedCommands(pinned_commands::configured(&slot.settings)),
+                "query_list" => Widget::QueryList(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "pinned_query_results" => Widget::PinnedResults(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
+                "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
+                "tempfiles" => Widget::Tempfiles(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "weather_site" => Widget::Weather(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "quick_tools" => {
+                    let config: QuickToolsConfig =
+                        serde_json::from_value(slot.settings.clone()).unwrap_or_default();
+                    let mut duplicates = HashMap::new();
+                    let actions: Vec<QuickTool> = config
+                        .queries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| {
+                            let action = QuickToolsWidget::action_for(entry)?;
+                            let occurrence = duplicates
+                                .entry(action.action.action.clone())
+                                .or_insert(0usize);
+                            let tool = QuickTool {
+                                index,
+                                occurrence: *occurrence,
+                                action,
+                            };
+                            *occurrence += 1;
+                            Some(tool)
+                        })
+                        .collect();
+                    if actions.is_empty() {
+                        return None;
+                    }
+                    Widget::QuickTools { config, actions }
+                }
+                _ => return None,
+            };
+            let key = (
+                slot.id.clone(),
+                slot.widget.clone(),
+                if slot.id.is_some() { 0 } else { slot.row },
+                if slot.id.is_some() { 0 } else { slot.col },
+            );
+            let occurrence = occurrences.entry(key).or_insert(0usize);
+            let identity = if let Some(id) = &slot.id {
+                SlotIdentity::Id {
+                    id: id.clone(),
+                    widget: slot.widget.clone(),
+                    occurrence: *occurrence,
+                }
+            } else {
+                SlotIdentity::Position {
+                    widget: slot.widget.clone(),
+                    row: slot.row,
+                    col: slot.col,
+                    occurrence: *occurrence,
+                }
+            };
+            *occurrence += 1;
+            Some(Slot {
+                identity,
+                widget,
+                overflow: slot.overflow,
+                row: slot.row,
+                col: slot.col,
+                col_span: slot.col_span,
+                row_span: slot.row_span,
+            })
+        })
+        .collect()
+}
+
+pub(super) struct Source {
+    pub settings: multi_launcher::settings::DashboardSettings,
+    pub reduce_work_when_unfocused: bool,
+    path: std::path::PathBuf,
+    clipboard_path: std::path::PathBuf,
+    clipboard_epoch: Arc<AtomicU64>,
+    clipboard_history: Arc<Mutex<Option<clipboard_history::Snapshot>>>,
+    system_snapshot: Arc<system_snapshot::Bridge>,
+    state: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    active: Arc<AtomicBool>,
+    pinned_choices_subscribers: Arc<AtomicU64>,
+    pinned_favorites_epoch: Arc<AtomicU64>,
+    wake: Arc<HashWakeSignal>,
+    sender: SyncSender<()>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct TimerActionOrigin {
+    source: Arc<Source>,
+    slot: SlotIdentity,
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+}
+
+impl TimerActionOrigin {
+    pub(super) fn layout_current(&self) -> bool {
+        self.source.claim(|snapshot| {
+            snapshot.generation == self.generation
+                && snapshot.slots.iter().any(|slot| {
+                    slot.identity == self.slot && matches!(&slot.widget, Widget::Timers(_))
+                })
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TempfilesMutationOrigin {
+    pub card: TempfilesOrigin,
+    state: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    active: Arc<AtomicBool>,
+}
+
+pub(super) struct PinnedChoicesSubscription {
+    count: Arc<AtomicU64>,
+    sender: SyncSender<()>,
+}
+
+impl Drop for PinnedChoicesSubscription {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.sender.try_send(());
+        }
+    }
+}
+
+impl TempfilesMutationOrigin {
+    pub(super) fn current(&self) -> bool {
+        let snapshot = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active.load(Ordering::Acquire)
+            && snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.generation == self.card.generation
+                    && snapshot.slots.iter().any(|slot| {
+                        slot.identity == self.card.slot && matches!(&slot.widget, Widget::Tempfiles(_))
+                    })
+            })
+    }
+}
+
+impl Source {
+    pub fn start(
+        settings: multi_launcher::settings::DashboardSettings,
+        reduce_work_when_unfocused: bool,
+        clipboard_path: std::path::PathBuf,
+        wake: Arc<HashWakeSignal>,
+    ) -> Self {
+        let path =
+            DashboardConfig::path_for(settings.config_path.as_deref().unwrap_or("dashboard.json"));
+        let state = Arc::new(Mutex::new(None::<Arc<Snapshot>>));
+        let clipboard_epoch = Arc::new(AtomicU64::new(1));
+        let clipboard_history = Arc::new(Mutex::new(None));
+        let system_snapshot = Arc::new(system_snapshot::Bridge::default());
+        let dashboard_enabled = settings.enabled && settings.show_when_query_empty;
+        let active = Arc::new(AtomicBool::new(true));
+        let pinned_choices_subscribers = Arc::new(AtomicU64::new(0));
+        let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
+        let (sender, receiver) = sync_channel::<()>(1);
+        let worker = {
+            let path = path.clone();
+            let clipboard_path = clipboard_path.clone();
+            let clipboard_epoch = clipboard_epoch.clone();
+            let clipboard_history = clipboard_history.clone();
+            let system_snapshot = system_snapshot.clone();
+            let state = state.clone();
+            let active = active.clone();
+            let pinned_choices_subscribers = pinned_choices_subscribers.clone();
+            let pinned_favorites_epoch = pinned_favorites_epoch.clone();
+            let wake = wake.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let install = || {
+                    let callback_active = active.clone();
+                    let callback_sender = sender.clone();
+                    multi_launcher::common::json_watch::watch_json(&path, move || {
+                        if callback_active.load(Ordering::Acquire) {
+                            let _ = callback_sender.try_send(());
+                        }
+                    })
+                };
+                let mut watcher = install();
+                let mut clipboard_watch = clipboard_history::Watch::new(clipboard_path, clipboard_epoch, clipboard_history);
+                let mut system_worker = system_snapshot::Worker::default();
+                let mut favorite_watcher = None;
+                let mut favorite_revision = 0u64;
+                let mut last_favorites = None;
+                let registry = WidgetRegistry::with_defaults();
+                let mut layout = DashboardLayout::initial(&path, &registry);
+                if let Err(error) = &watcher {
+                    layout
+                        .warnings
+                        .push(format!("Dashboard watch failed: {error}"));
+                }
+                let mut generation = 1u64;
+                let mut slots = project(&layout);
+                loop {
+                    if !active.load(Ordering::Acquire) {
+                        break;
+                    }
+                    system_worker.refresh(&slots, generation, dashboard_enabled, &system_snapshot, &active, &wake);
+                    clipboard_watch.refresh(dashboard_enabled
+                        && slots.iter().any(|slot| slot.widget.clipboard_count().is_some()), &sender, &active);
+                    let has_pins = slots.iter().any(|slot| {
+                        matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
+                    });
+                    let needs_favorites = has_pins || pinned_choices_subscribers.load(Ordering::Acquire) > 0;
+                    if needs_favorites && favorite_watcher.is_none() {
+                        let callback_active = active.clone();
+                        let callback_sender = sender.clone();
+                        let callback_epoch = pinned_favorites_epoch.clone();
+                        favorite_watcher = multi_launcher::common::json_watch::watch_json(
+                            multi_launcher::plugins::fav::FAV_FILE,
+                            move || {
+                                if callback_active.load(Ordering::Acquire) {
+                                    callback_epoch.fetch_add(1, Ordering::AcqRel);
+                                    let _ = callback_sender.try_send(());
+                                }
+                            },
+                        ).ok();
+                    } else if !needs_favorites && favorite_watcher.is_some() {
+                        pinned_favorites_epoch.fetch_add(1, Ordering::AcqRel);
+                        favorite_watcher = None;
+                    }
+                    let observed_epoch = pinned_favorites_epoch.load(Ordering::Acquire);
+                    let mut pinned_favorites = needs_favorites.then(|| {
+                        multi_launcher::plugins::fav::load_favs(multi_launcher::plugins::fav::FAV_FILE)
+                            .ok().map(Arc::new)
+                    }).flatten();
+                    if pinned_favorites_epoch.load(Ordering::Acquire) != observed_epoch {
+                        pinned_favorites = None;
+                    }
+                    let current_favorites = (observed_epoch, pinned_favorites.clone());
+                    if last_favorites.as_ref() != Some(&current_favorites) {
+                        favorite_revision = favorite_revision.wrapping_add(1);
+                        last_favorites = Some(current_favorites);
+                    }
+                    let pinned_favorites_stamp = (favorite_watcher.is_some() && pinned_favorites.is_some())
+                        .then_some((favorite_revision, observed_epoch));
+                    let snapshot = Snapshot {
+                        generation,
+                        slots: slots.clone(),
+                        layout: layout.clone(),
+                        pinned_favorites,
+                        pinned_favorites_stamp,
+                    };
+                    let mut published = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !active.load(Ordering::Acquire) {
+                        break;
+                    }
+                    *published = Some(Arc::new(snapshot));
+                    drop(published);
+                    wake.notify();
+                    if receiver.recv().is_err() || !active.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if watcher.is_err() {
+                        watcher = install();
+                    }
+                    let mut next = match DashboardLayout::reload(&path, &registry) {
+                        Ok(next) => next,
+                        Err(error) => {
+                            let mut retained = layout.clone();
+                            retained.warnings = vec![error.to_string()];
+                            retained
+                        }
+                    };
+                    if let Err(error) = &watcher {
+                        next.warnings
+                            .push(format!("Dashboard watch failed: {error}"));
+                    }
+                    if next != layout {
+                        if next.config != layout.config || next.slots != layout.slots {
+                            let mut projected = project(&next);
+                            let retained_clipboard = retain_widget_runtime_config(&slots, &mut projected);
+                            system_worker.remap_slots(retained_clipboard);
+                            slots = projected;
+                        }
+                        generation = generation.wrapping_add(1);
+                        layout = next;
+                    }
+                }
+                drop(watcher);
+            })
+        };
+        Self {
+            settings,
+            reduce_work_when_unfocused,
+            path,
+            clipboard_path,
+            clipboard_epoch,
+            clipboard_history,
+            system_snapshot,
+            state,
+            active,
+            pinned_choices_subscribers,
+            pinned_favorites_epoch,
+            wake,
+            sender,
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn tempfile_mutation_origin(&self, card: TempfilesOrigin) -> TempfilesMutationOrigin {
+        TempfilesMutationOrigin { card, state: self.state.clone(), active: self.active.clone() }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn request_reload(&self) {
+        if self.active.load(Ordering::Acquire) {
+            let _ = self.sender.try_send(());
+        }
+    }
+
+    pub(super) fn subscribe_pinned_choices(&self) -> PinnedChoicesSubscription {
+        if self.pinned_choices_subscribers.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.request_reload();
+        }
+        PinnedChoicesSubscription {
+            count: self.pinned_choices_subscribers.clone(),
+            sender: self.sender.clone(),
+        }
+    }
+
+    pub(super) fn wake_pinned_choices(&self) {
+        if self.pinned_choices_subscribers.load(Ordering::Acquire) > 0 {
+            self.wake.notify();
+        }
+    }
+
+    pub(super) fn pinned_choice_revision(&self) -> Option<u64> {
+        let snapshot = self.snapshot()?;
+        let (revision, observed) = snapshot.pinned_favorites_stamp?;
+        (observed == self.pinned_favorites_epoch.load(Ordering::Acquire)).then_some(revision)
+    }
+
+    pub(super) fn pinned_choice_favorites(&self) -> Option<(u64, Arc<Vec<multi_launcher::plugins::fav::FavEntry>>)> {
+        let snapshot = self.snapshot()?;
+        let (revision, observed) = snapshot.pinned_favorites_stamp?;
+        let favorites = snapshot.pinned_favorites.clone()?;
+        (observed == self.pinned_favorites_epoch.load(Ordering::Acquire)).then_some((revision, favorites))
+    }
+
+    fn claim(&self, predicate: impl FnOnce(&Snapshot) -> bool) -> bool {
+        let snapshot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active.load(Ordering::Acquire) && snapshot.as_deref().is_some_and(predicate)
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let _published = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.active.store(false, Ordering::Release);
+        }
+        let _ = self.sender.try_send(());
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = worker.join();
+        }
+        self.wake.close();
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(IntoElement)]
+struct DashboardBody {
+    root: WeakEntity<RootWindow>,
+    width: f32,
+    spacing: f32,
+    jump: Option<DashboardJumpDraft>,
+}
+
+impl RenderOnce for DashboardBody {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                root.dashboard_body_owned(cx)
+                    .then(|| root.build_dashboard_body(self.width, self.spacing, self.jump, window, cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| gpui::Empty.into_any_element())
+    }
+}
+
+impl RootWindow {
+    pub(super) fn dashboard_needs_notes(&self) -> bool {
+        self.dashboard_source.settings.enabled
+            && self.dashboard_source.settings.show_when_query_empty
+            && self.dashboard_source.snapshot().is_some_and(|layout| {
+                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_)))
+            })
+    }
+
+    pub(super) fn refresh_dashboard_recent_notes(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(layout) = self.dashboard_source.snapshot() else { return; };
+        let configs: Vec<_> = layout.slots.iter().filter_map(|slot| match &slot.widget {
+            Widget::RecentNotes(config) => Some((slot.identity.clone(), config.clone())),
+            _ => None,
+        }).collect();
+        if configs.is_empty() || !self.dashboard_source.settings.enabled
+            || !self.dashboard_source.settings.show_when_query_empty || self.restart_admission.is_fenced()
+        {
+            self.dashboard_ui.recent_notes_target = None;
+            self.dashboard_ui.recent_notes = None;
+            return;
+        }
+        self.ensure_notes_owner(cx);
+        let generation = layout.generation;
+        let version = note::note_version();
+        if !force && self.dashboard_ui.recent_notes_target == Some((generation, version)) {
+            return;
+        }
+        self.dashboard_ui.recent_notes_target = Some((generation, version));
+        self.dashboard_ui.recent_notes_request = self.dashboard_ui.recent_notes_request.wrapping_add(1);
+        let request = self.dashboard_ui.recent_notes_request;
+        let task = cx.background_executor().spawn(async move {
+            let (version, notes) = note::note_cache_snapshot_with_version().map_err(|error| error.to_string())?;
+            let notes: Vec<_> = notes.into_iter().filter(|note| {
+                configs.iter().any(|(_, config)| config.matches_tag(note))
+            }).map(|note| {
+                let modified = recent_note_modified_ts(&note);
+                (Arc::new(note), modified)
+            }).collect();
+            let rows = configs.into_iter().map(|(identity, config)| {
+                (identity, project_recent_notes(&config, &notes))
+            }).collect();
+            Ok::<_, String>((version, rows))
+        });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if root.restart_admission.is_fenced()
+                    || root.dashboard_ui.recent_notes_request != request
+                    || root.dashboard_ui.recent_notes_target != Some((generation, version))
+                    || note::note_version() != version
+                    || !root.dashboard_source.snapshot().is_some_and(|layout| layout.generation == generation)
+                {
+                    return;
+                }
+                let rows = match result {
+                    Ok((current, rows)) if current == version => Ok(rows),
+                    Ok(_) => return,
+                    Err(error) => Err(error),
+                };
+                root.dashboard_ui.recent_notes = Some(RecentNotesSnapshot {
+                    layout: generation, version, request, rows,
+                });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    #[inline(never)]
+    fn dashboard_recent_notes_tile(
+        &mut self,
+        slot: &Slot,
+        config: &RecentNotesConfig,
+        generation: u64,
+        epoch: u64,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+        let heading = match &slot.identity {
+            SlotIdentity::Id { id, .. } => id.as_str(),
+            SlotIdentity::Position { widget, .. } => widget.as_str(),
+        };
+        let mut tile = div().flex().flex_col().gap_1().min_h(px(0.0)).flex_1()
+            .child(Label::new(heading.to_owned()));
+        let Some(notes) = self.dashboard_ui.recent_notes.as_ref().filter(|notes| {
+            notes.layout == generation && notes.request == self.dashboard_ui.recent_notes_request
+        }) else {
+            return tile.child(Label::new("Loading notes…")).into_any_element();
+        };
+        let rows = match &notes.rows {
+            Ok(rows) => rows.get(&slot.identity).map(Vec::as_slice).unwrap_or_default(),
+            Err(error) => return tile.child(Label::new(format!("Could not load recent notes: {error}"))).into_any_element(),
+        };
+        if rows.is_empty() {
+            return tile.child(Label::new("No notes found")).into_any_element();
+        }
+        let mut list = div().id("dashboard-recent-notes-list")
+            .flex().flex_col().gap_1().min_h(px(0.0)).flex_1()
+            .overflow_y_scroll().track_scroll(&scroll);
+        for (index, row) in rows.iter().enumerate() {
+            let origin = RecentNoteOrigin {
+                slot: slot.identity.clone(),
+                layout: generation,
+                version: notes.version,
+                request: notes.request,
+                epoch,
+                revision,
+                index,
+                mode: config.open_mode,
+                note: row.note.clone(),
+            };
+            let (action, query_override) = row.action(config.open_mode);
+            let label = row.title.clone();
+            list = list.child(div().id(SharedString::from(format!("dashboard-recent-note-{index}")))
+                .flex().flex_col().min_w(px(0.0)).flex_shrink_0().items_start()
+                .child(Button::new("dashboard-recent-note-open").label(label.clone())
+                    .accessibility_label(label.clone()).tooltip(label).small().tab_stop(true)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if window.has_active_dialog(cx)
+                            || !root.dashboard_recent_note_current(&origin, &origin.note, origin.version, window, cx)
+                        {
+                            return;
+                        }
+                        let Some(permit) = root.restart_admission.admit() else { return; };
+                        match origin.mode {
+                            NoteOpenMode::Panel => root.open_checked_note(
+                                (*origin.note).clone(), origin.version,
+                                note_editor::OpenOrigin::Dashboard { source: origin.clone() }, window, cx,
+                            ),
+                            NoteOpenMode::Query => {
+                                if let Some(outcome) = manual_outcome(&action) {
+                                    let _ = root.apply_query_set_outcome(outcome, permit, window, cx);
+                                }
+                            }
+                            NoteOpenMode::Dialog => {
+                                if let Some(query) = query_override.clone()
+                                    && root.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx).is_ok()
+                                {
+                                    root.open_quick_notes(window, cx);
+                                }
+                            }
+                        }
+                    })))
+                .children(config.show_snippet.then(|| Label::new(row.snippet.clone()).text_size(px(12.0))))
+                .children((!row.note.tags.is_empty()).then(|| Label::new(format!("#{}", row.note.tags.join(" #"))).text_size(px(12.0))))
+            );
+        }
+        tile = tile.child(list);
+        tile.into_any_element()
+    }
+
+    pub(super) fn dashboard_recent_note_current(
+        &self,
+        origin: &RecentNoteOrigin,
+        expected: &Note,
+        version: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        origin.note.as_ref() == expected
+            && origin.version == version
+            && note::note_version() == version
+            && self.dashboard_ui.recent_notes_request == origin.request
+            && self.dashboard_action_current(origin.layout, &origin.slot, origin.epoch, origin.revision, window, cx)
+            && self.dashboard_ui.recent_notes.as_ref().is_some_and(|rows| matching_recent_note(rows, origin))
+            && self.dashboard_source.claim(|snapshot| {
+                current_slot(snapshot, origin.layout, &origin.slot)
+                    && snapshot.slots.iter().any(|slot| {
+                        slot.identity == origin.slot && matches!(&slot.widget, Widget::RecentNotes(config) if config.open_mode == origin.mode)
+                    })
+            })
+    }
+
+    pub(super) fn dashboard_body_owned(&self, cx: &App) -> bool {
+        body_visible(
+            self.dashboard_source.settings.enabled,
+            self.dashboard_source.settings.show_when_query_empty,
+            self.query.read(cx).value().as_str(),
+        )
+    }
+
+    pub(super) fn invalidate_dashboard_actions(&mut self) {
+        self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
+        self.retire_dashboard_pinned_jump();
+        self.dashboard_ui.todo.cancel_pending();
+        self.dashboard_ui.calendar.cancel_pending();
+        self.dashboard_ui.tempfiles.cancel_pending();
+        self.dashboard_ui.pinned_results.cancel_pending();
+    }
+
+    pub(super) fn dashboard_timer_origin_current(
+        &self,
+        origin: &TimerActionOrigin,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_action_current(
+            origin.generation, &origin.slot, origin.epoch, origin.revision, window, cx,
+        ) && origin.layout_current()
+    }
+
+    fn dashboard_action_current(
+        &self,
+        generation: u64,
+        identity: &SlotIdentity,
+        epoch: u64,
+        revision: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_scope_current(generation, identity, epoch, revision, window, cx)
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+
+    fn dashboard_scope_current(
+        &self,
+        generation: u64,
+        identity: &SlotIdentity,
+        epoch: u64,
+        revision: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_body_owned(cx)
+            && !self.restart_admission.is_fenced()
+            && self.dashboard_epoch == epoch
+            && self
+                .root_window
+                .is_some_and(|host| host.window_id() == window.window_handle().window_id())
+            && window.is_window_active()
+            && self.native_window.is_some_and(|native| {
+                current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(
+                        &self.root_visibility,
+                        revision,
+                        Some(native),
+                        false,
+                    )
+            })
+            && self
+                .dashboard_source
+                .snapshot()
+                .is_some_and(|snapshot| current_slot(&snapshot, generation, identity))
+    }
+
+    fn dashboard_heartbeat(&self) -> Duration {
+        let eligible = self.root_visibility.visible.load(Ordering::Acquire)
+            && (!self.dashboard_source.reduce_work_when_unfocused
+                || self.root_visibility.active.load(Ordering::Acquire));
+        self.dashboard_ui.pinned_results.heartbeat(eligible, std::time::Instant::now())
+    }
+
+    fn dashboard_tick(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard_ticking {
+            return;
+        }
+        self.dashboard_ticking = true;
+        let mut delay = self.dashboard_heartbeat();
+        cx.spawn(async move |root, cx| {
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = root
+                    .update(cx, |root, cx| {
+                        let keep = root.root_visibility.visible.load(Ordering::Acquire)
+                            && root.dashboard_body_owned(cx)
+                            && root.dashboard_source.snapshot().is_some_and(|snapshot| {
+                                (root.dashboard_timer_rows.iter().any(|row| !row.paused)
+                                    && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
+                                    || ((!root.dashboard_source.reduce_work_when_unfocused
+                                        || root.root_visibility.active.load(Ordering::Acquire))
+                                        && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                                             || command_history::enabled(&snapshot)
+                                             || calendar::enabled(&snapshot)
+                                             || root.dashboard_ui.pinned_results.needs_tick()))
+                            });
+                        if !keep {
+                            root.dashboard_ticking = false;
+                        }
+                        cx.notify();
+                        keep.then(|| root.dashboard_heartbeat())
+                    })
+                    .ok().flatten();
+                let Some(next) = next else { break; };
+                delay = next;
+            }
+        })
+        .detach();
+    }
+
+    fn retire_clipboard_scrollbar_drags(&self) {
+        for drag_in_progress in self.dashboard_ui.clipboard_scrollbar_dragging.values() {
+            drag_in_progress.set(false);
+        }
+    }
+
+    pub(super) fn render_dashboard(
+        &mut self,
+        width: f32,
+        spacing: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> (Option<AnyElement>, Option<DashboardJumpDraft>) {
+        self.prune_todo_filter_popup(window, cx);
+        let body_owned = self.dashboard_body_owned(cx);
+        if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
+            self.retire_clipboard_scrollbar_drags();
+        }
+        if !body_owned { return (None, None); }
+        let jump = self.dashboard_source.snapshot().and_then(|snapshot| {
+            let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+            self.begin_dashboard_pinned_jump(snapshot.generation, self.dashboard_epoch, revision, window)
+        });
+        // GPUI lays out the child after the launcher render method has returned.
+        (Some(DashboardBody {
+            root: cx.weak_entity(),
+            width,
+            spacing,
+            jump: jump.clone(),
+        }.into_any_element()), jump)
+    }
+
+    fn build_dashboard_body(
+        &mut self,
+        width: f32,
+        spacing: f32,
+        jump: Option<DashboardJumpDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snapshot) = self.dashboard_source.snapshot() else {
+            self.retire_clipboard_scrollbar_drags();
+            return div()
+                .id("dashboard-body")
+                .role(Role::Group)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .id("dashboard-loading")
+                        .role(Role::Status)
+                        .child(Label::new("Loading Dashboard…")),
+                )
+                .into_any_element();
+        };
+        let has_timers = snapshot
+            .slots
+            .iter()
+            .any(|slot| matches!(&slot.widget, Widget::Timers(_)));
+        let live_timers = self.timer_session.as_ref()
+            .filter(|_| has_timers && !self.timer_busy.load(Ordering::Acquire))
+            .and_then(|session| session.try_rows());
+        let timer_rows_current = live_timers.is_some();
+        if let Some(rows) = live_timers {
+            self.dashboard_timer_rows = rows;
+        }
+        let running = running_rows(&self.dashboard_timer_rows, usize::MAX);
+        let recent_timers = if self.timer_completion_dialog_enabled() {
+            None
+        } else {
+            self.timer_session.as_ref().and_then(|session| self.timer_finished.recent_messages(session))
+        };
+        if has_timers && !running.is_empty() && self.root_visibility.visible.load(Ordering::Acquire)
+        {
+            self.dashboard_tick(cx);
+        }
+        let metrics = appearance::current(cx).metrics;
+        let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let columns = f32::from(snapshot.layout.config.grid.cols.max(1));
+        let rows = f32::from(snapshot.layout.config.grid.rows.max(1));
+        let epoch = self.dashboard_epoch;
+        let revision = self
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let mut live_slots = HashSet::new();
+        let mut live_clipboard_history = HashSet::new();
+        let mut live_focuses = HashSet::new();
+        let mut body = div()
+            .id("dashboard-body")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0));
+        let generation = snapshot.generation;
+        self.refresh_dashboard_calendar(&snapshot, cx);
+        let jump = jump.filter(|draft| self.dashboard_jump_draft_matches(draft, generation));
+        let system_snapshot = if snapshot.slots.iter().any(system_snapshot::enabled) {
+            self.dashboard_source.system_snapshot.request(generation, &self.dashboard_source.sender);
+            self.dashboard_source.system_snapshot.snapshot()
+        } else {
+            None
+        };
+        let has_history_card = command_history::enabled(&snapshot);
+        self.refresh_dashboard_history_pins(has_history_card, window, cx);
+        let history = snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentCommands(_))
+            || matches!(&slot.widget, Widget::CommandHistory(config) if !config.show_pinned_only))
+            .then(recent_commands::history_snapshot).flatten();
+        if jump.is_some() {
+            self.bind_dashboard_command_jump(history.as_ref(), snapshot.pinned_favorites_stamp, cx);
+        }
+        for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
+            body = body.child(
+                Label::new(warning.clone())
+                    .id(SharedString::from(format!("dashboard-warning-{index}"))),
+            );
+        }
+        let mut grid = div()
+            .id("dashboard-grid")
+            .relative()
+            .mt(px(3.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden();
+        let mut entries: Vec<_> = snapshot.slots.iter().enumerate().collect();
+        entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
+        for (slot_index, slot) in entries {
+            let card_width = width * slot.col_span as f32 / columns;
+            let framed_card_padding_x = 6.0;
+            let framed_card = matches!(
+                &slot.widget,
+                Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
+                    | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
+                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_)
+            );
+            let card_heading = framed_card.then(|| match &slot.identity {
+                SlotIdentity::Id { id, .. } => id.clone(),
+                SlotIdentity::Position { widget, row, col, .. } => {
+                    format!("{widget} ({row}, {col})")
+                }
+            });
+            let mut card = div()
+                .id(SharedString::from(format!(
+                    "dashboard-slot-{}-{slot_index}",
+                    snapshot.generation
+                )))
+                .absolute()
+                .left(gpui::relative(slot.col as f32 / columns))
+                .top(gpui::relative(slot.row as f32 / rows))
+                .w(gpui::relative(slot.col_span as f32 / columns))
+                .h(gpui::relative(slot.row_span as f32 / rows))
+                .border_1()
+                .border_color(border)
+                .rounded_sm()
+                .p_1()
+                .when(framed_card, |card| card.px(px(framed_card_padding_x)).pt(px(10.0)))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .when(framed_card, |card| card.overflow_hidden())
+                .when(!framed_card, |card| card.overflow_y_scroll());
+            let results = pinned_query_results::Spec::from_widget(&slot.widget).map(|spec| {
+                self.dashboard_query_results_tile(
+                    slot, &spec, generation, epoch, revision, jump.clone(), window, cx,
+                )
+            });
+            let (refresh, results) = results.unzip();
+            card = card.when_some(card_heading, |card, heading| {
+                card.child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .when(refresh.is_some(), |header| header.flex().items_center().justify_between())
+                        .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
+                        .children(refresh),
+                )
+            });
+            match &slot.widget {
+                Widget::Calendar(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_calendar_tile(slot, config, generation, epoch, revision, jump.clone(), cx)));
+                }
+                Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let drag_in_progress = self.dashboard_ui.clipboard_scrollbar_dragging
+                        .entry(slot.identity.clone())
+                        .or_insert_with(|| Rc::new(Cell::new(false)))
+                        .clone();
+                    if slot.overflow == OverflowMode::Clip { drag_in_progress.set(false); }
+                    live_clipboard_history.insert(slot.identity.clone());
+                    let history_scroll = self.dashboard_ui.clipboard_history_scroll.entry(slot.identity.clone()).or_default().clone();
+                    let foreground = appearance::to_hsla(appearance::current(cx).palette.primary_text);
+                    let history = self.dashboard_clipboard_history_tile(slot, generation, epoch, revision, &history_scroll, cx);
+                    let extra = match &slot.widget {
+                        Widget::ClipboardSnippets(config) => Some([
+                            self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
+                            system_snapshot::tile(config, system_snapshot.as_deref(), cx),
+                        ]),
+                        _ => None,
+                    };
+                    card = card.child(clipboard_history::card_viewport(
+                        slot.overflow, &scroll, &drag_in_progress, slot_index, foreground,
+                        std::iter::once(history).chain(extra.into_iter().flatten()),
+                    ));
+                }
+                Widget::Todo(_) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(todo::TodoCard::new(
+                        cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision, jump.clone(),
+                    ));
+                }
+                Widget::Tempfiles(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(self.dashboard_tempfile_tile(slot, config, generation, epoch, revision, jump.clone(), window, cx));
+                }
+                Widget::RecentNotes(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(self.dashboard_recent_notes_tile(slot, config, snapshot.generation, epoch, revision, cx));
+                }
+                Widget::Weather(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_weather_tile(slot, config, generation, epoch, revision, cx));
+                    card = card.child(viewport);
+                }
+                Widget::CommandHistory(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_command_history_tile(
+                            slot, config, generation, epoch, revision, history.as_ref(), jump.clone(), window, cx,
+                        )));
+                }
+                Widget::RecentCommands(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_recent_commands_tile(
+                            slot, config, generation, epoch, revision, history.as_ref(), jump.clone(), cx,
+                        ));
+                    card = card.child(viewport);
+                }
+                Widget::PinnedResults(_) | Widget::QueryList(_) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let both_axes = matches!(&slot.widget, Widget::QueryList(_)) && slot.overflow != OverflowMode::Clip;
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .when(both_axes, |viewport| viewport.overflow_x_scroll()).children(results));
+                }
+                Widget::PinnedCommands(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_pinned_commands_tile(
+                            slot, config, generation, epoch, revision, snapshot.pinned_favorites.as_ref(),
+                            snapshot.pinned_favorites_stamp.map(|(revision, _)| revision),
+                            jump.clone(), cx,
+                        ));
+                    card = card.child(viewport);
+                }
+                Widget::FrequentCommands(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let viewport = command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_frequent_commands_tile(
+                            slot, config, generation, epoch, revision, cx,
+                        ));
+                    card = card.child(viewport);
+                }
+                Widget::Timers(config) => {
+                    let identity = slot.identity.clone();
+                    let generation = snapshot.generation;
+                    let heading = match &identity {
+                        SlotIdentity::Id { id, .. } => id.clone(),
+                        SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
+                    };
+                    let new_timer = Button::new(SharedString::from(format!(
+                            "dashboard-new-timer-{slot_index}"
+                        )))
+                        .label("New Timer")
+                        .small()
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if window.has_active_dialog(cx)
+                                || !root.dashboard_action_current(
+                                    generation, &identity, epoch, revision, window, cx,
+                                )
+                            {
+                                return;
+                            }
+                            if let Some(_permit) = root.restart_admission.admit()
+                                && root.dashboard_source.claim(|snapshot| {
+                                    current_slot(snapshot, generation, &identity)
+                                        && snapshot.slots.iter().any(|slot| {
+                                            slot.identity == identity
+                                                && matches!(
+                                                    &slot.widget,
+                                                    Widget::Timers(_)
+                                                )
+                                        })
+                                })
+                            {
+                                root.open_timer(false, window, cx);
+                            }
+                        }));
+                    let new_timer = self.wrap_dashboard_jump_new_timer(
+                        new_timer, &slot.identity, jump.clone(), cx,
+                    );
+                    card = card.child(div().flex().items_center().gap_2()
+                        .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
+                        .child(new_timer));
+                    if running.is_empty() {
+                        card = card.child(Label::new("No running timers"));
+                    }
+                    let projection = self.timer_session.clone().map(|session| {
+                        active_timers::Projection::new(session, &running, config.count, timer_rows_current)
+                    });
+                    if jump.is_some() && let Some(card) = &projection {
+                        self.dashboard_ui.pinned_commands.bind_timer_card(&slot.identity, card.clone(), cx);
+                    }
+                    let origin = TimerActionOrigin {
+                        source: self.dashboard_source.clone(),
+                        slot: slot.identity.clone(),
+                        generation,
+                        epoch,
+                        revision,
+                    };
+                    for (index, timer) in running.iter().take(config.count).enumerate() {
+                        use multi_launcher::plugins::timer_session::DashboardTimerAction;
+                        let Some(projection) = &projection else { break; };
+                        let time = format_remaining(timer.remaining);
+                        let mut button = |operation| self.dashboard_timer_button(
+                            &origin, projection, slot_index, index, operation, jump.clone(), cx,
+                        );
+                        let row = div()
+                            .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}", timer.id)))
+                            .flex().items_center().gap_x(px(4.0))
+                            .child(Label::new(format!("{} – {time} left", timer.label)))
+                            .child(Label::new(multi_launcher::plugins::timer::format_ts(timer.start_ts))
+                                .text_size(px(metrics.small_text_size)));
+                        card = card.child(row.child(button(DashboardTimerAction::Pause(timer.id)))
+                            .child(button(DashboardTimerAction::Cancel(timer.id))));
+                    }
+                    if config.show_completed_recently
+                        && let Some(recent_timers) = recent_timers.as_ref().filter(|messages| !messages.is_empty())
+                    {
+                        card = card.child(
+                            div().flex().flex_col().gap_1().border_t_1().border_color(border).pt_1()
+                                .child(Label::new("Recently completed"))
+                                .children(recent_timers.iter().take(config.count).enumerate().map(|(index, message)| {
+                                    Label::new(message.clone()).text_size(px(metrics.small_text_size)).id(SharedString::from(format!("dashboard-timer-completed-{slot_index}-{index}")))
+                                })),
+                        );
+                    }
+                }
+                Widget::QuickTools { config, actions } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self
+                        .dashboard_ui
+                        .slots
+                        .entry(slot.identity.clone())
+                        .or_default()
+                        .clone();
+                    if actions.is_empty() {
+                        grid = grid.child(card.child(Label::new("Add tools in the widget settings.")));
+                        continue;
+                    }
+                    let viewport_width = (card_width - 2.0 * (framed_card_padding_x + 1.0)).max(0.0);
+                    let per_row = multi_launcher::dashboard::widgets::effective_columns(
+                        config.preferred_columns,
+                        viewport_width,
+                        spacing,
+                    ).min(actions.len());
+                    let horizontal_gaps = spacing * per_row.saturating_sub(1) as f32;
+                    let cell_width = ((viewport_width - horizontal_gaps) / per_row as f32).max(0.0);
+                    let row_height = metrics.row_min_height.max(metrics.body_text_size + 2.0 * metrics.button_padding_y);
+                    let visible_rows = config.visible_rows.max(1);
+                    let scroll_height = row_height * visible_rows as f32
+                        + metrics.item_spacing_y * visible_rows.saturating_sub(1) as f32;
+                    let mut tools = div()
+                        .id(SharedString::from(format!("dashboard-tools-{slot_index}")))
+                        .flex()
+                        .flex_col()
+                        .gap_y(px(metrics.item_spacing_y))
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .max_h(px(scroll_height));
+                    for (tool_row_index, chunk) in actions.chunks(per_row).enumerate() {
+                        let mut tool_row = div().flex().flex_shrink_0().gap_x(px(spacing)).w_full();
+                        for (column, tool) in chunk.iter().enumerate() {
+                            let identity = slot.identity.clone();
+                            let generation = snapshot.generation;
+                            let index = tool.index;
+                            let occurrence = tool.occurrence;
+                            let focus_key = (identity.clone(), index, occurrence);
+                            live_focuses.insert(focus_key.clone());
+                            let stamp = (generation, epoch, revision, tool_row_index);
+                            let existing = self.dashboard_ui.focuses.remove(&focus_key);
+                            let focus = existing
+                                .as_ref()
+                                .map(|entry| entry.handle.clone())
+                                .unwrap_or_else(|| cx.focus_handle());
+                            let entry = if let Some(entry) =
+                                existing.filter(|entry| entry.stamp == stamp)
+                            {
+                                entry
+                            } else {
+                                let focus_identity = identity.clone();
+                                let inner = scroll.clone();
+                                let subscription =
+                                    cx.on_focus(&focus, window, move |root, window, cx| {
+                                        if root.dashboard_action_current(
+                                            generation,
+                                            &focus_identity,
+                                            epoch,
+                                            revision,
+                                            window,
+                                            cx,
+                                        ) {
+                                            inner.scroll_to_item(tool_row_index);
+                                            cx.notify();
+                                        }
+                                    });
+                                ToolFocus {
+                                    handle: focus.clone(),
+                                    _subscription: subscription,
+                                    stamp,
+                                }
+                            };
+                            self.dashboard_ui.focuses.insert(focus_key, entry);
+                            let action = tool.action.action.clone();
+                            let label = action.label.clone();
+                            let auto = tool.action.query_override.is_none();
+                            let painted = snapshot.clone();
+                            let button = Button::new(SharedString::from(format!(
+                                        "dashboard-tool-{slot_index}-{index}-{occurrence}"
+                                    )))
+                                    .accessibility_label(label.clone())
+                                    .map(|button| if auto {
+                                        button.tooltip(format!("{label} ↵\nAuto submit enabled"))
+                                            .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(label))
+                                            .child("↵")
+                                    } else {
+                                        button.label(label.clone()).tooltip(label)
+                                    })
+                                    .track_focus(&focus)
+                                    .small()
+                                    .w(px(cell_width))
+                                    .h(px(row_height))
+                                    .flex_shrink_0()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .on_click(cx.listener(move |root, _, window, cx| {
+                                        if window.has_active_dialog(cx) || window.has_active_prompt()
+                                            || !root.dashboard_action_current(
+                                                generation, &identity, epoch, revision, window, cx,
+                                            )
+                                        {
+                                            return;
+                                        }
+                                        if auto {
+                                            root.submit_dashboard_quick_tool(
+                                                &painted, &identity, index, occurrence, &action,
+                                                epoch, revision, window, cx,
+                                            );
+                                            return;
+                                        }
+                                        let Some(outcome) = manual_outcome(&action) else {
+                                            return;
+                                        };
+                                        if let Some(permit) = root.restart_admission.admit()
+                                            && root.dashboard_source.claim(|snapshot| {
+                                                matching_tool(
+                                                    snapshot, generation, &identity, index,
+                                                    occurrence, &action,
+                                                )
+                                            })
+                                        {
+                                            let _ = root.apply_query_set_outcome(
+                                                outcome, permit, window, cx,
+                                            );
+                                        }
+                                    }));
+                            let button = self.wrap_dashboard_jump_quick_tool(
+                                button,
+                                &slot.identity,
+                                generation,
+                                epoch,
+                                revision,
+                                tool,
+                                tool_row_index * per_row + column,
+                                &focus,
+                                jump.clone(),
+                                cx,
+                            );
+                            tool_row = tool_row.child(button);
+                        }
+                        tools = tools.child(tool_row);
+                    }
+                    card = card.child(tools);
+                }
+            }
+            grid = grid.child(card);
+        }
+        self.dashboard_ui
+            .slots
+            .retain(|key, _| live_slots.contains(key));
+        for (key, drag_in_progress) in &self.dashboard_ui.clipboard_scrollbar_dragging {
+            if !live_clipboard_history.contains(key) { drag_in_progress.set(false); }
+        }
+        self.dashboard_ui.clipboard_scrollbar_dragging
+            .retain(|key, _| live_clipboard_history.contains(key));
+        self.dashboard_ui.clipboard_history_scroll.retain(|key, _| live_clipboard_history.contains(key));
+        self.dashboard_ui.todo.retain(&live_slots);
+        self.dashboard_ui.calendar.retain(&live_slots);
+        self.dashboard_ui.tempfiles.retain(&live_slots);
+        self.dashboard_ui.pinned_results.retain(&live_slots);
+        self.dashboard_ui.command_history.retain(&live_slots);
+        if (has_history_card || self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
+        {
+            self.dashboard_tick(cx);
+        }
+        self.dashboard_ui
+            .focuses
+            .retain(|key, _| live_focuses.contains(key));
+        body.child(grid).children(self.publish_dashboard_pinned_jump(jump, cx)).into_any_element()
+    }
+
+    fn refresh_dashboard_timer_recent_limit(&mut self) {
+        let settings = &self.dashboard_source.settings;
+        let limit = if settings.enabled && settings.show_when_query_empty {
+            self.dashboard_source.snapshot().and_then(|snapshot| timer_recent_limit(&snapshot.slots))
+        } else {
+            None
+        };
+        if self.timer_finished.set_recent_limit(limit) && !self.timer_completion_dialog_enabled() {
+            self.timer_wake.notify();
+        }
+    }
+
+    pub(super) fn start_dashboard_wake(
+        &mut self,
+        wake: Arc<HashWakeSignal>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_dashboard_timer_recent_limit();
+        cx.spawn(async move |root, cx| {
+            while wake.wait().await {
+                let Ok(editor) = root.update(cx, |root, cx| {
+                    root.refresh_dashboard_recent_notes(false, cx);
+                    root.refresh_dashboard_timer_recent_limit();
+                    cx.notify();
+                    root.dashboard_editor.as_ref().and_then(|editor| {
+                        let view = editor.read(cx);
+                        view.open.then(|| (editor.clone(), view.host))
+                    })
+                }) else {
+                    break;
+                };
+                if let Some((editor, host)) = editor {
+                    let _ = host.update(cx, |_, window, app| {
+                        editor.update(app, |view, cx| view.activate_pinned_commands_properties(window, cx));
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wake::HashWakeSignal;
+    use super::{
+        Note, NoteOpenMode, RecentNoteOrigin, RecentNoteRow, RecentNotesSnapshot, SlotIdentity,
+        Snapshot, Source, Widget, body_visible, current_slot, format_remaining, manual_outcome,
+        matching_recent_note, matching_tool, project, running_rows,
+    };
+    use multi_launcher::dashboard::{DashboardLayout, WidgetRegistry};
+    use std::sync::Arc;
+
+    #[test]
+    fn dashboard_tempfile_mutations_revoke_on_layout_publication_before_repaint() {
+        use super::{AtomicBool, Mutex, TempfilesMutationOrigin, TempfilesOrigin};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"id":"temp","widget":"tempfiles","row":0,"col":0}]}"#).unwrap();
+        let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let slots = project(&layout);
+        let card = TempfilesOrigin { slot: slots[0].identity.clone(), generation: 5, epoch: 1, revision: 1, listing: 1 };
+        let snapshot = Snapshot { generation: 5, layout, slots, pinned_favorites: None, pinned_favorites_stamp: None };
+        let state = Arc::new(Mutex::new(Some(Arc::new(snapshot.clone()))));
+        let origin = TempfilesMutationOrigin { card, state: state.clone(), active: Arc::new(AtomicBool::new(true)) };
+        let clear_origin = super::super::tempfile_clear::Origin::Dashboard {
+            card: origin.clone(),
+            authority: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(origin.current());
+        assert!(clear_origin.worker_scope_current());
+
+        // Publishing the replacement revokes the worker immediately, even if
+        // the rendered card has not yet dropped its previous listing.
+        *state.lock().unwrap() = Some(Arc::new(Snapshot { generation: 6, ..snapshot }));
+        assert!(!origin.current());
+        assert!(!clear_origin.worker_scope_current());
+        assert!(super::super::tempfile_clear::Origin::Search { generation: 5, index: 0 }.worker_scope_current());
+    }
+
+    #[test]
+    fn recent_note_receipt_rejects_stale_layout_request_version_and_row() {
+        let slot = SlotIdentity::Id { id: "panel".into(), widget: "recent_notes".into(), occurrence: 0 };
+        let note = Arc::new(Note {
+            title: "Current note".into(), path: "review.md".into(), content: "Original body".into(),
+            tags: Vec::new(), links: Vec::new(), slug: "review".into(), alias: None,
+            aliases: Vec::new(), entity_refs: Vec::new(),
+        });
+        let snapshot = RecentNotesSnapshot {
+            layout: 3, version: 5, request: 7,
+            rows: Ok(std::collections::HashMap::from([(
+                slot.clone(), vec![RecentNoteRow { note: note.clone(), title: note.title.clone(), snippet: String::new() }],
+            )])),
+        };
+        let receipt = RecentNoteOrigin {
+            slot, layout: 3, version: 5, request: 7, epoch: 9, revision: 11,
+            index: 0, mode: NoteOpenMode::Panel, note: note.clone(),
+        };
+        assert!(matching_recent_note(&snapshot, &receipt));
+        let query_row = snapshot.rows.as_ref().unwrap().get(&receipt.slot).unwrap()[0].action(NoteOpenMode::Query).0;
+        let outcome = manual_outcome(&query_row).expect("literal stock query outcome");
+        assert_eq!(super::query_set_outcome_text(&outcome), Some("note open "));
+        for stale in [
+            RecentNoteOrigin { layout: 2, ..receipt.clone() },
+            RecentNoteOrigin { version: 4, ..receipt.clone() },
+            RecentNoteOrigin { request: 6, ..receipt.clone() },
+            RecentNoteOrigin { index: 1, ..receipt.clone() },
+            RecentNoteOrigin {
+                note: Arc::new(Note { content: "Changed body".into(), ..(*note).clone() }),
+                ..receipt
+            },
+        ] {
+            assert!(!matching_recent_note(&snapshot, &stale));
+        }
+    }
+
+    #[test]
+    fn projection_preserves_stock_manual_tools_and_slot_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"id":"tools","widget":"quick_tools","row":0,"col":0,"settings":{"queries":["  sys  ","sys",{"query":"danger","auto_submit":true}," ","net"],"preferred_columns":2,"visible_rows":3}},{"widget":"active_timers","row":1,"col":0}]}"#).unwrap();
+        let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let slots = project(&layout);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(
+            slots[0].identity,
+            SlotIdentity::Id {
+                id: "tools".into(),
+                widget: "quick_tools".into(),
+                occurrence: 0
+            }
+        );
+        let Widget::QuickTools { config, actions } = &slots[0].widget else {
+            panic!("expected tools");
+        };
+        assert_eq!((config.preferred_columns, config.visible_rows), (2, 3));
+        assert_eq!(
+            actions
+                .iter()
+                .map(|tool| (
+                    tool.index,
+                    tool.occurrence,
+                    tool.action.action.action.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, "query:sys"),
+                (1, 1, "query:sys"),
+                (2, 0, "queryexec:danger"),
+                (4, 0, "query:net")
+            ]
+        );
+        assert!(
+            matches!(slots[1].identity, SlotIdentity::Position { ref widget, row: 1, col: 0, occurrence: 0 } if widget == "timers")
+        );
+        assert!(matches!(&slots[1].widget, Widget::Timers(_)));
+        let identity = slots[0].identity.clone();
+        let snapshot = Snapshot {
+            generation: 4,
+            layout,
+            slots,
+            pinned_favorites: None,
+            pinned_favorites_stamp: None,
+        };
+        assert!(current_slot(&snapshot, 4, &identity));
+        assert!(!current_slot(&snapshot, 3, &identity));
+        assert!(body_visible(true, true, " \t"));
+        assert!(!body_visible(true, true, "o"));
+        assert!(!body_visible(false, true, ""));
+        assert!(!body_visible(true, false, ""));
+        assert!(body_visible(true, true, ""));
+        let Widget::QuickTools { actions, .. } = &snapshot.slots[0].widget else {
+            unreachable!()
+        };
+        let first = &actions[0];
+        let outcome = manual_outcome(&first.action.action).unwrap();
+        assert_eq!(super::query_set_outcome_text(&outcome), Some("sys"));
+        assert!(matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            first.index,
+            first.occurrence,
+            &first.action.action
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            3,
+            &identity,
+            first.index,
+            first.occurrence,
+            &first.action.action
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            first.index,
+            1,
+            &first.action.action
+        ));
+        let second = &actions[1];
+        assert!(matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            second.index,
+            second.occurrence,
+            &second.action.action,
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            5,
+            &identity,
+            second.index,
+            second.occurrence,
+            &second.action.action,
+        ));
+        assert!(!matching_tool(
+            &snapshot,
+            4,
+            &identity,
+            second.index,
+            second.occurrence,
+            &multi_launcher::actions::Action {
+                args: Some("stale occurrence payload".into()),
+                ..second.action.action.clone()
+            },
+        ));
+        let auto = multi_launcher::dashboard::QuickToolEntry {
+            query: "danger".into(),
+            auto_submit: true,
+        };
+        assert!(
+            manual_outcome(
+                &multi_launcher::dashboard::widgets::QuickToolsWidget::action_for(&auto)
+                    .unwrap()
+                    .action
+            )
+            .is_none()
+        );
+        let mut empty = snapshot.layout.clone();
+        empty.slots.retain(|slot| slot.widget == "quick_tools");
+        empty.slots[0].settings = serde_json::json!({"queries":[
+            " ", {"query":"danger","auto_submit":true}, {"query":" danger ","auto_submit":true}
+        ]});
+        let projected = project(&empty);
+        let Widget::QuickTools { actions, .. } = &projected[0].widget else { unreachable!() };
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].action.action.action, "queryexec:danger");
+        assert_eq!((actions[1].index, actions[1].occurrence), (2, 1));
+        let auto_snapshot = Snapshot {
+            generation: 5, slots: projected, layout: empty.clone(),
+            pinned_favorites: None, pinned_favorites_stamp: None,
+        };
+        let action = super::QuickToolsWidget::action_for(&auto).unwrap().action;
+        assert!(matching_tool(&auto_snapshot, 5, &identity, 2, 1, &action));
+        assert!(!matching_tool(&auto_snapshot, 5, &identity, 2, 0, &action));
+        assert!(!matching_tool(&auto_snapshot, 4, &identity, 2, 1, &action));
+        empty.slots[0].settings = serde_json::json!({"queries":[" ", ""]});
+        assert!(project(&empty).is_empty());
+        assert!(body_visible(true, true, ""));
+    }
+
+    #[test]
+    fn timer_runtime_config_survives_stock_key_reuse_and_refreshes_on_replacement() {
+        let timer = |id: Option<&str>, row, count, show_completed_recently| super::Slot {
+            identity: if let Some(id) = id {
+                SlotIdentity::Id { id: id.into(), widget: "timers".into(), occurrence: 0 }
+            } else {
+                SlotIdentity::Position { widget: "timers".into(), row, col: 0, occurrence: 0 }
+            },
+            widget: Widget::Timers(super::ActiveTimersConfig { count, show_completed_recently }),
+            overflow: Default::default(), row, col: 0, row_span: 1, col_span: 1,
+        };
+        let before = [timer(Some("timer card"), 0, 1, true), timer(None, 1, 2, false)];
+        let mut after = [timer(Some("timer card"), 2, 3, false), timer(None, 0, 4, true)];
+        super::retain_widget_runtime_config(&before, &mut after);
+        let config = |slot: &super::Slot| match &slot.widget {
+            Widget::Timers(config) => (config.count, config.show_completed_recently),
+            _ => panic!("expected Timer widget"),
+        };
+        assert_eq!(config(&after[0]), (1, true));
+        assert_eq!(after[0].row, 2);
+        assert_eq!(config(&after[1]), (4, true));
+        assert_eq!(super::timer_recent_limit(&after), Some(4));
+
+        let mut restarted = [timer(Some("timer card"), 2, 3, false)];
+        super::retain_widget_runtime_config(&[], &mut restarted);
+        assert_eq!(config(&restarted[0]), (3, false));
+    }
+
+    #[test]
+    fn clipboard_runtime_config_retains_counts_and_system_until_stock_key_replacement() {
+        let clipboard = |id: Option<&str>, row, clipboard_count, snippet_count, show_system| super::Slot {
+            identity: if let Some(id) = id {
+                SlotIdentity::Id { id: id.into(), widget: "clipboard_snippets".into(), occurrence: 0 }
+            } else {
+                SlotIdentity::Position { widget: "clipboard_snippets".into(), row, col: 0, occurrence: 0 }
+            },
+            widget: Widget::ClipboardSnippets(super::ClipboardSnippetsConfig { clipboard_count, snippet_count, show_system }),
+            overflow: Default::default(), row, col: 0, row_span: 1, col_span: 1,
+        };
+        let before = [clipboard(Some("card"), 0, 5, 3, true), clipboard(None, 1, 2, 1, false)];
+        let canonical = [clipboard(Some("card"), 2, 1, 0, false), clipboard(None, 3, 4, 7, true)];
+        let mut runtime = canonical.clone();
+        let retained = super::retain_widget_runtime_config(&before, &mut runtime);
+        let values = |slot: &super::Slot| match &slot.widget {
+            Widget::ClipboardSnippets(config) => (config.clipboard_count, config.snippet_count, config.show_system),
+            _ => panic!("expected Clipboard and Snippets widget"),
+        };
+        assert_eq!(values(&canonical[0]), (1, 0, false));
+        assert_eq!(values(&runtime[0]), (5, 3, true));
+        assert_eq!(runtime[0].row, 2);
+        assert_eq!(values(&runtime[1]), (4, 7, true));
+        assert_eq!(retained, [(before[0].identity.clone(), runtime[0].identity.clone())]);
+    }
+
+    #[test]
+    fn timer_recent_limit_uses_largest_opted_in_card_and_zero_count_heading() {
+        let timer = |count, show_completed_recently| super::Slot {
+            identity: SlotIdentity::Position { widget: "timers".into(), row: 0, col: 0, occurrence: 0 },
+            widget: Widget::Timers(super::ActiveTimersConfig { count, show_completed_recently }),
+            overflow: Default::default(),
+            row: 0, col: 0, row_span: 1, col_span: 1,
+        };
+        assert_eq!(super::timer_recent_limit(&[]), None);
+        assert_eq!(super::timer_recent_limit(&[timer(16, false)]), None);
+        assert_eq!(super::timer_recent_limit(&[timer(0, true)]), Some(1));
+        assert_eq!(super::timer_recent_limit(&[timer(1, true), timer(8, true), timer(16, false)]), Some(8));
+    }
+
+    #[test]
+    fn timer_projection_filters_sorts_caps_and_formats() {
+        use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
+        let row = |id, seconds, paused| TimerRow {
+            id,
+            generation: 1,
+            label: id.to_string(),
+            remaining: std::time::Duration::from_secs(seconds),
+            start_ts: 1_900_000_000 + id,
+            kind: TimerKind::Countdown,
+            paused,
+        };
+        let rows = vec![row(1u64, 3701, false), row(2, 20, true), row(3, 65, false)];
+        let selected = running_rows(&rows, 1);
+        assert_eq!(
+            selected.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(selected[0].start_ts, 1_900_000_003);
+        assert_eq!(format_remaining(selected[0].remaining), "01:05");
+        assert_eq!(format_remaining(rows[0].remaining), "01:01:41");
+    }
+
+    #[test]
+    fn source_shutdown_joins_worker_without_creating_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.config_path = Some(path.to_string_lossy().into_owned());
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
+        source.shutdown();
+        assert!(!source.active.load(std::sync::atomic::Ordering::Acquire));
+        assert!(source.worker.lock().unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn source_reload_retains_bad_layout_and_publishes_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#).unwrap();
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.config_path = Some(path.to_string_lossy().into_owned());
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
+        let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot() {
+                    if predicate(&snapshot) {
+                        break snapshot;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Dashboard worker did not publish"
+                );
+                std::thread::yield_now();
+            }
+        };
+        let first = wait(&|snapshot| !snapshot.slots.is_empty());
+        std::fs::write(&path, b"{bad").unwrap();
+        // Explicit wake exercises the same coalesced worker path without depending on OS delivery timing.
+        let _ = source.sender.try_send(());
+        let invalid = wait(&|snapshot| {
+            snapshot.generation != first.generation && !snapshot.layout.warnings.is_empty()
+        });
+        assert_eq!(invalid.slots[0].identity, first.slots[0].identity);
+        std::fs::write(
+            &path,
+            br#"{"slots":[{"widget":"quick_tools","row":0,"col":0}]}"#,
+        )
+        .unwrap();
+        let _ = source.sender.try_send(());
+        let recovered = wait(&|snapshot| {
+            snapshot.generation != invalid.generation
+                && matches!(&snapshot.slots[0].widget, Widget::QuickTools { .. })
+        });
+        assert!(recovered.layout.warnings.is_empty());
+        source.shutdown();
+    }
+
+    #[test]
+    fn explicit_save_reload_rebinds_missing_parent_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new-parent").join("dashboard.json");
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.config_path = Some(path.to_string_lossy().into_owned());
+        let source = Source::start(settings, true, dir.path().join("clipboard_history.json"), Arc::new(HashWakeSignal::default()));
+        let wait = |predicate: &dyn Fn(&super::Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot() {
+                    if predicate(&snapshot) {
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Dashboard source did not settle"
+                );
+                std::thread::yield_now();
+            }
+        };
+        wait(&|snapshot| {
+            snapshot
+                .layout
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("watch failed"))
+        });
+        let mut draft =
+            multi_launcher::dashboard::checked_editor::DashboardDraft::load(&path).unwrap();
+        draft.save(|| true).unwrap();
+        source.request_reload();
+        wait(&|snapshot| {
+            !snapshot
+                .layout
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("watch failed"))
+        });
+        source.shutdown();
+    }
+}

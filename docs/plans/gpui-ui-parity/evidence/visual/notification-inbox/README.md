@@ -1,0 +1,11 @@
+# Notification Inbox visual evidence
+
+## Stock local timer and read state
+
+Explicit egui on stable launcher `75D978C6BE2A43D110C3F2E77927C4E6CAD207A166CE10D1EF42DBFA857497A4` used a disposable profile with Timer and Notification Inbox enabled and both Paste Sequence shortcuts unset. The Search row for `timer add 2s Parity inbox local timer` scheduled the exact countdown. The owned Timer Finished alert displayed that name. After dismissing it, `inbox` opened with two unread records and Windows notifications Off. [Open Inbox](egui/p217-inbox-egui-local-timer-preflight.jpg)
+
+Selecting the exact Timer finished row left both records unread. Mark read changed the badge to one unread and offered Mark unread for that row. Close and `notifications` reopened with one unread and the timer marker cleared. After ordinary launcher exit, the canonical disposable JSON held `read=true` for the Timer fact and `read=false` for the Launcher fact. Its SHA-256 was `1330B1020A057EE050B39A0A985CEEF7A2DC1FA15DF056643FDC6E35FCDFD5F7`. [Selected unread](egui/p217-inbox-egui-selected-unread-preflight.jpg) · [Marked read](egui/p217-inbox-egui-mark-read-preflight.jpg)
+
+## Final paired Windows read lifetime
+
+Both modes ran `CC61CCCD6FF154D805522486382394B734A8AA627AC5685CFEEBE4CACAEF4E8B` in fresh matched profiles. A two-second local timer produced the exact Timer Finished fact in each. Selection retained its unread state. Mark read changed the selected fact, and cold reopening through `notifications` retained the read value and exposed Mark unread. Both modes then marked the same fact unread and saved it through normal shutdown. Windows notifications stayed Off, with `external_enabled=false` in both canonical files. Stock also retained an unread Launcher Info record from timer creation. Wider GPUI launcher alert routing, additional filters and actions, native Pop Out and the exact initial attached position remain open. [Stock selected](egui/p218-inbox-egui-final-selected-unread.jpg) · [Stock read](egui/p218-inbox-egui-final-read.jpg) · [GPUI selected](gpui/p218-inbox-gpui-final-selected-unread.jpg) · [GPUI read](gpui/p218-inbox-gpui-final-read.jpg) · [GPUI cold read](gpui/p218-inbox-gpui-final-cold-read.jpg) · [GPUI unread](gpui/p218-inbox-gpui-final-unread.jpg)

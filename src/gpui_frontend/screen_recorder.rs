@@ -1,0 +1,776 @@
+//! Attached Window/GIF setup and one-shot handoff to the independent Recording controller.
+use super::*;
+use floating_workspace::{FloatingWindowKey, PointerKind};
+use multi_launcher::{
+    commands::RecordingCommand,
+    plugin::Plugin,
+    plugins::recording::RecordingPlugin,
+    recording::{self, RecordingFormat, RecordingRequest},
+};
+use screen_recorder_setup::{
+    ScreenRecorderSetup, ScreenRecorderSetupEvent, SetupDraft, SetupTicket,
+};
+use utility_mount::{MountOwner, MountReceipt};
+
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ScreenRecorderSetup;
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 480.,
+    height: 470.,
+};
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 400.,
+    height: 340.,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 3840.,
+    height: 2160.,
+};
+
+pub(super) fn current_row(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<RecordingCommand> {
+    let Command::Recording(command) = parse_action(action).ok()? else {
+        return None;
+    };
+    search_providers::search_routed([&RecordingPlugin as &dyn Plugin], query, enabled, caps)
+        .into_iter()
+        .any(|(name, row)| name == "recording" && row == *action)
+        .then_some(command)
+}
+
+pub(super) fn current_activation(
+    origin: LauncherResultActivationOrigin,
+    source: ActivationSource,
+    query: &str,
+    result: &LauncherSearchResult,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<RecordingCommand> {
+    if !matches!(
+        (origin, source),
+        (
+            LauncherResultActivationOrigin::DeferredSearchEnter,
+            ActivationSource::Enter
+        ) | (
+            LauncherResultActivationOrigin::ResultWidget,
+            ActivationSource::Click | ActivationSource::Enter
+        )
+    ) || !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "recording")
+    {
+        return None;
+    }
+    current_row(query, &result.action, enabled, caps)
+}
+
+#[derive(Default)]
+pub(super) struct Host {
+    owner: MountOwner,
+    draft: SetupDraft,
+    pub(super) view: Option<Entity<ScreenRecorderSetup>>,
+    subscription: Option<Subscription>,
+    picker: Option<Arc<AtomicBool>>,
+    refreshing: bool,
+}
+
+impl Host {
+    pub(super) fn picker_pending(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub(super) fn retire(&mut self) {
+        if let Some(live) = self.picker.take() {
+            live.store(false, Ordering::Release);
+        }
+        self.refreshing = false;
+        self.owner.retire();
+        self.subscription = None;
+        self.view = None;
+    }
+
+    fn settle(&mut self, live: &Arc<AtomicBool>) -> bool {
+        if !self
+            .picker
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, live))
+        {
+            return false;
+        }
+        self.picker = None;
+        live.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+struct OutputChoice {
+    live: Arc<AtomicBool>,
+    view: gpui::EntityId,
+    ticket: SetupTicket,
+    native: NativeWindow,
+    visibility_revision: u64,
+    request: RecordingRequest,
+    target: multi_launcher::window_catalog::WindowTargetIdentity,
+}
+
+impl RootWindow {
+    pub(super) fn activate_screen_recorder(
+        &mut self,
+        command: RecordingCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_host_is_current()
+            || self
+                .root_window
+                .is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        let Some(_permit) = self.restart_admission.admit() else {
+            return;
+        };
+        if command == RecordingCommand::Stop {
+            self.launcher_search_error = self
+                .recording
+                .stop_from_search(self.launcher_results.generation)
+                .err();
+            cx.notify();
+            return;
+        }
+        let view = if let Some(view) = &self.screen_recorder.view {
+            view.clone()
+        } else {
+            let receipt = self.screen_recorder.owner.attach();
+            let root = cx.weak_entity();
+            let draft = self.screen_recorder.draft.clone();
+            let view = cx.new(|cx| ScreenRecorderSetup::new(root, receipt, draft, window, cx));
+            self.screen_recorder.subscription = Some(cx.subscribe_in(
+                &view,
+                window,
+                |root, view, event: &ScreenRecorderSetupEvent, window, cx| {
+                    root.handle_recorder_setup_event(view, event, window, cx);
+                },
+            ));
+            self.screen_recorder.view = Some(view.clone());
+            view
+        };
+        let Some(mount) = view.read(cx).mount() else {
+            return;
+        };
+        self.floating_workspace
+            .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        self.floating_workspace.raise(KEY);
+        self.shared_window_catalog()
+            .window_catalog()
+            .snapshot_and_refresh();
+        self.publish_recorder_windows(window, cx);
+        let (active, message) = self.recording.setup_status();
+        view.update(cx, |view, cx| {
+            view.set_run_status(active, message, cx);
+            view.focus_start(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn focus_screen_recorder(
+        &self,
+        resize: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = &self.screen_recorder.view
+            && !window.has_active_prompt()
+            && !window.has_active_dialog(cx)
+        {
+            view.update(cx, |view, cx| {
+                if resize {
+                    view.resize_focus.focus(window, cx);
+                } else if !view.owns_focus(window, cx) {
+                    view.focus_start(window, cx);
+                }
+            });
+        }
+    }
+
+    fn close_screen_recorder(
+        &mut self,
+        receipt: &MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.screen_recorder.view.as_ref() else {
+            return false;
+        };
+        let presenter = view.read(cx);
+        let ticket = presenter.ticket();
+        if !receipt.is_current()
+            || !ticket.mount.matches(receipt)
+            || ticket.host != window.window_handle().window_id()
+            || self.screen_recorder.picker.is_some()
+            || !presenter
+                .mount()
+                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+            || !self.floating_workspace_host_is_current()
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return false;
+        }
+        self.screen_recorder.draft = view.read(cx).draft();
+        self.screen_recorder.retire();
+        self.floating_workspace.unmount(KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn handle_screen_recorder_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.screen_recorder.view.as_ref().map(|view| view.read(cx)) else {
+            return false;
+        };
+        if !view.owns_focus(window, cx)
+            || view.blocks_escape(cx)
+            || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
+        let receipt = view.ticket().mount;
+        if !held && !self.pane_escape_latched {
+            if !self.close_screen_recorder(&receipt, window, cx) {
+                return false;
+            }
+            self.pane_escape_latched = true;
+        }
+        window.prevent_default();
+        true
+    }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let key = KEY;
+    let view = root.screen_recorder.view.as_ref()?;
+    let state = view.read(cx);
+    let receipt = state.ticket().mount;
+    let mount = state.mount()?;
+    if !root.floating_workspace.is_mounted(key, mount) {
+        return None;
+    }
+    let (_, _, preferred) = root.floating_workspace_size_policy(key, cx)?;
+    let fitted =
+        root.floating_workspace
+            .fitted_rect(key, preferred, root.floating_move_viewport(key))?;
+    let movement = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Move)?;
+    let resize = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Resize)?;
+    let focused = root.floating_workspace.focused_window() == Some(key);
+    let title_text = "Screen Recorder";
+    let focus = state.focus.clone();
+    let resize_focus = state.resize_focus.clone();
+    let title_drag = div()
+        .id("screen-recorder-setup-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .pl(px(28.0))
+        .items_center()
+        .justify_center()
+        .child(
+            Label::new(title_text)
+                .id("screen-recorder-setup-title")
+                .text_size(px(metrics.heading_text_size)),
+        );
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(42.0))
+        .items_center()
+        .px_2()
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("screen-recorder-setup-frame-close")
+                .small()
+                .ghost()
+                .w(px(28.0))
+                .h(px(28.0))
+                .px_0()
+                .label("×")
+                .accessibility_label(format!("Close {title_text}"))
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if root.floating_workspace_mount_is_current(key, mount, cx) {
+                        root.close_screen_recorder(&receipt, window, cx);
+                    }
+                })),
+        );
+    let resize_grip = div()
+        .id("screen-recorder-setup-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label(format!("Resize {title_text}"))
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("ScreenRecorderSetupResize")
+        .child(Label::new("↘"))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    key,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view.clone())
+        .child(floating_workspace::pointer_region(
+            resize_grip,
+            resize,
+            fitted,
+            cx,
+        ));
+    Some(
+        floating_workspace::floating_frame(
+            "screen-recorder-setup-frame".into(),
+            title_text,
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .track_focus(&focus)
+        .key_context("ScreenRecorderSetupPane")
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            root.capture_root_pointer_down(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    key,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}
+
+impl RootWindow {
+    pub(super) fn publish_recorder_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.screen_recorder.view.clone() else {
+            return;
+        };
+        let state = view.read(cx);
+        if self.screen_recorder.picker.is_some()
+            || self.screen_recorder.refreshing
+            || self.restart_admission.is_fenced()
+            || state.ticket().host != window.window_handle().window_id()
+            || !state
+                .mount()
+                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+        {
+            return;
+        }
+        let prior_generation = state.ticket().catalog_generation;
+        // The existing Windows Search callback drives every publication. If a
+        // newer generation arrives mid-read its own callback will deliver it.
+        let catalog = self.shared_window_catalog();
+        let catalog = catalog.window_catalog();
+        let generation = catalog.generation();
+        let rows = catalog.snapshot();
+        if generation != prior_generation && generation == catalog.generation() {
+            view.update(cx, |view, cx| {
+                view.apply_catalog(generation, rows, window, cx)
+            });
+        }
+    }
+
+    fn recorder_setup_current(
+        &self,
+        id: gpui::EntityId,
+        ticket: &SetupTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.screen_recorder.view.as_ref().is_some_and(|view| {
+            let state = view.read(cx);
+            view.entity_id() == id
+                && state.accepts(ticket)
+                && state.owns_focus(window, cx)
+                && state
+                    .mount()
+                    .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+        }) && self.floating_workspace.focused_window() == Some(KEY)
+            && self
+                .root_window
+                .is_some_and(|owner| owner.window_id() == ticket.host)
+            && ticket.host == window.window_handle().window_id()
+            && self.native_window.is_some()
+            && checked_native_window(window).ok().flatten() == self.native_window
+            && self.floating_workspace_host_is_current()
+            && window.is_window_active()
+            && !window.has_active_prompt()
+            && !window.has_active_dialog(cx)
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && self
+                .enabled_plugins
+                .as_ref()
+                .is_none_or(|enabled| enabled.contains("recording"))
+            && !self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "recording")
+            && multi_launcher::settings::provider_search_capability_enabled(
+                self.enabled_capabilities.as_ref(),
+                "recording",
+            )
+    }
+
+    fn recorder_screen_available(&self, cx: &App) -> bool {
+        self.recording.can_start()
+            && !self.screen_draw_host.is_busy()
+            && !self.pinboard_host.is_busy()
+            && self.ocr_session.is_none()
+            && !self.color_pick.is_busy()
+            && !self.screenshot_countdown.is_busy()
+            && self.image_crop_screenshot.is_none()
+            && !self.mkmacro_position_picker_active(cx)
+            && !self
+                .mkmacro_region_overlay
+                .get()
+                .is_some_and(|owner| owner.has_pending_selector())
+            && multi_launcher::hotkey::launcher_invocation::exclusive_owners() == 0
+    }
+
+    fn handle_recorder_setup_event(
+        &mut self,
+        view: &Entity<ScreenRecorderSetup>,
+        event: &ScreenRecorderSetupEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ScreenRecorderSetupEvent::*;
+        let ticket = match event {
+            RefreshWindows { ticket } | ChooseOutputAndRecord { ticket, .. } => ticket,
+        };
+        if self.screen_recorder.picker.is_some() || self.screen_recorder.refreshing {
+            return;
+        }
+        let reject = |cx: &mut Context<Self>| {
+            view.update(cx, |view, cx| {
+                let message = Some("Activate Screen Recorder and try again.".to_owned());
+                match event {
+                    RefreshWindows { .. } => view.set_catalog_error(ticket, message, cx),
+                    ChooseOutputAndRecord { .. } => view.set_picker(ticket, false, message, cx),
+                }
+            });
+        };
+        let (Some(permit), Some(native), Some(root_window)) = (
+            self.restart_admission.admit(),
+            self.native_window,
+            self.root_window,
+        ) else {
+            reject(cx);
+            return;
+        };
+        if !self.recorder_setup_current(view.entity_id(), ticket, window, cx) {
+            reject(cx);
+            return;
+        }
+        let catalog = self.shared_window_catalog();
+        let ChooseOutputAndRecord {
+            target,
+            options,
+            scale,
+            ..
+        } = event
+        else {
+            let ticket = ticket.clone();
+            self.screen_recorder.refreshing = true;
+            let task = cx.background_executor().spawn(async move {
+                catalog
+                    .window_catalog()
+                    .refresh_and_wait(std::time::Duration::from_secs(5))
+            });
+            cx.spawn_in(window, async move |root, cx| {
+                let result = task.await;
+                let _ = root.update_in(cx, |root, window, cx| {
+                    if !ticket.mount.is_current() || !root.screen_recorder.refreshing {
+                        return;
+                    }
+                    root.screen_recorder.refreshing = false;
+                    if let Err(error) = result
+                        && let Some(view) = &root.screen_recorder.view
+                    {
+                        view.update(cx, |view, cx| {
+                            view.set_catalog_error(&ticket, Some(error.to_owned()), cx)
+                        });
+                    }
+                    root.publish_recorder_windows(window, cx);
+                });
+            })
+            .detach();
+            return;
+        };
+        let catalog = catalog.window_catalog();
+        let request = if !view
+            .read(cx)
+            .accepts_output(ticket, target, *options, *scale)
+        {
+            Err("The recording setup changed. Choose the output again.".to_owned())
+        } else if options.format() != RecordingFormat::Gif {
+            Err("Only GIF output is available for this setup.".to_owned())
+        } else if !self.recorder_screen_available(cx) {
+            Err("Finish the current screen operation before choosing output.".to_owned())
+        } else if !target_current(catalog, ticket.catalog_generation, target) {
+            Err("The window list changed. Refresh and select a window again.".to_owned())
+        } else {
+            recording::freeze_window_recording_request(
+                catalog,
+                target.hwnd,
+                target.pid,
+                *options,
+                *scale,
+            )
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                view.update(cx, |view, cx| {
+                    view.set_picker(ticket, false, Some(error), cx)
+                });
+                self.publish_recorder_windows(window, cx);
+                return;
+            }
+        };
+        let visibility = self.root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let live = Arc::new(AtomicBool::new(true));
+        self.screen_recorder.picker = Some(live.clone());
+        let receipt = OutputChoice {
+            live: live.clone(),
+            view: view.entity_id(),
+            ticket: ticket.clone(),
+            native,
+            visibility_revision,
+            request,
+            target: target.clone(),
+        };
+        let picker = rfd::FileDialog::new()
+            .set_parent(&*window)
+            .add_filter("GIF recording", &["gif"])
+            .set_file_name("Recording.gif");
+        let admission = self.restart_admission.clone();
+        let task = cx.background_executor().spawn(async move {
+            (live.load(Ordering::Acquire)
+                && !admission.is_fenced()
+                && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(
+                    &visibility,
+                    visibility_revision,
+                    Some(native),
+                    false,
+                ))
+            .then(|| picker.save_file())
+            .flatten()
+        });
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let selected = task.await;
+            if let Some(root) = root.upgrade() {
+                let _ = root_window.update(cx, |_, window, app| {
+                    root.update(app, |root, cx| {
+                        root.finish_recorder_output(receipt, selected, permit, window, cx)
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn finish_recorder_output(
+        &mut self,
+        receipt: OutputChoice,
+        path: Option<std::path::PathBuf>,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.screen_recorder.settle(&receipt.live) {
+            return;
+        }
+        let Some(view) = self
+            .screen_recorder
+            .view
+            .clone()
+            .filter(|view| view.entity_id() == receipt.view)
+        else {
+            return;
+        };
+        let current = self.native_window == Some(receipt.native)
+            && self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire)
+                == receipt.visibility_revision
+            && self.recorder_setup_current(receipt.view, &receipt.ticket, window, cx)
+            && view.read(cx).accepts_output(
+                &receipt.ticket,
+                &receipt.target,
+                receipt.request.options(),
+                receipt.request.scale(),
+            )
+            && self.recorder_screen_available(cx);
+        let accepted = checked_output(path, current, || {
+            let catalog = self.shared_window_catalog();
+            if !target_current(
+                catalog.window_catalog(),
+                receipt.ticket.catalog_generation,
+                &receipt.target,
+            ) {
+                return Err("The selected window changed. Refresh and select it again.".to_owned());
+            }
+            recording::revalidate_window_recording_request(&receipt.request)
+        });
+        let message = match accepted {
+            Ok(Some(path)) => self
+                .start_recording(receipt.request, path, permit, cx)
+                .err(),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let (active, outcome) = self.recording.setup_status();
+        view.update(cx, |view, cx| {
+            view.set_picker(&receipt.ticket, false, message, cx);
+            view.set_run_status(active, outcome, cx);
+        });
+        self.publish_recorder_windows(window, cx);
+    }
+}
+
+fn target_current(
+    catalog: &multi_launcher::window_catalog::WindowCatalog,
+    generation: u64,
+    target: &multi_launcher::window_catalog::WindowTargetIdentity,
+) -> bool {
+    // Catalog rows intentionally omit process path and class. Compare like
+    // snapshots here. The recording engine checks live PID, thread and bounds.
+    generation == catalog.generation()
+        && catalog
+            .snapshot()
+            .iter()
+            .any(|window| target.matches(window))
+        && generation == catalog.generation()
+}
+
+fn checked_output(
+    path: Option<std::path::PathBuf>,
+    current: bool,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = path else { return Ok(None) };
+    if !current {
+        return Err("The recorder setup changed. No recording started.".into());
+    }
+    validate()?;
+    Ok(Some(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Host, checked_output};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn recorder_chooser_cancel_and_stale_returns_do_not_validate_or_start_output() {
+        assert_eq!(checked_output(None, true, || panic!("cancelled")), Ok(None));
+        let path = || Some(std::path::PathBuf::from("unused.gif"));
+        assert!(
+            checked_output(path(), false, || panic!("stale"))
+                .unwrap_err()
+                .contains("No recording")
+        );
+        assert_eq!(
+            checked_output(path(), true, || Err("Target changed".into())),
+            Err("Target changed".into())
+        );
+        assert_eq!(checked_output(path(), true, || Ok(())), Ok(path()));
+    }
+
+    #[test]
+    fn recorder_chooser_retirement_and_duplicate_delivery_cannot_claim_a_new_owner() {
+        let mut host = Host::default();
+        let first = Arc::new(AtomicBool::new(true));
+        host.picker = Some(first.clone());
+        let mount = host.owner.attach();
+        host.retire();
+        assert!(!mount.is_current());
+        assert!(!first.load(Ordering::Acquire));
+        let second = Arc::new(AtomicBool::new(true));
+        host.picker = Some(second.clone());
+        assert!(!host.settle(&first));
+        assert!(host.settle(&second));
+        assert!(!host.settle(&second));
+    }
+}

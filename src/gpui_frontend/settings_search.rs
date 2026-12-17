@@ -1,0 +1,1854 @@
+//! Retained Search Results preferences backed by canonical scoped Settings transactions.
+use super::*;
+use gpui_kit::component::{Sizable as _, Size};
+use settings_navigation::Target;
+use multi_launcher::settings::{
+    ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+    ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
+};
+
+pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish.";
+
+#[derive(Clone, Copy)]
+enum SettingRow {
+    Checkbox(Target, Field, &'static str),
+    CheckboxGroup(&'static [(Target, Field, &'static str)]),
+    Number(Target, usize, &'static str),
+    NumberGroup(&'static [(Target, usize, &'static str, &'static str)]),
+}
+
+impl SettingRow {
+    fn contains(self, target: Target) -> bool {
+        match self {
+            Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) => row_target == target,
+            Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+            Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+        }
+    }
+
+    fn checkbox_field(self, target: Target) -> Option<Field> {
+        match self {
+            Self::Checkbox(row_target, field, _) if row_target == target => Some(field),
+            Self::CheckboxGroup(fields) => fields.iter()
+                .find(|(field_target, ..)| *field_target == target)
+                .map(|(_, field, _)| *field),
+            _ => None,
+        }
+    }
+
+    fn number_input(self, target: Target) -> Option<usize> {
+        match self {
+            Self::Number(row_target, input, _) if row_target == target => Some(input),
+            Self::NumberGroup(fields) => fields
+                .iter()
+                .find(|(field_target, ..)| *field_target == target)
+                .map(|(_, input, ..)| *input),
+            _ => None,
+        }
+    }
+}
+
+const STATIC_GEOMETRY_FIELDS: &[(Target, usize, &str, &str)] = &[
+    (Target::StaticX, 4, "X", "Static position X"),
+    (Target::StaticY, 5, "Y", "Static position Y"),
+    (Target::StaticWidth, 6, "W", "Static window width"),
+    (Target::StaticHeight, 7, "H", "Static window height"),
+];
+
+const LAUNCHER_BRANDING_FIELDS: &[(Target, Field, &str)] = &[
+    (Target::LauncherIcon, Field::LauncherIcon, "Show Launcher Icon"),
+    (Target::LauncherTitle, Field::LauncherTitle, "Show Launcher Title"),
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Search,
+    Launcher,
+}
+
+fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
+    use SettingRow::{Checkbox, CheckboxGroup, Number, NumberGroup};
+    let rows: &[SettingRow] = match projection {
+        Projection::Search => &[
+        Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
+        Number(Target::Fuzzy, 0, "Fuzzy weight"),
+        Number(Target::Usage, 1, "Usage weight"),
+        Checkbox(Target::Exact, Field::MatchExact, "Match exact"),
+        Number(Target::Page, 2, "Page jump"),
+        Checkbox(Target::Grid, Field::GridEnabled, "Display results in grid layout"),
+        Number(Target::Columns, 3, "Grid columns"),
+        Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
+        ],
+        Projection::Launcher => &[
+        CheckboxGroup(LAUNCHER_BRANDING_FIELDS),
+        Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
+        Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
+        NumberGroup(STATIC_GEOMETRY_FIELDS),
+        ],
+    };
+    rows.iter().copied().filter(move |row| match row {
+        Number(Target::Columns, ..) | Checkbox(Target::Respect, ..) => grid,
+        NumberGroup(_) => static_geometry,
+        _ => true,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Values {
+    autocomplete: bool,
+    exact: bool,
+    fuzzy: f32,
+    usage: f32,
+    page: usize,
+    grid: bool,
+    columns: usize,
+    respect: bool,
+    show_launcher_icon: bool,
+    show_launcher_title: bool,
+    follow_mouse: bool,
+    static_enabled: bool,
+    static_position: Option<(i32, i32)>,
+    static_size: Option<(i32, i32)>,
+}
+impl Values {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            autocomplete: settings.query_autocomplete,
+            exact: settings.match_exact,
+            fuzzy: settings.fuzzy_weight,
+            usage: settings.usage_weight,
+            page: settings.page_jump,
+            grid: settings.query_results_layout.enabled,
+            columns: settings.query_results_layout.cols,
+            respect: settings.query_results_layout.respect_plugin_capability,
+            show_launcher_icon: settings.show_launcher_icon,
+            show_launcher_title: settings.show_launcher_title,
+            follow_mouse: settings.follow_mouse,
+            static_enabled: settings.static_location_enabled,
+            static_position: settings.static_pos,
+            static_size: settings.static_size,
+        }
+    }
+    fn changes(&self, next: &Self) -> Vec<Change> {
+        let mut changes: Vec<Change> = [
+            (
+                Field::QueryAutocomplete,
+                Value::Bool(self.autocomplete),
+                Value::Bool(next.autocomplete),
+            ),
+            (
+                Field::MatchExact,
+                Value::Bool(self.exact),
+                Value::Bool(next.exact),
+            ),
+            (
+                Field::FuzzyWeight,
+                Value::Float(self.fuzzy),
+                Value::Float(next.fuzzy),
+            ),
+            (
+                Field::UsageWeight,
+                Value::Float(self.usage),
+                Value::Float(next.usage),
+            ),
+            (
+                Field::PageJump,
+                Value::Count(self.page),
+                Value::Count(next.page),
+            ),
+            (
+                Field::GridEnabled,
+                Value::Bool(self.grid),
+                Value::Bool(next.grid),
+            ),
+            (
+                Field::GridColumns,
+                Value::Count(self.columns),
+                Value::Count(next.columns),
+            ),
+            (
+                Field::GridRespectCapability,
+                Value::Bool(self.respect),
+                Value::Bool(next.respect),
+            ),
+            (
+                Field::LauncherIcon,
+                Value::Bool(self.show_launcher_icon),
+                Value::Bool(next.show_launcher_icon),
+            ),
+            (
+                Field::LauncherTitle,
+                Value::Bool(self.show_launcher_title),
+                Value::Bool(next.show_launcher_title),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .map(|(field, baseline, desired)| Change {
+            field,
+            baseline,
+            desired,
+        })
+        .collect();
+        if (self.follow_mouse, self.static_enabled, self.static_position, self.static_size) != (next.follow_mouse, next.static_enabled, next.static_position, next.static_size) {
+            changes.extend([
+                (Field::FollowMouse, Value::Bool(self.follow_mouse), Value::Bool(next.follow_mouse)),
+                (Field::StaticLocationEnabled, Value::Bool(self.static_enabled), Value::Bool(next.static_enabled)),
+                (Field::StaticPosition, Value::OptionalPair(self.static_position), Value::OptionalPair(next.static_position)),
+                (Field::StaticSize, Value::OptionalPair(self.static_size), Value::OptionalPair(next.static_size)),
+            ].into_iter().map(|(field, baseline, desired)| Change { field, baseline, desired }));
+        }
+        changes
+    }
+    fn texts(&self) -> [String; 8] {
+        let (x, y) = self.static_position.unwrap_or((0, 0));
+        let (width, height) = self.static_size.unwrap_or((400, 220));
+        [
+            self.fuzzy.to_string(),
+            self.usage.to_string(),
+            self.page.to_string(),
+            self.columns.to_string(),
+            x.to_string(), y.to_string(), width.to_string(), height.to_string(),
+        ]
+    }
+}
+fn resolve_float(text: &str, baseline: f32) -> Result<f32, &'static str> {
+    if text == baseline.to_string() {
+        return Ok(baseline);
+    }
+    match text.trim().parse::<f32>() {
+        Ok(value) if value.is_finite() && (0.0..=5.0).contains(&value) => Ok(value),
+        _ => Err("Weights must be finite numbers from 0 to 5."),
+    }
+}
+fn resolve_count(text: &str, baseline: usize, enabled: bool) -> Result<usize, &'static str> {
+    if text == baseline.to_string() {
+        return Ok(baseline);
+    }
+    match text.trim().parse::<usize>() {
+        Ok(value) if (1..=100).contains(&value) => Ok(value),
+        _ if !enabled => Ok(baseline),
+        _ => Err("Page jump and grid columns must be whole numbers from 1 to 100."),
+    }
+}
+fn resolve_coordinate(text: &str, fallback: i32, enabled: bool) -> Result<i32, &'static str> {
+    match text.trim().parse::<i32>() {
+        Ok(value) => Ok(value),
+        Err(_) if !enabled => Ok(fallback),
+        Err(_) => Err("Static placement values must be signed 32-bit integers."),
+    }
+}
+fn displayed_static(follow_mouse: bool, static_enabled: bool) -> bool {
+    !follow_mouse && static_enabled
+}
+
+fn static_geometry_snapshot(metrics: NativeWindowMetrics) -> Option<[i32; 4]> {
+    let scale = metrics.scale_factor;
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !metrics.outer.is_valid()
+        || metrics.client_width <= 0
+        || metrics.client_height <= 0
+    {
+        return None;
+    }
+    let to_logical = |physical: i32| {
+        let logical = f64::from(physical) / f64::from(scale);
+        (logical.is_finite()
+            && logical >= f64::from(i32::MIN)
+            && logical <= f64::from(i32::MAX))
+        .then_some(logical as i32)
+    };
+    let geometry = [
+        to_logical(metrics.outer.left)?,
+        to_logical(metrics.outer.top)?,
+        to_logical(metrics.client_width)?,
+        to_logical(metrics.client_height)?,
+    ];
+    (geometry[2] > 0 && geometry[3] > 0).then_some(geometry)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RestartDraft {
+    baseline: Option<Values>,
+    draft: Option<Values>,
+    texts: [String; 8],
+    placement_text_baseline: [String; 4],
+    busy: bool,
+}
+impl RestartDraft {
+    pub(super) fn dirty(&self) -> bool {
+        self.baseline != self.draft
+            || self
+                .baseline
+                .as_ref()
+                .is_some_and(|base| self.texts[..4] != base.texts()[..4] || self.texts[4..] != self.placement_text_baseline)
+    }
+}
+
+pub(super) struct SearchSettings {
+    root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    attempt: u64,
+    pending_control_sync: Option<PendingControlSync>,
+    focus: FocusHandle,
+    checkbox_focus: HashMap<Field, FocusHandle>,
+    search_scroll: ScrollHandle,
+    launcher_scroll: ScrollHandle,
+    baseline: Option<Values>,
+    draft: Option<Values>,
+    inputs: [Entity<InputState>; 8],
+    placement_text_baseline: [String; 4],
+    _subscriptions: Vec<Subscription>,
+    reading: bool,
+    pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
+    status: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ControlSyncKind {
+    Loaded,
+    Saved,
+}
+
+struct PendingControlSync {
+    receipt: settings_editor::SettingsOperationReceipt,
+    values: Values,
+    kind: ControlSyncKind,
+}
+impl SearchSettings {
+    pub(super) fn new(
+        root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let inputs = std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx)));
+        let subscriptions = inputs
+            .iter()
+            .map(|input| {
+                cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        let checkbox_focus = [
+            Field::QueryAutocomplete,
+            Field::MatchExact,
+            Field::GridEnabled,
+            Field::GridRespectCapability,
+            Field::LauncherIcon,
+            Field::LauncherTitle,
+            Field::FollowMouse,
+            Field::StaticLocationEnabled,
+        ]
+        .into_iter()
+        .map(|field| {
+            (
+                field,
+                if field == Field::QueryAutocomplete {
+                    focus.clone()
+                } else {
+                    cx.focus_handle()
+                },
+            )
+        })
+        .collect();
+        Self {
+            root,
+            host,
+            owner,
+            mount,
+            attempt: 0,
+            pending_control_sync: None,
+            focus,
+            checkbox_focus,
+            search_scroll: ScrollHandle::new(),
+            launcher_scroll: ScrollHandle::new(),
+            baseline: None,
+            draft: None,
+            inputs,
+            placement_text_baseline: std::array::from_fn(|_| String::new()),
+            _subscriptions: subscriptions,
+            reading: false,
+            pending: None,
+            status: None,
+        }
+    }
+
+    pub(super) fn native_transfer_controls(&self, cx: &App) -> Vec<settings_host::InputControl> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| settings_host::InputControl {
+                slot: settings_host::InputSlot::Search(index as u8),
+                input: input.clone(),
+                readonly: input.read(cx).presentation().is_readonly(),
+            })
+            .collect()
+    }
+
+    pub(super) fn stage_native_transfer_controls(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<settings_host::InputControl> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let value = source.read(cx).value().to_string();
+                let input = cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_value(value, window, cx);
+                    input.set_readonly(true, cx);
+                    input
+                });
+                settings_host::InputControl {
+                    slot: settings_host::InputSlot::Search(index as u8),
+                    input,
+                    readonly: source.read(cx).presentation().is_readonly(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn install_native_transfer_controls(
+        &mut self,
+        inputs: [Entity<InputState>; 8],
+        cx: &mut Context<Self>,
+    ) {
+        self.inputs = inputs;
+        self._subscriptions = self
+            .inputs
+            .iter()
+            .map(|input| {
+                cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+    }
+
+    pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
+        use settings_navigation::Target::*;
+        if self.busy() || !self.mount.is_current() {
+            return false;
+        }
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        match target {
+            Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
+            Columns | Respect => draft.grid,
+            LauncherIcon | LauncherTitle | FollowMouse => true,
+            StaticPosition => !draft.follow_mouse,
+            StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
+            _ => false,
+        }
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
+            || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
+    }
+    pub(super) fn focus_control(
+        &mut self,
+        target: settings_navigation::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_focus(target) {
+            return false;
+        }
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        let projection = match target.main_section() {
+            Some(settings_editor::MainSection::SearchResults) => Projection::Search,
+            Some(settings_editor::MainSection::LauncherWindow) => Projection::Launcher,
+            _ => return false,
+        };
+        let rows = rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled);
+        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.contains(target)) else {
+            return false;
+        };
+        let focus = match row {
+            SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
+                .and_then(|field| self.checkbox_focus.get(&field).cloned()),
+            SettingRow::Number(..) | SettingRow::NumberGroup(..) => row
+                .number_input(target)
+                .map(|input| self.inputs[input].focus_handle(cx)),
+        };
+        let Some(focus) = focus else {
+            return false;
+        };
+        self.projection_scroll(projection).scroll_to_top_of_item(index);
+        focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.reading || self.pending.is_some()
+    }
+    pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
+    }
+    pub(super) fn pending_token(&self) -> Option<SettingsBooleanSaveToken> {
+        self.pending.as_ref().map(|(token, _)| token.clone())
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.owner.retire();
+    }
+    fn texts(&self, cx: &App) -> [String; 8] {
+        std::array::from_fn(|i| self.inputs[i].read(cx).value().to_string())
+    }
+    pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
+        let mut texts = self.texts(cx);
+        let mut placement_text_baseline = self.placement_text_baseline.clone();
+        if let Some(sync) = &self.pending_control_sync
+            && sync
+                .receipt
+                .section_attempt_current(&self.mount, self.attempt)
+        {
+            let canonical = sync.values.texts();
+            match sync.kind {
+                ControlSyncKind::Loaded => texts = canonical,
+                ControlSyncKind::Saved => {
+                    texts[..4].clone_from_slice(&canonical[..4]);
+                    if !sync.values.follow_mouse && sync.values.static_enabled {
+                        texts[4..].clone_from_slice(&canonical[4..]);
+                    }
+                }
+            }
+            placement_text_baseline.clone_from_slice(&texts[4..]);
+        }
+        RestartDraft {
+            baseline: self.baseline.clone(),
+            draft: self.draft.clone(),
+            texts,
+            placement_text_baseline,
+            busy: self.busy(),
+        }
+    }
+    fn set_texts(&self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, text) in self.inputs.iter().zip(values.texts()) {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+    fn sync_pending_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sync) = self.pending_control_sync.take() else {
+            return;
+        };
+        if !sync
+            .receipt
+            .section_attempt_current(&self.mount, self.attempt)
+        {
+            return;
+        }
+        let current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.settings_shell_session_current(sync.receipt.shell_receipt())
+                && root
+                    .settings_editor
+                    .shell_receipt()
+                    .is_some_and(|shell| {
+                        root.settings_shell_host_current(
+                            &shell,
+                            window.window_handle().window_id(),
+                            cx,
+                        )
+                    })
+        });
+        if !current {
+            self.pending_control_sync = Some(sync);
+            return;
+        }
+        match sync.kind {
+            ControlSyncKind::Loaded => self.set_texts(&sync.values, window, cx),
+            ControlSyncKind::Saved => self.settle_texts(&sync.values, window, cx),
+        }
+        let texts = self.texts(cx);
+        self.placement_text_baseline = std::array::from_fn(|i| texts[i + 4].clone());
+    }
+    fn set_search_texts(&self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, text) in self.inputs[..4].iter().zip(values.texts().into_iter().take(4)) {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+    fn settle_texts(&mut self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_search_texts(values, window, cx);
+        if !values.follow_mouse && values.static_enabled {
+            for (input, text) in self.inputs[4..].iter().zip(values.texts().into_iter().skip(4)) {
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
+        let texts = self.texts(cx);
+        self.placement_text_baseline = std::array::from_fn(|i| texts[i + 4].clone());
+    }
+    fn readonly(&self, readonly: bool, cx: &mut Context<Self>) {
+        for input in &self.inputs {
+            input.update(cx, |input, cx| input.set_readonly(readonly, cx));
+        }
+    }
+    fn clear_wait(&self, cx: &mut Context<Self>) {
+        let _ = self.root.update(cx, |root, cx| {
+            if root.restart_status.as_deref() == Some(WAIT) {
+                root.restart_status = None;
+            }
+            if root.settings_editor.status.as_deref() == Some(WAIT) {
+                root.settings_editor.status = None;
+            }
+            cx.notify();
+        });
+    }
+    fn shell_installed(&self, host: WindowId, id: EntityId, cx: &App) -> bool {
+        self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.settings_search.as_ref().is_some_and(|current| current.entity_id() == id)
+                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                    root.settings_shell_host_current(&shell, host, cx)
+                })
+                && !root.restart_admission.is_fenced()
+        })
+    }
+    pub(super) fn read(
+        &mut self,
+        path: String,
+        workers: SettingsSaveWorkerRegistry,
+        permit: EffectPermit,
+        visibility_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = self.host.operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            visibility_revision,
+            window.window_handle().window_id(),
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
+        self.reading = true;
+        let receiver = match workers.begin_scoped_preferences_read(path) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.reading = false;
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => {
+                        break Err("Settings reader ended without a receipt.".into());
+                    }
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
+                }
+            };
+            let Some(entity) = weak.upgrade() else {
+                return;
+            };
+            let _ = entity.update(cx, |view, cx| {
+                if !read_settlement_is_current(
+                    &receipt,
+                    cx.entity_id(),
+                    &view.mount,
+                    view.attempt,
+                    view.reading,
+                ) {
+                    return;
+                }
+                let valid = view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        attempt,
+                    ) && root
+                        .settings_search
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == cx.entity_id())
+                        && !root.restart_admission.is_fenced()
+                });
+                if !valid {
+                    return;
+                }
+                view.reading = false;
+                match result {
+                    Ok(settings) => {
+                        let values = Values::from_settings(&settings);
+                        view.pending_control_sync = Some(PendingControlSync {
+                            receipt: receipt.clone(),
+                            values: values.clone(),
+                            kind: ControlSyncKind::Loaded,
+                        });
+                        view.baseline = Some(values.clone());
+                        view.draft = Some(values);
+                        view.status = None;
+                    }
+                    Err(error) => {
+                        view.status =
+                            Some(format!("Could not read Search and Launcher settings: {error}"))
+                    }
+                }
+                view.clear_wait(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !self.mount.is_current() {
+            return;
+        }
+        let (Some(baseline), Some(mut desired)) = (self.baseline.clone(), self.draft.clone())
+        else {
+            return;
+        };
+        let texts = self.texts(cx);
+        let parsed = (|| {
+            desired.fuzzy = resolve_float(&texts[0], baseline.fuzzy)?;
+            desired.usage = resolve_float(&texts[1], baseline.usage)?;
+            desired.page = resolve_count(&texts[2], baseline.page, true)?;
+            desired.columns = resolve_count(&texts[3], baseline.columns, desired.grid)?;
+            let placement_edited = desired.follow_mouse != baseline.follow_mouse || desired.static_enabled != baseline.static_enabled || texts[4..] != self.placement_text_baseline;
+            if placement_edited {
+                if desired.follow_mouse {
+                    desired.static_enabled = false;
+                    desired.static_position = None;
+                    desired.static_size = None;
+                } else {
+                    let (x, y) = desired.static_position.unwrap_or((0, 0));
+                    let (width, height) = desired.static_size.unwrap_or((400, 220));
+                    let parse = |index: usize, fallback: i32| resolve_coordinate(&texts[index], fallback, desired.static_enabled);
+                    desired.static_position = Some((parse(4, x)?, parse(5, y)?));
+                    desired.static_size = Some((parse(6, width)?, parse(7, height)?));
+                }
+            }
+            Ok::<(), &'static str>(())
+        })();
+        if let Err(error) = parsed {
+            self.status = Some(error.into());
+            cx.notify();
+            return;
+        }
+        let changes = baseline.changes(&desired);
+        if changes.is_empty() {
+            self.settle_texts(&baseline, window, cx);
+            self.status = Some("No changes to save.".into());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let modal = window.has_active_dialog(cx);
+        let root_state = root.read(cx);
+        if !self.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
+            || modal
+            || !window.is_window_active()
+            || !root_state.settings_interaction_current(window, cx)
+        {
+            return;
+        }
+        let Some(permit) = root_state.restart_admission.admit() else {
+            return;
+        };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = root_state.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
+        let workers = root_state.settings_save_workers.clone();
+        let path = root_state.settings_path.clone();
+        let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.pending = Some((token.clone(), changes.clone()));
+        self.status = None;
+        self.readonly(true, cx);
+        let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => {
+                        break Err(ScopedSettingsError::Store(
+                            "Settings writer ended without an acknowledgement.".into(),
+                        ));
+                    }
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
+                }
+            };
+            workers.acknowledge_boolean_preference_save(token.id());
+            let Some(entity) = weak.upgrade() else {
+                return;
+            };
+            let mut terminal = None;
+            let mut accepted_ack = None;
+            let _ = entity.update(cx, |view, cx| {
+                if !save_settlement_is_current(
+                    &receipt,
+                    cx.entity_id(),
+                    &view.mount,
+                    view.attempt,
+                    view.pending.as_ref().map(|(pending, _)| pending.id()),
+                    token.id(),
+                ) {
+                    return;
+                }
+                view.pending = None;
+                view.readonly(false, cx);
+                let failed = match &result {
+                    Ok(ack) => !settings_actions::ack_matches(&changes, ack),
+                    Err(ScopedSettingsError::Cancelled) => false,
+                    Err(_) => true,
+                };
+                let accepted = accept_draft_ack(
+                    &mut view.baseline,
+                    &mut view.draft,
+                    &desired,
+                    &changes,
+                    &result,
+                );
+                match result {
+                    Ok(ack) if accepted => {
+                        view.pending_control_sync = Some(PendingControlSync {
+                            receipt: receipt.clone(),
+                            values: desired.clone(),
+                            kind: ControlSyncKind::Saved,
+                        });
+                        accepted_ack = Some(ack.clone());
+                        view.status = Some("Search and Launcher settings saved.".into());
+                    }
+                    Ok(_) => {
+                        view.status = Some(
+                            "Settings acknowledgement did not match the requested values.".into(),
+                        )
+                    }
+                    Err(error) => {
+                        view.status =
+                            Some(format!("Could not save Search and Launcher settings: {error}"))
+                    }
+                }
+                view.clear_wait(cx);
+                terminal = Some((view.root.clone(), failed));
+                cx.notify();
+            });
+            if let Some(ack) = accepted_ack {
+                let _ = root_owner.update(cx, |root, cx| {
+                    if root.settings_operation_session_current(
+                        &receipt,
+                        section,
+                        &mount,
+                        attempt,
+                    ) && root
+                        .settings_search
+                        .as_ref()
+                        .is_some_and(|current| {
+                            current.entity_id() == section
+                                && current.read(cx).attempt_is_current(attempt)
+                        })
+                    {
+                        apply_root_acknowledgement(root, &changes, &desired, &ack, cx);
+                    }
+                });
+            }
+            if let Some((root, failed)) = terminal {
+                let _ = root.update(cx, |root, cx| {
+                    root.finish_deferred_preference_close(failed, cx)
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn apply_root_acknowledgement(
+    root: &mut RootWindow,
+    changes: &[Change],
+    desired: &Values,
+    ack: &ScopedSettingsAcknowledgement,
+    cx: &mut Context<RootWindow>,
+) {
+    if changes
+        .iter()
+        .any(|change| change.field == Field::FollowMouse)
+    {
+        let mut placement = root
+            .placement_preferences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *placement = placement.with_preferences(
+            desired.follow_mouse,
+            desired.static_enabled,
+            desired.static_position,
+            desired.static_size,
+        );
+    }
+    if apply_acknowledged(&mut root.search_catalog, changes, ack) {
+        let query = root.query.read(cx).value().to_string();
+        let policy = refresh_policy(changes, &query);
+        if policy.completion {
+            root.search_completion
+                .reset_for_query(&root.search_catalog, &query);
+        }
+        if policy.rescore {
+            root.refresh_launcher_results_with_viewport(query, false, cx);
+        } else if root.launcher_results.query == query {
+            if policy.relayout {
+                root.retire_search_jump_mode();
+                root.fresh_search_enter = None;
+                root.launcher_results.selected = None;
+                let layout = root
+                    .search_catalog
+                    .resolve_result_layout(&query, root.enabled_plugins.as_ref());
+                let show_full_path = root
+                    .enabled_capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.get("folders"))
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "show_full_path"));
+                let aliases = if !layout.grid && !show_full_path {
+                    root.search_catalog.providers.aliased_folder_rows()
+                } else {
+                    HashMap::new()
+                };
+                decorate_folder_descriptions(
+                    &mut root.launcher_results.actions,
+                    layout.grid,
+                    show_full_path,
+                    &aliases,
+                );
+                root.launcher_results.layout = layout;
+                root.launcher_results_scroll = Default::default();
+            }
+            if policy.page_jump {
+                root.launcher_results.page_jump = root.search_catalog.page_jump;
+            }
+        }
+    }
+    if root
+        .settings_actions
+        .as_ref()
+        .is_none_or(|actions| !actions.read(cx).restart_draft(cx).dirty())
+        && root
+            .settings_hotkey
+            .as_ref()
+            .is_none_or(|view| !view.read(cx).dirty(cx))
+    {
+        clear_stale_settings_restart_status(&mut root.restart_status, true);
+    }
+    cx.notify();
+}
+
+fn accept_draft_ack(
+    baseline: &mut Option<Values>,
+    draft: &mut Option<Values>,
+    desired: &Values,
+    changes: &[Change],
+    result: &Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+) -> bool {
+    if !result
+        .as_ref()
+        .is_ok_and(|ack| settings_actions::ack_matches(changes, ack))
+    {
+        return false;
+    }
+    *baseline = Some(desired.clone());
+    *draft = Some(desired.clone());
+    true
+}
+
+fn read_settlement_is_current(
+    receipt: &settings_editor::SettingsOperationReceipt,
+    section: EntityId,
+    current_mount: &utility_mount::MountReceipt,
+    attempt: u64,
+    reading: bool,
+) -> bool {
+    reading && receipt.session_current(section, current_mount, attempt)
+}
+
+fn save_settlement_is_current(
+    receipt: &settings_editor::SettingsOperationReceipt,
+    section: EntityId,
+    current_mount: &utility_mount::MountReceipt,
+    attempt: u64,
+    pending: Option<u64>,
+    received: u64,
+) -> bool {
+    receipt.session_current(section, current_mount, attempt) && pending == Some(received)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RefreshPolicy {
+    completion: bool,
+    rescore: bool,
+    relayout: bool,
+    page_jump: bool,
+}
+fn refresh_policy(changes: &[Change], query: &str) -> RefreshPolicy {
+    let completion = changes
+        .iter()
+        .any(|change| change.field == Field::QueryAutocomplete);
+    let scoring = changes.iter().any(|change| {
+        matches!(
+            change.field,
+            Field::MatchExact | Field::FuzzyWeight | Field::UsageWeight
+        )
+    });
+    let relayout = changes.iter().any(|change| {
+        matches!(
+            change.field,
+            Field::GridEnabled | Field::GridColumns | Field::GridRespectCapability
+        )
+    });
+    let page_jump = changes.iter().any(|change| change.field == Field::PageJump);
+    // A scalar evaluation can append history; preserve its current or pending
+    // owner until the user changes the query. Calculator history is read-only.
+    let scalar = calculator_search::scalar_expression(query).is_some();
+    RefreshPolicy {
+        completion,
+        rescore: scoring && !scalar,
+        relayout,
+        page_jump,
+    }
+}
+
+fn apply_acknowledged(
+    catalog: &mut LauncherSearchCatalog,
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+) -> bool {
+    if !settings_actions::ack_matches(changes, ack) {
+        return false;
+    }
+    for change in changes {
+        match (&change.field, &change.desired) {
+            (Field::QueryAutocomplete, Value::Bool(v)) => catalog.query_autocomplete = *v,
+            (Field::MatchExact, Value::Bool(v)) => catalog.match_exact = *v,
+            (Field::FuzzyWeight, Value::Float(v)) => catalog.fuzzy_weight = *v,
+            (Field::UsageWeight, Value::Float(v)) => catalog.usage_weight = *v,
+            (Field::PageJump, Value::Count(v)) => catalog.page_jump = *v,
+            (Field::GridEnabled, Value::Bool(v)) => catalog.query_results_layout.enabled = *v,
+            (Field::GridColumns, Value::Count(v)) => catalog.query_results_layout.cols = *v,
+            (Field::GridRespectCapability, Value::Bool(v)) => {
+                catalog.query_results_layout.respect_plugin_capability = *v
+            }
+            (Field::LauncherIcon, Value::Bool(v)) => catalog.branding.icon = *v,
+            (Field::LauncherTitle, Value::Bool(v)) => catalog.branding.title = *v,
+            _ => {}
+        }
+    }
+    true
+}
+
+impl SearchSettings {
+    fn render_checkbox(&self, field: Field, label: &'static str, draft: &Values, busy: bool, cx: &Context<Self>) -> Checkbox {
+        let checked = match field {
+            Field::QueryAutocomplete => draft.autocomplete,
+            Field::MatchExact => draft.exact,
+            Field::GridEnabled => draft.grid,
+            Field::GridRespectCapability => draft.respect,
+            Field::LauncherIcon => draft.show_launcher_icon,
+            Field::LauncherTitle => draft.show_launcher_title,
+            Field::FollowMouse => draft.follow_mouse,
+            Field::StaticLocationEnabled => displayed_static(draft.follow_mouse, draft.static_enabled),
+            _ => false,
+        };
+        let disabled = busy || (field == Field::StaticLocationEnabled && draft.follow_mouse);
+        let placement = matches!(field, Field::FollowMouse | Field::StaticLocationEnabled);
+        let prefix = if placement { "launcher-placement" } else { "search-setting" };
+        let weak = cx.weak_entity();
+        let mount = self.mount.clone();
+        let palette = appearance::current(cx).palette;
+        Checkbox::new(SharedString::from(format!("{prefix}-{field:?}")))
+            .checked(checked)
+            .when_some(self.checkbox_focus.get(&field), |checkbox, focus| checkbox.track_focus(focus))
+            .disabled(disabled)
+            .accessibility_label(label)
+            .on_change(move |state, _, _, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.busy() || !mount.is_current() || !mount.matches(&view.mount) {
+                        return;
+                    }
+                    if let Some(draft) = &mut view.draft {
+                        let checked = state == CheckboxState::Checked;
+                        match field {
+                            Field::QueryAutocomplete => draft.autocomplete = checked,
+                            Field::MatchExact => draft.exact = checked,
+                            Field::GridEnabled => draft.grid = checked,
+                            Field::GridRespectCapability => draft.respect = checked,
+                            Field::LauncherIcon => draft.show_launcher_icon = checked,
+                            Field::LauncherTitle => draft.show_launcher_title = checked,
+                            Field::FollowMouse => {
+                                if draft.follow_mouse != checked {
+                                    draft.static_enabled = false;
+                                }
+                                draft.follow_mouse = checked;
+                            }
+                            Field::StaticLocationEnabled if !draft.follow_mouse => draft.static_enabled = checked,
+                            _ => {}
+                        }
+                    }
+                    view.status = None;
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(checked).size(px(16.0)).rounded(px(3.0))
+                    .border_1().border_color(appearance::to_hsla(palette.control_border))
+                    .bg(appearance::to_hsla(palette.control_fill))
+                    .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                        .text_color(appearance::to_hsla(palette.primary_text)))
+                    .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                .child(Label::new(label)))
+    }
+}
+
+impl SearchSettings {
+    fn projection_scroll(&self, projection: Projection) -> &ScrollHandle {
+        match projection {
+            Projection::Search => &self.search_scroll,
+            Projection::Launcher => &self.launcher_scroll,
+        }
+    }
+
+    fn render_projection(&self, projection: Projection, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.busy();
+        let scroll = self.projection_scroll(projection).clone();
+        let line_height = px(appearance::current(cx).metrics.line_height);
+        let mut panel = div()
+            .id(match projection {
+                Projection::Search => "settings-search-results",
+                Projection::Launcher => "settings-launcher-window",
+            })
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .max_h(px(350.0))
+            .line_height(line_height)
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .on_scroll(move |event, _, cx| {
+                settings_editor::settings_wheel_handoff(&scroll, event.delta, line_height, cx);
+            });
+        if let Some(draft) = &self.draft {
+            for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
+                panel = match row {
+                    SettingRow::Number(_, index, label) => panel.child(
+                        div().id(("settings-number-row", index))
+                            .flex().items_center().gap_2()
+                            .child(div().w(px(130.0)).flex_shrink_0().child(Label::new(label)))
+                            .child(div().w(px(76.0)).min_w_0().child(
+                                Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label),
+                            )),
+                    ),
+                    SettingRow::NumberGroup(fields) => {
+                        let snapshot_root = cx.weak_entity();
+                        let snapshot_mount = self.mount.clone();
+                        let mut group = div()
+                            .id("settings-static-geometry-row")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .w_full();
+                        for &(_, index, short_label, accessible_label) in fields {
+                            group = group.child(
+                                div()
+                                    .id(("settings-static-geometry-field", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(Label::new(short_label))
+                                    .child(
+                                        div().w(px(76.0)).child(
+                                            Input::new(&self.inputs[index])
+                                                .with_size(Size::Small)
+                                                .readonly(busy)
+                                                .aria_label(accessible_label),
+                                        ),
+                                    ),
+                            );
+                        }
+                        group = group.child(
+                            Button::new("launcher-static-snapshot")
+                                .label("Snapshot")
+                                .accessibility_label("Snapshot launcher position and size")
+                                .small()
+                                .disabled(busy)
+                                .on_click(move |_, window, app| {
+                                    let mount = snapshot_mount.clone();
+                                    let _ = snapshot_root.update(app, |view, cx| {
+                                        if mount.is_current() && mount.matches(&view.mount) {
+                                            view.snapshot_static_geometry(window, cx);
+                                        }
+                                    });
+                                }),
+                        );
+                        panel.child(group)
+                    }
+                    SettingRow::Checkbox(_, field, label) => panel.child(
+                        self.render_checkbox(field, label, draft, busy, cx),
+                    ),
+                    SettingRow::CheckboxGroup(fields) => {
+                        let mut group = div().id("settings-launcher-branding-row")
+                            .flex().flex_wrap().items_center().gap_2().w_full();
+                        for &(_, field, label) in fields {
+                            group = group.child(self.render_checkbox(field, label, draft, busy, cx));
+                        }
+                        panel.child(group)
+                    }
+                };
+            }
+        }
+        panel
+    }
+
+    fn snapshot_static_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_pending_controls(window, cx);
+        if self.busy()
+            || !self.mount.is_current()
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.follow_mouse || !draft.static_enabled)
+        {
+            return;
+        }
+
+        let section = cx.entity_id();
+        let window_id = window.window_handle().window_id();
+        if window.has_active_dialog(cx) || !window.is_window_active() {
+            return;
+        }
+        let Some(root_entity) = self.root.upgrade() else {
+            return;
+        };
+        let (native, receipt) = {
+            let root = root_entity.read(cx);
+            let current_section = root
+                .settings_search
+                .as_ref()
+                .is_some_and(|view| view.entity_id() == section);
+            if !current_section
+                || !root.settings_section_present(settings_editor::MainSection::LauncherWindow)
+                || !root
+                    .settings_editor
+                    .section_expanded(settings_editor::MainSection::LauncherWindow)
+                || !root.settings_interaction_current(window, cx)
+                || root.restart_admission.is_fenced()
+            {
+                return;
+            }
+            let Some(receipt) = root.capture_settings_operation(
+                section,
+                self.mount.clone(),
+                self.attempt,
+                window_id,
+                cx,
+            ) else {
+                return;
+            };
+            if !root.settings_operation_visible_current(
+                &receipt,
+                section,
+                &self.mount,
+                self.attempt,
+                window_id,
+                cx,
+            ) {
+                return;
+            }
+            let Some(native) = root.native_window else {
+                self.status = Some("Launcher window geometry is unavailable.".into());
+                cx.notify();
+                return;
+            };
+            (native, receipt)
+        };
+
+        let metrics = match checked_geometry_target(native)
+            .ok_or_else(|| "the launcher HWND could not be checked".to_owned())
+            .and_then(|target| native_window_metrics(target, 1.0))
+        {
+            Ok(Some(metrics)) => metrics,
+            Ok(None) => {
+                self.status = Some("Launcher window geometry is unavailable.".into());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.status = Some(format!("Could not snapshot launcher geometry: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(geometry) = static_geometry_snapshot(metrics) else {
+            self.status = Some("Launcher window geometry is invalid.".into());
+            cx.notify();
+            return;
+        };
+
+        let still_current = !window.has_active_dialog(cx)
+            && window.is_window_active()
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.settings_search
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == section)
+                    && root
+                        .settings_editor
+                        .section_expanded(settings_editor::MainSection::LauncherWindow)
+                    && root.settings_interaction_current(window, cx)
+                    && root.settings_operation_visible_current(
+                        &receipt,
+                        section,
+                        &self.mount,
+                        self.attempt,
+                        window_id,
+                        cx,
+                    )
+            });
+        if !still_current
+            || !self.mount.is_current()
+            || self.busy()
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.follow_mouse || !draft.static_enabled)
+        {
+            return;
+        }
+
+        for (input, value) in self.inputs[4..].iter().zip(geometry) {
+            input.update(cx, |input, cx| input.set_value(value.to_string(), window, cx));
+        }
+        self.status = None;
+        cx.notify();
+    }
+
+    fn render_shared_save(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut bar = div().id("settings-search-launcher-save-bar").flex().items_center()
+            .when(self.draft.is_none(), |bar| bar.track_focus(&self.focus));
+        if self.draft.is_some() {
+            bar = bar.child(
+                Button::new("settings-search-save")
+                    .label(if self.pending.is_some() {
+                        "Saving…"
+                    } else {
+                        "Save"
+                    })
+                    .accessibility_label("Save Search and Launcher Settings")
+                    .small()
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+            );
+        }
+        bar
+    }
+
+    fn render_shared_save_status(&self) -> AnyElement {
+        if !self.reading && self.status.is_none() {
+            return Empty.into_any_element();
+        }
+        let mut row = div()
+            .id("settings-search-save-acknowledgement")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .min_w(px(0.0))
+            .max_w_full();
+        if self.reading {
+            row = row.child(Label::new("Reading Search and Launcher settings…"));
+        }
+        if let Some(status) = &self.status {
+            row = row.child(Label::new(status.clone()).id("settings-search-status"));
+        }
+        row.into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SettingsProjection {
+    pub owner: Entity<SearchSettings>,
+    pub projection: Projection,
+}
+
+impl RenderOnce for SettingsProjection {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |owner, cx| {
+            owner.sync_pending_controls(window, cx);
+            owner.render_projection(self.projection, cx).into_any_element()
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SharedSettingsSave {
+    pub owner: Entity<SearchSettings>,
+}
+
+impl RenderOnce for SharedSettingsSave {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |owner, cx| {
+            owner.sync_pending_controls(window, cx);
+            owner.render_shared_save(cx).into_any_element()
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SharedSettingsSaveStatus {
+    pub owner: Entity<SearchSettings>,
+}
+
+impl RenderOnce for SharedSettingsSaveStatus {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner
+            .update(app, |owner, _| owner.render_shared_save_status())
+    }
+}
+impl RootWindow {
+    pub(super) fn open_search_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_search.is_some() {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let host = self.settings_editor.host_owner();
+        let focus = self.settings_search_focus_handle.clone();
+        let view = cx.new(|cx| SearchSettings::new(root, host, focus, window, cx));
+        self.settings_search = Some(view.clone());
+        let path = self.settings_path.clone();
+        let workers = self.settings_save_workers.clone();
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        view.update(cx, |view, cx| view.read(path, workers, permit, revision, window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn settings_search_focus_rows_follow_the_rendered_conditional_order() {
+        use super::{Projection, SettingRow, Target, rendered_settings_rows};
+        use Target::*;
+
+        let basic = [Autocomplete, Fuzzy, Usage, Exact, Page, Grid];
+        let window = [LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
+        let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
+        for grid in [false, true] {
+            for static_geometry in [false, true] {
+                let mut expected_search = basic.to_vec();
+                if grid {
+                    expected_search.extend([Columns, Respect]);
+                }
+                let mut expected_window = window.to_vec();
+                if static_geometry {
+                    expected_window.extend(static_rows);
+                }
+                for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
+                    let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
+                        .flat_map(|row| match row {
+                            SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) => vec![target],
+                            SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
+                            SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
+                        })
+                        .collect();
+                    assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_geometry_targets_share_one_scroll_row_and_keep_distinct_inputs() {
+        use super::{Projection, SettingRow, Target, rendered_settings_rows};
+        use Target::*;
+
+        let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, true).collect();
+        for (target, input) in [(StaticX, 4), (StaticY, 5), (StaticWidth, 6), (StaticHeight, 7)] {
+            let found = rows.iter().copied().enumerate()
+                .find(|(_, row)| row.contains(target))
+                .and_then(|(index, row)| row.number_input(target).map(|input| (index, input)));
+            assert_eq!(found, Some((3, input)));
+        }
+        assert_eq!(rows.iter().filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(), 1);
+        assert!(rendered_settings_rows(Projection::Launcher, false, false)
+            .all(|row| !matches!(row, SettingRow::NumberGroup(_))));
+        assert_eq!(
+            rendered_settings_rows(Projection::Search, false, true).filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(),
+            0,
+        );
+    }
+
+    #[test]
+    fn launcher_branding_targets_share_a_wrapping_row_with_distinct_controls() {
+        use super::{Field, Projection, Target, rendered_settings_rows};
+
+        let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, true).collect();
+        let find = |target| rows.iter().copied().enumerate()
+            .find(|(_, row)| row.contains(target))
+            .and_then(|(index, row)| row.checkbox_field(target).map(|field| (index, field)));
+        assert_eq!(find(Target::LauncherIcon), Some((0, Field::LauncherIcon)));
+        assert_eq!(find(Target::LauncherTitle), Some((0, Field::LauncherTitle)));
+    }
+
+    #[test]
+    fn snapshot_uses_outer_origin_and_inner_size_in_logical_units() {
+        let metrics = super::super::NativeWindowMetrics {
+            outer: super::super::NativeWindowRect {
+                left: 125,
+                top: 137,
+                right: 1378,
+                bottom: 1002,
+            },
+            client_width: 1250,
+            client_height: 825,
+            scale_factor: 1.25,
+        };
+        assert_eq!(super::static_geometry_snapshot(metrics), Some([100, 109, 1000, 660]));
+        assert_eq!(
+            super::static_geometry_snapshot(super::super::NativeWindowMetrics {
+                scale_factor: 0.0,
+                ..metrics
+            }),
+            None,
+        );
+    }
+
+    use super::{
+        Values, apply_acknowledged, read_settlement_is_current, refresh_policy,
+        resolve_count, resolve_float, save_settlement_is_current,
+    };
+    use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingValue as Value, Settings};
+
+    #[test]
+    fn launcher_branding_changes_apply_independently_only_after_exact_ack() {
+        use multi_launcher::settings::ScopedSettingsAcknowledgement;
+
+        let mut settings = Settings::default();
+        settings.show_launcher_icon = true;
+        settings.show_launcher_title = true;
+        let baseline = Values::from_settings(&settings);
+        let mut desired = baseline.clone();
+        desired.show_launcher_icon = false;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::LauncherIcon);
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        catalog.branding = super::super::launcher_header::Branding { icon: true, title: true };
+        let wrong = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherTitle, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(!apply_acknowledged(&mut catalog, &changes, &wrong));
+        assert!(catalog.branding.icon && catalog.branding.title);
+        let correct = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherIcon, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert!(!catalog.branding.icon && catalog.branding.title);
+        desired = baseline.clone();
+        desired.show_launcher_title = false;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::LauncherTitle);
+        let correct = ScopedSettingsAcknowledgement {
+            values: vec![(Field::LauncherTitle, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert!(!catalog.branding.icon && !catalog.branding.title);
+    }
+
+    #[test]
+    fn exact_ack_changes_live_catalog_and_chooses_one_refresh() {
+        use multi_launcher::settings::{
+            ScopedSettingChange as Change, ScopedSettingsAcknowledgement,
+        };
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        let changes = vec![
+            Change {
+                field: Field::QueryAutocomplete,
+                baseline: Value::Bool(true),
+                desired: Value::Bool(false),
+            },
+            Change {
+                field: Field::GridColumns,
+                baseline: Value::Count(catalog.query_results_layout.cols),
+                desired: Value::Count(4),
+            },
+        ];
+        let wrong = ScopedSettingsAcknowledgement {
+            values: vec![(Field::QueryAutocomplete, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(!apply_acknowledged(&mut catalog, &changes, &wrong));
+        assert!(catalog.query_autocomplete);
+        let correct = ScopedSettingsAcknowledgement {
+            values: changes
+                .iter()
+                .map(|change| (change.field, change.desired.clone()))
+                .collect(),
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert!(!catalog.query_autocomplete);
+        assert_eq!(catalog.query_results_layout.cols, 4);
+        let both = refresh_policy(&changes, "needle");
+        assert!(both.completion && both.relayout && !both.rescore);
+        let autocomplete = refresh_policy(&changes[..1], "needle");
+        assert!(autocomplete.completion && !autocomplete.relayout && !autocomplete.rescore);
+        let layout = refresh_policy(&changes[1..], "=2+2");
+        assert!(!layout.completion && layout.relayout && !layout.rescore);
+        let score = [Change {
+            field: Field::FuzzyWeight,
+            baseline: Value::Float(1.0),
+            desired: Value::Float(2.0),
+        }];
+        let scalar = refresh_policy(&score, "=2+2");
+        assert!(!scalar.rescore && !scalar.relayout);
+        assert!(refresh_policy(&score, "ordinary").rescore);
+        assert!(refresh_policy(&score, "= history").rescore);
+        let page = [Change {
+            field: Field::PageJump,
+            baseline: Value::Count(2),
+            desired: Value::Count(3),
+        }];
+        let page_policy = refresh_policy(&page, "=2+2");
+        assert!(page_policy.page_jump && !page_policy.relayout && !page_policy.rescore);
+    }
+
+    #[test]
+    fn failed_or_wrong_ack_keeps_retryable_draft_until_exact_ack() {
+        use multi_launcher::settings::{ScopedSettingsAcknowledgement, ScopedSettingsError};
+        let mut baseline = Some(Values::from_settings(&Settings::default()));
+        let mut desired = baseline.clone().unwrap();
+        desired.exact = !desired.exact;
+        let mut draft = Some(desired.clone());
+        let changes = baseline.as_ref().unwrap().changes(&desired);
+        let failure = Err(ScopedSettingsError::Store("failed".into()));
+        assert!(!super::accept_draft_ack(
+            &mut baseline,
+            &mut draft,
+            &desired,
+            &changes,
+            &failure
+        ));
+        assert_ne!(baseline, draft);
+        let wrong = Ok(ScopedSettingsAcknowledgement {
+            values: vec![],
+            persisted: true,
+        });
+        assert!(!super::accept_draft_ack(
+            &mut baseline,
+            &mut draft,
+            &desired,
+            &changes,
+            &wrong
+        ));
+        assert_ne!(baseline, draft);
+        let exact = Ok(ScopedSettingsAcknowledgement {
+            values: changes
+                .iter()
+                .map(|change| (change.field, change.desired.clone()))
+                .collect(),
+            persisted: true,
+        });
+        assert!(super::accept_draft_ack(
+            &mut baseline,
+            &mut draft,
+            &desired,
+            &changes,
+            &exact
+        ));
+        assert_eq!(baseline, draft);
+    }
+
+    fn search_operation_fixture() -> (
+        super::super::settings_editor::SettingsEditorState,
+        super::super::utility_mount::MountOwner,
+        super::super::utility_mount::MountReceipt,
+        gpui_kit::EntityId,
+        super::super::settings_editor::SettingsOperationReceipt,
+    ) {
+        let mut shell = super::super::settings_editor::SettingsEditorState::default();
+        shell.attach(
+            gpui_kit::WindowId::from(7),
+            super::super::NativeWindow {
+                identity: super::super::ForegroundIdentity {
+                    hwnd: 11,
+                    process_id: 12,
+                    thread_id: 13,
+                },
+            },
+        );
+        let owner = super::super::utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let section = gpui_kit::EntityId::from(99);
+        let receipt = shell
+            .host_owner()
+            .operation(section, mount.clone(), 5, 21, gpui_kit::WindowId::from(7))
+            .expect("mounted Search should issue a receipt");
+        (shell, owner, mount, section, receipt)
+    }
+
+    #[test]
+    fn search_read_settlement_requires_exact_live_section_attempt() {
+        let (mut shell, owner, mount, section, receipt) = search_operation_fixture();
+        assert!(read_settlement_is_current(&receipt, section, &mount, 5, true));
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 5, false));
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 6, true));
+        assert!(!read_settlement_is_current(
+            &receipt,
+            gpui_kit::EntityId::from(100),
+            &mount,
+            5,
+            true,
+        ));
+        let replacement = owner.attach();
+        assert!(!read_settlement_is_current(&receipt, section, &replacement, 5, true));
+        shell.retire();
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 5, true));
+    }
+
+    #[test]
+    fn search_save_settlement_requires_exact_receipt_and_acknowledgement() {
+        let (mut shell, owner, mount, section, receipt) = search_operation_fixture();
+        assert!(save_settlement_is_current(&receipt, section, &mount, 5, Some(7), 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, None, 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, Some(8), 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 6, Some(7), 7));
+        let replacement = owner.attach();
+        assert!(!save_settlement_is_current(&receipt, section, &replacement, 5, Some(7), 7));
+        shell.retire();
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, Some(7), 7));
+    }
+
+    #[test]
+    fn numeric_controls_require_stock_ranges_and_preserve_hidden_or_untouched_values() {
+        assert_eq!(resolve_float("0.10", 0.1), Ok(0.1));
+        assert!(resolve_float("NaN", 0.1).is_err());
+        assert!(resolve_float("5.1", 0.1).is_err());
+        assert_eq!(resolve_float("7", 7.0), Ok(7.0));
+        assert_eq!(resolve_count("invalid", 3, false), Ok(3));
+        assert!(resolve_count("0", 3, true).is_err());
+        assert!(resolve_count("101", 3, true).is_err());
+    }
+    #[test]
+    fn changes_include_only_edited_search_values_and_preserve_unowned_grid_fields() {
+        let settings = Settings::default();
+        let before = Values::from_settings(&settings);
+        let mut after = before.clone();
+        after.fuzzy = 3.0;
+        after.columns = 4;
+        let changes = before.changes(&after);
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().any(
+            |change| change.field == Field::FuzzyWeight && change.desired == Value::Float(3.0)
+        ));
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.field == Field::GridColumns
+                    && change.desired == Value::Count(4))
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|change| matches!(change.field, Field::GridRows | Field::GridPluginOptOut))
+        );
+    }
+
+    #[test]
+    fn placement_changes_include_the_whole_group_and_optional_signed_values() {
+        let mut settings = Settings::default();
+        settings.follow_mouse = false;
+        settings.static_location_enabled = true;
+        settings.static_pos = Some((-50, 20));
+        settings.static_size = None;
+        let before = Values::from_settings(&settings);
+        let mut after = before.clone();
+        after.follow_mouse = true;
+        after.static_enabled = false;
+        after.static_position = None;
+        let changes = before.changes(&after);
+        assert_eq!(changes.len(), 4);
+        assert!(changes.iter().any(|change| change.field == Field::StaticPosition && change.baseline == Value::OptionalPair(Some((-50, 20))) && change.desired == Value::OptionalPair(None)));
+        assert!(changes.iter().any(|change| change.field == Field::StaticSize && change.baseline == change.desired));
+        assert_eq!(super::resolve_coordinate("-25", 4, true), Ok(-25));
+        assert_eq!(super::resolve_coordinate("invalid", 4, false), Ok(4));
+        assert!(super::resolve_coordinate("invalid", 4, true).is_err());
+        assert!(!super::displayed_static(true, true));
+        assert!(super::displayed_static(false, true));
+    }
+
+    #[test]
+    fn hidden_placement_scratch_has_its_own_acknowledged_baseline() {
+        let mut settings = Settings::default();
+        settings.static_pos = None;
+        settings.static_size = None;
+        let values = Values::from_settings(&settings);
+        let mut texts = values.texts();
+        texts[4] = "-321".into();
+        let mut draft = super::RestartDraft {
+            baseline: Some(values.clone()), draft: Some(values), texts,
+            placement_text_baseline: ["0".into(), "0".into(), "400".into(), "220".into()], busy: false,
+        };
+        assert!(draft.dirty());
+        draft.placement_text_baseline = std::array::from_fn(|i| draft.texts[i + 4].clone());
+        assert!(!draft.dirty());
+        assert_eq!(draft.texts[4], "-321");
+    }
+}

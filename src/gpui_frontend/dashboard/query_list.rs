@@ -1,0 +1,261 @@
+//! Explicit Query List providers. The stored query never becomes a command.
+use super::*;
+use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
+
+const UNSUPPORTED: &str = "Query List supports f list and o list saved documents.";
+const DISABLED: &str = "Folders search is disabled in plugin settings.";
+const UNAVAILABLE: &str = "Folders search is unavailable.";
+const OMNI_DISABLED: &str = "Omni Search is disabled in plugin settings.";
+const OMNI_UNAVAILABLE: &str = "Omni Search apps are unavailable.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Folders,
+    OmniApps,
+}
+
+impl Route {
+    pub(super) fn engine(self) -> &'static str {
+        match self {
+            Self::Folders => "folders",
+            Self::OmniApps => "omni_search",
+        }
+    }
+
+    fn disabled(self) -> &'static str {
+        match self {
+            Self::Folders => DISABLED,
+            Self::OmniApps => OMNI_DISABLED,
+        }
+    }
+
+    fn unavailable(self) -> &'static str {
+        match self {
+            Self::Folders => UNAVAILABLE,
+            Self::OmniApps => OMNI_UNAVAILABLE,
+        }
+    }
+}
+
+fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
+    let (clean, filters) = split_action_filters(query.trim());
+    let mut tokens = clean.split_whitespace();
+    let (route, prefix) = match tokens.next()? {
+        "f" | "F" => (Route::Folders, "f list"),
+        "o" | "O" => (Route::OmniApps, "o list"),
+        _ => return None,
+    };
+    if !tokens.next()?.eq_ignore_ascii_case("list") {
+        return None;
+    }
+    // split_action_filters joins the original raw tokens with one space.
+    // Normalize just the prefix so quoted search terms remain byte-exact.
+    let mut wire = clean;
+    wire.replace_range(..prefix.len(), prefix);
+    Some((route, wire, filters))
+}
+
+pub(super) fn route(query: &str) -> Option<Route> {
+    parse(query).map(|(route, _, _)| route)
+}
+
+pub(super) fn read<T>(
+    config: &QueryListConfig,
+    enabled: bool,
+    search: impl FnOnce(&str, &str) -> Result<(Vec<Action>, T), &'static str>,
+) -> Result<(Vec<Action>, T), String> {
+    let (route, query, filters) = parse(&config.query).ok_or(UNSUPPORTED)?;
+    if !enabled {
+        return Err(route.disabled().into());
+    }
+    let (actions, receipt) = search(route.engine(), &query).map_err(|_| route.unavailable())?;
+    // Stock distinguishes no provider matches from a nonempty cache with Count 0.
+    // Cap the visible rows (and their authority) only when constructing controls.
+    Ok((apply_action_filters(actions, &filters), receipt))
+}
+
+pub(super) fn caption(config: &QueryListConfig, enabled: bool, installed: bool) -> &'static str {
+    if config.query.trim().is_empty() {
+        return "Set a query in settings to show results.";
+    }
+    let Some(route) = route(&config.query) else {
+        return UNSUPPORTED;
+    };
+    if !enabled {
+        route.disabled()
+    } else if !installed {
+        route.unavailable()
+    } else {
+        "No results."
+    }
+}
+
+fn description<'a>(config: &QueryListConfig, action: &'a Action) -> Option<&'a str> {
+    config.show_desc.then_some(&action.desc)
+}
+
+pub(super) fn result_row(
+    config: &QueryListConfig,
+    index: usize,
+    action: &Action,
+    button: AnyElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .gap_2()
+        .items_center()
+        // The Jump measurement wrapper and the unwrapped button must keep
+        // the same intrinsic width in the two-axis result viewport.
+        .child(div().flex_shrink_0().child(button))
+        .when_some(description(config, action), |row, text| {
+            row.child(
+                Label::new(text.to_owned())
+                    .id(("query-list-description", index))
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .flex_shrink_0(),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Action, DISABLED, QueryListConfig, UNAVAILABLE, UNSUPPORTED, caption, description, read,
+    };
+    use multi_launcher::dashboard::widgets::RefreshMode;
+    use std::time::Duration;
+
+    #[test]
+    fn query_list_only_admits_explicit_read_grammar_and_applies_stock_filters() {
+        let mut config = QueryListConfig::default();
+        for query in [
+            "",
+            "  ",
+            "f",
+            "f hello",
+            "f listX",
+            "folders list",
+            "f rm",
+            "F ADD C:/test",
+            "o",
+            "o alpha",
+            "o listings",
+            "omni_search list",
+            "o rm beta",
+            "q f list",
+        ] {
+            config.query = query.into();
+            let result = read::<()>(&config, true, |_, _| panic!("provider invoked for {query}"));
+            assert_eq!(result.unwrap_err(), UNSUPPORTED);
+            assert_eq!(
+                caption(&config, true, true),
+                if query.trim().is_empty() {
+                    "Set a query in settings to show results."
+                } else {
+                    UNSUPPORTED
+                }
+            );
+        }
+        config.query = " F\t LisT   MuxQueryList !kind:other ".into();
+        assert_eq!(
+            read::<()>(&config, false, |_, _| panic!("disabled provider")).unwrap_err(),
+            DISABLED
+        );
+        assert_eq!(
+            read::<()>(&config, true, |_, _| Err("missing")).unwrap_err(),
+            UNAVAILABLE
+        );
+        let row = |label: &str| Action {
+            label: label.into(),
+            action: label.into(),
+            desc: label.into(),
+            args: None,
+        };
+        let (rows, receipt) = read(&config, true, |name, query| {
+            assert_eq!((name, query), ("folders", "f list MuxQueryList"));
+            Ok((vec![row("other"), row("Alpha"), row("Beta")], 7))
+        })
+        .unwrap();
+        assert_eq!(receipt, 7);
+        assert_eq!(rows, [row("Alpha"), row("Beta")]);
+        assert_eq!(description(&config, &rows[1]), Some("Beta"));
+        config.show_desc = false;
+        assert_eq!(description(&config, &rows[1]), None);
+        assert_eq!(caption(&config, false, true), DISABLED);
+        assert_eq!(caption(&config, true, false), UNAVAILABLE);
+        assert_eq!(caption(&config, true, true), "No results.");
+        config.query = "f list".into();
+        config.count = 0;
+        let (matches, _) = read(&config, true, |_, _| Ok((vec![row("Alpha")], ()))).unwrap();
+        assert_eq!(
+            matches.len(),
+            1,
+            "Count caps actual buttons, not the matching cache"
+        );
+    }
+
+    #[test]
+    fn query_list_omni_only_normalizes_route_and_keeps_filters_and_terms() {
+        let mut config = QueryListConfig {
+            query: "  O\tLiSt   \"Café Alpha\" kind:muxdoc ".into(),
+            ..Default::default()
+        };
+        let literal = config.query.clone();
+        let (rows, _) = read(&config, true, |name, query| {
+            assert_eq!((name, query), ("omni_search", "o list \"Café Alpha\""));
+            let row = |desc: &str| Action {
+                label: desc.into(),
+                action: desc.into(),
+                desc: desc.into(),
+                args: None,
+            };
+            Ok((vec![row("other"), row("muxdoc")], ()))
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].desc, "muxdoc");
+        assert_eq!(config.query, literal);
+        config.query = "o list".into();
+        assert_eq!(caption(&config, false, true), super::OMNI_DISABLED);
+        assert_eq!(caption(&config, true, false), super::OMNI_UNAVAILABLE);
+        let _ = read(&config, true, |name, query| {
+            assert_eq!((name, query), ("omni_search", "o list"));
+            Ok((Vec::new(), ()))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn query_list_schedule_tracks_stock_milliseconds_manual_and_throttle() {
+        let mut config = QueryListConfig {
+            refresh_ms: 1,
+            ..Default::default()
+        };
+        assert_eq!(config.interval(), Duration::from_millis(250));
+        assert_eq!(
+            config.refresh_wait(Duration::from_millis(120), false),
+            Some(Duration::from_millis(130))
+        );
+        config.manual_refresh_only = true;
+        assert_eq!(config.refresh_wait(Duration::from_secs(99), false), None);
+        assert_eq!(
+            config.refresh_wait(Duration::ZERO, true),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(config.refresh_tooltip(), "Manual refresh only.");
+        config.refresh_mode = RefreshMode::Throttled;
+        config.refresh_ms = 12_500;
+        config.refresh_throttle_secs = 7.5;
+        assert_eq!(
+            config.refresh_wait(Duration::from_secs(6), true),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            config.refresh_wait(Duration::from_secs(6), false),
+            Some(Duration::from_millis(6500))
+        );
+    }
+}

@@ -1,0 +1,627 @@
+//! Position mapping and literal search over the Pad's authoritative source.
+
+use std::ops::Range;
+
+pub(super) use crate::calculation_pad::{
+    CalculationPadSuggestion as Suggestion, DelimiterEdit,
+    completion_suggestions as suggestions, smart_delimiter_edit,
+};
+use crate::calculation_pad::SyntaxSpan;
+pub(super) use crate::calculation_pad::{SyntaxKind, syntax_spans};
+
+pub(super) use crate::calculation_pad::{FoldRegion, fold_regions};
+
+#[derive(Clone, Debug)]
+pub(super) struct Projection {
+    pub visible: String,
+    /// Corresponding byte ranges of visible source pieces.
+    pieces: Vec<(Range<usize>, Range<usize>)>,
+    pub gaps: Vec<(usize, Range<usize>)>,
+    pub visible_lines: Vec<usize>,
+}
+
+impl Projection {
+    pub fn project_spans(&self, spans: &[SyntaxSpan]) -> Vec<SyntaxSpan> {
+        let mut projected = Vec::new();
+        for (view, source) in &self.pieces {
+            for span in spans {
+                let start = span.range.start.max(source.start);
+                let end = span.range.end.min(source.end);
+                if start < end {
+                    projected.push(SyntaxSpan {
+                        range: view.start + start - source.start..view.start + end - source.start,
+                        kind: span.kind,
+                    });
+                }
+            }
+        }
+        projected
+    }
+    pub fn byte_at_character(&self, character: usize) -> Option<usize> {
+        self.visible
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(self.visible.len()))
+            .nth(character)
+    }
+
+    /// Apply one contiguous visible edit while retaining every hidden byte.
+    pub fn apply_edit(&self, source: &str, edited: &str) -> Option<String> {
+        let mut prefix = 0;
+        for (left, right) in self.visible.chars().zip(edited.chars()) {
+            if left != right {
+                break;
+            }
+            prefix += left.len_utf8();
+        }
+        let mut old_end = self.visible.len();
+        let mut new_end = edited.len();
+        while old_end > prefix && new_end > prefix {
+            let left = self.visible[..old_end].chars().next_back()?;
+            let right = edited[..new_end].chars().next_back()?;
+            if left != right {
+                break;
+            }
+            old_end -= left.len_utf8();
+            new_end -= right.len_utf8();
+        }
+        if self
+            .gaps
+            .iter()
+            .any(|(at, _)| (prefix < *at && *at < old_end) || (prefix == old_end && prefix == *at))
+        {
+            return None;
+        }
+        let start = self.source_byte(prefix)?;
+        let end = self.pieces.iter().find_map(|(view, source)| {
+            (view.start <= old_end && old_end <= view.end)
+                .then(|| source.start + old_end - view.start)
+        })?;
+        let mut result = source.to_owned();
+        result.replace_range(start..end, edited.get(prefix..new_end)?);
+        Some(result)
+    }
+    pub fn new(source: &str, hidden: &[Range<usize>]) -> Self {
+        let mut ranges = hidden.to_vec();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let mut visible = String::new();
+        let mut pieces = Vec::new();
+        let mut gaps = Vec::new();
+        let mut cursor = 0;
+        for range in &merged {
+            let start = visible.len();
+            visible.push_str(&source[cursor..range.start]);
+            pieces.push((start..visible.len(), cursor..range.start));
+            gaps.push((visible.len(), range.clone()));
+            cursor = range.end;
+        }
+        let start = visible.len();
+        visible.push_str(&source[cursor..]);
+        pieces.push((start..visible.len(), cursor..source.len()));
+        let mut visible_lines = Vec::new();
+        let mut source_offset = 0;
+        for (index, raw) in source.split_inclusive('\n').enumerate() {
+            if !merged
+                .iter()
+                .any(|range| range.start <= source_offset && source_offset < range.end)
+            {
+                visible_lines.push(index);
+            }
+            source_offset += raw.len();
+        }
+        if source.is_empty() || source.ends_with('\n') {
+            visible_lines.push(source.bytes().filter(|&b| b == b'\n').count());
+        }
+        Self {
+            visible,
+            pieces,
+            gaps,
+            visible_lines,
+        }
+    }
+
+    pub fn source_byte(&self, visible_byte: usize) -> Option<usize> {
+        if !self.visible.is_char_boundary(visible_byte) {
+            return None;
+        }
+        self.pieces.iter().rev().find_map(|(view, source)| {
+            (view.start <= visible_byte && visible_byte <= view.end)
+                .then(|| source.start + visible_byte - view.start)
+        })
+    }
+
+    pub fn visible_byte(&self, source_byte: usize) -> Option<usize> {
+        self.pieces.iter().find_map(|(view, source)| {
+            (source.start <= source_byte && source_byte <= source.end)
+                .then(|| view.start + source_byte - source.start)
+        })
+    }
+
+    pub fn source_character(&self, source: &str, visible_char: usize) -> Option<usize> {
+        let byte = self
+            .visible
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(self.visible.len()))
+            .nth(visible_char)?;
+        Some(source.get(..self.source_byte(byte)?)?.chars().count())
+    }
+
+    pub fn visible_character(&self, source: &str, source_char: usize) -> Option<usize> {
+        let byte = source
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(source.len()))
+            .nth(source_char)?;
+        Some(
+            self.visible
+                .get(..self.visible_byte(byte)?)?
+                .chars()
+                .count(),
+        )
+    }
+
+    pub fn visible_character_clamped(&self, source: &str, source_char: usize) -> Option<usize> {
+        let byte = source
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(source.len()))
+            .nth(source_char)?;
+        let view = self.visible_byte(byte).or_else(|| {
+            self.gaps
+                .iter()
+                .find_map(|(view, range)| (range.start < byte && byte < range.end).then_some(*view))
+        })?;
+        Some(self.visible.get(..view)?.chars().count())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CallHint {
+    pub signature: String,
+    pub argument: usize,
+    pub parameter: Option<String>,
+    callback: bool,
+}
+
+pub(super) fn call_hint(source: &str, caret: usize) -> Option<CallHint> {
+    let hint = crate::calculation_pad::parameter_hint_at(source, caret)?;
+    Some(CallHint {
+        signature: hint.signature,
+        argument: hint.argument,
+        parameter: hint.parameter,
+        callback: hint.callback,
+    })
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct CompletionState {
+    pub selected: usize,
+    pub visible: bool,
+    pub dismissed: Option<(u64, usize)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SyntaxCache {
+    pub source: String,
+    pub visible: String,
+    pub spans: Vec<SyntaxSpan>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct EditorTools {
+    pub open: bool,
+    pub replace: bool,
+    pub goto: bool,
+    pub line_input: String,
+    pub message: Option<String>,
+    pub find: crate::calculation_pad::FindReplace,
+}
+
+impl std::ops::Deref for EditorTools {
+    type Target = crate::calculation_pad::FindReplace;
+    fn deref(&self) -> &Self::Target { &self.find }
+}
+impl std::ops::DerefMut for EditorTools {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.find }
+}
+
+pub(super) struct SourcePositions<'a> {
+    source: &'a str,
+}
+
+/// Return the matching parenthesis/bracket at the caret, excluding comments and braced names.
+pub(super) fn matching_delimiters(source: &str, caret: usize) -> Option<(usize, usize)> {
+    if !source.is_char_boundary(caret) {
+        return None;
+    }
+    let candidate = source
+        .get(caret..)?
+        .chars()
+        .next()
+        .filter(|character| matches!(character, '(' | ')' | '[' | ']'))
+        .map(|_| caret)
+        .or_else(|| {
+            source[..caret]
+                .char_indices()
+                .next_back()
+                .filter(|(_, character)| matches!(character, '(' | ')' | '[' | ']'))
+                .map(|(byte, _)| byte)
+        })?;
+    crate::calculation_pad::SourceAnalysis::new(source).pairs
+        .into_iter()
+        .find(|(left, right)| *left == candidate || *right == candidate)
+}
+
+impl<'a> SourcePositions<'a> {
+    pub fn new(source: &'a str) -> Self {
+        Self { source }
+    }
+
+    pub fn line_range(&self, one_based: usize) -> Option<Range<usize>> {
+        crate::calculation_pad::line_content_range(self.source, one_based.checked_sub(1)?)
+    }
+
+    pub fn line_at(&self, byte: usize) -> Option<usize> {
+        Some(
+            self.source
+                .get(..byte)?
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count(),
+        )
+    }
+
+    pub fn character(&self, byte: usize) -> Option<usize> {
+        Some(self.source.get(..byte)?.chars().count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projection_maps_nested_regions_loops_and_unicode_without_changing_source() {
+        let source = "# region values\r\nα = 1\r\n# endregion\r\nfor x in [1]:\r\n    雪 = x\r\n雪";
+        let regions = fold_regions(source);
+        assert_eq!(regions.len(), 2);
+        let projection = Projection::new(
+            source,
+            &regions
+                .iter()
+                .map(|region| region.hidden.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(projection.visible, "# region values\r\nfor x in [1]:\r\n雪");
+        assert_eq!(projection.visible_lines, [0, 3, 5]);
+        let snow = source.rfind('雪').unwrap();
+        let view = projection.visible_byte(snow).unwrap();
+        assert_eq!(projection.source_byte(view), Some(snow));
+        assert!(
+            projection
+                .visible_byte(source.find("α =").unwrap() + 2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn projection_edits_adjacent_visible_pieces_without_deleting_hidden_bytes() {
+        let source = "A\nhidden\nB";
+        let projection = Projection::new(source, &[2..9]);
+        assert_eq!(projection.visible, "A\nB");
+        assert_eq!(
+            projection.apply_edit(source, "A\n"),
+            Some("A\nhidden\n".into())
+        );
+        assert_eq!(
+            projection.apply_edit(source, "AB"),
+            Some("Ahidden\nB".into())
+        );
+        assert_eq!(projection.apply_edit(source, "A\nXB"), None);
+    }
+    #[test]
+    fn smart_pairs_wrap_unicode_and_ignore_comment_delimiters() {
+        let source = "雪 + 2";
+        let Some(DelimiterEdit::Replace {
+            range,
+            replacement,
+            caret,
+        }) = smart_delimiter_edit(source, 0..3, '(')
+        else {
+            panic!("opening delimiter should wrap the selected source");
+        };
+        let mut updated = source.to_owned();
+        updated.replace_range(range, &replacement);
+        assert_eq!(updated, "(雪) + 2");
+        assert_eq!(caret, 4);
+        assert_eq!(matching_delimiters(&updated, 0), Some((0, 4)));
+        assert_eq!(matching_delimiters("# (ignore)\n{a[b]}\n[2]", 2), None);
+        assert_eq!(matching_delimiters("# (ignore)\n{a[b]}\n[2]", 13), None);
+    }
+
+    #[test]
+    fn multiline_lexing_hints_folds_and_projected_highlighting_use_original_source() {
+        let source = "α = max(\r\n  1, // ignore ], (\r\n  2)\r\nβ = 3 # comment (\r\n";
+        let open = source.find('(').unwrap();
+        let close = source.find("2)").unwrap() + 1;
+        assert_eq!(matching_delimiters(source, open), Some((open, close)));
+        let ignored = source.find("],").unwrap();
+        assert_eq!(matching_delimiters(source, ignored), None);
+        let caret = source.find("2)").unwrap() + 1;
+        assert_eq!(call_hint(source, caret).map(|hint| hint.argument), Some(1));
+        assert!(suggestions(source, source.find("ignore").unwrap() + 3).is_empty());
+        let regions = fold_regions(source);
+        assert!(regions.iter().any(|region| region.header == 0));
+        let projection = Projection::new(source, &[regions.iter().find(|region| region.header == 0).unwrap().hidden.clone()]);
+        let spans = projection.project_spans(&syntax_spans(source));
+        assert_eq!(spans.iter().map(|span| &projection.visible[span.range.clone()]).collect::<String>(), projection.visible);
+        let comment = projection.visible.find("# comment").unwrap();
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Comment && span.range.contains(&comment)));
+        let edited = projection.visible.replace("β = 3", "β = 4");
+        let result = projection.apply_edit(source, &edited).unwrap();
+        assert_eq!(result, source.replace("β = 3", "β = 4"));
+    }
+
+    #[test]
+    fn multiline_header_fold_keeps_grouped_header_and_body_together() {
+        let source = "for item in range(\r\n  1, 4):\r\n    n = (item +\r\n      1)\r\nafter = 3";
+        let region = fold_regions(source).into_iter().find(|region| region.header == 0).unwrap();
+        let projection = Projection::new(source, &[region.hidden]);
+        assert_eq!(projection.visible, "for item in range(\r\nafter = 3");
+    }
+
+    #[test]
+    fn conditional_header_fold_and_contextual_keywords_preserve_source() {
+        let source = "if (\r\n  score > 80):\r\n    score += 10\r\nelse:\r\n    score = 0\r\nif = 2\r\nbreak += 1";
+        let regions = fold_regions(source);
+        let first = regions.iter().find(|region| region.header == 0).unwrap();
+        let projection = Projection::new(source, &[first.hidden.clone()]);
+        assert!(projection.visible.contains("else:\r\n"));
+        assert!(!projection.visible.contains("score += 10"));
+        let spans = syntax_spans(source);
+        let keywords = spans.iter().filter(|span| span.kind == SyntaxKind::Keyword)
+            .map(|span| &source[span.range.clone()]).collect::<Vec<_>>();
+        assert_eq!(keywords, ["if", "else"]);
+        assert_eq!(projection.apply_edit(source, &projection.visible).unwrap(), source);
+    }
+
+    #[test]
+    fn completion_uses_owning_statement_scope_inside_dedented_continuation() {
+        let source = "for item in range(3):\n    total = max(\n  it";
+        assert!(suggestions(source, source.len()).iter().any(|item| item.label == "item"));
+        let source = "for item in range(3):\n    total = max(\n  1, 2) + to";
+        assert!(suggestions(source, source.len()).iter().all(|item| item.label != "total"));
+    }
+    #[test]
+    fn completion_respects_loop_scope_and_braced_names() {
+        let source = "{gross total} = 3\nfor item in range(3):\n  inner = item\noutside = 2\n  it";
+        assert!(
+            suggestions(source, source.len())
+                .iter()
+                .all(|item| item.label != "item")
+        );
+        let inside = "{gross total} = 3\nfor item in range(3):\n  it";
+        assert!(
+            suggestions(inside, inside.len())
+                .iter()
+                .any(|item| item.label == "item")
+        );
+        let braced = "{gross total} = 3\n{gross";
+        assert!(
+            suggestions(braced, braced.len())
+                .iter()
+                .any(|item| item.insertion == "{gross total}")
+        );
+        assert!(suggestions("# squ", 5).is_empty());
+    }
+
+    #[test]
+    fn compound_operators_keep_source_spans_and_completion_names() {
+        let source = "{顧客 名} = 1\r\n{顧客 額} = 3\r\n{顧客 名} += 2\r\n{顧";
+        let result = suggestions(source, source.len());
+        let names = result.iter().filter(|item| item.insertion.starts_with("{顧客"))
+            .map(|item| item.insertion.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["{顧客 名}", "{顧客 額}"]);
+        let operators = syntax_spans(source).into_iter()
+            .filter(|span| span.kind == SyntaxKind::Operator)
+            .map(|span| &source[span.range])
+            .collect::<Vec<_>>();
+        assert_eq!(operators, ["=", "=", "+", "="]);
+    }
+
+    #[test]
+    fn completion_replaces_suffix_and_preserves_existing_parentheses() {
+        let source = "squareroot(9)";
+        let result = suggestions(source, 2);
+        let sqrt = result.iter().find(|item| item.label == "sqrt").unwrap();
+        assert_eq!(sqrt.replacement, 0..10);
+        assert_eq!(sqrt.insertion, "sqrt");
+        let source = "for\t{item in stock} in range(2):\n  {item";
+        assert!(
+            suggestions(source, source.len())
+                .iter()
+                .any(|item| item.label == "{item in stock}")
+        );
+        assert_eq!(
+            crate::calculation_pad::function_signature_help("EXTRACT"),
+            None
+        );
+        assert_eq!(
+            crate::calculation_pad::function_signature_help("FLOOR"),
+            Some("floor(value)")
+        );
+        assert_eq!(
+            crate::calculation_pad::function_signature_help("DOT"),
+            Some("dot(left, right)")
+        );
+    }
+
+    #[test]
+    fn nested_hints_and_syntax_use_shared_signatures() {
+        let source = "round(extract(u8(3), 1, ";
+        assert_eq!(
+            call_hint(source, source.len()),
+            Some(CallHint { signature: "extract(value, start, count)".into(), argument: 2, parameter: Some("count".into()), callback: false })
+        );
+        let source = "round(3) #";
+        assert!(syntax_spans(source).iter().any(|span| span.kind == SyntaxKind::Call && &source[span.range.clone()] == "round"));
+        assert_eq!(
+            crate::calculation_pad::function_signature_help("round"),
+            Some("round(value)")
+        );
+        assert_eq!(
+            crate::calculation_pad::function_signature_help("extract"),
+            Some("extract(value, start, count)")
+        );
+    }
+
+    #[test]
+    fn collection_functions_share_completion_highlighting_and_nested_hints() {
+        for name in ["append", "concat", "insert", "set_at", "remove_at", "pop", "get", "first", "last", "len", "slice", "reverse"] {
+            let fragment = &name[..name.len() - 1];
+            assert!(suggestions(fragment, fragment.len()).iter().any(|item| item.label == name), "{name}");
+            assert!(crate::calculation_pad::function_signature_help(name).is_some(), "{name}");
+            let source = format!("{name}([])");
+            assert!(syntax_spans(&source).iter().any(|span| span.kind == SyntaxKind::Call && &source[span.range.clone()] == name), "{name}");
+        }
+        let source = "append = 1\nresult = len(\n  append([1], ";
+        let hint = call_hint(source, source.len()).unwrap();
+        assert_eq!(hint.signature, "append(vector, value)");
+        assert_eq!(hint.argument, 1);
+        assert_eq!(hint.parameter.as_deref(), Some("value"));
+        let spans = syntax_spans(source);
+        assert!(!spans.iter().any(|span| span.kind == SyntaxKind::Call && span.range.start == 0));
+    }
+
+    #[test]
+    fn calendar_hints_follow_nested_quoted_arguments() {
+        let inner = "add_days(zoned_datetime(\"2026-11-01T01:30\", \"America/New_York\", ";
+        let hint = call_hint(inner, inner.len()).unwrap();
+        assert_eq!(hint.signature, "zoned_datetime(\"local\", \"zone\"[, \"earlier\" or \"later\"])");
+        assert_eq!(hint.argument, 2);
+        let outer = "add_days(zoned_datetime(\"2026-11-01T01:30\", \"America/New_York\", \"later\"), ";
+        let hint = call_hint(outer, outer.len()).unwrap();
+        assert_eq!(hint.signature, "add_days(value, days[, fold])");
+        assert_eq!(hint.argument, 1);
+    }
+
+    #[test]
+    fn user_function_completion_and_hints_follow_local_scope_and_authored_names() {
+        let prefix = concat!(
+            "outside = 7\r\n",
+            "fn earlier({gross, total}, {other)}) = {gross, total} + {other)}\r\n",
+            "fn later({local}) = (\r\n  {lo",
+        );
+        let local_suggestions = suggestions(prefix, prefix.len());
+        assert!(local_suggestions.iter().any(|item| item.insertion == "{local}"));
+        assert!(local_suggestions.iter().all(|item| item.insertion != "outside" && item.insertion != "{gross, total}"));
+        let source = concat!(
+            "fn earlier({gross, total}, {other)}) = {gross, total} + {other)}\r\n",
+            "value = earlier(1, ",
+        );
+        let hint = call_hint(source, source.len()).unwrap();
+        assert_eq!(hint.signature, "earlier({gross, total}, {other)})");
+        assert_eq!(hint.argument, 1);
+        assert_eq!(hint.parameter.as_deref(), Some("{other)}"));
+        let incomplete = "fn bad(value) = unknown\nvalue = ba";
+        assert!(suggestions(incomplete, incomplete.len()).iter().all(|item| item.label != "bad()"));
+        let prior = "fn earlier(value) = value\nfn later(local) = (\n  ear";
+        assert!(suggestions(prior, prior.len()).iter().any(|item| item.label == "earlier()"));
+        let own = "fn earlier(value) = value\nfn later(local) = (\n  lat";
+        assert!(suggestions(own, own.len()).iter().all(|item| item.label != "later()"));
+        let forward = "answer = lat\nfn later(value) = value";
+        assert!(suggestions(forward, "answer = lat".len()).iter().all(|item| item.label != "later()"));
+        let same_name = "fn price(value) = value\nprice = 2\npri";
+        let names = suggestions(same_name, same_name.len());
+        assert!(names.iter().any(|item| item.label == "price" && item.insertion == "price"));
+        assert!(names.iter().any(|item| item.label == "price()" && item.insertion == "price()"));
+        let header = "fn sqrt(value";
+        assert!(call_hint(header, header.len()).is_none());
+    }
+
+    #[test]
+    fn callback_identifier_completion_inserts_bare_function_name() {
+        let source = "fn scale(value, factor) = value * factor\nmap([1], sc";
+        let choices = suggestions(source, source.len());
+        assert!(choices.iter().any(|choice| choice.insertion == "scale"));
+        assert!(choices.iter().all(|choice| !choice.insertion.ends_with("()")));
+        let complete = "fn scale(value) = value * 2\nmap([1], scale)";
+        assert!(syntax_spans(complete).iter().any(|span| span.kind == SyntaxKind::Call
+            && &complete[span.range.clone()] == "scale" && span.range.start > 25));
+        let shadowed = "fn scale(value) = value * 2\nfn map(vector, scale) = vector + scale\nmap(1, sc";
+        let choices = suggestions(shadowed, shadowed.len());
+        assert!(choices.iter().any(|choice| choice.insertion == "scale()"));
+        let declaration = "fn scale(value) = value * 2\nfn map(vector, scale) = vector + scale";
+        let parameter = declaration.rfind("scale)").unwrap();
+        assert!(syntax_spans(declaration).iter().any(|span| span.kind == SyntaxKind::Name
+            && span.range.start == parameter));
+        let hint_source = "fn scale(value, a, b) = value + a + b\nmap([1], scale, 2, 3";
+        assert_eq!(call_hint(hint_source, hint_source.len()).unwrap().parameter.as_deref(), Some("extra_args..."));
+    }
+
+    #[test]
+    fn user_function_source_ranges_highlight_and_fold_original_crlf() {
+        let source = "fn scaled({rate, gross}, x) = (\r\n  {rate, gross} * x)\r\nscaled(2, 3)";
+        let scope = crate::calculation_pad::editor_function_scope(source, source.len());
+        let function = scope.declarations.iter().find(|function| function.name == "scaled").unwrap();
+        assert!(function.valid);
+        assert_eq!(&source[function.keyword_range.clone()], "fn");
+        assert_eq!(&source[function.name_range.clone()], "scaled");
+        assert_eq!(&source[function.parameter_ranges[0].clone()], "{rate, gross}");
+        assert!(function.body_ranges.iter().any(|range| source[range.clone()].contains("{rate, gross}")));
+        let spans = syntax_spans(source);
+        assert!(spans.iter().any(|span| span.kind == SyntaxKind::Keyword && &source[span.range.clone()] == "fn"));
+        assert_eq!(spans.iter().filter(|span| span.kind == SyntaxKind::Call && &source[span.range.clone()] == "scaled").count(), 2);
+        let region = fold_regions(source).into_iter().find(|region| region.header == 0).unwrap();
+        let projection = Projection::new(source, &[region.hidden]);
+        let projected = projection.project_spans(&spans);
+        assert_eq!(projected.iter().map(|span| &projection.visible[span.range.clone()]).collect::<String>(), projection.visible);
+        assert_eq!(projection.visible, "fn scaled({rate, gross}, x) = (\r\nscaled(2, 3)");
+    }
+
+    #[test]
+    fn literal_matches_replacements_and_unicode_positions() {
+        let source = "雪A\r\n雪a\r\n";
+        let mut tools = EditorTools::default();
+        tools.query = "雪a".into();
+        tools.replacement = "λ".into();
+        tools.refresh(source, 1);
+        assert_eq!(tools.matches.len(), 2);
+        assert_eq!(
+            tools.replacement(source, true).as_deref(),
+            Some("λ\r\nλ\r\n")
+        );
+        tools.case_sensitive = true;
+        tools.refresh(source, 1);
+        assert_eq!(tools.matches.len(), 1);
+        assert_eq!(tools.navigate(true), Some(6..10));
+        let positions = SourcePositions::new(source);
+        assert_eq!(positions.line_range(2), Some(6..10));
+        assert_eq!(positions.line_at(6), Some(1));
+        assert_eq!(positions.character(6), Some(4));
+        assert_eq!(positions.line_range(3), Some(12..12));
+        assert_eq!(positions.line_range(4), None);
+    }
+
+    #[test]
+    fn oversized_replacement_is_rejected_without_applying_a_prefix() {
+        let source = "needle";
+        let mut tools = EditorTools::default();
+        tools.query = source.into();
+        tools.replacement = "x".repeat(crate::calculation_pad::MAX_ADMITTED_DOCUMENT_BYTES + 1);
+        tools.refresh(source, 1);
+        assert!(tools.replacement(source, true).is_none());
+        tools.replacement = "雪".repeat(crate::calculation_pad::MAX_ADMITTED_DOCUMENT_BYTES / 3 + 1);
+        assert!(tools.replacement(source, true).is_none());
+    }
+}

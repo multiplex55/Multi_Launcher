@@ -1,0 +1,1429 @@
+use super::*;
+use multi_launcher::mkmacro::{
+    DiagnosticSeverity, MkCompareOp, MkCondition, MkPoint, MkValue, MkWindowMatcher,
+    validate_authored_condition,
+};
+
+pub(super) struct Tree {
+    root: Node,
+    next_id: u64,
+    opening: Rc<std::cell::Cell<u64>>,
+}
+
+struct Node {
+    id: u64,
+    kind: NodeKind,
+}
+
+enum NodeKind {
+    All(Vec<Node>),
+    Any(Vec<Node>),
+    Not(Box<Node>),
+    Variable {
+        name: Entity<InputState>,
+        comparison: MkCompareOp,
+        value: Value,
+    },
+    Window {
+        predicate: WindowPredicate,
+        fields: [Entity<InputState>; 4],
+        empty: EmptyCriteria,
+        _observers: [Subscription; 4],
+    },
+    Retained(MkCondition),
+}
+
+enum Value {
+    String(Entity<InputState>),
+    Number(Entity<InputState>),
+    Boolean(bool),
+    Point([Entity<InputState>; 2]),
+    Null,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Variable,
+    Window(WindowPredicate),
+    All,
+    Any,
+    Not,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowPredicate {
+    Exists,
+    Active,
+}
+
+impl WindowPredicate {
+    fn condition(self, matcher: MkWindowMatcher) -> MkCondition {
+        match self {
+            Self::Exists => MkCondition::WindowExists { matcher },
+            Self::Active => MkCondition::WindowActive { matcher },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    String,
+    Number,
+    Boolean,
+    Point,
+    Null,
+}
+
+#[derive(Clone, PartialEq)]
+enum Setting {
+    Kind(Kind),
+    Comparison(MkCompareOp),
+    ValueType(ValueKind),
+}
+
+const COMPARISONS: [(&str, MkCompareOp); 10] = [
+    ("Equals", MkCompareOp::Eq),
+    ("Not equal", MkCompareOp::NotEq),
+    ("Less than", MkCompareOp::Less),
+    ("Less than or equal", MkCompareOp::LessOrEq),
+    ("Greater than", MkCompareOp::Greater),
+    ("Greater than or equal", MkCompareOp::GreaterOrEq),
+    ("Contains", MkCompareOp::Contains),
+    ("Starts with", MkCompareOp::StartsWith),
+    ("Ends with", MkCompareOp::EndsWith),
+    ("Regex", MkCompareOp::Regex),
+];
+
+const KINDS: [(&str, Kind); 6] = [
+    ("Variable comparison", Kind::Variable),
+    ("Window exists", Kind::Window(WindowPredicate::Exists)),
+    ("Window active", Kind::Window(WindowPredicate::Active)),
+    ("ALL", Kind::All),
+    ("ANY", Kind::Any),
+    ("NOT", Kind::Not),
+];
+
+const VALUE_KINDS: [(&str, ValueKind); 5] = [
+    ("String", ValueKind::String),
+    ("Number", ValueKind::Number),
+    ("Boolean", ValueKind::Boolean),
+    ("Point", ValueKind::Point),
+    ("Null", ValueKind::Null),
+];
+
+impl Kind {
+    fn default_condition(self) -> MkCondition {
+        match self {
+            Self::Variable => MkCondition::Variable {
+                name: "value".into(),
+                op: MkCompareOp::Eq,
+                value: MkValue::String(String::new()),
+            },
+            Self::Window(predicate) => predicate.condition(MkWindowMatcher {
+                title: Some("Window".into()),
+                ..Default::default()
+            }),
+            Self::All => MkCondition::All { conditions: vec![] },
+            Self::Any => MkCondition::Any { conditions: vec![] },
+            Self::Not => MkCondition::Not {
+                condition: Box::new(Self::Variable.default_condition()),
+            },
+        }
+    }
+}
+
+impl ValueKind {
+    fn default_value(self) -> MkValue {
+        match self {
+            Self::String => MkValue::String(String::new()),
+            Self::Number => MkValue::Number(0.),
+            Self::Boolean => MkValue::Boolean(false),
+            Self::Point => MkValue::Point(MkPoint::default()),
+            Self::Null => MkValue::Null,
+        }
+    }
+}
+
+fn input(value: String, window: &mut Window, cx: &mut Context<Pane>) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).default_value(value))
+}
+
+fn read_input(field: &Entity<InputState>, cx: &App) -> Result<String, String> {
+    let state = field.read(cx);
+    if state.has_active_composition() {
+        return Err("Finish entering the condition before applying it.".into());
+    }
+    Ok(state.value().to_string())
+}
+
+impl Value {
+    fn new(value: MkValue, window: &mut Window, cx: &mut Context<Pane>) -> Self {
+        match value {
+            MkValue::String(text) => Self::String(input(text, window, cx)),
+            MkValue::Number(number) => Self::Number(input(number.to_string(), window, cx)),
+            MkValue::Boolean(value) => Self::Boolean(value),
+            MkValue::Point(point) => Self::Point([
+                input(point.x.to_string(), window, cx),
+                input(point.y.to_string(), window, cx),
+            ]),
+            MkValue::Null => Self::Null,
+        }
+    }
+
+    fn kind(&self) -> ValueKind {
+        match self {
+            Self::String(_) => ValueKind::String,
+            Self::Number(_) => ValueKind::Number,
+            Self::Boolean(_) => ValueKind::Boolean,
+            Self::Point(_) => ValueKind::Point,
+            Self::Null => ValueKind::Null,
+        }
+    }
+
+    fn compose(&self, cx: &App) -> Result<MkValue, String> {
+        match self {
+            Self::String(field) => Ok(MkValue::String(read_input(field, cx)?)),
+            Self::Number(field) => {
+                let value = parse_number(&read_input(field, cx)?)
+                    .ok_or("Enter a finite comparison number.")?;
+                Ok(MkValue::Number(value))
+            }
+            Self::Boolean(value) => Ok(MkValue::Boolean(*value)),
+            Self::Point([x, y]) => {
+                let coordinate = |field| -> Result<i32, String> {
+                    read_input(field, cx)?.trim().parse().map_err(|_| {
+                        "Enter a signed whole number for each point coordinate.".into()
+                    })
+                };
+                Ok(MkValue::Point(MkPoint {
+                    x: coordinate(x)?,
+                    y: coordinate(y)?,
+                }))
+            }
+            Self::Null => Ok(MkValue::Null),
+        }
+    }
+
+    fn inputs(&self) -> &[Entity<InputState>] {
+        match self {
+            Self::String(field) | Self::Number(field) => std::slice::from_ref(field),
+            Self::Point(fields) => fields,
+            Self::Boolean(_) | Self::Null => &[],
+        }
+    }
+
+    fn inputs_mut(&mut self) -> &mut [Entity<InputState>] {
+        match self {
+            Self::String(field) | Self::Number(field) => std::slice::from_mut(field),
+            Self::Point(fields) => fields,
+            Self::Boolean(_) | Self::Null => &mut [],
+        }
+    }
+}
+
+fn parse_number(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+// A blank input cannot distinguish an absent criterion from a persisted Some("").
+// In particular, even an empty regex takes precedence over a title substring.
+#[derive(Clone, Copy, Default)]
+struct EmptyCriteria([bool; 4]);
+
+impl EmptyCriteria {
+    fn edited(&mut self, index: usize, nonempty: bool) -> Option<usize> {
+        self.0[index] = false;
+        let other = match (index, nonempty) {
+            (1, true) => 2,
+            (2, true) => 1,
+            _ => return None,
+        };
+        self.0[other] = false;
+        Some(other)
+    }
+
+    fn present(self, index: usize, text: &str) -> bool {
+        self.0[index] || !text.is_empty()
+    }
+}
+
+fn matcher_values(matcher: MkWindowMatcher) -> ([String; 4], EmptyCriteria) {
+    let criteria = [
+        matcher.process,
+        matcher.title,
+        matcher.title_regex,
+        matcher.class,
+    ];
+    let empty = EmptyCriteria(criteria.each_ref().map(|value| value.as_deref() == Some("")));
+    (criteria.map(Option::unwrap_or_default), empty)
+}
+
+fn compose_matcher(values: [String; 4], empty: EmptyCriteria) -> MkWindowMatcher {
+    let [process, title, title_regex, class] = values;
+    let criterion = |index, text: String| empty.present(index, &text).then_some(text);
+    MkWindowMatcher {
+        process: criterion(0, process),
+        title: criterion(1, title),
+        title_regex: criterion(2, title_regex),
+        class: criterion(3, class),
+    }
+}
+
+fn validate_leaf(condition: MkCondition) -> Result<MkCondition, String> {
+    if let Some(error) = validate_authored_condition(&condition)
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Fatal)
+    {
+        return Err(error.message);
+    }
+    Ok(condition)
+}
+
+fn observe_matcher(
+    id: u64,
+    fields: &[Entity<InputState>; 4],
+    window: &mut Window,
+    cx: &mut Context<Pane>,
+) -> [Subscription; 4] {
+    std::array::from_fn(|index| {
+        cx.subscribe_in(
+            &fields[index],
+            window,
+            move |pane, source, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change)
+                    || !pane.in_host(window)
+                    || !pane.interactive(cx)
+                {
+                    return;
+                }
+                let Some(NodeKind::Window { fields, empty, .. }) = pane
+                    .editor
+                    .as_mut()
+                    .and_then(|editor| editor.condition.as_mut())
+                    .and_then(|tree| tree.root.find_mut(id))
+                    .map(|node| &mut node.kind)
+                else {
+                    return;
+                };
+                if fields[index].entity_id() != source.entity_id() {
+                    return;
+                }
+                if let Some(other) = empty.edited(index, !source.read(cx).value().is_empty())
+                    && !fields[other].read(cx).value().is_empty()
+                {
+                    fields[other].update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                cx.notify();
+            },
+        )
+    })
+}
+
+impl Node {
+    fn new(
+        condition: MkCondition,
+        next: &mut u64,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> Self {
+        let id = *next;
+        *next += 1;
+        let kind = match condition {
+            MkCondition::All { conditions } => NodeKind::All(
+                conditions
+                    .into_iter()
+                    .map(|condition| Self::new(condition, next, window, cx))
+                    .collect(),
+            ),
+            MkCondition::Any { conditions } => NodeKind::Any(
+                conditions
+                    .into_iter()
+                    .map(|condition| Self::new(condition, next, window, cx))
+                    .collect(),
+            ),
+            MkCondition::Not { condition } => {
+                NodeKind::Not(Box::new(Self::new(*condition, next, window, cx)))
+            }
+            MkCondition::Variable { name, op, value } => NodeKind::Variable {
+                name: input(name, window, cx),
+                comparison: op,
+                value: Value::new(value, window, cx),
+            },
+            MkCondition::WindowExists { matcher } => {
+                Self::window_kind(id, WindowPredicate::Exists, matcher, window, cx)
+            }
+            MkCondition::WindowActive { matcher } => {
+                Self::window_kind(id, WindowPredicate::Active, matcher, window, cx)
+            }
+            other => NodeKind::Retained(other),
+        };
+        Self { id, kind }
+    }
+
+    fn window_kind(
+        id: u64,
+        predicate: WindowPredicate,
+        matcher: MkWindowMatcher,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> NodeKind {
+        let (values, empty) = matcher_values(matcher);
+        let fields = values.map(|text| input(text, window, cx));
+        NodeKind::Window {
+            predicate,
+            empty,
+            _observers: observe_matcher(id, &fields, window, cx),
+            fields,
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match &self.kind {
+            NodeKind::All(_) => Some(Kind::All),
+            NodeKind::Any(_) => Some(Kind::Any),
+            NodeKind::Not(_) => Some(Kind::Not),
+            NodeKind::Variable { .. } => Some(Kind::Variable),
+            NodeKind::Window { predicate, .. } => Some(Kind::Window(*predicate)),
+            NodeKind::Retained(_) => None,
+        }
+    }
+
+    fn children(&self) -> &[Node] {
+        match &self.kind {
+            NodeKind::All(nodes) | NodeKind::Any(nodes) => nodes,
+            NodeKind::Not(child) => std::slice::from_ref(child.as_ref()),
+            _ => &[],
+        }
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        match &mut self.kind {
+            NodeKind::All(nodes) | NodeKind::Any(nodes) => nodes,
+            NodeKind::Not(child) => std::slice::from_mut(child.as_mut()),
+            _ => &mut [],
+        }
+    }
+
+    fn retained(&self) -> bool {
+        matches!(self.kind, NodeKind::Retained(_)) || self.children().iter().any(Node::retained)
+    }
+
+    fn find(&self, id: u64) -> Option<&Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children().iter().find_map(|child| child.find(id))
+    }
+
+    fn find_mut(&mut self, id: u64) -> Option<&mut Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children_mut()
+            .iter_mut()
+            .find_map(|child| child.find_mut(id))
+    }
+
+    fn remove_child(&mut self, id: u64) -> bool {
+        let (NodeKind::All(children) | NodeKind::Any(children)) = &mut self.kind else {
+            return false;
+        };
+        let Some(index) = children
+            .iter()
+            .position(|node| node.id == id && !node.retained())
+        else {
+            return false;
+        };
+        children.remove(index);
+        true
+    }
+
+    fn collect_inputs(&self, out: &mut Vec<Entity<InputState>>) {
+        if let NodeKind::Variable { name, value, .. } = &self.kind {
+            out.push(name.clone());
+            out.extend(value.inputs().iter().cloned());
+        } else if let NodeKind::Window { fields, .. } = &self.kind {
+            out.extend(fields.iter().cloned());
+        }
+        for child in self.children() {
+            child.collect_inputs(out);
+        }
+    }
+
+    fn adopt_inputs(
+        &mut self,
+        inputs: &mut impl Iterator<Item = Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) {
+        if let NodeKind::Variable { name, value, .. } = &mut self.kind {
+            for field in std::iter::once(name).chain(value.inputs_mut()) {
+                if let Some(adopted) = inputs.next() {
+                    *field = adopted;
+                }
+            }
+        } else if let NodeKind::Window {
+            fields, _observers, ..
+        } = &mut self.kind
+        {
+            for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
+                *field = adopted;
+            }
+            *_observers = observe_matcher(self.id, fields, window, cx);
+        }
+        for child in self.children_mut() {
+            child.adopt_inputs(inputs, window, cx);
+        }
+    }
+
+    fn compose(&self, cx: &App) -> Result<MkCondition, String> {
+        let children = || {
+            self.children()
+                .iter()
+                .map(|condition| condition.compose(cx))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        match &self.kind {
+            NodeKind::All(_) => Ok(MkCondition::All {
+                conditions: children()?,
+            }),
+            NodeKind::Any(_) => Ok(MkCondition::Any {
+                conditions: children()?,
+            }),
+            NodeKind::Not(child) => Ok(MkCondition::Not {
+                condition: Box::new(child.compose(cx)?),
+            }),
+            NodeKind::Retained(condition) => Ok(condition.clone()),
+            NodeKind::Window {
+                predicate, fields, empty, ..
+            } => {
+                let [process, title, regex, class] = fields.each_ref().map(|f| read_input(f, cx));
+                let matcher = compose_matcher([process?, title?, regex?, class?], *empty);
+                validate_leaf(predicate.condition(matcher))
+            }
+            NodeKind::Variable {
+                name,
+                comparison,
+                value,
+            } => {
+                validate_leaf(MkCondition::Variable {
+                    name: read_input(name, cx)?,
+                    op: comparison.clone(),
+                    value: value.compose(cx)?,
+                })
+            }
+        }
+    }
+
+    fn setting(&self, setting: &Setting) -> Option<Setting> {
+        match setting {
+            Setting::Kind(_) => self.kind().map(Setting::Kind),
+            Setting::Comparison(_) => match &self.kind {
+                NodeKind::Variable { comparison, .. } => {
+                    Some(Setting::Comparison(comparison.clone()))
+                }
+                _ => None,
+            },
+            Setting::ValueType(_) => match &self.kind {
+                NodeKind::Variable { value, .. } => Some(Setting::ValueType(value.kind())),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Tree {
+    pub(super) fn new(condition: MkCondition, window: &mut Window, cx: &mut Context<Pane>) -> Self {
+        let mut next_id = 1;
+        let root = Node::new(condition, &mut next_id, window, cx);
+        Self {
+            root,
+            next_id,
+            opening: Default::default(),
+        }
+    }
+
+    pub(super) fn inputs(&self) -> Vec<Entity<InputState>> {
+        let mut inputs = vec![];
+        self.root.collect_inputs(&mut inputs);
+        inputs
+    }
+
+    pub(super) fn adopt_inputs(
+        &mut self,
+        mut inputs: impl Iterator<Item = Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) {
+        self.root.adopt_inputs(&mut inputs, window, cx);
+    }
+
+    pub(super) fn compose(&self, cx: &App) -> Result<MkCondition, String> {
+        self.root.compose(cx)
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    node: u64,
+    mount: utility_mount::MountReceipt,
+    receipt: Receipt,
+    draft: EntityId,
+}
+
+impl Route {
+    fn resolve<'a>(
+        &self,
+        root: &'a Node,
+        mount: &utility_mount::MountReceipt,
+        receipt: Receipt,
+        draft: EntityId,
+    ) -> Option<&'a Node> {
+        if !self.mount.is_current() || !self.mount.matches(mount)
+            || self.receipt != receipt || self.draft != draft
+        {
+            return None;
+        }
+        root.find(self.node)
+    }
+
+    fn current(&self, pane: &Pane, window: &mut Window, cx: &mut Context<Pane>) -> bool {
+        self.mount.matches(&pane.mount)
+            && self.receipt == pane.receipt
+            && pane.in_host(window)
+            && pane.interactive(cx)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && pane
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.comment.entity_id() == self.draft)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct WindowTarget {
+    route: Route,
+    offer: CatalogOffer,
+}
+
+impl WindowTarget {
+    pub(super) fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>; 4]> {
+        let editor = pane.editor.as_ref()?;
+        let manager = pane.manager.upgrade()?;
+        if !self.offer.current(manager.read(app)) {
+            return None;
+        }
+        let node = self.route.resolve(
+            &editor.condition.as_ref()?.root,
+            &pane.mount,
+            pane.receipt,
+            editor.comment.entity_id(),
+        )?;
+        let NodeKind::Window { fields, .. } = &node.kind else {
+            return None;
+        };
+        fields
+            .iter()
+            .all(|field| !field.read(app).has_active_composition())
+            .then_some(fields)
+    }
+
+    pub(super) fn replace_criteria(&self, editor: &mut Editor) {
+        // Use Target also replaces legacy Some("") criteria whose visible
+        // text did not change, so input change events alone are insufficient.
+        if let Some(NodeKind::Window { empty, .. }) = editor.condition.as_mut()
+            .and_then(|tree| tree.root.find_mut(self.route.node))
+            .map(|node| &mut node.kind)
+        {
+            *empty = EmptyCriteria::default();
+            editor.error = None;
+        }
+    }
+}
+
+enum Edit {
+    Setting {
+        opening: u64,
+        expected: Setting,
+        value: Setting,
+    },
+    Append,
+    Remove(u64),
+    Boolean {
+        expected: bool,
+        selected: bool,
+    },
+}
+
+impl Pane {
+    pub(super) fn compact_block_form(&self) -> bool {
+        self.compact_repeat_form()
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.condition.is_some())
+    }
+
+    fn edit_condition(
+        &mut self,
+        route: &Route,
+        edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !route.current(self, window, cx) {
+            return;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(tree) = &mut editor.condition else {
+            return;
+        };
+        let removing = matches!(edit, Edit::Remove(_));
+        if removing && tree.root.id == route.node {
+            return;
+        }
+        let Some(node) = tree.root.find_mut(route.node) else {
+            return;
+        };
+        match edit {
+            Edit::Setting {
+                opening,
+                expected,
+                value,
+            } => {
+                if tree.opening.get() != opening || node.setting(&expected) != Some(expected) {
+                    return;
+                }
+                match value {
+                    Setting::Kind(kind) if node.kind() != Some(kind) && !node.retained() => {
+                        *node = Node::new(kind.default_condition(), &mut tree.next_id, window, cx);
+                    }
+                    Setting::Comparison(op) => {
+                        if let NodeKind::Variable { comparison, .. } = &mut node.kind {
+                            *comparison = op;
+                        }
+                    }
+                    Setting::ValueType(kind) => {
+                        if let NodeKind::Variable { value, .. } = &mut node.kind
+                            && value.kind() != kind
+                        {
+                            *value = Value::new(kind.default_value(), window, cx);
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            Edit::Append => {
+                let (NodeKind::All(children) | NodeKind::Any(children)) = &mut node.kind else {
+                    return;
+                };
+                children.push(Node::new(
+                    Kind::Variable.default_condition(),
+                    &mut tree.next_id,
+                    window,
+                    cx,
+                ));
+            }
+            Edit::Remove(child) => {
+                if !node.remove_child(child) {
+                    return;
+                }
+            }
+            Edit::Boolean { expected, selected } => {
+                let NodeKind::Variable {
+                    value: Value::Boolean(value),
+                    ..
+                } = &mut node.kind
+                else {
+                    return;
+                };
+                if *value != expected {
+                    return;
+                }
+                *value = selected;
+            }
+        }
+        editor.error = None;
+        if removing {
+            self.focus_field = None;
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn condition_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.editor.as_ref() else {
+            return Empty.into_any_element();
+        };
+        let Some(tree) = editor.condition.as_ref() else {
+            return Empty.into_any_element();
+        };
+        self.condition_node(
+            &tree.root,
+            editor.comment.entity_id(),
+            &tree.opening,
+            self.interactive(cx),
+            true,
+            cx,
+        )
+    }
+
+    fn condition_node(
+        &self,
+        node: &Node,
+        draft: EntityId,
+        opening: &Rc<std::cell::Cell<u64>>,
+        enabled: bool,
+        root: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let route = Route {
+            node: node.id,
+            mount: self.mount.clone(),
+            receipt: self.receipt,
+            draft,
+        };
+        let palette = appearance::current(cx).palette;
+        let border = appearance::to_hsla(palette.control_border);
+        let text_fill = appearance::to_hsla(palette.window_surface);
+        let mut panel = div()
+            .id(("mkmacro-if-condition", node.id))
+            .flex()
+            .flex_col()
+            .min_w(px(0.))
+            .gap_1();
+        if let NodeKind::Retained(condition) = &node.kind {
+            return panel
+                .p_1()
+                .border_1()
+                .rounded(px(4.))
+                .border_color(border)
+                .child(
+                    Label::new(format!("{} (read-only)", retained_name(condition)))
+                        .id("mkmacro-if-retained-condition")
+                        .text_size(px(13.)),
+                )
+                .into_any_element();
+        }
+        if let Some(kind @ (Kind::Variable | Kind::Window(_))) = node.kind() {
+            panel = panel
+                .py(px(6.))
+                .pl_1()
+                .pr(px(7.))
+                .border_1()
+                .rounded(px(4.))
+                .border_color(border)
+                .child(condition_menu(
+                    "mkmacro-if-condition-type",
+                    "Condition type",
+                    Setting::Kind(kind),
+                    KINDS
+                        .into_iter()
+                        .map(|(label, kind)| (label, Setting::Kind(kind)))
+                        .collect(),
+                    &route,
+                    opening,
+                    enabled,
+                    cx,
+                ));
+        }
+        match &node.kind {
+            NodeKind::Window { fields, empty, .. } => {
+                for (label, field) in ["Executable", "Title contains", "Title regex", "Class"]
+                    .into_iter()
+                    .zip(fields)
+                {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new(label).id(label).text_size(px(13.)))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .child(condition_input(field, label, enabled).bg(text_fill)),
+                            ),
+                    );
+                }
+                if empty.present(1, fields[1].read(cx).value().as_str())
+                    && empty.present(2, fields[2].read(cx).value().as_str())
+                {
+                    panel = panel.child(
+                        Label::new("Title regex takes precedence over Title contains.")
+                            .id("mkmacro-condition-legacy-titles")
+                            .text_size(px(12.)),
+                    );
+                }
+                if let Receipt::Manager { macro_id, .. } = self.receipt
+                    && let Some(manager) = self.manager.upgrade()
+                {
+                    let target = WindowTarget {
+                        route: route.clone(),
+                        offer: CatalogOffer::capture(manager.read(cx), macro_id),
+                    };
+                    panel = panel.child(
+                        Button::new(("mkmacro-condition-choose-window", node.id))
+                            .label("Choose Window…")
+                            .accessibility_label("Choose Window")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                if target.route.current(pane, window, cx) {
+                                    pane.open_condition_window_picker(target.clone(), window, cx);
+                                }
+                            })),
+                    );
+                }
+            }
+            NodeKind::Variable {
+                name,
+                comparison,
+                value,
+            } => {
+                panel = panel
+                    .child(
+                        div().flex().flex_col()
+                            .child(Label::new("Variable name")
+                                .id("mkmacro-if-variable-label")
+                                .text_size(px(13.)))
+                            .child(condition_input(name, "Variable name", enabled).bg(text_fill)),
+                    )
+                    .child(condition_menu(
+                        "mkmacro-if-comparison",
+                        "Comparison",
+                        Setting::Comparison(comparison.clone()),
+                        COMPARISONS
+                            .into_iter()
+                            .map(|(label, op)| (label, Setting::Comparison(op)))
+                            .collect(),
+                        &route,
+                        opening,
+                        enabled,
+                        cx,
+                    ))
+                    .child(condition_menu(
+                        "mkmacro-if-value-type",
+                        "Type",
+                        Setting::ValueType(value.kind()),
+                        VALUE_KINDS
+                            .into_iter()
+                            .map(|(label, kind)| (label, Setting::ValueType(kind)))
+                            .collect(),
+                        &route,
+                        opening,
+                        enabled,
+                        cx,
+                    ))
+                    .children(match value {
+                        Value::String(field) => Some(condition_value_input(
+                            condition_input(field, "Value", enabled).bg(text_fill), 280.,
+                        )),
+                        Value::Number(field) => {
+                            let digits = field.read(cx).value().as_str().chars().take(15).count();
+                            Some(condition_value_input(
+                                Styled::h(condition_input(field, "Value", enabled), px(28.)),
+                                40. + 7. * digits.saturating_sub(3) as f32,
+                            ))
+                        }
+                        Value::Point([x, y]) => Some(
+                            div()
+                                .id("mkmacro-if-point")
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(div().w(px(88.)).child(condition_input(x, "X", enabled)))
+                                .child(div().w(px(88.)).child(condition_input(y, "Y", enabled)))
+                                .into_any_element(),
+                        ),
+                        Value::Boolean(value) => {
+                            let expected = *value;
+                            let owner = cx.weak_entity();
+                            let route = route.clone();
+                            Some(
+                                Checkbox::new("mkmacro-if-boolean")
+                                    .checked(expected)
+                                    .accessibility_label("Value")
+                                    .disabled(!enabled)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                CheckboxIndicator::new()
+                                                    .checked(expected)
+                                                    .size(px(16.))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .rounded(px(3.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(if expected { "✓" } else { "" }),
+                                            )
+                                            .child(
+                                                Label::new("Value")
+                                                    .id("mkmacro-if-boolean-label")
+                                                    .text_size(px(13.)),
+                                            ),
+                                    )
+                                    .on_change(move |state, _, window, app| {
+                                        let _ = owner.update(app, |pane, cx| {
+                                            pane.edit_condition(
+                                                &route,
+                                                Edit::Boolean {
+                                                    expected,
+                                                    selected: state == CheckboxState::Checked,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .into_any_element(),
+                            )
+                        }
+                        Value::Null => None,
+                    });
+            }
+            NodeKind::Not(child) => {
+                panel = panel.child(
+                    div()
+                        .ml(px(8.))
+                        .pl(px(9.))
+                        .min_w(px(0.))
+                        .border_l_1()
+                        .border_color(border)
+                        .child(self.condition_node(child, draft, opening, enabled, false, cx)),
+                );
+            }
+            NodeKind::All(children) | NodeKind::Any(children) => {
+                if !children.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .id("mkmacro-if-children")
+                            .ml(px(if root { 10. } else { 8. }))
+                            .pl(px(if root { 10. } else { 9. }))
+                            .min_w(px(0.))
+                            .border_l_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(children.iter().map(|child| {
+                                let view =
+                                    self.condition_node(child, draft, opening, enabled, false, cx);
+                                if root {
+                                    return view;
+                                }
+                                let parent = route.clone();
+                                let child_id = child.id;
+                                div()
+                                    .id(("mkmacro-if-removable-child", child_id))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(view)
+                                    .child(
+                                        Button::new("mkmacro-if-remove-condition")
+                                            .label("Remove")
+                                            .small()
+                                            .h(px(28.))
+                                            .self_start()
+                                            .disabled(!enabled || child.retained())
+                                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                                pane.edit_condition(
+                                                    &parent,
+                                                    Edit::Remove(child_id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })),
+                    );
+                }
+                panel = panel.child(
+                    Button::new("mkmacro-if-add-condition")
+                        .label("+ Add Condition")
+                        .small()
+                        .h(px(28.))
+                        .self_start()
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.edit_condition(&route, Edit::Append, window, cx);
+                        })),
+                );
+            }
+            NodeKind::Retained(_) => {}
+        }
+        panel.into_any_element()
+    }
+}
+
+fn condition_value_input(input: Input, width: f32) -> AnyElement {
+    div()
+        .id("mkmacro-if-value")
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            Label::new("Value")
+                .id("mkmacro-if-value-label")
+                .text_size(px(13.)),
+        )
+        .child(
+            div()
+                .w(px(width))
+                .min_w(px(0.))
+                .child(input),
+        )
+        .into_any_element()
+}
+
+fn condition_input(field: &Entity<InputState>, label: &'static str, enabled: bool) -> Input {
+    Styled::h(
+        Input::new(field)
+            .small()
+            .text_size(px(13.))
+            .aria_label(label)
+            .disabled(!enabled),
+        px(24.),
+    )
+}
+
+fn condition_menu(
+    id: &'static str,
+    label: &'static str,
+    current: Setting,
+    options: Vec<(&'static str, Setting)>,
+    route: &Route,
+    epoch: &Rc<std::cell::Cell<u64>>,
+    enabled: bool,
+    cx: &mut Context<Pane>,
+) -> AnyElement {
+    let selected = options
+        .iter()
+        .find_map(|(label, option)| (*option == current).then_some(*label))
+        .unwrap_or_default();
+    let route = route.clone();
+    let epoch = epoch.clone();
+    let owner = cx.weak_entity();
+    div()
+        .id((id, 0_u64))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new(id)
+                .small()
+                .h(px(28.))
+                .min_w(px(104.))
+                .px(px(6.))
+                .label(format!("{selected}  ▼"))
+                .accessibility_label(label)
+                .disabled(!enabled)
+                .tab_stop(enabled)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let opening = epoch.get().wrapping_add(1);
+                    epoch.set(opening);
+                    for (label, setting) in &options {
+                        let owner = owner.clone();
+                        let route = route.clone();
+                        let expected = current.clone();
+                        let value = setting.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(*label)
+                                .checked(value == expected)
+                                .on_click(move |_, window, app| {
+                                    let _ = owner.update(app, |pane, cx| {
+                                        pane.edit_condition(
+                                            &route,
+                                            Edit::Setting {
+                                                opening,
+                                                expected: expected.clone(),
+                                                value: value.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
+        .child(
+            Label::new(label)
+                .id("condition-menu-label")
+                .text_size(px(13.)),
+        )
+        .into_any_element()
+}
+
+fn retained_name(condition: &MkCondition) -> &'static str {
+    match condition {
+        MkCondition::ImageSearch { .. } => "Search image now",
+        MkCondition::OcrTextSearch { .. } => "Search text now",
+        MkCondition::PreviousImageResult { .. } => "Previous image result",
+        MkCondition::PixelResult { .. } => "Pixel matches",
+        _ => "Condition",
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_picker_resolves_exact_nested_leaf_and_rejects_retired_routes() {
+    let owner = utility_mount::MountOwner::default();
+    let mount = owner.attach();
+    let receipt = Receipt::Manager {
+        macro_id: 41,
+        origin: Child::Editor { editor: 1, step: Some(51) },
+    };
+    let draft = EntityId::from(7);
+    let route = Route { node: 5, mount: mount.clone(), receipt, draft };
+    // Two identical leaves, one beneath NOT. Resolution must never fall
+    // back to the first matcher or to a new leaf at the old index.
+    let leaf = |id| Node {
+        id,
+        kind: NodeKind::Retained(Kind::Window(WindowPredicate::Active).default_condition()),
+    };
+    let mut root = Node {
+        id: 1,
+        kind: NodeKind::All(vec![
+            leaf(2),
+            Node {
+                id: 3,
+                kind: NodeKind::Any(vec![Node {
+                    id: 4,
+                    kind: NodeKind::Not(Box::new(leaf(5))),
+                }]),
+            },
+        ]),
+    };
+    assert_eq!(route.resolve(&root, &mount, receipt, draft).unwrap().id, 5);
+    assert!(route.resolve(&root, &mount, receipt, EntityId::from(8)).is_none());
+    let changed = Receipt::Manager {
+        macro_id: 42,
+        origin: Child::Editor { editor: 1, step: Some(51) },
+    };
+    assert!(route.resolve(&root, &mount, changed, draft).is_none());
+    *root.find_mut(5).unwrap() = leaf(6);
+    assert!(route.resolve(&root, &mount, receipt, draft).is_none());
+    assert!(root.find(2).is_some());
+    *root.find_mut(6).unwrap() = leaf(5);
+    let replacement = owner.attach();
+    assert!(route.resolve(&root, &mount, receipt, draft).is_none());
+    assert!(route.resolve(&root, &replacement, receipt, draft).is_none());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_defaults_and_legacy_matchers_round_trip() {
+    let default = MkWindowMatcher {
+        title: Some("Window".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        Kind::Window(WindowPredicate::Exists).default_condition(),
+        MkCondition::WindowExists { matcher: default.clone() }
+    );
+    assert_eq!(
+        Kind::Window(WindowPredicate::Active).default_condition(),
+        MkCondition::WindowActive { matcher: default }
+    );
+    let legacy = MkWindowMatcher {
+        process: Some("editor.exe".into()),
+        title: Some(" Document ".into()),
+        title_regex: Some("^Doc".into()),
+        class: Some("Editor".into()),
+    };
+    let (values, empty) = matcher_values(legacy.clone());
+    assert_eq!(values, ["editor.exe", " Document ", "^Doc", "Editor"]);
+    for predicate in [WindowPredicate::Exists, WindowPredicate::Active] {
+        let condition = predicate.condition(compose_matcher(values.clone(), empty));
+        assert_eq!(validate_leaf(condition), Ok(predicate.condition(legacy.clone())));
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_preserves_empty_criteria_across_sibling_edits() {
+    let legacy = MkWindowMatcher {
+        process: Some(String::new()),
+        title: Some("Document".into()),
+        title_regex: Some(String::new()),
+        class: None,
+    };
+    let sibling = MkWindowMatcher {
+        process: Some("editor.exe".into()),
+        title: Some(String::new()),
+        title_regex: None,
+        class: Some(String::new()),
+    };
+    let (first, first_empty) = matcher_values(legacy.clone());
+    let (mut second, mut second_empty) = matcher_values(sibling.clone());
+    assert_eq!(compose_matcher(first.clone(), first_empty), legacy);
+    assert_eq!(compose_matcher(second.clone(), second_empty), sibling);
+
+    second[0] = "updated.exe".into();
+    assert_eq!(second_empty.edited(0, true), None);
+    let conditions = [
+        WindowPredicate::Exists.condition(compose_matcher(first, first_empty)),
+        WindowPredicate::Active.condition(compose_matcher(second, second_empty)),
+    ];
+    assert_eq!(
+        conditions.map(validate_leaf),
+        [
+            Ok(MkCondition::WindowExists { matcher: legacy }),
+            Ok(MkCondition::WindowActive {
+                matcher: MkWindowMatcher {
+                    process: Some("updated.exe".into()),
+                    ..sibling
+                },
+            }),
+        ]
+    );
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_title_edit_supersedes_empty_regex_and_clear_normalizes() {
+    let (mut values, mut empty) = matcher_values(MkWindowMatcher {
+        process: Some(String::new()),
+        title: Some("Document".into()),
+        title_regex: Some(String::new()),
+        class: Some("Editor".into()),
+    });
+    values[1] = "New title".into();
+    assert_eq!(empty.edited(1, true), Some(2));
+    let edited = compose_matcher(values.clone(), empty);
+    assert_eq!(edited.title_regex, None);
+    assert_eq!(edited.title.as_deref(), Some("New title"));
+    assert_eq!(edited.process.as_deref(), Some(""));
+
+    values[1].clear();
+    assert_eq!(empty.edited(1, false), None);
+    assert_eq!(empty.edited(0, true), None);
+    assert_eq!(empty.edited(0, false), None);
+    assert_eq!(
+        compose_matcher(values, empty),
+        MkWindowMatcher {
+            class: Some("Editor".into()),
+            ..Default::default()
+        }
+    );
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_window_condition_normalizes_empty_fields_and_rejects_invalid_criteria() {
+    let matcher = compose_matcher(["", "", "", " Editor "].map(str::to_owned), Default::default());
+    assert_eq!(matcher, MkWindowMatcher {
+        class: Some(" Editor ".into()),
+        ..Default::default()
+    });
+    for predicate in [WindowPredicate::Exists, WindowPredicate::Active] {
+        assert!(validate_leaf(predicate.condition(matcher.clone())).is_ok());
+        for invalid in [["", "  ", "", ""], ["editor.exe", "", "[", ""]] {
+            let matcher = compose_matcher(invalid.map(str::to_owned), Default::default());
+            assert!(validate_leaf(predicate.condition(matcher)).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_if_condition_preserves_stock_defaults_and_finite_numeric_authoring() {
+    assert!(
+        matches!(Kind::All.default_condition(), MkCondition::All { conditions } if conditions.is_empty())
+    );
+    assert!(
+        matches!(Kind::Any.default_condition(), MkCondition::Any { conditions } if conditions.is_empty())
+    );
+    assert!(
+        matches!(Kind::Not.default_condition(), MkCondition::Not { condition }
+        if matches!(condition.as_ref(), MkCondition::Variable { name, op: MkCompareOp::Eq, value: MkValue::String(value) } if name == "value" && value.is_empty()))
+    );
+    assert_eq!(parse_number(" -12.25 "), Some(-12.25));
+    for text in ["NaN", "-inf", "1e900", ""] {
+        assert_eq!(parse_number(text), None);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_if_nested_removal_targets_the_issued_parent_and_child() {
+    fn group(id: u64, children: Vec<Node>) -> Node {
+        Node {
+            id,
+            kind: NodeKind::All(children),
+        }
+    }
+    let mut parent = group(
+        1,
+        vec![
+            group(
+                2,
+                vec![
+                    group(3, vec![]),
+                    group(4, vec![group(5, vec![])]),
+                    Node {
+                        id: 8,
+                        kind: NodeKind::Retained(MkCondition::PreviousImageResult {
+                            image: None,
+                            found: true,
+                        }),
+                    },
+                ],
+            ),
+            group(6, vec![]),
+        ],
+    );
+    let issued_parent = parent.find_mut(2).unwrap();
+    assert!(!issued_parent.remove_child(5));
+    assert!(!issued_parent.remove_child(8));
+    assert!(issued_parent.remove_child(3));
+    assert!(!issued_parent.remove_child(3));
+    assert_eq!(issued_parent.children()[0].id, 4);
+    assert!(parent.find_mut(4).unwrap().remove_child(5));
+    assert!(parent.find_mut(5).is_none());
+    assert!(!parent.find_mut(2).unwrap().remove_child(6));
+    assert!(parent.find_mut(6).is_some());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_if_stale_removal_does_not_follow_a_child_to_another_parent() {
+    let mut old = Node {
+        id: 2,
+        kind: NodeKind::All(vec![Node {
+            id: 7,
+            kind: NodeKind::All(vec![]),
+        }]),
+    };
+    let mut destination = Node {
+        id: 3,
+        kind: NodeKind::Any(vec![]),
+    };
+    let moved = match &mut old.kind {
+        NodeKind::All(children) => children.remove(0),
+        _ => unreachable!(),
+    };
+    if let NodeKind::Any(children) = &mut destination.kind {
+        children.push(moved);
+    }
+    assert!(!old.remove_child(7));
+    assert_eq!(destination.children()[0].id, 7);
+    assert!(destination.remove_child(7));
+}

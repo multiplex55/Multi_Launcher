@@ -1,0 +1,44 @@
+# XML Toolkit visual evidence
+
+## Stock floating and native XML Toolkit
+
+The explicit egui run used artifact `97135C6334949FBD990BEF29D1C7A0B616AAF48262656474BBB8EDC70AC9C4A3` at 1516 × 937 and 100% scaling. The matching profiles started at settings SHA-256 `BA0B9A98839F10BBD7487266C1A56F7430B733D36A47319844E5DEA0105A50FA` with both Paste Sequence shortcuts disabled. The saved XML pin opened the blank attached frame with compact host controls above the action row and five tabs. [Attached default](egui/floating-default.jpg)
+
+The synthetic Source contained two item elements with IDs `x` and `y`. XML parsed successfully. The XPath `//item[@id='x']` returned one item with value `snow`. Format produced a separate 70-byte Output preview while keeping the original Source. Open XML raised an owned native chooser, and Cancel returned to the same retained source. [Parsed Source](egui/source-parsed.jpg) · [XPath](egui/xpath-result.jpg) · [Output](egui/formatted-output.jpg)
+
+Pop Out opened an independent 1122 × 792 outer window. Dock returned the exact Source to the attached frame. The fixture exited 0. No clipboard operation or file write was requested. [Native Source](egui/native-retained-source.jpg) · [Docked Source](egui/docked-retained-source.jpg)
+
+## GPUI floating and native XML Toolkit
+
+The final candidate `3216ECC805F693CBCC1D0120EBB980569FC0BEE450E98B6ED1EB0D5EE98F2E7A` passively mounted the blank attached editor and left startup focus in Search. It parsed the identical Source, found the exact XPath item `snow`, and produced the same separate 70-byte output. Open XML Cancel preserved the authored Source. A separate replay opened the owned `sample.xml` and canceled Save Source As with the exact load still present. [Attached default](gpui/floating-default.jpg) · [Parsed Source](gpui/source-parsed.jpg) · [XPath](gpui/xpath-result.jpg) · [Output](gpui/formatted-output.jpg)
+
+Pop Out matched the stock 1122 × 792 native outer size. Source and XPath expression selections accepted direct replacement after each host change. Undo restored the exact values in both directions. The floating frame moved and resized over anchored Search while retaining its draft. A separate profile with no remembered presentation opened through typed Search in the default native window and Docked successfully. All owned processes exited 0. [Native Source](gpui/native-retained-source.jpg) · [Docked Source](gpui/docked-retained-source.jpg) · [Resized over Search](gpui/floating-resized-search.jpg)
+
+Native Text area fill and compact XPath controls still differ from stock. Native clipboard, overwrite confirmation and schema-picker acceptance retain their separate criteria.
+
+
+## Source and Output overwrite
+
+The same Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C03249E3CEC26053B30CFAA31`) used a passive XML pin and separate disposable Source.xml and Output.xml sentinels. Both native Save As dialogs asked for Windows confirmation, then the Toolkit displayed a separate review with the exact path. Stock Cancel Save and GPUI Escape left both sentinels unchanged. GPUI kept the Source review usable through Dock and Pop Out, with the same path. A fresh Enter on focused Replace published the exact Source. Stock's modal controls were disabled after Dock, and the sentinel remained unchanged. A fresh stock native session published Source and formatted Output. GPUI separately published formatted Output. The two Source SHA-256 values matched `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` and the two Output values matched `03303A7E2069BBDC2F6477D748D8175BFA4621E2A6D10C0BCC94FC6A58645A61`. Both modes kept the Source separate from formatted Output. All test processes retired.
+
+Stock centers its review and orders Dock, destination, Replace and Cancel. The GPUI review opens near the top and displays Cancel before Replace. Compact reachability and appearance remain open.
+
+[Stock Source](egui/overwrite-source.jpg) · [GPUI Source](gpui/overwrite-source.jpg) · [Stock Output](egui/overwrite-output.jpg) · [GPUI Output](gpui/overwrite-output.jpg) · [Stock Dock](egui/overwrite-docked.jpg) · [GPUI Dock](gpui/overwrite-docked.jpg)
+
+
+## Centered overwrite review
+
+The same locked Windows launcher (SHA-256 `531E6DC155522F19365E21ACEE57AA2FABF4A25B6540045D51E269B2DD422790`) opened matched 1122 × 792 and 626 × 463 visible XML windows. Both centered a 340-pixel review with title Close, compact Dock, the complete destination and UTF-8 payload question, divider, Replace and Cancel. At default size, title Close preserved both `89DFC3C7E19D94803DEF2C534304AE15578C31FE88EBAC0BB8DB439B0865331B` sentinels. In compact GPUI, the full path survived Dock and Pop Out. Two Tab presses focused Replace in the new mount, and fresh Enter published the exact same `D6305B7A820E4FED4596C82F1767543ED8B2D5A5DD43F6B456088CA7064C93BA` Source bytes as the stock click. All owned processes retired. Title-bar fill and the older stock docked-review interactivity difference remain open.
+
+[Stock default](egui/overwrite-layout-default.jpg) · [GPUI default](gpui/overwrite-layout-default.jpg) · [Stock compact](egui/overwrite-layout-compact.jpg) · [GPUI compact](gpui/overwrite-layout-compact.jpg)
+
+
+## Native Source viewport
+
+The same locked launcher (SHA-256 `A95881D15B72FADEFFC9B84124ECD0EAC17E6785A101E7074A017BBF398125AA`) opened matched 1122 × 792 and 626 × 463 native XML windows. Both short and long Source filled the available body. Both modes reached the last `omega-final` element and closing root. GPUI Ctrl+End reached the last line at compact size. Shift+Space showed Source A at the editor edge, XPath B, and Save Source As C. Selecting A preserved the text. Across Dock and Pop Out the exact 19-character suffix survived. Typing replaced `omega` with `delta`, and Undo restored the original. XPath and Source remained independently reachable. No clipboard or file publication was invoked. All disposable processes retired. Toolbar spacing and typography differences remain.
+
+[Stock short](egui/native-source-short.jpg) · [GPUI short](gpui/native-source-short.jpg) · [Stock long](egui/native-source-long.jpg) · [GPUI long](gpui/native-source-long.jpg) · [Stock compact](egui/native-source-compact.jpg) · [GPUI compact](gpui/native-source-compact.jpg) · [GPUI Jump](gpui/native-source-compact-jump.jpg)
+
+## Paired native local schema validation
+
+Both frontends used artifact `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55B6` at 1122 × 792. The owned picker and explicit Validate accepted a synthetic relative include and reported the same missing include error. Cancel retained the current schema. Clear disabled Validate and preserved the GPUI source draft. Stock and GPUI differ in failure color and vertical density. [Stock valid](egui/p111-schema-egui-valid.jpg) · [GPUI valid](gpui/p111-schema-gpui-valid.jpg) · [Stock diagnostic](egui/p111-schema-egui-missing.jpg) · [GPUI diagnostic](gpui/p111-schema-gpui-missing.jpg)

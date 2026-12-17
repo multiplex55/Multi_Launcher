@@ -1,0 +1,20 @@
+# Diagram Studio
+
+G17 owns `diagram-studio`. Exact `diagram studio` emits `diagram:studio` and reaches `DialogCommand::DiagramStudio`. `DiagramDocumentController` owns the active Mermaid or Visual document, file baseline and transitions. The existing diagram session and canvas own source, graph/scene, transactions and history.
+
+| Criterion | Source-backed behavior |
+| --- | --- |
+| DIAGRAM-01 | Preserve fresh Mermaid opening, current-document refocus, File/Edit/View/Templates/Help, Source/Split/Visual preview and distinct native Visual authoring. Keep suggestions, colors, inspectors, scroll and keyboard focus. |
+| DIAGRAM-02 | Mermaid editing preserves exact invalid or unsupported source, labels the last good preview as stale and gates dependent gestures/exports. Visual editing preserves scene selection, tools, hit tests, snapping, zoom, marquee, drag, resize, labels, connectors and exact undo/redo. Escape cancels the current gesture before requesting close. |
+| DIAGRAM-03 | Preserve exact document/owner Save/Discard/Cancel for New/Open/Import/Copy/Template/Close. Save As picker cancellation retains the current decision. Preserve canonical persistence, exporter and recent files. Discard delivers only the pending original request. |
+| DIAGRAM-04 | Retain appropriate Dock/Pop Out and pin semantics across accepted host changes. [Diagram Viewer](diagram-viewer.md) uses the same current authoritative document and its own camera/host. |
+| DIAGRAM-05 | A Note or Markdown fence hands off its bounded exact source and accepted origin. Use source in Markdown returns the current Mermaid text only to that still-current fence and applies one undoable source edit. Source replacement, retired origin or blocked owner rejects stale return. |
+
+Select `diagram_studio_has_one_exact_typed_route`, `diagram_document_source_copy_is_in_memory_bounded_and_uses_dirty_decisions`, `diagram_studio_invalid_source_retains_last_good_preview_and_blocks_visual_edits`, `diagram_studio_visual_canvas_discarded_release_keeps_document_unchanged`, `diagram_studio_visual_canvas_escape_cancels_owned_gesture_before_close`, `diagram_studio_os_viewport_close_requests_cancel_until_dirty_decision`, `markdown_studio_diagram_source_handoff_replaces_exact_fence_as_one_undo` and `markdown_studio_diagram_source_handoff_rejects_changed_origin_source`. `G17-EGUI-DIAGRAM-VIEWER-DRAFT` covers actual Mermaid draft, preview readiness, child route and dirty Cancel/Discard. GPUI has a retained Mermaid workspace with typed activation, checked hosting, file transitions, and bounded raster preview. The GPUI Markdown Studio fence caller and exact return passed focused tests. The Note Editor caller, native replay, fit and camera, native Visual editing and remaining I/O are open.
+
+## GPUI dependency for Markdown fence return
+
+1. Route the typed `DialogCommand::DiagramStudio` action to a retained GPUI workspace. Use `DiagramDocumentController` for the current document, history and dirty replacement decisions. Provide checked attached/native hosting, Source and Split editing with bounded Mermaid rendering, and the file and dirty decisions needed to preserve a draft while opening a source copy. Bind render results to the current document and source; retain and mark the last good result on failure.
+2. Connect Markdown Studio preview to the retained Diagram document with an exact source-copy origin. Keep pending and accepted origins distinct through Save/Discard/Cancel. The Use source in Markdown action returns the current Mermaid draft only to the accepted Studio document, host, revision and fence. Replace that fence once through the shared Markdown history and reject a stale origin.
+
+The same G17 owner still delivers the Note caller, native Visual editing, viewer and companion surfaces, and the remaining Diagram file, export and windowing criteria. [Markdown Studio handoff](markdown-studio.md) · [G17 goal](../goals/G17-diagram-studio.md) · [Windowing contract](../DAILY_DRIVER_WINDOWING.md)

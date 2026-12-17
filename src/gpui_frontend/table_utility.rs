@@ -1,0 +1,1316 @@
+//! Retained Table Utility and CSV Viewer. The session owns all accepted data and jobs.
+use super::*;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::select::SelectItem;
+use multi_launcher::table_utility::{
+    DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
+    TableResourceError, TableResourcePolicy, TableRowId, TableSort, TableSortDirection,
+    TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
+};
+use multi_launcher::table_utility_session::{
+    TableParseState, TableProjectionState, TableSelectionRevision, TableSessionLifetime,
+    TableSessionSnapshot, TableSourceRevision, TableUtilitySession, TableViewRevision,
+};
+
+use super::floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use super::utility_mount::{MountOwner, MountReceipt};
+use multi_launcher::commands::TableUtilityCommand;
+use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::{csv::CsvPlugin, table_utility::TableUtilityPlugin};
+
+pub(super) struct CloseRequested(pub(super) MountReceipt);
+impl EventEmitter<CloseRequested> for TableUtilityView {}
+
+pub(super) struct TableUtilityView {
+    root: WeakEntity<RootWindow>,
+    owner: MountOwner,
+    focus: FocusHandle,
+    pub(super) resize_focus: FocusHandle,
+    admission: Arc<RestartAdmission>,
+    session: TableUtilitySession,
+    wake: Arc<HashWakeSignal>,
+    profile: TableUtilityProfile,
+    editors: Option<Editors>,
+    diagnostics: bool,
+}
+
+struct Editors {
+    receipt: MountReceipt,
+    host: WindowId,
+    source: Entity<TextareaState>,
+    filter: Entity<InputState>,
+    delimiter: Entity<SelectState<Vec<Setting>>>,
+    width: Option<Entity<SelectState<Vec<Setting>>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setting {
+    Delimiter(DelimiterChoice),
+    Width(RowWidthPolicy),
+}
+impl SelectItem for Setting {
+    type Value = Self;
+    fn value(&self) -> &Self {
+        self
+    }
+    fn title(&self) -> SharedString {
+        match self {
+            Self::Delimiter(DelimiterChoice::Auto) => "Auto delimiter",
+            Self::Delimiter(DelimiterChoice::Explicit(TableDelimiter::Comma)) => "CSV comma",
+            Self::Delimiter(DelimiterChoice::Explicit(TableDelimiter::Tab)) => "TSV tab",
+            Self::Width(RowWidthPolicy::Lenient) => "Lenient row widths",
+            Self::Width(RowWidthPolicy::Strict) => "Strict row widths",
+        }
+        .into()
+    }
+}
+
+fn switch_profile(session: &mut TableUtilitySession, profile: TableUtilityProfile) {
+    session.set_parse_options(profile.initial_parse_options());
+    if let Some(sort) = session.view_options().sort {
+        session.set_sort(Some(TableSort {
+            mode: profile.sort_mode(),
+            ..sort
+        }));
+    }
+}
+
+// Virtual rows keep a copyable key and validate it against the live mount.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Presentation {
+    owner: u64,
+    generation: u64,
+}
+
+impl Presentation {
+    fn capture(receipt: &MountReceipt) -> Self {
+        Self {
+            owner: receipt.owner_identity(),
+            generation: receipt.generation(),
+        }
+    }
+
+    fn current(self, receipt: &MountReceipt) -> bool {
+        receipt.is_current() && self == Self::capture(receipt)
+    }
+}
+
+// A parse can replace a document without changing the draft or filter.
+// Include both accepted identities as well as the requested revisions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Basis {
+    presentation: Presentation,
+    lifetime: TableSessionLifetime,
+    source: TableSourceRevision,
+    view: TableViewRevision,
+    selection: TableSelectionRevision,
+    document: Option<TableDocumentId>,
+    projection: Option<TableViewId>,
+}
+impl Basis {
+    fn capture(s: &TableSessionSnapshot, receipt: &MountReceipt) -> Self {
+        Self {
+            presentation: Presentation::capture(receipt),
+            lifetime: s.lifetime,
+            source: s.source_revision,
+            view: s.view_revision,
+            selection: s.selection_revision,
+            document: s.document.as_ref().map(|doc| doc.id()),
+            projection: s.projection.as_ref().map(|view| view.id()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Header(bool),
+    Parse,
+    Diagnostics,
+    Sort(usize),
+    Column(usize, bool),
+    Row(TableRowId, bool),
+}
+
+impl TableUtilityView {
+    pub(super) fn new(
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        policy: Result<TableResourcePolicy, TableResourceError>,
+        activity: multi_launcher::activity::ActivityCenter,
+    ) -> Self {
+        let mut session = TableUtilitySession::new_with_resource_policy(policy);
+        session.attach_activity_center(activity);
+        let wake = Arc::new(HashWakeSignal::default());
+        let receiver = wake.clone();
+        cx.spawn(async move |weak, cx| {
+            while receiver.wait().await {
+                if weak
+                    .update(cx, |view, cx| {
+                        if view.is_open() {
+                            view.session.poll();
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            root,
+            owner: MountOwner::default(),
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            admission,
+            session,
+            wake,
+            profile: TableUtilityProfile::Table,
+            editors: None,
+            diagnostics: false,
+        }
+    }
+
+    pub(super) fn open(
+        &mut self,
+        profile: TableUtilityProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<MountReceipt, String> {
+        if self.admission.is_fenced() {
+            return Err("The launcher is restarting.".into());
+        }
+        let changed = self.profile != profile;
+        if changed {
+            switch_profile(&mut self.session, profile);
+            self.profile = profile;
+        }
+        let signal = self.wake.clone();
+        self.session
+            .open_with_wake(Arc::new(move || signal.notify()))?;
+        let receipt = self.owner.attach();
+        self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        cx.notify();
+        Ok(receipt)
+    }
+
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.owner.retire();
+        self.editors = None;
+        self.session.close();
+        cx.notify();
+    }
+    pub(super) fn is_open(&self) -> bool {
+        self.editors.is_some()
+    }
+    pub(super) fn title(&self) -> &'static str {
+        if self.profile.is_csv() {
+            "CSV Viewer"
+        } else {
+            "Table Utility"
+        }
+    }
+    pub(super) fn focus_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = &self.editors
+            && e.receipt.is_current()
+            && e.host == window.window_handle().window_id()
+            && !self.admission.is_fenced()
+            && !window.has_active_prompt()
+            && !window.has_active_dialog(cx)
+        {
+            e.source.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    // Only event delivery may read the root. Opening, focusing and rendering can
+    // run under an existing mutable lease of the root entity.
+    fn current(
+        &self,
+        presentation: Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.admission.is_fenced()
+            || !self.editors.as_ref().is_some_and(|e| {
+                e.host == window.window_handle().window_id() && presentation.current(&e.receipt)
+            })
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let contexts = window.context_stack();
+        !context_stack_has_primary(&contexts, "Dialog")
+            && !context_stack_has_primary(&contexts, "AlertDialog")
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.floating_workspace.is_mounted(
+                    FLOATING_KEY,
+                    MountIdentity {
+                        generation: presentation.generation,
+                        session_epoch: presentation.owner,
+                    },
+                ) && root.floating_workspace_host_is_current()
+                    && root.action_sheet.is_none()
+                    && root.context_favorite_popup.is_none()
+                    && !root.file_menu_open
+                    && !root.settings_menu_open
+                    && !root.help_menu_open
+            })
+    }
+
+    fn make_editors(
+        &self,
+        receipt: MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Editors {
+        let presentation = Presentation::capture(&receipt);
+        let source = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(self.session.source().to_owned())
+                .auto_grow(5, 5)
+        });
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.session.view_options().filter.clone())
+                .placeholder("case-insensitive literal search")
+        });
+        let mut subscriptions = vec![
+            cx.subscribe_in(
+                &source,
+                window,
+                move |view, editor, event: &InputEvent, window, cx| {
+                    if !matches!(event, InputEvent::Change)
+                        || !view.editors.as_ref().is_some_and(|e| e.source == *editor)
+                    {
+                        return;
+                    }
+                    let next = editor.read(cx).value().to_string();
+                    if next == view.session.source() {
+                        return;
+                    }
+                    if !view.current(presentation, window, cx) {
+                        let old = view.session.source().to_owned();
+                        editor.update(cx, |input, cx| input.set_value(old, window, cx));
+                        return;
+                    }
+                    if let Err(message) = view.session.inline_source_changed(next) {
+                        let old = view.session.source().to_owned();
+                        editor.update(cx, |input, cx| input.set_value(old, window, cx));
+                        view.session.set_message(message);
+                    }
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(
+                &filter,
+                window,
+                move |view, editor, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && view.editors.as_ref().is_some_and(|e| e.filter == *editor)
+                    {
+                        let next = editor.read(cx).value().to_string();
+                        if next == view.session.view_options().filter {
+                            return;
+                        }
+                        if !view.current(presentation, window, cx) {
+                            let old = view.session.view_options().filter.clone();
+                            editor.update(cx, |input, cx| input.set_value(old, window, cx));
+                            return;
+                        }
+                        view.session.set_filter(next);
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        let mut selector = |items: Vec<Setting>, value: Setting| {
+            let selected = items
+                .iter()
+                .position(|item| *item == value)
+                .map(IndexPath::new);
+            let selector = cx.new(|cx| SelectState::new(items, selected, window, cx));
+            subscriptions.push(cx.subscribe_in(
+                &selector,
+                window,
+                move |view, editor, event: &SelectEvent<Vec<Setting>>, window, cx| {
+                    let SelectEvent::Confirm(Some(value)) = event else {
+                        return;
+                    };
+                    if editor.read(cx).selected_value() != Some(value)
+                        || !view.editors.as_ref().is_some_and(|e| {
+                            e.delimiter == *editor || e.width.as_ref() == Some(editor)
+                        })
+                    {
+                        return;
+                    }
+                    if !view.current(presentation, window, cx) {
+                        let options = view.session.parse_options();
+                        let old = match *value {
+                            Setting::Delimiter(_) => Setting::Delimiter(options.delimiter),
+                            Setting::Width(_) => Setting::Width(options.row_width),
+                        };
+                        if old != *value {
+                            editor
+                                .update(cx, |input, cx| input.set_selected_value(&old, window, cx));
+                        }
+                        return;
+                    }
+                    match *value {
+                        Setting::Delimiter(choice) => view.session.set_delimiter(choice),
+                        Setting::Width(row_width) => {
+                            let mut options = view.session.parse_options();
+                            options.row_width = row_width;
+                            view.session.set_parse_options(options);
+                        }
+                    }
+                    cx.notify();
+                },
+            ));
+            selector
+        };
+        let mut delimiters = vec![];
+        if !self.profile.is_csv() {
+            delimiters.push(Setting::Delimiter(DelimiterChoice::Auto));
+        }
+        delimiters.extend(
+            [TableDelimiter::Comma, TableDelimiter::Tab]
+                .map(|d| Setting::Delimiter(DelimiterChoice::Explicit(d))),
+        );
+        let options = self.session.parse_options();
+        let delimiter = selector(delimiters, Setting::Delimiter(options.delimiter));
+        let width = (!self.profile.is_csv()).then(|| {
+            selector(
+                vec![
+                    Setting::Width(RowWidthPolicy::Lenient),
+                    Setting::Width(RowWidthPolicy::Strict),
+                ],
+                Setting::Width(options.row_width),
+            )
+        });
+        Editors {
+            receipt,
+            host: window.window_handle().window_id(),
+            source,
+            filter,
+            delimiter,
+            width,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn apply(&mut self, basis: Basis, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(basis.presentation, window, cx)
+            || !self
+                .editors
+                .as_ref()
+                .is_some_and(|e| Basis::capture(&self.session.snapshot(), &e.receipt) == basis)
+        {
+            return;
+        }
+        match action {
+            Action::Header(value) => self.session.set_has_header(value),
+            Action::Parse => self.session.request_parse(),
+            Action::Diagnostics => self.diagnostics = !self.diagnostics,
+            Action::Column(index, selected) => self.session.set_column_selected(index, selected),
+            Action::Row(id, selected) => self.session.set_row_selected(id, selected),
+            Action::Sort(column) => {
+                let descending = self.session.view_options().sort.is_some_and(|sort| {
+                    sort.column == column && sort.direction == TableSortDirection::Ascending
+                });
+                self.session.set_sort(Some(TableSort {
+                    column,
+                    mode: self.profile.sort_mode(),
+                    direction: if descending {
+                        TableSortDirection::Descending
+                    } else {
+                        TableSortDirection::Ascending
+                    },
+                }));
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Drop for TableUtilityView {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn check(
+    owner: WeakEntity<TableUtilityView>,
+    basis: Basis,
+    id: String,
+    label: String,
+    checked: bool,
+    action: impl Fn(bool) -> Action + 'static,
+) -> AnyElement {
+    Checkbox::new(SharedString::from(id))
+        .checked(checked)
+        .accessibility_label(label)
+        .on_change(move |state, _, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                view.apply(basis, action(state == CheckboxState::Checked), window, cx);
+            });
+        })
+        .child(
+            CheckboxIndicator::new()
+                .checked(checked)
+                .size(px(16.))
+                .border_1()
+                .child(if checked { "✓" } else { "" }),
+        )
+        .into_any_element()
+}
+
+impl TableUtilityView {
+    #[inline(never)]
+    fn controls(
+        &self,
+        e: &Editors,
+        s: &TableSessionSnapshot,
+        basis: Basis,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div().w(px(145.)).child(
+                    Select::new(&e.delimiter)
+                        .small()
+                        .id("table-delimiter")
+                        .accessibility_label("Delimiter"),
+                ),
+            )
+            .child(check(
+                cx.entity().downgrade(),
+                basis,
+                "table-header".into(),
+                "Has Header".into(),
+                s.parse_options.has_header,
+                Action::Header,
+            ))
+            .child("Has Header");
+        row = if let Some(width) = &e.width {
+            row.child(
+                div().w(px(165.)).child(
+                    Select::new(width)
+                        .small()
+                        .id("table-width")
+                        .accessibility_label("Row widths"),
+                ),
+            )
+        } else {
+            row.child("Strict row widths")
+        };
+        row.child(
+            Button::new("table-parse")
+                .small()
+                .label("Parse / Refresh")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(basis, Action::Parse, window, cx)
+                })),
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn summary(
+        &self,
+        s: &TableSessionSnapshot,
+        basis: Basis,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_1();
+        if let Some(doc) = &s.document {
+            let delim = match doc.delimiter() {
+                TableDelimiter::Comma => "comma-delimited",
+                TableDelimiter::Tab => "tab-delimited",
+            };
+            let width = match doc.options().row_width {
+                RowWidthPolicy::Lenient => "lenient",
+                RowWidthPolicy::Strict => "strict",
+            };
+            let headers = doc.options().has_header;
+            if !s.accepted_options_are_current() {
+                body = body.child(format!("Showing the last successful parse ({delim}, headers {}, {width} row widths); the current source/settings have not parsed successfully.", if headers { "on" } else { "off" }));
+            }
+            body = body.child(format!(
+                "Loaded: {} rows × {} columns · {delim}  {} header · {width} widths",
+                doc.rows().len(),
+                doc.column_count(),
+                if headers { "Has" } else { "No" }
+            ));
+            let omitted = doc.omitted_diagnostic_count();
+            if !doc.diagnostics().is_empty() || omitted > 0 {
+                let extra = if omitted > 0 {
+                    format!(" + {omitted} omitted")
+                } else {
+                    String::new()
+                };
+                body = body.child(
+                    div().flex().child(
+                        Button::new("table-diagnostics")
+                            .small()
+                            .text()
+                            .label(format!(
+                                "{} Parse diagnostics ({}{extra})",
+                                if self.diagnostics { "▼" } else { "▶" },
+                                doc.diagnostics().len()
+                            ))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.apply(basis, Action::Diagnostics, window, cx)
+                            })),
+                    ),
+                );
+                if self.diagnostics {
+                    body = body.child(
+                        div()
+                            .id("table-warnings")
+                            .max_h(px(120.))
+                            .overflow_y_scroll()
+                            .children(
+                                doc.diagnostics()
+                                    .iter()
+                                    .map(|warning| div().child(warning_text(warning))),
+                            ),
+                    );
+                }
+            }
+        }
+        match &s.parse_state {
+            TableParseState::Pending(_) => body = body.child("Parsing the current source…"),
+            TableParseState::Failed { error, .. } => body = body.child(error.to_string()),
+            _ => {}
+        }
+        match &s.projection_state {
+            TableProjectionState::Failed { error, .. } => body = body.child(error.to_string()),
+            TableProjectionState::ResourceFailed { message, .. }
+                if s.message.as_ref() != Some(message) =>
+            {
+                body = body.child(message.clone());
+            }
+            _ => {}
+        }
+        if let Some(message) = &s.message {
+            body = body.child(message.clone());
+        }
+        body.into_any_element()
+    }
+
+    #[inline(never)]
+    fn grid(&self, s: &TableSessionSnapshot, basis: Basis, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(doc), Some(projection)) = (&s.document, &s.projection) else {
+            return div()
+                .child(if s.document.is_some() {
+                    "Building the current result view…"
+                } else {
+                    "No parsed table is available yet."
+                })
+                .into_any_element();
+        };
+        let mut body = div().flex().flex_col().gap_1();
+        if s.projection_state != TableProjectionState::Ready(s.view_revision) {
+            body = body.child(
+                "The rows below are the last completed view; the current projection is updating.",
+            );
+        }
+        let count = projection.visible_rows().len();
+        let columns = doc.column_count();
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .child(div().w(px(36.)).child("Row"));
+        for column in 0..columns {
+            let label = doc
+                .headers()
+                .and_then(|headers| headers.get(column))
+                .and_then(Option::as_deref)
+                .filter(|name| !name.is_empty())
+                .map(|name| bounded_cell_preview(name, 64))
+                .unwrap_or_else(|| format!("Column {}", column + 1));
+            let mark = match self
+                .session
+                .view_options()
+                .sort
+                .filter(|sort| sort.column == column)
+            {
+                Some(sort) if sort.direction == TableSortDirection::Ascending => " ▲",
+                Some(_) => " ▼",
+                None => "",
+            };
+            let button = Button::new(SharedString::from(format!("table-sort-{column}")))
+                .small()
+                .w(px(148.))
+                .overflow_hidden()
+                .label(format!("{label}{mark}"))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(basis, Action::Sort(column), window, cx)
+                }));
+            header = header.child(
+                div()
+                    .w(px(188.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(button)
+                    .child(check(
+                        cx.entity().downgrade(),
+                        basis,
+                        format!("table-column-{column}"),
+                        format!("Include {label} in selected-column output"),
+                        s.selected_columns.contains(&column),
+                        move |selected| Action::Column(column, selected),
+                    )),
+            );
+        }
+        let owner = cx.entity().downgrade();
+        let rows = projection.clone();
+        let document = doc.clone();
+        let selected = s.selected_rows.clone();
+        let list =
+            gpui_kit::uniform_list("table-results", count, move |range, _, _| {
+                range
+                    .filter_map(|index| {
+                        let id = *rows.visible_rows().get(index)?;
+                        let checked = selected
+                            .as_ref()
+                            .is_none_or(|selection| selection.contains(&id));
+                        let mut row = div().flex().items_center().h(px(32.)).w_full().child(
+                            div().w(px(36.)).child(check(
+                                owner.clone(),
+                                basis,
+                                format!("table-row-{}", id.source_index()),
+                                format!("Select displayed row {}", index + 1),
+                                checked,
+                                move |value| Action::Row(id, value),
+                            )),
+                        );
+                        for column in 0..columns {
+                            row =
+                                row.child(div().w(px(188.)).text_center().truncate().child(
+                                    document.bounded_preview(id, column).unwrap_or_default(),
+                                ));
+                        }
+                        Some(row.into_any_element())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .h(px(count.min(10) as f32 * 32.))
+            .w_full();
+        body.child(format!(
+            "{count} visible rows · {} selected · {columns} columns available",
+            s.selected_visible_row_count
+        ))
+        .child(
+            div()
+                .id("table-horizontal")
+                .w_full()
+                .overflow_x_scrollbar()
+                .child(
+                    div()
+                        .w(px(36. + columns as f32 * 188.))
+                        .flex_shrink_0()
+                        .child(header)
+                        .child(list),
+                ),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for TableUtilityView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(e) = &self.editors else {
+            return div().into_any_element();
+        };
+        if !e.receipt.is_current() || e.host != window.window_handle().window_id() {
+            return div().into_any_element();
+        }
+        let s = self.session.snapshot();
+        let lifetime = s.lifetime;
+        let receipt = e.receipt.clone();
+        let basis = Basis::capture(&s, &receipt);
+        let presentation = basis.presentation;
+        let border = cx.theme().border;
+        let mode = match s.projection.as_ref().and_then(|p| p.effective_sort_mode()) {
+            Some(EffectiveSortMode::Numeric) => "AutoNumeric: numeric values",
+            Some(EffectiveSortMode::Lexical) => "Sort values lexically",
+            None => "Unsorted",
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_1()
+            .p_2()
+            .text_sm()
+            .child(if self.profile.is_csv() {
+                "CSV profile · comma/tab delimiter · strict rows · 16 MiB input limit"
+            } else {
+                "Table profile · Auto delimiter · lenient rows"
+            })
+            .child(self.controls(e, &s, basis, cx))
+            .child(self.summary(&s, basis, cx))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(border)
+                    .pt_1()
+                    .child("Source (UTF-8; parsing is explicit)"),
+            )
+            .child(
+                div().w(px(280.)).max_w_full().h(px(106.)).child(
+                    Textarea::new(&e.source)
+                        .h_full()
+                        .readonly(self.admission.is_fenced())
+                        .aria_label("Source"),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .pt_2()
+                    .child("Filter visible rows:")
+                    .child(
+                        div().w(px(240.)).max_w_full().child(
+                            Input::new(&e.filter)
+                                .small()
+                                .disabled(self.admission.is_fenced())
+                                .aria_label("Filter visible rows"),
+                        ),
+                    )
+                    .child(mode),
+            )
+            .child(self.grid(&s, basis, cx))
+            .child(
+                div().flex().border_t_1().border_color(border).pt_2().child(
+                    Button::new("table-close")
+                        .small()
+                        .label("Close")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.current(presentation, window, cx)
+                                && view.session.lifetime() == lifetime
+                            {
+                                cx.emit(CloseRequested(receipt.clone()));
+                            }
+                        })),
+                ),
+            )
+            .child(format!(
+                "Output selection: {} visible rows × {} columns.",
+                s.selected_visible_row_count,
+                s.selected_columns.len()
+            ));
+        if s.selected_visible_row_count == 0 || s.selected_columns.is_empty() {
+            body = body
+                .child("Select at least one visible row and one column to copy or save output.");
+        }
+        div()
+            .id("table-body")
+            .size_full()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn warning_text(warning: &TableWarning) -> String {
+    match warning {
+        TableWarning::ShortRowPadded {
+            record,
+            actual_columns,
+            padded_columns,
+        } => {
+            format!("Record {record} had {actual_columns} fields; padded {padded_columns} fields.")
+        }
+        TableWarning::SchemaWidened {
+            record,
+            previous_columns,
+            new_columns,
+        } => format!(
+            "Record {record} widened the table from {previous_columns} to {new_columns} columns."
+        ),
+        TableWarning::HeaderLabelsMissing {
+            first_column,
+            count,
+        } => format!(
+            "{} header label(s) are missing, starting at column {}.",
+            count,
+            first_column + 1
+        ),
+        TableWarning::EmptyHeader { column } => {
+            format!("Header for column {} is empty.", column + 1)
+        }
+        TableWarning::DuplicateHeader {
+            column,
+            first_column,
+        } => format!(
+            "Header for column {} duplicates column {}.",
+            column + 1,
+            first_column + 1
+        ),
+        TableWarning::AdditionalWarningsOmitted { count } => {
+            format!("{count} additional diagnostics were omitted.")
+        }
+    }
+}
+
+pub(super) const FLOATING_KEY: FloatingWindowKey = FloatingWindowKey::TableUtility;
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1180.,
+    height: 760.,
+};
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 600.,
+    height: 420.,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 3840.,
+    height: 2160.,
+};
+
+pub(super) fn current_profile(
+    provider: &str,
+    query: &str,
+    action: &multi_launcher::actions::Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<TableUtilityProfile> {
+    let Command::TableUtility(TableUtilityCommand::Open { profile }) = parse_action(action).ok()?
+    else {
+        return None;
+    };
+    let plugin: &dyn Plugin = match profile {
+        TableUtilityProfile::Table => &TableUtilityPlugin,
+        TableUtilityProfile::Csv => &CsvPlugin,
+    };
+    if provider != plugin.name() || action.args.is_some() {
+        return None;
+    }
+    search_providers::search_routed([plugin], query, enabled, capabilities)
+        .into_iter()
+        .any(|(name, row)| name == provider && row == *action)
+        .then_some(profile)
+}
+
+pub(super) fn current_activation(
+    origin: LauncherResultActivationOrigin,
+    source: ActivationSource,
+    query: &str,
+    result: &LauncherSearchResult,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<TableUtilityProfile> {
+    if !matches!(
+        (origin, source),
+        (
+            LauncherResultActivationOrigin::DeferredSearchEnter,
+            ActivationSource::Enter
+        ) | (
+            LauncherResultActivationOrigin::ResultWidget,
+            ActivationSource::Click | ActivationSource::Enter
+        )
+    ) {
+        return None;
+    }
+    let LauncherResultOrigin::Provider(provider) = &result.origin else {
+        return None;
+    };
+    current_profile(provider, query, &result.action, enabled, capabilities)
+}
+
+fn mount_identity(receipt: &MountReceipt) -> MountIdentity {
+    MountIdentity {
+        generation: receipt.generation(),
+        session_epoch: receipt.owner_identity(),
+    }
+}
+
+impl TableUtilityView {
+    pub(super) fn mount(&self) -> Option<MountIdentity> {
+        self.editors
+            .as_ref()
+            .filter(|e| e.receipt.is_current())
+            .map(|e| mount_identity(&e.receipt))
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.is_open()
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.owner.retire();
+        self.editors = None;
+        self.wake.close();
+        self.session.shutdown();
+    }
+}
+
+impl RootWindow {
+    pub(super) fn open_table_utility(
+        &mut self,
+        profile: TableUtilityProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.floating_workspace_host_is_current()
+            || self
+                .root_window
+                .is_none_or(|root| root.window_id() != window.window_handle().window_id())
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return Ok(());
+        }
+        let Some(_permit) = self.restart_admission.admit() else {
+            return Ok(());
+        };
+        let view = if let Some(view) = &self.table_utility_view {
+            view.clone()
+        } else {
+            let root = cx.weak_entity();
+            let view = cx.new(|cx| {
+                TableUtilityView::new(
+                    window,
+                    cx,
+                    root,
+                    self.restart_admission.clone(),
+                    self.table_resources.to_policy(),
+                    self.activity_center.clone(),
+                )
+            });
+            cx.subscribe_in(
+                &view,
+                window,
+                |root, view, event: &CloseRequested, window, cx| {
+                    if root.table_utility_view.as_ref() == Some(view) {
+                        root.close_table_utility(&event.0, window, cx);
+                    }
+                },
+            )
+            .detach();
+            self.table_utility_view = Some(view.clone());
+            view
+        };
+        let receipt = view.update(cx, |view, cx| view.open(profile, window, cx))?;
+        let mount = mount_identity(&receipt);
+        self.floating_workspace
+            .mount_at_initial_position(FLOATING_KEY, mount, Some((16., 16.)));
+        self.floating_workspace.raise(FLOATING_KEY);
+        view.update(cx, |view, cx| view.focus_source(window, cx));
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn focus_table_utility(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.table_utility_view
+            && !view.read(cx).owns_focus(window, cx)
+        {
+            view.update(cx, |view, cx| view.focus_source(window, cx));
+        }
+    }
+
+    fn close_table_utility(
+        &mut self,
+        receipt: &MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = &self.table_utility_view else {
+            return false;
+        };
+        if !receipt.is_current()
+            || !self.floating_workspace_host_is_current()
+            || !self.floating_workspace_mount_is_current(FLOATING_KEY, mount_identity(receipt), cx)
+            || !view.read(cx).editors.as_ref().is_some_and(|e| {
+                e.receipt.matches(receipt) && e.host == window.window_handle().window_id()
+            })
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return false;
+        }
+        view.update(cx, |view, cx| view.close(cx));
+        self.floating_workspace.unmount(FLOATING_KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn handle_table_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.table_utility_view.as_ref().map(|view| view.read(cx)) else {
+            return false;
+        };
+        let Some(e) = &view.editors else {
+            return false;
+        };
+        let contexts = window.context_stack();
+        if !view.owns_focus(window, cx)
+            || e.source.read(cx).has_active_composition()
+            || e.filter.read(cx).has_active_composition()
+            || context_stack_has_primary(&contexts, "List")
+            || context_stack_has_primary(&contexts, "PopupMenu")
+            || window.has_active_prompt()
+        {
+            return false;
+        }
+        let receipt = e.receipt.clone();
+        if !held && !self.pane_escape_latched {
+            if !self.close_table_utility(&receipt, window, cx) {
+                return false;
+            }
+            self.pane_escape_latched = true;
+        }
+        window.prevent_default();
+        true
+    }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let key = FLOATING_KEY;
+    let view = root.table_utility_view.as_ref()?;
+    let state = view.read(cx);
+    let receipt = state.editors.as_ref()?.receipt.clone();
+    let mount = state.mount()?;
+    if !root.floating_workspace.is_mounted(key, mount) {
+        return None;
+    }
+    let (_, _, preferred) = root.floating_workspace_size_policy(key, cx)?;
+    let fitted =
+        root.floating_workspace
+            .fitted_rect(key, preferred, root.floating_move_viewport(key))?;
+    let movement = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Move)?;
+    let resize = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Resize)?;
+    let focused = root.floating_workspace.focused_window() == Some(key);
+    let title_text = state.title();
+    let focus = state.focus.clone();
+    let resize_focus = state.resize_focus.clone();
+    let title_drag = div()
+        .id("table-utility-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .pl(px(28.0))
+        .items_center()
+        .justify_center()
+        .child(
+            Label::new(title_text)
+                .id("table-utility-title")
+                .text_size(px(metrics.heading_text_size)),
+        );
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(42.0))
+        .items_center()
+        .px_2()
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("table-utility-frame-close")
+                .small()
+                .ghost()
+                .w(px(28.0))
+                .h(px(28.0))
+                .px_0()
+                .label("×")
+                .accessibility_label(format!("Close {title_text}"))
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if root.floating_workspace_mount_is_current(key, mount, cx) {
+                        root.close_table_utility(&receipt, window, cx);
+                    }
+                })),
+        );
+    let resize_grip = div()
+        .id("table-utility-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label(format!("Resize {title_text}"))
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("TableUtilityResize")
+        .child(Label::new("↘"))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    key,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view.clone())
+        .child(floating_workspace::pointer_region(
+            resize_grip,
+            resize,
+            fitted,
+            cx,
+        ));
+    Some(
+        floating_workspace::floating_frame(
+            "table-utility-frame".into(),
+            title_text,
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .track_focus(&focus)
+        .key_context("TableUtilityPane")
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            root.capture_root_pointer_down(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    key,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Basis, MountOwner, TableUtilityProfile, TableUtilitySession, switch_profile};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn table_view_profile_switch_retains_filtered_csv_until_explicit_parse() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        switch_profile(&mut session, TableUtilityProfile::Csv);
+        session
+            .open_with_wake(Arc::new(move || {
+                let _ = sender.try_send(());
+            }))
+            .unwrap();
+        let text = "name,value\nAlpha,2\nBeta,5";
+        session.inline_source_changed(text.into()).unwrap();
+        assert!(session.snapshot().document.is_none());
+        session.set_filter("beta".into());
+        session.request_parse();
+        let poll = |session: &mut TableUtilitySession| {
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("table wake");
+            session.poll();
+        };
+        poll(&mut session);
+        poll(&mut session);
+        let csv = session.snapshot();
+        assert_eq!(csv.selected_visible_row_count, 1);
+        let id = csv.projection.as_ref().unwrap().visible_rows()[0];
+        assert_eq!(
+            csv.document.as_ref().unwrap().row(id).unwrap().cells()[0],
+            "Beta"
+        );
+        let owner = MountOwner::default();
+        let first = owner.attach();
+        let basis = Basis::capture(&csv, &first);
+        let replaced = owner.attach();
+        assert!(!basis.presentation.current(&first));
+        assert!(!basis.presentation.current(&replaced));
+        assert!(basis != Basis::capture(&csv, &replaced));
+        session.close();
+        switch_profile(&mut session, TableUtilityProfile::Table);
+        session.open_with_wake(Arc::new(|| {})).unwrap();
+        let retained = session.snapshot();
+        assert!(Basis::capture(&csv, &replaced) != Basis::capture(&retained, &replaced));
+        assert_eq!(
+            retained.parse_options,
+            TableUtilityProfile::Table.initial_parse_options()
+        );
+        assert!(!retained.accepted_options_are_current());
+        assert_eq!(session.source(), text);
+        assert_eq!(session.view_options().filter, "beta");
+        assert_eq!(retained.projection.unwrap().visible_rows(), &[id]);
+        assert_eq!(
+            retained.document.unwrap().options(),
+            TableUtilityProfile::Csv.initial_parse_options()
+        );
+        session.set_filter(String::new());
+        poll(&mut session);
+        session.request_parse();
+        poll(&mut session);
+        poll(&mut session);
+        let table = session.snapshot();
+        assert!(table.accepted_options_are_current());
+        assert_eq!(table.selected_visible_row_count, 3);
+        session.shutdown();
+    }
+}

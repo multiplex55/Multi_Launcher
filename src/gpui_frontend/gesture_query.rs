@@ -1,0 +1,560 @@
+//! Checked Mouse Gesture Query Set receipts for the root presentation owner.
+use super::*;
+#[cfg(any(test, windows))]
+use multi_launcher::commands::ExternalCommand;
+use multi_launcher::plugins::mouse_gestures::{GestureRelease, GpuiGestureOwner};
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PriorWindowState {
+    Hidden,
+    Minimized,
+    Visible,
+}
+
+#[cfg(windows)]
+pub(super) fn prior_window_state(native: NativeWindow) -> Option<PriorWindowState> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
+    let visible = native_window_is_visible(native).ok()?;
+    if !visible {
+        Some(PriorWindowState::Hidden)
+    } else if unsafe { IsIconic(HWND(native.identity.hwnd as *mut c_void)) }.as_bool() {
+        Some(PriorWindowState::Minimized)
+    } else {
+        Some(PriorWindowState::Visible)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn rollback_show(native: NativeWindow, prior: PriorWindowState) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWMINNOACTIVE, ShowWindow},
+    };
+    if !native_window_is_valid(native) {
+        return false;
+    }
+    let Some(observed) = prior_window_state(native) else {
+        return false;
+    };
+    if observed == prior {
+        return true;
+    }
+    if observed != PriorWindowState::Visible {
+        return false;
+    }
+    let command = match prior {
+        PriorWindowState::Hidden => SW_HIDE,
+        PriorWindowState::Minimized => SW_SHOWMINNOACTIVE,
+        PriorWindowState::Visible => return true,
+    };
+    unsafe {
+        let _ = ShowWindow(HWND(native.identity.hwnd as *mut c_void), command);
+    }
+    prior_window_state(native) == Some(prior)
+}
+
+fn receipt_current(
+    root_matches: bool,
+    foreground_matches: bool,
+    revision_matches: bool,
+    fenced: bool,
+    binding_current: bool,
+) -> bool {
+    root_matches && foreground_matches && revision_matches && !fenced && binding_current
+}
+
+pub(super) fn supersedes_pending_gesture(
+    pending_gesture: bool,
+    incoming_gesture: bool,
+    pending_current: bool,
+) -> bool {
+    pending_gesture && (!incoming_gesture || !pending_current)
+}
+
+pub(super) fn committed_return_target(
+    previous: Option<ForegroundIdentity>,
+    source: ForegroundIdentity,
+    root: ForegroundIdentity,
+) -> Option<ForegroundIdentity> {
+    if source == root {
+        previous
+    } else {
+        Some(source)
+    }
+}
+
+#[cfg(any(test, windows))]
+pub(super) fn owns_native_show(
+    owner_active: bool,
+    revision_current: bool,
+    root_current: bool,
+    show_issued: bool,
+) -> bool {
+    owner_active && revision_current && root_current && show_issued
+}
+
+fn query_outcome(action: Action) -> Option<CommandOutcome> {
+    let invocation = parse_command(action, None, ActivationSource::Gesture).ok()?;
+    match invocation.command {
+        Command::Query(command @ QueryCommand::Set { .. }) => {
+            Some(handle_query(&command, ActivationSource::Gesture))
+        }
+        Command::Launcher(multi_launcher::commands::LauncherCommand::Show { query: Some(query) }) => {
+            Some(CommandOutcome::query(query))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct QueryOutcome {
+    pub set: CommandOutcome,
+    pub execute: Option<ActivationSource>,
+}
+
+fn admitted_query_outcome(action: Action) -> Option<QueryOutcome> {
+    let invocation = parse_command(action.clone(), None, ActivationSource::Gesture).ok()?;
+    if let Command::Query(command @ QueryCommand::ExecuteFirst { .. }) = invocation.command {
+        let mut outcome = handle_query(&command, invocation.source);
+        let execute = outcome.activate_first_result.take();
+        let query = query_set_outcome_text(&outcome)?;
+        if execute != Some(ActivationSource::Gesture) || query.trim().is_empty() {
+            return None;
+        }
+        return Some(QueryOutcome { set: outcome, execute });
+    }
+    let set = query_outcome(action)?;
+    query_set_outcome_text(&set)?;
+    Some(QueryOutcome { set, execute: None })
+}
+
+#[cfg(any(test, windows))]
+enum FirstRoute {
+    Utility,
+    Saved(ExternalCommand),
+}
+
+#[cfg(any(test, windows))]
+fn first_live_result(results: &LauncherSearchResults, terminal: bool, query: &str) -> Option<(LauncherSearchResult, FirstRoute)> {
+    if !terminal {
+        return None;
+    }
+    let row = results.resolve_result(results.generation, 0, query)?;
+    if parse_installed_search_invocation(row.action.clone(), ActivationSource::Gesture)
+        .is_ok_and(|invocation| matches!(invocation.route, InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help))
+    {
+        return Some((row, FirstRoute::Utility));
+    }
+    let command = (row.origin == LauncherResultOrigin::Saved)
+        .then(|| external_launch::saved_local_application(&row.action)).flatten()?;
+    Some((row, FirstRoute::Saved(command)))
+}
+
+#[cfg(any(test, windows))]
+fn first_result_still_current(results: &LauncherSearchResults, generation: u64, query: &str, expected: &LauncherSearchResult) -> bool {
+    results.resolve_result(generation, 0, query).as_ref() == Some(expected)
+}
+
+#[cfg(windows)]
+pub(super) struct PendingExecution {
+    request: Request,
+    accepted_revision: u64,
+    generation_before_change: u64,
+    activation_epoch: u64,
+    query: String,
+    source: ActivationSource,
+    turn: invocation::Turn,
+}
+
+/// Owned once by the deferred dispatch for a specific terminal publication.
+#[cfg(windows)]
+struct FirstResult {
+    execution: PendingExecution,
+    generation: u64,
+    row: LauncherSearchResult,
+    route: FirstRoute,
+}
+
+fn is_launcher_toggle(action: &Action) -> bool {
+    parse_command(action.clone(), None, ActivationSource::Gesture).is_ok_and(|invocation| {
+        matches!(invocation.command, Command::Launcher(multi_launcher::commands::LauncherCommand::Toggle))
+    })
+}
+
+pub(super) const fn toggle_destination(visible: bool) -> bool {
+    !visible
+}
+
+#[derive(Clone)]
+pub(super) struct Request {
+    pub owner: Arc<GpuiGestureOwner>,
+    pub release: GestureRelease,
+    pub root: NativeWindow,
+    pub revision: u64,
+}
+
+impl Request {
+    pub fn source(&self) -> ForegroundIdentity {
+        let source = self.release.foreground;
+        ForegroundIdentity {
+            hwnd: source.hwnd,
+            process_id: source.process_id,
+            thread_id: source.thread_id,
+        }
+    }
+    pub fn current(
+        &self,
+        root: NativeWindow,
+        foreground: Option<ForegroundIdentity>,
+        revision: u64,
+        fenced: bool,
+    ) -> bool {
+        receipt_current(
+            self.root == root,
+            foreground == Some(self.source()),
+            self.revision == revision,
+            fenced,
+            self.owner.is_current(&self.release),
+        )
+    }
+    pub fn outcome(&self) -> Option<QueryOutcome> {
+        admitted_query_outcome(self.release.action.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ForegroundIdentity;
+    use super::super::query_set_outcome_text;
+    use super::{
+        LauncherSearchResults, admitted_query_outcome, committed_return_target, first_live_result, first_result_still_current,
+        is_launcher_toggle, owns_native_show, query_outcome,
+        receipt_current, supersedes_pending_gesture, toggle_destination,
+    };
+    use multi_launcher::actions::Action;
+    use multi_launcher::commands::{ActivationSource, QueryPolicy, VisibilityPolicy};
+    #[test]
+    fn gesture_receipt_requires_exact_root_foreground_revision_and_binding() {
+        assert!(receipt_current(true, true, true, false, true));
+        assert!(!receipt_current(false, true, true, false, true));
+        assert!(!receipt_current(true, false, true, false, true));
+        assert!(!receipt_current(true, true, false, false, true));
+        assert!(!receipt_current(true, true, true, true, true));
+        assert!(!receipt_current(true, true, true, false, false));
+    }
+    #[test]
+    fn gesture_query_uses_stock_show_and_exact_text() {
+        let action = Action {
+            label: "gesture".into(),
+            desc: "Mouse gesture".into(),
+            action: "query:  exact text".into(),
+            args: None,
+        };
+        let outcome = query_outcome(action).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Set("  exact text".into()));
+        assert_eq!(outcome.visibility, VisibilityPolicy::Show);
+        assert!(outcome.restore && outcome.focus && outcome.move_cursor_end);
+        assert!(query_set_outcome_text(&outcome).is_some());
+        let show = Action {
+            label: "show".into(),
+            desc: "Mouse gesture".into(),
+            action: "launcher:show".into(),
+            args: Some("  literal: 東京".into()),
+        };
+        let outcome = query_outcome(show).unwrap();
+        assert_eq!(query_set_outcome_text(&outcome), Some("  literal: 東京"));
+        let other = Action {
+            label: "other".into(),
+            desc: "Mouse gesture".into(),
+            action: "launcher:toggle".into(),
+            args: None,
+        };
+        assert!(query_outcome(other.clone()).is_none());
+        assert!(is_launcher_toggle(&other));
+        let multiline = Action {
+            label: "gesture".into(),
+            desc: "Mouse gesture".into(),
+            action: "query:one\ntwo".into(),
+            args: None,
+        };
+        assert!(query_set_outcome_text(&query_outcome(multiline).unwrap()).is_none());
+    }
+
+    #[test]
+    fn gesture_query_execute_preserves_exact_text_and_source() {
+        let action = |value: &str| Action {
+            label: "gesture".into(), desc: "Mouse gesture".into(), action: value.into(), args: None,
+        };
+        let admitted = admitted_query_outcome(action("queryexec:  hash 東京  ")).unwrap();
+        assert_eq!(query_set_outcome_text(&admitted.set), Some("  hash 東京  "));
+        assert_eq!(admitted.execute, Some(ActivationSource::Gesture));
+        assert!(query_outcome(action("queryexec:hash")).is_none());
+        for invalid in ["queryexec:", "queryexec:   ", "queryexec:one\ntwo"] {
+            assert!(admitted_query_outcome(action(invalid)).is_none());
+        }
+    }
+
+    #[test]
+    fn gesture_query_execute_only_claims_actual_terminal_row_zero() {
+        let action = |value: &str, args: Option<&str>| Action {
+            label: value.into(), desc: "Test row".into(), action: value.into(), args: args.map(str::to_owned),
+        };
+        let mut results = LauncherSearchResults::default();
+        let hash = action("hash:open", None);
+        results.replace_test_actions("hash".into(), vec![hash.clone()], Default::default(), 10);
+        let generation = results.generation;
+        let (row, _) = first_live_result(&results, true, "hash").unwrap();
+        assert_eq!(row.action, hash);
+        assert!(first_result_still_current(&results, generation, "hash", &row));
+        results.replace_test_actions("hash".into(), vec![hash.clone()], Default::default(), 10);
+        assert!(!first_result_still_current(&results, generation, "hash", &row));
+        assert!(first_live_result(&results, false, "hash").is_none());
+        assert!(first_live_result(&results, true, "other").is_none());
+        for first in [action("queryexec:hash", None), action("query:hash", None), action("launcher:toggle", None)] {
+            results.replace_test_actions("hash".into(), vec![first, hash.clone()], Default::default(), 10);
+            assert!(first_live_result(&results, true, "hash").is_none());
+        }
+        results.replace_test_actions("hash".into(), Vec::new(), Default::default(), 10);
+        assert!(first_live_result(&results, true, "hash").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gesture_query_execute_admits_only_exact_saved_executable_row() {
+        use super::{FirstRoute, LauncherResultOrigin};
+
+        let action = Action {
+            label: "Saved app".into(),
+            desc: "Test row".into(),
+            action: r"C:\Apps\example.exe".into(),
+            args: Some(r#"  --name "two words"  "#.into()),
+        };
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("app".into(), vec![action.clone()], Default::default(), 10);
+        let (row, FirstRoute::Saved(command)) = first_live_result(&results, true, "app").unwrap() else {
+            panic!("expected a saved executable");
+        };
+        assert_eq!(row.action, action);
+        assert_eq!(command.target, action.action);
+        assert_eq!(command.args, action.args);
+        assert!(!first_result_still_current(&results, results.generation, "different", &row));
+
+        results.actions[0].origin = LauncherResultOrigin::Indexed { generation: 1, index: 0 };
+        assert!(!first_result_still_current(&results, results.generation, "app", &row));
+        assert!(first_live_result(&results, true, "app").is_none());
+        for target in [
+            "example.exe", r"C:example.exe", r"\\server\share\example.exe",
+            r"C:\Apps\example.lnk", r"C:\Apps\report.pdf", r"C:\Apps", "https://example.com/app.exe",
+        ] {
+            let unsupported = Action { action: target.into(), ..action.clone() };
+            results.replace_test_actions("app".into(), vec![unsupported, action.clone()], Default::default(), 10);
+            assert!(first_live_result(&results, true, "app").is_none(), "{target}");
+        }
+    }
+    #[test]
+    fn gesture_toggle_uses_the_opposite_visibility_edge() {
+        assert!(toggle_destination(false));
+        assert!(!toggle_destination(true));
+    }
+    #[test]
+    fn established_visibility_requests_take_priority_over_gestures() {
+        assert!(supersedes_pending_gesture(true, false, true));
+        assert!(!supersedes_pending_gesture(true, true, true));
+        assert!(supersedes_pending_gesture(true, true, false));
+        assert!(!supersedes_pending_gesture(false, false, false));
+    }
+    #[test]
+    fn gesture_commit_preserves_prior_return_target_when_root_was_foreground() {
+        let root = ForegroundIdentity {
+            hwnd: 1,
+            process_id: 2,
+            thread_id: 3,
+        };
+        let previous = ForegroundIdentity {
+            hwnd: 4,
+            process_id: 5,
+            thread_id: 6,
+        };
+        let external = ForegroundIdentity {
+            hwnd: 7,
+            process_id: 8,
+            thread_id: 9,
+        };
+        assert_eq!(
+            committed_return_target(Some(previous), root, root),
+            Some(previous)
+        );
+        assert_eq!(
+            committed_return_target(Some(previous), external, root),
+            Some(external)
+        );
+    }
+    #[test]
+    fn failed_show_compensation_uses_effect_ownership_not_source_authority() {
+        assert!(owns_native_show(true, true, true, true));
+        assert!(!owns_native_show(true, false, true, true));
+        assert!(!owns_native_show(true, true, false, true));
+        assert!(!owns_native_show(true, true, true, false));
+        assert!(!owns_native_show(false, true, true, true));
+    }
+}
+
+impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn apply_gesture_query_outcome(
+        &mut self,
+        outcome: QueryOutcome,
+        request: &Request,
+        accepted_revision: u64,
+        turn: invocation::Turn,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let query = query_set_outcome_text(&outcome.set).ok_or("Unsupported Mouse Gestures query outcome.")?;
+        let pending = outcome.execute.map(|source| PendingExecution {
+            request: request.clone(), accepted_revision, activation_epoch: self.search_command_epoch,
+            generation_before_change: self.launcher_results.generation, query: query.to_owned(), source, turn,
+        });
+        // Kit emits Change for replace_all, including an identical single-line value.
+        // Install only after the accepted replacement, before its queued event runs.
+        self.gesture_query_execute = None;
+        self.apply_query_set_outcome(outcome.set, permit, window, cx)?;
+        self.gesture_query_execute = pending;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn take_gesture_query_execution(&mut self, query: &str) -> Option<PendingExecution> {
+        self.gesture_query_execute.take().filter(|execution| {
+            execution.query == query && execution.generation_before_change == self.launcher_results.generation
+                && execution.activation_epoch == self.search_command_epoch
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn schedule_gesture_query_execution(&self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
+        let Some((row, route)) = first_live_result(&self.launcher_results, terminal, &execution.query) else { return; };
+        let Some(window) = self.root_window else { return; };
+        let result = FirstResult { execution, generation: self.launcher_results.generation, row, route };
+        let root = cx.entity();
+        cx.defer(move |app| {
+            let _ = update_kit_window_content(window, &root, app, |root, window, cx| {
+                root.activate_gesture_first_result(result, window, cx);
+            });
+        });
+    }
+
+    #[cfg(windows)]
+    fn activate_gesture_first_result(
+        &mut self,
+        result: FirstResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let FirstResult { execution, generation, row, route } = result;
+        let PendingExecution { request, accepted_revision, activation_epoch, query, source, turn, .. } = execution;
+        let origin = LauncherResultActivationOrigin::DeferredGesture;
+        if source != ActivationSource::Gesture
+            || self.search_command_epoch != activation_epoch
+            || self.native_window != Some(request.root)
+            || checked_native_window(window).ok().flatten() != Some(request.root)
+            || current_foreground_identity() != Some(request.root.identity)
+            || !self.root_visibility.is_current(accepted_revision, true)
+            || self.root_visibility.has_current_visibility_request()
+            || self.restart_admission.is_fenced()
+            || !self.gesture_query_destination_available(window, cx)
+            || !self.launcher_result_activation_is_live(origin, window, cx)
+            || self.query.read(cx).value().as_ref() != query.as_str()
+            || !first_result_still_current(&self.launcher_results, generation, &query, &row)
+            || !request.owner.is_current(&request.release)
+            || turn.pending() || turn.help_pending()
+        {
+            return;
+        }
+        match route {
+            FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::Saved(command) => {
+                if !self.search_catalog.canonical_saved.contains(&row.action) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = external_launch::GestureSavedReceipt {
+                    request, turn, generation, activation_epoch,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(),
+                    canonical: self.search_catalog.canonical_saved.clone(),
+                    canonical_revision: self.search_catalog.canonical_revision,
+                    canonical_epoch: self.search_catalog.canonical_epoch.clone(),
+                };
+                let guard = external_launch::OmniGuard {
+                    catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+                    effect_gate: Arc::new(external_launch::EffectGate::default()),
+                    visibility: self.root_visibility.clone(), revision: accepted_revision,
+                    native: receipt.request.root, admission: self.restart_admission.clone(),
+                };
+                self.start_gesture_saved(row.action, command, receipt, guard, query, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn start_gesture_dispatch(
+        &mut self,
+        startup_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = startup_error {
+            self.gesture_status = Some(format!("Mouse Gestures unavailable: {error}"));
+        }
+        let Some(owner) = self.gesture_owner.clone() else {
+            return;
+        };
+        let wake = self.gesture_wake.clone();
+        cx.spawn(async move |root, cx| {
+            while wake.wait().await {
+                let releases = owner.take();
+                let status = owner.take_status();
+                if root
+                    .update(cx, |root, cx| {
+                        if let Some(status) = status {
+                            root.gesture_status =
+                                status.map(|error| format!("Mouse Gestures: {error}"));
+                        }
+                        for release in releases {
+                            let Some(native) = root.native_window else {
+                                continue;
+                            };
+                            let revision = release.visibility_revision;
+                            let request = Request {
+                                owner: owner.clone(),
+                                release,
+                                root: native,
+                                revision,
+                            };
+                            if request.current(
+                                native,
+                                current_foreground_identity(),
+                                request.revision,
+                                root.restart_admission.is_fenced(),
+                            ) && native_window_is_valid(NativeWindow {
+                                identity: request.source(),
+                            }) {
+                                if is_launcher_toggle(&request.release.action) {
+                                    root.root_visibility.queue_visible(RootVisibilityRequest::GestureToggle(request));
+                                } else if request.outcome().is_some() {
+                                    root.root_visibility.queue_visible(RootVisibilityRequest::GestureQuery(request));
+                                } else {
+                                    root.start_gesture_external(request, cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}

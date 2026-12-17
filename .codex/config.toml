@@ -1,0 +1,50 @@
+
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
+service_tier = "default"
+# Preserve the dedicated reasoning setting for explicit Plan mode.
+plan_mode_reasoning_effort = "high"
+
+developer_instructions = """
+Maximize accepted milestones and verified functionality per percentage point
+of weekly Codex allowance. Time is secondary. Preserve the approved goal,
+AGENTS.md, branch policy, functional parity and acceptance requirements.
+
+Keep the primary agent and unnamed default subagents on Sol 6.2 Low.
+Use bulk_implementer (Luna High) for established-pattern or mechanical work
+and implementer (Luna Max) for bounded, specified nontrivial work. Route
+structural GPUI work directly to complex_implementer (Astra 6.3 Medium),
+including MkMacro control flow, shared lifecycles, focus/input authority,
+command-bus changes, and architectural or cross-component ownership. Do not
+require a Luna attempt first when those risks are already evident.
+Prefer Luna for eligible established-pattern implementation when correctness
+permits; do not enforce a fixed model allocation. Escalate difficult blockers to
+escalation_implementer (Astra 6.3 High). Avoid repeated weak retries. If the
+prior attempt used the same model and effort, require a new diagnostic hypothesis
+or a justified, bounded increase in supported reasoning before repeating it.
+Use explorer (Luna High) for bounded routine discovery. Reuse approved
+handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
+coherent batches and earlier review where risk requires it.
+
+Keep no more than six concurrent subagents in addition to the primary agent.
+Spawn only when useful work and ownership justify it. Assign disjoint ownership, reuse
+discovery, minimize polling and repeated context, and retire completed agents.
+Centralize shared edits, Git, Cargo and native verification. Use origin for GitLab
+fetches and pulls. Check git remote -v, git remote get-url --push --all origin,
+and git branch -vv on startup or resumption. Preserve remote configuration.
+Immediately after every successful commit, push only the current development
+branch to the configured GitLab URL without separate routine approval. Use an
+explicit branch refspec and verify the remote contains the committed SHA.
+Preserve local commits and continue independent work after a push failure.
+Never force-push or modify remote configuration. Report the GitLab outcome.
+Keep one heavy
+Cargo process and one native desktop controller, and preserve the goal's
+verification cadence and acceptance evidence. Track allocation, acceptance,
+rework, escalation and measured allowance in existing checkpoints.
+"""
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 6
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "low"

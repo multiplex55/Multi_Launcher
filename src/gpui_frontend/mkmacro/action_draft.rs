@@ -1,0 +1,2448 @@
+use super::*;
+use multi_launcher::mkmacro::{
+    MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
+    MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
+    MkLauncherCommandPayload, MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload,
+    MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
+    MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
+    keyboard::{display_name, key_inventory, key_validation_error},
+    validate_window_matcher,
+    variables::validate_variable_name,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StepSettings {
+    pub metadata: MkStepMetadata,
+    pub on_error: MkErrorPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ErrorChoice {
+    Stop,
+    Continue,
+    Retry,
+}
+
+impl StepSettings {
+    pub fn from_step(step: &MkStep) -> Self {
+        Self {
+            metadata: step.metadata.clone(),
+            on_error: step.on_error.clone(),
+        }
+    }
+
+    pub fn apply(&self, step: &mut MkStep) {
+        step.metadata = self.metadata.clone();
+        step.on_error = self.on_error.clone();
+    }
+
+    pub fn select_error_policy(&mut self, choice: ErrorChoice) {
+        self.on_error = match choice {
+            ErrorChoice::Stop => MkErrorPolicy::Stop,
+            ErrorChoice::Continue => MkErrorPolicy::Continue,
+            ErrorChoice::Retry if matches!(&self.on_error, MkErrorPolicy::Retry(_)) => {
+                self.on_error.clone()
+            }
+            ErrorChoice::Retry => MkErrorPolicy::Retry(MkRetry {
+                attempts: 3,
+                delay_ms: 100,
+            }),
+        };
+    }
+}
+
+impl Default for StepSettings {
+    fn default() -> Self {
+        Self {
+            metadata: MkStepMetadata::default(),
+            on_error: MkErrorPolicy::Stop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Delay,
+    Press,
+    Down,
+    Up,
+    Hotkey,
+    Text,
+    MouseScroll,
+    MouseClick,
+    MouseMove,
+    MouseDrag,
+    MouseDown,
+    MouseUp,
+    ClickWithinRegion,
+    Repeat,
+    If,
+    While,
+    Notify,
+    PlaySound,
+    Process,
+    LauncherCommand,
+    WaitUntil,
+    SetVariable,
+    UnsetVariable,
+    CallMacro,
+    Return,
+}
+
+pub(super) const CALL_DESCRIPTION: &str = "Call a reusable macro";
+pub(super) const RETURN_DESCRIPTION: &str = "Return from the current macro";
+pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
+pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
+pub(super) const LAUNCHER_COMMAND_DESCRIPTION: &str = "Run a launcher command";
+pub(super) const RUN_PROGRAM_DESCRIPTION: &str = "Start a program";
+pub(super) const PROCESS_ARGUMENTS_FIELD: usize = 1;
+pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
+pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
+pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
+pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
+
+impl Kind {
+    pub const ALL: [Self; 25] = [
+        Self::Delay,
+        Self::Press,
+        Self::Down,
+        Self::Up,
+        Self::Hotkey,
+        Self::Text,
+        Self::MouseMove,
+        Self::MouseDrag,
+        Self::MouseClick,
+        Self::ClickWithinRegion,
+        Self::MouseDown,
+        Self::MouseUp,
+        Self::MouseScroll,
+        Self::Notify,
+        Self::PlaySound,
+        Self::WaitUntil,
+        Self::CallMacro,
+        Self::Return,
+        Self::If,
+        Self::Repeat,
+        Self::While,
+        Self::SetVariable,
+        Self::UnsetVariable,
+        Self::Process,
+        Self::LauncherCommand,
+    ];
+    pub fn index(self) -> usize {
+        match self {
+            Self::Delay => 0,
+            Self::Press => 1,
+            Self::Down => 2,
+            Self::Up => 3,
+            Self::Hotkey => 4,
+            Self::Text => 5,
+            Self::MouseScroll => 6,
+            Self::MouseClick => 7,
+            Self::MouseMove => 8,
+            Self::MouseDrag => 11,
+            Self::MouseDown => 9,
+            Self::MouseUp => 10,
+            Self::ClickWithinRegion => 12,
+            Self::Repeat => 13,
+            Self::If => 14,
+            Self::While => 15,
+            Self::Notify => 16,
+            Self::PlaySound => 17,
+            Self::WaitUntil => 18,
+            Self::SetVariable => 19,
+            Self::UnsetVariable => 20,
+            Self::Return => 21,
+            Self::CallMacro => 22,
+            Self::LauncherCommand => 23,
+            Self::Process => 24,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Delay => "Delay",
+            Self::Press => "Key Press",
+            Self::Down => "Key Down",
+            Self::Up => "Key Up",
+            Self::Hotkey => "Hotkey",
+            Self::Text => "Text",
+            Self::MouseScroll => "Mouse Scroll",
+            Self::MouseClick => "Mouse Click",
+            Self::MouseMove => "Mouse Move",
+            Self::MouseDrag => "Mouse Drag",
+            Self::MouseDown => "Mouse Down",
+            Self::MouseUp => "Mouse Up",
+            Self::ClickWithinRegion => "Click Within Region",
+            Self::Repeat => "Repeat",
+            Self::If => "If",
+            Self::While => "While",
+            Self::Notify => "Notify",
+            Self::PlaySound => "Play Sound",
+            Self::WaitUntil => "Wait Until",
+            Self::SetVariable => "Set Variable",
+            Self::UnsetVariable => "Unset Variable",
+            Self::Return => "Return",
+            Self::CallMacro => "Call Macro",
+            Self::Process => "Run Program",
+            Self::LauncherCommand => "Launcher Command",
+        }
+    }
+    pub fn of(action: &MkAction) -> Option<Self> {
+        match action {
+            MkAction::Delay(_) => Some(Self::Delay),
+            MkAction::KeyPress(_) => Some(Self::Press),
+            MkAction::KeyDown(_) => Some(Self::Down),
+            MkAction::KeyUp(_) => Some(Self::Up),
+            MkAction::Hotkey(_) => Some(Self::Hotkey),
+            MkAction::Text(_) => Some(Self::Text),
+            MkAction::MouseScroll { .. } => Some(Self::MouseScroll),
+            MkAction::MouseClick(_) => Some(Self::MouseClick),
+            MkAction::MouseMove(_) => Some(Self::MouseMove),
+            MkAction::MouseDrag(_) => Some(Self::MouseDrag),
+            MkAction::MouseDown(_) => Some(Self::MouseDown),
+            MkAction::MouseUp(_) => Some(Self::MouseUp),
+            MkAction::ClickWithinRegion(_) => Some(Self::ClickWithinRegion),
+            MkAction::RepeatStart { .. } => Some(Self::Repeat),
+            MkAction::If(_) => Some(Self::If),
+            MkAction::WhileStart { .. } => Some(Self::While),
+            MkAction::Notify(_) => Some(Self::Notify),
+            MkAction::PlaySound(_) => Some(Self::PlaySound),
+            MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
+            MkAction::SetVariable { .. } => Some(Self::SetVariable),
+            MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
+            MkAction::Return(_) => Some(Self::Return),
+            MkAction::CallMacro(_) => Some(Self::CallMacro),
+            MkAction::Process(_) => Some(Self::Process),
+            MkAction::LauncherCommand(_) => Some(Self::LauncherCommand),
+            _ => None,
+        }
+    }
+    pub fn default_action(self) -> MkAction {
+        match self {
+            Self::Delay => MkAction::Delay(MkDelayPayload::default()),
+            Self::WaitUntil => MkAction::WaitUntil {
+                condition: MkCondition::All { conditions: vec![] },
+                wait: MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 },
+            },
+            Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
+            Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
+            Self::Return => MkAction::Return(MkReturnPayload::default()),
+            Self::CallMacro => MkAction::CallMacro(Default::default()),
+            Self::Process => MkAction::Process(MkProcessPayload {
+                program: "program".into(),
+                arguments: vec![],
+                working_directory: None,
+                wait: false,
+            }),
+            Self::LauncherCommand => MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "note list".into(),
+                legacy_resolved_action: None,
+            }),
+            Self::Press => MkAction::KeyPress(MkKey::Enter),
+            Self::Down => MkAction::KeyDown(MkKey::Enter),
+            Self::Up => MkAction::KeyUp(MkKey::Enter),
+            Self::Hotkey => MkAction::Hotkey(vec![MkKey::Control, MkKey::Character("C".into())]),
+            Self::Text => MkAction::Text(MkTextPayload {
+                text: String::new(),
+                mode: MkTextMode::Type,
+            }),
+            Self::MouseClick => MkAction::MouseClick(MkMousePayload {
+                target: MkCoordinateTarget::Screen {
+                    point: MkPoint::default(),
+                },
+                button: MkMouseButton::Left,
+                clicks: 1,
+            }),
+            Self::MouseScroll => MkAction::MouseScroll {
+                axis: MkMouseScrollAxis::Vertical,
+                i32_delta: -120,
+            },
+            Self::MouseMove => MkAction::MouseMove(MkMouseMovePayload {
+                target: MkCoordinateTarget::Screen {
+                    point: MkPoint::default(),
+                },
+                duration_ms: 0,
+            }),
+            Self::MouseDrag => MkAction::MouseDrag(MkMouseDragPayload {
+                from: MkCoordinateTarget::Screen { point: MkPoint::default() },
+                to: MkCoordinateTarget::Screen { point: MkPoint::default() },
+                button: MkMouseButton::Left,
+                duration_ms: 400,
+            }),
+            Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
+            Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
+            Self::Repeat => MkAction::RepeatStart { count: 5 },
+            Self::If => MkAction::If(multi_launcher::mkmacro::MkCondition::All { conditions: vec![] }),
+            Self::While => MkAction::WhileStart {
+                condition: multi_launcher::mkmacro::MkCondition::All { conditions: vec![] },
+            },
+            Self::ClickWithinRegion => MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
+                rect: ScreenRect::new(0, 0, 100, 100),
+                button: MkMouseButton::Left,
+                clicks: 1,
+                edge_padding_px: 0,
+            }),
+            Self::SetVariable => MkAction::SetVariable {
+                name: "value".into(),
+                value: MkValue::Null,
+            },
+            Self::UnsetVariable => MkAction::UnsetVariable {
+                name: "value".into(),
+            },
+        }
+    }
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Delay | Self::WaitUntil => "Timing",
+            Self::Notify | Self::PlaySound => "Notifications",
+            Self::Process | Self::LauncherCommand => "Programs & Launcher",
+            Self::SetVariable | Self::UnsetVariable => "Variables",
+            Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
+            Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
+            Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
+        }
+    }
+    pub fn matches_query(self, query: &str) -> bool {
+        self.name().to_ascii_lowercase().contains(query)
+            || self.category().to_ascii_lowercase().contains(query)
+            || (self == Self::Return && RETURN_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::CallMacro && CALL_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::WaitUntil && WAIT_UNTIL_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::MouseDrag && "drag while holding a mouse button".contains(query))
+            || (self == Self::Notify
+                && (NOTIFY_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["notification", "toast", "message", "alert"]
+                        .iter().any(|term| term.contains(query))))
+            || (self == Self::PlaySound
+                && (PLAY_SOUND_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["audio", "sound", "alarm", "reminder"]
+                        .iter().any(|term| term.contains(query))))
+            || (self == Self::SetVariable
+                && SET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::UnsetVariable
+                && UNSET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::Process
+                && (RUN_PROGRAM_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["run", "launch"].iter().any(|term| term.contains(query))))
+            || (self == Self::LauncherCommand
+                && (LAUNCHER_COMMAND_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["run", "launch"].iter().any(|term| term.contains(query))))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VariableValueKind {
+    String,
+    Number,
+    Boolean,
+    Point,
+    Null,
+}
+
+impl VariableValueKind {
+    fn of(value: &MkValue) -> Self {
+        match value {
+            MkValue::String(_) => Self::String,
+            MkValue::Number(_) => Self::Number,
+            MkValue::Boolean(_) => Self::Boolean,
+            MkValue::Point(_) => Self::Point,
+            MkValue::Null => Self::Null,
+        }
+    }
+
+    fn default_value(self) -> MkValue {
+        match self {
+            Self::String => MkValue::String(String::new()),
+            Self::Number => MkValue::Number(0.),
+            Self::Boolean => MkValue::Boolean(false),
+            Self::Point => MkValue::Point(MkPoint::default()),
+            Self::Null => MkValue::Null,
+        }
+    }
+}
+
+pub(super) const VARIABLE_NAME_FIELD: usize = 0;
+pub(super) const VARIABLE_VALUE_FIELD: usize = 1;
+pub(super) const VARIABLE_POINT_X_FIELD: usize = 2;
+pub(super) const VARIABLE_POINT_Y_FIELD: usize = 3;
+pub(super) const VARIABLE_FIELD_COUNT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClickTarget {
+    CurrentPosition,
+    Screen,
+    ActiveWindow,
+    MatchedWindow,
+    Retained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoveMode {
+    Instant,
+    Smooth,
+}
+
+const MAX_MOVE_DURATION_MS: u64 = 86_400_000;
+pub(super) const DEFAULT_SMOOTH_DURATION_MS: u64 = 250;
+
+impl ClickTarget {
+    pub const ALL: [Self; 4] = [
+        Self::CurrentPosition,
+        Self::Screen,
+        Self::ActiveWindow,
+        Self::MatchedWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentPosition => "Current Position",
+            Self::Screen => "Screen",
+            Self::ActiveWindow => "Active Window",
+            Self::MatchedWindow => "Matched Window",
+            Self::Retained => "Existing target",
+        }
+    }
+}
+
+pub(super) const CLICK_X: usize = 0;
+pub(super) const CLICK_Y: usize = 1;
+pub(super) const CLICK_COUNT: usize = 2;
+pub(super) const CLICK_PROCESS: usize = 3;
+pub(super) const CLICK_TITLE: usize = 4;
+pub(super) const CLICK_REGEX: usize = 5;
+pub(super) const CLICK_CLASS: usize = 6;
+
+struct CoordinateDraft {
+    original_target: MkCoordinateTarget,
+    target: ClickTarget,
+}
+
+impl CoordinateDraft {
+    fn new(original_target: &MkCoordinateTarget) -> Self {
+        let target = match original_target {
+            MkCoordinateTarget::CurrentPosition => ClickTarget::CurrentPosition,
+            MkCoordinateTarget::Screen { .. } => ClickTarget::Screen,
+            MkCoordinateTarget::ActiveWindow { .. } => ClickTarget::ActiveWindow,
+            MkCoordinateTarget::WindowClient { .. } => ClickTarget::MatchedWindow,
+            MkCoordinateTarget::Variable { .. }
+            | MkCoordinateTarget::Image { .. }
+            | MkCoordinateTarget::Pixel { .. } => ClickTarget::Retained,
+        };
+        Self {
+            original_target: original_target.clone(),
+            target,
+        }
+    }
+
+    fn target(&self) -> ClickTarget {
+        self.target
+    }
+
+    fn select_target(&mut self, target: ClickTarget, allow_current_position: bool) {
+        if self.target == ClickTarget::Retained
+            || target == ClickTarget::Retained
+            || (!allow_current_position && target == ClickTarget::CurrentPosition)
+        {
+            return;
+        }
+        self.target = target;
+    }
+
+    fn retained_target_label(&self) -> Option<&'static str> {
+        match &self.original_target {
+            MkCoordinateTarget::Variable { .. } => Some("Variable"),
+            MkCoordinateTarget::Image { .. } => Some("Image"),
+            MkCoordinateTarget::Pixel { .. } => Some("Pixel result"),
+            _ => None,
+        }
+    }
+
+    fn original_fields(&self) -> (MkPoint, MkWindowMatcher) {
+        match &self.original_target {
+            MkCoordinateTarget::WindowClient { point, matcher } => (*point, matcher.clone()),
+            MkCoordinateTarget::ActiveWindow { point } | MkCoordinateTarget::Screen { point } => {
+                (*point, MkWindowMatcher::default())
+            }
+            _ => (MkPoint::default(), MkWindowMatcher::default()),
+        }
+    }
+
+    fn values(&self, third: String) -> Vec<String> {
+        let (point, matcher) = self.original_fields();
+        vec![
+            point.x.to_string(),
+            point.y.to_string(),
+            third,
+            matcher.process.unwrap_or_default(),
+            matcher.title.unwrap_or_default(),
+            matcher.title_regex.unwrap_or_default(),
+            matcher.class.unwrap_or_default(),
+        ]
+    }
+
+    fn compose_target(
+        &self,
+        fields: &[&str],
+        fields_error: &'static str,
+    ) -> Result<MkCoordinateTarget, &'static str> {
+        if fields.len() != CLICK_CLASS + 1 {
+            return Err(fields_error);
+        }
+        let point = || -> Result<MkPoint, &'static str> {
+            let coordinate = |index: usize| {
+                fields[index]
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| "Enter signed whole numbers for X and Y.")
+            };
+            Ok(MkPoint {
+                x: coordinate(CLICK_X)?,
+                y: coordinate(CLICK_Y)?,
+            })
+        };
+        Ok(match self.target {
+            ClickTarget::CurrentPosition => MkCoordinateTarget::CurrentPosition,
+            ClickTarget::Screen => MkCoordinateTarget::Screen { point: point()? },
+            ClickTarget::ActiveWindow => MkCoordinateTarget::ActiveWindow { point: point()? },
+            ClickTarget::MatchedWindow => {
+                let (_, original) = self.original_fields();
+                let optional = |index: usize, old: Option<String>| {
+                    if fields[index] == old.as_deref().unwrap_or_default() {
+                        old
+                    } else {
+                        (!fields[index].is_empty()).then(|| fields[index].to_owned())
+                    }
+                };
+                let matcher = MkWindowMatcher {
+                    process: optional(CLICK_PROCESS, original.process),
+                    title: optional(CLICK_TITLE, original.title),
+                    title_regex: optional(CLICK_REGEX, original.title_regex),
+                    class: optional(CLICK_CLASS, original.class),
+                };
+                validate_window_matcher(&matcher).map_err(|error| match error.code {
+                    "invalid_regex" => "Enter a valid window title regex.",
+                    _ => "Enter at least one nonblank window criterion.",
+                })?;
+                MkCoordinateTarget::WindowClient {
+                    matcher,
+                    point: point()?,
+                }
+            }
+            ClickTarget::Retained => self.original_target.clone(),
+        })
+    }
+}
+
+pub(super) struct MouseClickDraft {
+    coordinate: CoordinateDraft,
+    pub button: MkMouseButton,
+}
+
+impl MouseClickDraft {
+    fn new(payload: &MkMousePayload) -> Self {
+        Self {
+            coordinate: CoordinateDraft::new(&payload.target),
+            button: payload.button.clone(),
+        }
+    }
+
+    pub fn target(&self) -> ClickTarget {
+        self.coordinate.target()
+    }
+
+    pub fn select_target(&mut self, target: ClickTarget) {
+        self.coordinate.select_target(target, true);
+    }
+
+    pub fn retained_target_label(&self) -> Option<&'static str> {
+        self.coordinate.retained_target_label()
+    }
+
+    fn values(&self, clicks: u32) -> Vec<String> {
+        self.coordinate.values(clicks.to_string())
+    }
+
+    fn compose(&self, fields: &[&str]) -> Result<MkAction, &'static str> {
+        if fields.len() != CLICK_CLASS + 1 {
+            return Err("Mouse Click fields changed.");
+        }
+        let clicks = fields[CLICK_COUNT]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|count| (1..=1_000_000).contains(count))
+            .ok_or("Enter a click count from 1 to 1,000,000.")?;
+        let target = self
+            .coordinate
+            .compose_target(fields, "Mouse Click fields changed.")?;
+        Ok(MkAction::MouseClick(MkMousePayload {
+            target,
+            button: self.button.clone(),
+            clicks,
+        }))
+    }
+}
+
+pub(super) struct MouseMoveDraft {
+    coordinate: CoordinateDraft,
+    mode: MoveMode,
+    duration_ms: u64,
+}
+
+impl MouseMoveDraft {
+    fn new(payload: &MkMouseMovePayload) -> Self {
+        Self {
+            coordinate: CoordinateDraft::new(&payload.target),
+            mode: if payload.duration_ms == 0 {
+                MoveMode::Instant
+            } else {
+                MoveMode::Smooth
+            },
+            duration_ms: payload.duration_ms,
+        }
+    }
+
+    fn values(&self) -> Vec<String> {
+        self.coordinate.values(self.duration_ms.to_string())
+    }
+
+    pub fn target(&self) -> ClickTarget {
+        self.coordinate.target()
+    }
+
+    pub fn retained_target_label(&self) -> Option<&'static str> {
+        self.coordinate.retained_target_label()
+    }
+
+    pub fn select_target(&mut self, target: ClickTarget) {
+        self.coordinate.select_target(target, false);
+    }
+
+    pub fn mode(&self) -> MoveMode {
+        self.mode
+    }
+
+    pub fn select_mode(&mut self, mode: MoveMode) {
+        self.mode = mode;
+    }
+
+    fn compose(&self, fields: &[&str]) -> Result<MkAction, &'static str> {
+        let target = self
+            .coordinate
+            .compose_target(fields, "Mouse Move fields changed.")?;
+        if matches!(target, MkCoordinateTarget::CurrentPosition) {
+            return Err("Choose Screen, Active Window, or Matched Window for Mouse Move.");
+        }
+        let duration_ms = match self.mode {
+            MoveMode::Instant => 0,
+            MoveMode::Smooth => fields[CLICK_COUNT]
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|duration| (1..=MAX_MOVE_DURATION_MS).contains(duration))
+                .ok_or("Enter a smooth duration from 1 to 86400000 milliseconds.")?,
+        };
+        Ok(MkAction::MouseMove(MkMouseMovePayload {
+            target,
+            duration_ms,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MouseButtonEdge {
+    Down,
+    Up,
+}
+
+pub(super) const COORDINATE_FIELD_COUNT: usize = CLICK_CLASS + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragEndpoint {
+    Start,
+    Destination,
+}
+
+impl DragEndpoint {
+    pub fn fields_start(self) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::Destination => COORDINATE_FIELD_COUNT,
+        }
+    }
+}
+
+pub(super) struct MouseDragDraft {
+    start: CoordinateDraft,
+    destination: CoordinateDraft,
+    pub button: MkMouseButton,
+    duration_ms: u64,
+}
+
+impl MouseDragDraft {
+    fn new(payload: &MkMouseDragPayload) -> Self {
+        Self {
+            start: CoordinateDraft::new(&payload.from),
+            destination: CoordinateDraft::new(&payload.to),
+            button: payload.button.clone(),
+            duration_ms: payload.duration_ms,
+        }
+    }
+
+    fn values(&self) -> Vec<String> {
+        let mut fields = self.start.values(self.duration_ms.to_string());
+        fields.extend(self.destination.values(String::new()));
+        fields
+    }
+
+    pub fn target(&self, endpoint: DragEndpoint) -> ClickTarget {
+        self.coordinate(endpoint).target()
+    }
+
+    pub fn retained_target_label(&self, endpoint: DragEndpoint) -> Option<&'static str> {
+        self.coordinate(endpoint).retained_target_label()
+    }
+
+    fn coordinate(&self, endpoint: DragEndpoint) -> &CoordinateDraft {
+        match endpoint {
+            DragEndpoint::Start => &self.start,
+            DragEndpoint::Destination => &self.destination,
+        }
+    }
+
+    pub fn select_target(&mut self, endpoint: DragEndpoint, target: ClickTarget) {
+        match endpoint {
+            DragEndpoint::Start => &mut self.start,
+            DragEndpoint::Destination => &mut self.destination,
+        }.select_target(target, false);
+    }
+
+    fn compose(&self, fields: &[&str]) -> Result<MkAction, &'static str> {
+        if fields.len() != 2 * COORDINATE_FIELD_COUNT {
+            return Err("Mouse Drag fields changed.");
+        }
+        let (start, destination) = fields.split_at(COORDINATE_FIELD_COUNT);
+        let from = self.start.compose_target(start, "Mouse Drag start fields changed.")?;
+        let to = self.destination.compose_target(destination, "Mouse Drag destination fields changed.")?;
+        if matches!(from, MkCoordinateTarget::CurrentPosition)
+            || matches!(to, MkCoordinateTarget::CurrentPosition)
+        {
+            return Err("Choose a supported Start and Destination for Mouse Drag.");
+        }
+        let duration_ms = start[CLICK_COUNT].trim().parse::<u64>()
+            .map_err(|_| "Enter a whole Mouse Drag duration in milliseconds.")?;
+        Ok(MkAction::MouseDrag(MkMouseDragPayload {
+            from, to, button: self.button.clone(), duration_ms,
+        }))
+    }
+}
+
+pub(super) enum Payload {
+    /// Kept byte-for-byte for annotation editing when the action editor has no
+    /// supported editor for the saved action (including Else / End If rows).
+    Legacy(MkAction),
+    Delay {
+        original: MkDelayPayload,
+        mode: MkDelayMode,
+    },
+    Key {
+        kind: Kind,
+        key: MkKey,
+        picker: bool,
+        extended: bool,
+    },
+    Hotkey {
+        keys: Vec<MkKey>,
+        picker: bool,
+        extended: bool,
+    },
+    MouseScroll {
+        axis: MkMouseScrollAxis,
+        i32_delta: i32,
+    },
+    Text(MkTextPayload),
+    Notify(MkNotifyPayload),
+    PlaySound(MkPlaySoundPayload),
+    Process {
+        payload: MkProcessPayload,
+        /// Retained across child-window transfers because joined arguments are
+        /// ambiguous and edit intent cannot be inferred from displayed text.
+        arguments_edited: bool,
+    },
+    LauncherCommand(MkLauncherCommandPayload),
+    CallMacro(MkCallMacroPayload),
+    Return(MkReturnPayload),
+    MouseClick {
+        draft: MouseClickDraft,
+        clicks: u32,
+    },
+    MouseMove(MouseMoveDraft),
+    MouseDrag(MouseDragDraft),
+    ClickWithinRegion(MkClickWithinRegionPayload),
+    Repeat(u32),
+    If(multi_launcher::mkmacro::MkCondition),
+    While(multi_launcher::mkmacro::MkCondition),
+    WaitUntil { condition: MkCondition, wait: MkWaitOptions },
+    MouseButton {
+        edge: MouseButtonEdge,
+        button: MkMouseButton,
+    },
+    SetVariable { name: String, value: MkValue },
+    UnsetVariable { name: String },
+}
+
+// Keep two input slots per source so changing its type never shifts another
+// binding's unfinished text or the common step fields during host transfers.
+fn compose_source(source: &mut MkValueSource, pair: &[&str]) -> Result<(), &'static str> {
+    match source {
+        MkValueSource::Variable { name } => *name = pair[0].to_owned(),
+        MkValueSource::Literal(value) => match value {
+            MkValue::String(text) => *text = pair[0].to_owned(),
+            MkValue::Number(number) => {
+                *number = pair[0].trim().parse::<f64>().ok()
+                    .filter(|n| n.is_finite()).ok_or("Enter a finite number.")?;
+            }
+            MkValue::Point(point) => {
+                point.x = pair[0].trim().parse().map_err(|_| "Enter a whole X coordinate.")?;
+                point.y = pair[1].trim().parse().map_err(|_| "Enter a whole Y coordinate.")?;
+            }
+            MkValue::Boolean(_) | MkValue::Null => {}
+        },
+    }
+    Ok(())
+}
+
+pub(super) fn source_fields(source: &MkValueSource) -> [String; 2] {
+    let first = match source {
+        MkValueSource::Variable { name } | MkValueSource::Literal(MkValue::String(name)) => name.clone(),
+        MkValueSource::Literal(MkValue::Number(number)) => number.to_string(),
+        MkValueSource::Literal(MkValue::Point(point)) => return [point.x.to_string(), point.y.to_string()],
+        MkValueSource::Literal(MkValue::Boolean(_) | MkValue::Null) => String::new(),
+    };
+    [first, String::new()]
+}
+
+impl Payload {
+    pub fn from_action(action: MkAction) -> Option<Self> {
+        let Some(kind) = Kind::of(&action) else {
+            return Some(Self::Legacy(action));
+        };
+        Some(match action {
+            MkAction::Delay(original) => Self::Delay {
+                mode: original.mode,
+                original,
+            },
+            MkAction::KeyPress(key) | MkAction::KeyDown(key) | MkAction::KeyUp(key) => {
+                let extended = matches!(&key, MkKey::RawVirtualKey { extended: true, .. });
+                Self::Key {
+                    kind,
+                    key,
+                    picker: false,
+                    extended,
+                }
+            }
+            MkAction::Hotkey(keys) => Self::Hotkey {
+                keys,
+                picker: false,
+                extended: false,
+            },
+            MkAction::MouseScroll { axis, i32_delta } => Self::MouseScroll { axis, i32_delta },
+            MkAction::Text(payload) => Self::Text(payload),
+            MkAction::Notify(payload) => Self::Notify(payload),
+            MkAction::PlaySound(payload) => Self::PlaySound(payload),
+            MkAction::Process(payload) => Self::Process {
+                payload,
+                arguments_edited: false,
+            },
+            MkAction::LauncherCommand(payload) => Self::LauncherCommand(payload),
+            MkAction::Return(payload) => Self::Return(payload),
+            MkAction::CallMacro(payload) => Self::CallMacro(payload),
+            MkAction::MouseClick(payload) => Self::MouseClick {
+                clicks: payload.clicks,
+                draft: MouseClickDraft::new(&payload),
+            },
+            MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
+            MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
+            MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
+            MkAction::RepeatStart { count } => Self::Repeat(count),
+            MkAction::If(condition) => Self::If(condition),
+            MkAction::WhileStart { condition } => Self::While(condition),
+            MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
+            MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
+            MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
+            MkAction::SetVariable { name, value } => Self::SetVariable { name, value },
+            MkAction::UnsetVariable { name } => Self::UnsetVariable { name },
+            _ => return None,
+        })
+    }
+
+    pub fn values(&self) -> Vec<String> {
+        match self {
+            Self::Legacy(_) => Vec::new(),
+            Self::Delay { original, .. } => vec![
+                original.fixed_ms.to_string(),
+                original.minimum_ms.to_string(),
+                original.maximum_ms.to_string(),
+            ],
+            Self::Key {
+                key: MkKey::RawVirtualKey { vk, scan_code, .. },
+                ..
+            } => vec![String::new(), format!("{vk:X}"), format!("{scan_code:X}")],
+            Self::Key { .. } => vec![String::new(); 3],
+            Self::Hotkey { .. } => vec![String::new(); 3],
+            Self::MouseScroll { i32_delta, .. } => vec![
+                multi_launcher::mkmacro::editor_mutation::mouse_scroll_notches(*i32_delta)
+                    .map_or_else(String::new, |notches| notches.to_string()),
+                String::new(),
+                String::new(),
+            ],
+            Self::Text(_) => Vec::new(),
+            Self::Notify(payload) => vec![payload.title.clone()],
+            Self::PlaySound(_) => Vec::new(),
+            Self::Process { payload, .. } => vec![
+                payload.program.clone(),
+                payload.arguments.join(" "),
+                payload.working_directory.clone().unwrap_or_default(),
+            ],
+            Self::LauncherCommand(payload) => vec![payload.query.clone()],
+            Self::Return(payload) => payload.outputs.iter()
+                .flat_map(|binding| source_fields(&binding.source)).collect(),
+            Self::CallMacro(payload) => payload.arguments.iter()
+                .flat_map(|binding| source_fields(&binding.source))
+                .chain(payload.outputs.iter().map(|binding| binding.caller_variable.clone()))
+                .collect(),
+            Self::MouseClick { draft, clicks } => draft.values(*clicks),
+            Self::MouseMove(draft) => draft.values(),
+            Self::MouseDrag(draft) => draft.values(),
+            Self::Repeat(count) => vec![count.to_string()],
+            Self::If(_) | Self::While(_) => Vec::new(),
+            Self::WaitUntil { wait, .. } => vec![
+                wait.timeout_ms.to_string(),
+                wait.poll_interval_ms.to_string(),
+            ],
+            Self::ClickWithinRegion(payload) => [
+                payload.rect.x.to_string(),
+                payload.rect.y.to_string(),
+                payload.rect.width.to_string(),
+                payload.rect.height.to_string(),
+                payload.clicks.to_string(),
+                payload.edge_padding_px.to_string(),
+            ].into(),
+            Self::MouseButton { .. } => Vec::new(),
+            Self::SetVariable { name, value } => {
+                let (value, x, y) = match value {
+                    MkValue::String(value) => (value.clone(), String::new(), String::new()),
+                    MkValue::Number(value) => (value.to_string(), String::new(), String::new()),
+                    MkValue::Point(point) => {
+                        (String::new(), point.x.to_string(), point.y.to_string())
+                    }
+                    MkValue::Boolean(_) | MkValue::Null => {
+                        (String::new(), String::new(), String::new())
+                    }
+                };
+                vec![name.clone(), value, x, y]
+            }
+            Self::UnsetVariable { name } => vec![name.clone()],
+        }
+    }
+
+    pub fn variable_value_kind(&self) -> Option<VariableValueKind> {
+        match self {
+            Self::SetVariable { value, .. } => Some(VariableValueKind::of(value)),
+            _ => None,
+        }
+    }
+
+    pub fn select_variable_value_kind(&mut self, kind: VariableValueKind) -> bool {
+        let Self::SetVariable { value, .. } = self else {
+            return false;
+        };
+        if VariableValueKind::of(value) == kind {
+            return false;
+        }
+        *value = kind.default_value();
+        true
+    }
+
+    pub fn select_variable_boolean_value(&mut self, expected: bool, selected: bool) -> bool {
+        let Self::SetVariable {
+            value: MkValue::Boolean(current),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *current != expected {
+            return false;
+        }
+        *current = selected;
+        true
+    }
+
+    pub fn compose_condition(
+        &self,
+        condition: MkCondition,
+        fields: &[&str],
+    ) -> Result<MkAction, &'static str> {
+        match (self, fields) {
+            (Self::If(_), []) => Ok(MkAction::If(condition)),
+            (Self::While(_), []) => Ok(MkAction::WhileStart { condition }),
+            (Self::WaitUntil { .. }, [timeout, poll]) => Ok(MkAction::WaitUntil {
+                condition,
+                wait: MkWaitOptions {
+                    timeout_ms: region_number(
+                        timeout, 0..=86_400_000,
+                        "Timeout must be a whole number from 0 to 86,400,000 ms.",
+                    )?,
+                    poll_interval_ms: region_number(
+                        poll, 1..=86_400_000,
+                        "Poll must be a whole number from 1 to 86,400,000 ms.",
+                    )?,
+                },
+            }),
+            _ => Err("The condition editor fields changed."),
+        }
+    }
+
+    pub fn compose<'a>(&self, fields: impl AsRef<[&'a str]>) -> Result<MkAction, &'static str> {
+        let fields = fields.as_ref();
+        match self {
+            Self::Legacy(action) if fields.is_empty() => Ok(action.clone()),
+            Self::Legacy(_) => Err("Legacy action fields changed."),
+            Self::Delay { original, mode } => {
+                let fields = fields.try_into().map_err(|_| "Delay fields changed.")?;
+                update_delay(original.clone(), *mode, fields).map(MkAction::Delay)
+            }
+            Self::Key { kind, key, .. } => {
+                if let Some(reason) = key_validation_error(key) {
+                    return Err(reason);
+                }
+                Ok(match kind {
+                    Kind::Press => MkAction::KeyPress(key.clone()),
+                    Kind::Down => MkAction::KeyDown(key.clone()),
+                    Kind::Up => MkAction::KeyUp(key.clone()),
+                    Kind::Delay
+                    | Kind::Hotkey
+                    | Kind::Text
+                    | Kind::Notify
+                    | Kind::PlaySound
+                    | Kind::Process
+                    | Kind::Return
+                    | Kind::CallMacro
+                    | Kind::LauncherCommand
+                    | Kind::MouseScroll
+                    | Kind::MouseClick
+                    | Kind::MouseDown
+                    | Kind::MouseUp
+                    | Kind::ClickWithinRegion
+                    | Kind::Repeat
+                    | Kind::If
+                    | Kind::While
+                    | Kind::WaitUntil
+                    | Kind::SetVariable
+                    | Kind::UnsetVariable
+                    | Kind::MouseMove
+                    | Kind::MouseDrag => {
+                        return Err("The action type changed.");
+                    }
+                })
+            }
+            Self::Hotkey { keys, .. } => Ok(MkAction::Hotkey(keys.clone())),
+            Self::MouseScroll { axis, i32_delta } => {
+                let mut delta = *i32_delta;
+                if multi_launcher::mkmacro::editor_mutation::mouse_scroll_notches(delta).is_some() {
+                    let notches = fields
+                        .first()
+                        .ok_or("Mouse Scroll fields changed.")?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a whole notch count within the supported range.")?;
+                    multi_launcher::mkmacro::editor_mutation::apply_mouse_scroll_notches(
+                        *axis, &mut delta, notches,
+                    )?;
+                }
+                Ok(MkAction::MouseScroll {
+                    axis: *axis,
+                    i32_delta: delta,
+                })
+            }
+            Self::Text(_) => Err("The Text editor is unavailable."),
+            Self::Notify(payload) => {
+                let [title, description] = fields else {
+                    return Err("Notify fields changed.");
+                };
+                if title.trim().is_empty() {
+                    return Err(EMPTY_NOTIFY_TITLE);
+                }
+                Ok(MkAction::Notify(MkNotifyPayload {
+                    title: (*title).to_owned(),
+                    description: (*description).to_owned(),
+                    kind: payload.kind,
+                    duration: payload.duration,
+                    show_symbol: payload.show_symbol,
+                }))
+            }
+            Self::PlaySound(payload) => {
+                if !fields.is_empty() {
+                    return Err("Play Sound fields changed.");
+                }
+                Ok(MkAction::PlaySound(payload.clone()))
+            }
+            Self::Process {
+                payload: original,
+                arguments_edited,
+            } => {
+                let [program, arguments, working_directory] = fields else {
+                    return Err("Run Program fields changed.");
+                };
+                let arguments = if *arguments_edited {
+                    shlex::split(*arguments).unwrap_or_else(|| vec![(*arguments).to_owned()])
+                } else {
+                    original.arguments.clone()
+                };
+                let working_directory = if working_directory.trim().is_empty() {
+                    None
+                } else {
+                    Some((*working_directory).to_owned())
+                };
+                Ok(MkAction::Process(MkProcessPayload {
+                    program: (*program).to_owned(),
+                    arguments,
+                    working_directory,
+                    wait: original.wait,
+                }))
+            }
+            Self::CallMacro(payload) => {
+                let count = payload.arguments.len() * 2;
+                if fields.len() != count + payload.outputs.len() {
+                    return Err("Call Macro fields changed.");
+                }
+                let mut draft = payload.clone();
+                for (binding, pair) in draft.arguments.iter_mut().zip(fields[..count].chunks_exact(2)) {
+                    compose_source(&mut binding.source, pair)?;
+                }
+                for (binding, name) in draft.outputs.iter_mut().zip(&fields[count..]) {
+                    binding.caller_variable = (*name).to_owned();
+                }
+                Ok(MkAction::CallMacro(draft))
+            }
+            Self::LauncherCommand(original) => {
+                let [query] = fields else {
+                    return Err("Launcher Command fields changed.");
+                };
+                let query = *query;
+                Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                    query: query.to_owned(),
+                    legacy_resolved_action: if query == original.query.as_str() {
+                        original.legacy_resolved_action.clone()
+                    } else {
+                        None
+                    },
+                }))
+            }
+            Self::Return(payload) => {
+                if fields.len() != payload.outputs.len() * 2 {
+                    return Err("Return fields changed.");
+                }
+                let mut draft = payload.clone();
+                for (binding, pair) in draft.outputs.iter_mut().zip(fields.chunks_exact(2)) {
+                    compose_source(&mut binding.source, pair)?;
+                }
+                Ok(MkAction::Return(draft))
+            }
+            Self::MouseClick { draft, .. } => draft.compose(fields),
+            Self::MouseMove(draft) => draft.compose(fields),
+            Self::MouseDrag(draft) => draft.compose(fields),
+            Self::If(_) | Self::While(_) | Self::WaitUntil { .. } => Err("The condition editor is unavailable."),
+            Self::Repeat(_) => {
+                let [count] = fields else {
+                    return Err("Repeat count field changed.");
+                };
+                let count = region_number(
+                    count,
+                    1..=multi_launcher::mkmacro::editor_mutation::MAX_REPEAT_BLOCK_COUNT,
+                    "Repeat count must be a whole number from 1 to 1,000,000.",
+                )?;
+                Ok(MkAction::RepeatStart { count })
+            }
+            Self::ClickWithinRegion(payload) => {
+                let [x, y, width, height, clicks, padding] = fields else {
+                    return Err("Click Within Region fields changed.");
+                };
+                let rect = compose_region_rect([x, y, width, height])?;
+                let clicks = region_number(clicks, 1..=1_000_000, "Enter a click count from 1 to 1,000,000.")?;
+                let edge_padding_px = region_number(padding, 0..=100_000_000, "Enter a valid edge padding.")?;
+                multi_launcher::mkmacro::executor::usable_region(rect, edge_padding_px)
+                    .map_err(|_| "Edge padding leaves no usable area inside the rectangle.")?;
+                Ok(MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
+                    rect,
+                    button: payload.button.clone(),
+                    clicks,
+                    edge_padding_px,
+                }))
+            }
+            Self::MouseButton { edge, button } => {
+                if !fields.is_empty() {
+                    return Err("Mouse button fields changed.");
+                }
+                Ok(match edge {
+                    MouseButtonEdge::Down => MkAction::MouseDown(button.clone()),
+                    MouseButtonEdge::Up => MkAction::MouseUp(button.clone()),
+                })
+            }
+            Self::SetVariable { value, .. } => {
+                let [name, value_field, x, y] = fields else {
+                    return Err("Set Variable fields changed.");
+                };
+                validate_variable_name(name)?;
+                let value = match value {
+                    MkValue::String(_) => MkValue::String((*value_field).to_owned()),
+                    MkValue::Number(_) => MkValue::Number(
+                        value_field
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|number| number.is_finite())
+                            .ok_or("Enter a finite number.")?,
+                    ),
+                    MkValue::Boolean(value) => MkValue::Boolean(*value),
+                    MkValue::Point(_) => {
+                        let coordinate = |field: &str| {
+                            field.trim().parse::<i32>().map_err(|_| {
+                                "Enter a signed whole number for each point coordinate."
+                            })
+                        };
+                        MkValue::Point(MkPoint {
+                            x: coordinate(x)?,
+                            y: coordinate(y)?,
+                        })
+                    }
+                    MkValue::Null => MkValue::Null,
+                };
+                Ok(MkAction::SetVariable {
+                    name: (*name).to_owned(),
+                    value,
+                })
+            }
+            Self::UnsetVariable { .. } => {
+                let [name] = fields else {
+                    return Err("Unset Variable fields changed.");
+                };
+                validate_variable_name(name)?;
+                Ok(MkAction::UnsetVariable {
+                    name: (*name).to_owned(),
+                })
+            }
+        }
+    }
+
+    pub fn mark_launcher_query_edited(&mut self) -> bool {
+        match self {
+            Self::LauncherCommand(payload) => payload.legacy_resolved_action.take().is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn mark_process_arguments_edited(&mut self) -> bool {
+        match self {
+            Self::Process {
+                arguments_edited, ..
+            } if !*arguments_edited => {
+                *arguments_edited = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn compose_text(&self, value: &str) -> Result<MkAction, &'static str> {
+        let Self::Text(original) = self else {
+            return Err("The action type changed.");
+        };
+        Ok(MkAction::Text(MkTextPayload {
+            text: value.to_owned(),
+            mode: original.mode.clone(),
+        }))
+    }
+
+    pub fn coordinate_target_at(&self, fields_start: usize) -> Option<ClickTarget> {
+        match self {
+            Self::MouseClick { draft, .. } if fields_start == 0 => Some(draft.target()),
+            Self::MouseMove(draft) if fields_start == 0 => Some(draft.target()),
+            Self::MouseDrag(draft) if fields_start == 0 => Some(draft.target(DragEndpoint::Start)),
+            Self::MouseDrag(draft) if fields_start == COORDINATE_FIELD_COUNT =>
+                Some(draft.target(DragEndpoint::Destination)),
+            _ => None,
+        }
+    }
+
+    pub fn mouse_button_mut(&mut self) -> Option<&mut MkMouseButton> {
+        match self {
+            Self::MouseClick { draft, .. } => Some(&mut draft.button),
+            Self::MouseDrag(draft) => Some(&mut draft.button),
+            Self::ClickWithinRegion(payload) => Some(&mut payload.button),
+            Self::MouseButton { button, .. } => Some(button),
+            _ => None,
+        }
+    }
+}
+
+fn region_number<T: std::str::FromStr + PartialOrd>(
+    field: &str,
+    range: std::ops::RangeInclusive<T>,
+    error: &'static str,
+) -> Result<T, &'static str> {
+    field.trim().parse::<T>().ok().filter(|value| range.contains(value)).ok_or(error)
+}
+
+pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<ScreenRect, &'static str> {
+    let coordinate = |field| region_number(field, -10_000_000..=10_000_000, "Enter a valid screen coordinate.");
+    let dimension = |field| region_number(field, 1..=100_000_000, "Enter a positive rectangle dimension.");
+    let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
+    rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
+    Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_repeat_action_draft_keeps_count_defaults_and_bounds() {
+    assert_eq!(Kind::Repeat.category(), "Logic");
+    assert!(Kind::Repeat.matches_query("repeat"));
+    let default = Kind::Repeat.default_action();
+    assert_eq!(default, MkAction::RepeatStart { count: 5 });
+    let draft = Payload::from_action(default.clone()).unwrap();
+    assert_eq!(draft.values(), ["5"]);
+    assert_eq!(draft.compose(["5"]), Ok(default));
+    assert_eq!(draft.compose(["1000000"]), Ok(MkAction::RepeatStart { count: 1_000_000 }));
+    for invalid in ["", "0", "-1", "1000001", "2.5"] {
+        assert!(draft.compose([invalid]).is_err());
+    }
+    assert!(Kind::of(&MkAction::RepeatEnd).is_none());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_annotation_editor_roundtrips_else_and_end_if_payloads_exactly() {
+    for action in [MkAction::Else, MkAction::EndIf] {
+        assert!(Kind::of(&action).is_none());
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert!(matches!(&draft, Payload::Legacy(saved) if saved == &action));
+        assert!(draft.values().is_empty());
+        assert_eq!(draft.compose(&[] as &[&str]), Ok(action));
+        assert!(draft.compose(["unexpected"]).is_err());
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn click_within_region_draft_validates_geometry_clicks_and_padding() {
+    let default = Kind::ClickWithinRegion.default_action();
+    let draft = Payload::from_action(default.clone()).unwrap();
+    assert_eq!(draft.compose(["0", "0", "100", "100", "1", "0"]), Ok(default));
+    let selected = draft.compose(["-120", "740", "110", "95", "2", "3"]).unwrap();
+    let MkAction::ClickWithinRegion(selected) = selected else { panic!("expected a region action") };
+    assert_eq!(selected.rect, ScreenRect::new(-120, 740, 110, 95));
+    assert_eq!(selected.clicks, 2);
+    assert_eq!(selected.edge_padding_px, 3);
+    assert!(draft.compose(["0", "0", "100", "100", "0", "0"]).is_err());
+    assert!(draft.compose(["0", "0", "0", "100", "1", "0"]).is_err());
+    assert!(draft.compose(["0", "0", "100", "100", "1", "50"]).is_err());
+}
+
+pub(super) fn toggle_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
+    if let Some(index) = keys.iter().position(|current| current == &key) {
+        if keys.len() > 1 {
+            keys.remove(index);
+        }
+    } else {
+        keys.push(key);
+    }
+}
+
+pub(super) fn append_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
+    if !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
+pub(super) fn raw_key(vk: &str, scan: &str, extended: bool) -> Result<MkKey, &'static str> {
+    let hex = |text: &str| {
+        let text = text.trim();
+        let digits = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .unwrap_or(text);
+        if digits.is_empty() {
+            Ok(0)
+        } else {
+            u16::from_str_radix(digits, 16)
+                .map_err(|_| "Use hexadecimal VK and Scan values from 0 to FFFF.")
+        }
+    };
+    let key = MkKey::RawVirtualKey {
+        vk: hex(vk)?,
+        scan_code: hex(scan)?,
+        extended,
+    };
+    if let Some(reason) = key_validation_error(&key) {
+        return Err(reason);
+    }
+    Ok(key)
+}
+
+pub(super) fn matching_keys(query: &str) -> Vec<(usize, MkKey, String)> {
+    let query = query.trim().to_ascii_lowercase();
+    key_inventory()
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let name = display_name(&key);
+            (index, key, name)
+        })
+        .filter(|(_, _, name)| name.to_ascii_lowercase().contains(&query))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ErrorChoice, Kind, MkDelayPayload, MkErrorPolicy, MkKey, MkRetry, MkStep,
+        MkStepMetadata, MkTextMode, MkTextPayload, Payload, StepSettings, VariableValueKind,
+        VARIABLE_FIELD_COUNT, VARIABLE_NAME_FIELD, VARIABLE_POINT_X_FIELD,
+        VARIABLE_POINT_Y_FIELD, VARIABLE_VALUE_FIELD, append_hotkey_key, matching_keys, raw_key,
+        toggle_hotkey_key,
+    };
+    use super::super::action_edit_matches;
+    use multi_launcher::mkmacro::{
+        MkAction, MkCondition, MkLauncherCommandPayload, MkPoint, MkStepAccent, MkValue,
+        MkWaitOptions,
+    };
+    use multi_launcher::actions::Action;
+
+    #[test]
+    fn mkmacro_launcher_command_catalog_uses_stock_default_and_canonical_payload() {
+        let kind = Kind::LauncherCommand;
+        assert_eq!(kind.name(), "Launcher Command");
+        assert_eq!(kind.category(), "Programs & Launcher");
+        assert!(Kind::ALL.contains(&kind));
+        for term in ["launcher command", "programs", "run", "launch"] {
+            assert!(kind.matches_query(term), "missing catalog match for {term}");
+        }
+
+        let expected = MkAction::LauncherCommand(MkLauncherCommandPayload {
+            query: "note list".into(),
+            legacy_resolved_action: None,
+        });
+        assert_eq!(kind.default_action(), expected);
+        assert_eq!(Kind::of(&expected), Some(kind));
+
+        let draft = Payload::from_action(expected.clone()).unwrap();
+        assert_eq!(draft.values(), ["note list"]);
+        assert_eq!(draft.compose(["note list"]), Ok(expected.clone()));
+        let edited = draft.compose(["note open daily-note"]).unwrap();
+        assert!(action_edit_matches(&expected, &edited));
+        assert_eq!(
+            edited,
+            MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "note open daily-note".into(),
+                legacy_resolved_action: None,
+            }),
+        );
+        assert!(draft.compose([]).is_err());
+        assert!(draft.compose(["note list", "unexpected"]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_launcher_command_preserves_only_an_unedited_migrated_action() {
+        let original = MkAction::LauncherCommand(MkLauncherCommandPayload {
+            query: " old query ".into(),
+            legacy_resolved_action: Some(Action {
+                label: "Old".into(),
+                desc: String::new(),
+                action: "old.exe".into(),
+                args: Some("--flag".into()),
+            }),
+        });
+        let draft = Payload::from_action(original.clone()).unwrap();
+        assert_eq!(draft.values(), [" old query "]);
+        assert_eq!(draft.compose([" old query "]), Ok(original.clone()));
+        assert_eq!(
+            draft.compose(["old query"]),
+            Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: "old query".into(),
+                legacy_resolved_action: None,
+            })),
+        );
+
+        let mut edited_then_restored = Payload::from_action(original).unwrap();
+        assert!(edited_then_restored.mark_launcher_query_edited());
+        assert!(!edited_then_restored.mark_launcher_query_edited());
+        assert_eq!(
+            edited_then_restored.compose([" old query "]),
+            Ok(MkAction::LauncherCommand(MkLauncherCommandPayload {
+                query: " old query ".into(),
+                legacy_resolved_action: None,
+            })),
+        );
+    }
+
+    #[test]
+    fn mkmacro_wait_until_catalog_uses_stock_timing_defaults() {
+        let kind = Kind::WaitUntil;
+        assert_eq!(kind.name(), "Wait Until");
+        assert_eq!(kind.category(), "Timing");
+        assert_eq!(
+            Kind::ALL.into_iter().filter(|kind| kind.category() == "Timing").collect::<Vec<_>>(),
+            [Kind::Delay, kind],
+        );
+        for term in ["wait until", "timing", "wait for a condition", "condition"] {
+            assert!(kind.matches_query(term));
+        }
+        let action = kind.default_action();
+        assert_eq!(Kind::of(&action), Some(kind));
+        assert_eq!(action, MkAction::WaitUntil {
+            condition: MkCondition::All { conditions: vec![] },
+            wait: MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 },
+        });
+        assert_eq!(Payload::from_action(action).unwrap().values(), ["5000", "100"]);
+    }
+
+    #[test]
+    fn mkmacro_wait_until_composes_edited_condition_and_preserves_infinite_wait() {
+        let original = Kind::WaitUntil.default_action();
+        let draft = Payload::from_action(original.clone()).unwrap();
+        let condition = MkCondition::Not {
+            condition: Box::new(MkCondition::WindowExists { matcher: Default::default() }),
+        };
+        let edited = draft.compose_condition(condition.clone(), &["0", "1"]).unwrap();
+        assert!(action_edit_matches(&original, &edited));
+        assert!(!action_edit_matches(&MkAction::If(condition.clone()), &edited));
+        let reopened = Payload::from_action(edited.clone()).unwrap();
+        let Payload::WaitUntil { condition: saved, wait } = &reopened else {
+            panic!("expected a Wait Until draft");
+        };
+        assert_eq!(saved, &condition);
+        assert_eq!(wait.timeout_duration(), None);
+        assert_eq!(reopened.values(), ["0", "1"]);
+        assert_eq!(reopened.compose_condition(saved.clone(), &["0", "1"]), Ok(edited));
+        assert_eq!(draft.values(), ["5000", "100"]);
+    }
+
+    #[test]
+    fn mkmacro_condition_composition_keeps_if_and_while_openers_distinct() {
+        let condition = MkCondition::Any { conditions: vec![] };
+        for (kind, expected) in [
+            (Kind::If, MkAction::If(condition.clone())),
+            (Kind::While, MkAction::WhileStart { condition: condition.clone() }),
+        ] {
+            let draft = Payload::from_action(kind.default_action()).unwrap();
+            assert_eq!(draft.compose_condition(condition.clone(), &[]), Ok(expected));
+            assert!(draft.compose_condition(condition.clone(), &["0", "100"]).is_err());
+        }
+    }
+
+    #[test]
+    fn mkmacro_wait_until_checks_both_ranges_and_requires_condition_editor() {
+        let draft = Payload::from_action(Kind::WaitUntil.default_action()).unwrap();
+        let condition = MkCondition::All { conditions: vec![] };
+        assert!(draft.compose(["0", "1"]).is_err());
+        assert!(draft.compose_condition(condition.clone(), &["0"]).is_err());
+        for fields in [
+            ["-1", "1"], ["86400001", "1"], ["", "1"],
+            ["0", "0"], ["0", "86400001"], ["0", "1.5"],
+        ] {
+            assert!(draft.compose_condition(condition.clone(), &fields).is_err());
+        }
+        assert_eq!(
+            draft.compose_condition(condition.clone(), &["86400000", "86400000"]),
+            Ok(MkAction::WaitUntil {
+                condition,
+                wait: MkWaitOptions { timeout_ms: 86_400_000, poll_interval_ms: 86_400_000 },
+            }),
+        );
+    }
+
+    #[test]
+    fn mkmacro_mouse_button_edges_round_trip_exact_variants_and_stock_choices() {
+        use super::MkMouseButton::{Left, Middle, Right, X1, X2};
+        assert_eq!(
+            Kind::ALL.into_iter().filter(|kind| kind.category() == "Mouse").collect::<Vec<_>>(),
+            [Kind::MouseMove, Kind::MouseDrag, Kind::MouseClick, Kind::ClickWithinRegion, Kind::MouseDown, Kind::MouseUp, Kind::MouseScroll]
+        );
+        for (kind, action) in [
+            (Kind::MouseDown, MkAction::MouseDown as fn(super::MkMouseButton) -> MkAction),
+            (Kind::MouseUp, MkAction::MouseUp),
+        ] {
+            assert_eq!(kind.default_action(), action(Left));
+            let mut draft = Payload::from_action(kind.default_action()).unwrap();
+            assert!(draft.values().is_empty());
+            assert!(draft.compose(["unexpected"]).is_err());
+            for button in [Left, Right, Middle, X1, X2] {
+                *draft.mouse_button_mut().unwrap() = button.clone();
+                let expected = action(button);
+                assert_eq!(draft.compose([]).unwrap(), expected);
+                let reopened = Payload::from_action(expected.clone()).unwrap();
+                assert_eq!(Kind::of(&expected), Some(kind));
+                assert_eq!(reopened.compose([]).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mkmacro_mouse_drag_defaults_and_edits_endpoints_independently() {
+        use super::{CLICK_COUNT, CLICK_X, CLICK_Y, DragEndpoint, ClickTarget,
+            MkCoordinateTarget, MkMouseButton, MkMouseDragPayload, MkPoint};
+        let point = MkCoordinateTarget::Screen { point: MkPoint::default() };
+        let stock = MkAction::MouseDrag(MkMouseDragPayload {
+            from: point.clone(), to: point, button: MkMouseButton::Left, duration_ms: 400,
+        });
+        assert_eq!(Kind::MouseDrag.default_action(), stock);
+        assert_eq!(Kind::of(&stock), Some(Kind::MouseDrag));
+        let mut editor = Payload::from_action(stock.clone()).unwrap();
+        let mut fields = editor.values();
+        let compose = |editor: &Payload, fields: &[String]| {
+            editor.compose(fields.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(compose(&editor, &fields), Ok(stock));
+        let Payload::MouseDrag(draft) = &mut editor else { panic!("expected Drag"); };
+        draft.select_target(DragEndpoint::Destination, ClickTarget::ActiveWindow);
+        draft.button = MkMouseButton::Right;
+        fields[CLICK_X] = "-12".into();
+        fields[DragEndpoint::Destination.fields_start() + CLICK_Y] = "34".into();
+        fields[CLICK_COUNT] = "750".into();
+        assert_eq!(compose(&editor, &fields), Ok(MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::Screen { point: MkPoint { x: -12, y: 0 } },
+            to: MkCoordinateTarget::ActiveWindow { point: MkPoint { x: 0, y: 34 } },
+            button: MkMouseButton::Right, duration_ms: 750,
+        })));
+        fields[DragEndpoint::Destination.fields_start() + CLICK_Y] = "invalid".into();
+        assert!(compose(&editor, &fields).is_err());
+    }
+
+    #[test]
+    fn mkmacro_mouse_drag_retains_opaque_targets_and_refuses_legacy_current_position() {
+        use super::{DragEndpoint, ClickTarget, MkCoordinateTarget, MkMouseButton,
+            MkMouseDragPayload, MkPoint};
+        let action = MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::Variable { name: "opaque-start".into() },
+            to: MkCoordinateTarget::Screen { point: MkPoint { x: 3, y: -5 } },
+            button: MkMouseButton::X2, duration_ms: u64::MAX,
+        });
+        let mut editor = Payload::from_action(action.clone()).unwrap();
+        let Payload::MouseDrag(draft) = &mut editor else { panic!("expected Drag"); };
+        draft.select_target(DragEndpoint::Start, ClickTarget::Screen);
+        let fields = editor.values();
+        assert_eq!(editor.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
+        let invalid = Payload::from_action(MkAction::MouseDrag(MkMouseDragPayload {
+            from: MkCoordinateTarget::CurrentPosition,
+            to: MkCoordinateTarget::Screen { point: MkPoint::default() },
+            button: MkMouseButton::Left, duration_ms: 400,
+        })).unwrap();
+        let fields = invalid.values();
+        assert!(invalid.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+    }
+
+    #[test]
+    fn mkmacro_mouse_click_round_trips_ordinary_targets_and_all_mouse_buttons() {
+        use super::{
+            ClickTarget, MkCoordinateTarget as Target, MkMouseButton, MkMousePayload, MkPoint,
+            MkWindowMatcher,
+        };
+        let default = MkAction::MouseClick(MkMousePayload {
+            target: Target::Screen {
+                point: MkPoint::default(),
+            },
+            button: MkMouseButton::Left,
+            clicks: 1,
+        });
+        assert_eq!(Kind::MouseClick.default_action(), default);
+        assert_eq!(Kind::of(&default), Some(Kind::MouseClick));
+        let point = MkPoint {
+            x: i32::MIN,
+            y: i32::MAX,
+        };
+        let matcher = MkWindowMatcher {
+            process: Some("example.exe".into()),
+            title_regex: Some("^Title".into()),
+            title: Some("retained compatibility field".into()),
+            class: Some("ExampleClass".into()),
+        };
+        for (choice, target) in [
+            (ClickTarget::CurrentPosition, Target::CurrentPosition),
+            (ClickTarget::Screen, Target::Screen { point }),
+            (ClickTarget::ActiveWindow, Target::ActiveWindow { point }),
+            (
+                ClickTarget::MatchedWindow,
+                Target::WindowClient { matcher, point },
+            ),
+        ] {
+            for button in [
+                MkMouseButton::Left,
+                MkMouseButton::Right,
+                MkMouseButton::Middle,
+                MkMouseButton::X1,
+                MkMouseButton::X2,
+            ] {
+                let original = MkAction::MouseClick(MkMousePayload {
+                    target: target.clone(),
+                    button,
+                    clicks: 1_000_000,
+                });
+                let editor = Payload::from_action(original.clone()).unwrap();
+                assert!(
+                    matches!(&editor, Payload::MouseClick { draft, .. } if draft.target() == choice)
+                );
+                let values = editor.values();
+                assert_eq!(
+                    editor
+                        .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                        .unwrap(),
+                    original
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mkmacro_mouse_click_rejects_invalid_coordinates_count_and_matcher() {
+        use super::{CLICK_CLASS, CLICK_COUNT, CLICK_REGEX, CLICK_TITLE, CLICK_X, ClickTarget};
+        let mut editor = Payload::from_action(Kind::MouseClick.default_action()).unwrap();
+        let mut values = editor.values();
+        let compose = |editor: &Payload, values: &[String]| {
+            editor.compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for count in ["0", "1000001", "-2", "1.5"] {
+            values[CLICK_COUNT] = count.into();
+            assert!(compose(&editor, &values).is_err());
+        }
+        values[CLICK_COUNT] = "2".into();
+        values[CLICK_X] = "2147483648".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_X] = "-12".into();
+        let Payload::MouseClick { draft, .. } = &mut editor else {
+            panic!("click draft")
+        };
+        draft.select_target(ClickTarget::MatchedWindow);
+        values[CLICK_TITLE] = "  ".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_TITLE].clear();
+        values[CLICK_REGEX] = "[".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_REGEX].clear();
+        values[CLICK_CLASS] = "Class".into();
+        assert!(compose(&editor, &values).is_ok());
+        assert!(editor.compose(["0", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_mouse_click_advanced_targets_stay_exact_when_editing_button_and_count() {
+        use super::{
+            CLICK_COUNT, CLICK_X, ClickTarget, MkCoordinateTarget as Target, MkMouseButton,
+            MkMousePayload, MkPoint,
+        };
+        use multi_launcher::mkmacro::MkImageRef;
+        for target in [
+            Target::Variable {
+                name: "destination".into(),
+            },
+            Target::Image {
+                image: MkImageRef::from_filename("target.png"),
+                offset: MkPoint { x: -5, y: 62 },
+            },
+            Target::Pixel {
+                search_id: 123,
+                offset: MkPoint { x: 7, y: -8 },
+            },
+        ] {
+            let original = MkAction::MouseClick(MkMousePayload {
+                target: target.clone(),
+                button: MkMouseButton::Left,
+                clicks: 1,
+            });
+            let mut editor = Payload::from_action(original).unwrap();
+            let mut values = editor.values();
+            let Payload::MouseClick { draft, .. } = &mut editor else {
+                panic!("click draft")
+            };
+            draft.select_target(ClickTarget::Screen);
+            assert_eq!(draft.target(), ClickTarget::Retained);
+            assert!(draft.retained_target_label().is_some());
+            draft.button = MkMouseButton::X2;
+            values[CLICK_COUNT] = "12".into();
+            values[CLICK_X] = "ignored".into();
+            assert_eq!(
+                editor
+                    .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                    .unwrap(),
+                MkAction::MouseClick(MkMousePayload {
+                    target,
+                    button: MkMouseButton::X2,
+                    clicks: 12
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn mkmacro_mouse_move_defaults_and_preserves_stock_targets_and_duration() {
+        use super::{
+            CLICK_COUNT, CLICK_PROCESS, CLICK_TITLE, CLICK_X, CLICK_Y, Kind,
+            MkCoordinateTarget as Target, MkMouseMovePayload, MkPoint, MoveMode, Payload,
+        };
+        use multi_launcher::mkmacro::MkWindowMatcher;
+
+        let default = MkAction::MouseMove(MkMouseMovePayload {
+            target: Target::Screen {
+                point: MkPoint::default(),
+            },
+            duration_ms: 0,
+        });
+        assert_eq!(Kind::MouseMove.default_action(), default);
+        assert_eq!(Kind::of(&default), Some(Kind::MouseMove));
+        assert_eq!(Kind::MouseMove.name(), "Mouse Move");
+        assert_eq!(Kind::MouseMove.category(), "Mouse");
+        let instant = Payload::from_action(default.clone()).unwrap();
+        assert_eq!(instant.values(), ["0", "0", "0", "", "", "", ""]);
+        assert_eq!(
+            instant
+                .compose(
+                    instant
+                        .values()
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                )
+                .unwrap(),
+            default
+        );
+
+        let stock = MkAction::MouseMove(MkMouseMovePayload {
+            target: Target::ActiveWindow {
+                point: MkPoint { x: -25, y: 60 },
+            },
+            duration_ms: 300,
+        });
+        let mut smooth = Payload::from_action(stock.clone()).unwrap();
+        let values = smooth.values();
+        assert_eq!(values[CLICK_X], "-25");
+        assert_eq!(values[CLICK_Y], "60");
+        assert_eq!(values[CLICK_COUNT], "300");
+        assert_eq!(
+            smooth
+                .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .unwrap(),
+            stock
+        );
+
+        let Payload::MouseMove(draft) = &mut smooth else {
+            panic!("Mouse Move should use its retained action editor")
+        };
+        draft.select_mode(MoveMode::Instant);
+        let mut values = smooth.values();
+        values[CLICK_COUNT] = "ignored".into();
+        assert_eq!(
+            smooth
+                .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .unwrap(),
+            MkAction::MouseMove(MkMouseMovePayload {
+                target: Target::ActiveWindow {
+                    point: MkPoint { x: -25, y: 60 },
+                },
+                duration_ms: 0,
+            })
+        );
+
+        let Payload::MouseMove(draft) = &mut smooth else {
+            panic!("Mouse Move should use its retained action editor")
+        };
+        draft.select_mode(MoveMode::Smooth);
+        let mut values = smooth.values();
+        values[CLICK_COUNT] = "86400000".into();
+        assert!(
+            smooth
+                .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .is_ok()
+        );
+        for invalid in ["0", "86400001", "1.5", "nope"] {
+            values[CLICK_COUNT] = invalid.into();
+            assert!(
+                smooth
+                    .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+
+        let matched = MkAction::MouseMove(MkMouseMovePayload {
+            target: Target::WindowClient {
+                matcher: MkWindowMatcher {
+                    process: Some("example.exe".into()),
+                    title: Some("Editor".into()),
+                    title_regex: None,
+                    class: None,
+                },
+                point: MkPoint { x: -25, y: 60 },
+            },
+            duration_ms: 300,
+        });
+        let matched_draft = Payload::from_action(matched.clone()).unwrap();
+        assert_eq!(matched_draft.values()[CLICK_PROCESS], "example.exe");
+        assert_eq!(matched_draft.values()[CLICK_TITLE], "Editor");
+        assert_eq!(
+            matched_draft
+                .compose(
+                    matched_draft
+                        .values()
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                )
+                .unwrap(),
+            matched
+        );
+    }
+
+    #[test]
+    fn mkmacro_mouse_move_current_position_requires_replacement_and_advanced_targets_stay_exact() {
+        use super::{
+            CLICK_COUNT, ClickTarget, MkCoordinateTarget as Target, MkMouseMovePayload, MkPoint,
+            MoveMode, Payload,
+        };
+        use multi_launcher::mkmacro::MkImageRef;
+
+        let legacy = MkAction::MouseMove(MkMouseMovePayload {
+            target: Target::CurrentPosition,
+            duration_ms: 0,
+        });
+        let mut legacy_draft = Payload::from_action(legacy).unwrap();
+        let mut values = legacy_draft.values();
+        assert!(
+            legacy_draft
+                .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .is_err()
+        );
+        let Payload::MouseMove(draft) = &mut legacy_draft else {
+            panic!("Mouse Move should use its retained action editor")
+        };
+        assert_eq!(draft.target(), ClickTarget::CurrentPosition);
+        draft.select_target(ClickTarget::Screen);
+        draft.select_mode(MoveMode::Smooth);
+        values[CLICK_COUNT] = "250".into();
+        assert_eq!(
+            legacy_draft
+                .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                .unwrap(),
+            MkAction::MouseMove(MkMouseMovePayload {
+                target: Target::Screen {
+                    point: MkPoint::default(),
+                },
+                duration_ms: 250,
+            })
+        );
+
+        for target in [
+            Target::Variable {
+                name: "destination".into(),
+            },
+            Target::Image {
+                image: MkImageRef::from_filename("target.png"),
+                offset: MkPoint { x: -5, y: 62 },
+            },
+            Target::Pixel {
+                search_id: 123,
+                offset: MkPoint { x: 7, y: -8 },
+            },
+        ] {
+            let original = MkAction::MouseMove(MkMouseMovePayload {
+                target: target.clone(),
+                duration_ms: 300,
+            });
+            let mut editor = Payload::from_action(original).unwrap();
+            let mut values = editor.values();
+            let Payload::MouseMove(draft) = &mut editor else {
+                panic!("Mouse Move should use its retained action editor")
+            };
+            assert_eq!(draft.target(), ClickTarget::Retained);
+            assert!(draft.retained_target_label().is_some());
+            draft.select_target(ClickTarget::Screen);
+            draft.select_mode(MoveMode::Instant);
+            values[CLICK_COUNT] = "ignored".into();
+            assert_eq!(
+                editor
+                    .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                    .unwrap(),
+                MkAction::MouseMove(MkMouseMovePayload {
+                    target,
+                    duration_ms: 0,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn mkmacro_text_draft_keeps_exact_unicode_newlines_and_mode() {
+        let default = Payload::from_action(Kind::Text.default_action()).unwrap();
+        let text = "Málaga λ\r\nSecond line\nÉlan — paste draft \r\n";
+        assert_eq!(
+            default.compose_text(text).unwrap(),
+            MkAction::Text(MkTextPayload {
+                text: text.into(),
+                mode: MkTextMode::Type
+            })
+        );
+        let paste = Payload::Text(MkTextPayload {
+            text: text.into(),
+            mode: MkTextMode::Paste,
+        });
+        assert_eq!(
+            paste.compose_text(text).unwrap(),
+            MkAction::Text(MkTextPayload {
+                text: text.into(),
+                mode: MkTextMode::Paste
+            })
+        );
+    }
+
+    #[test]
+    fn mkmacro_single_key_drafts_preserve_variants_and_exact_raw_identity() {
+        for kind in [Kind::Press, Kind::Down, Kind::Up] {
+            let default = kind.default_action();
+            assert_eq!(
+                Payload::from_action(default.clone())
+                    .unwrap()
+                    .compose(["", "", ""])
+                    .unwrap(),
+                default
+            );
+            let raw = raw_key("0xA3", "0X1D", true).unwrap();
+            let action = match kind {
+                Kind::Press => MkAction::KeyPress(raw),
+                Kind::Down => MkAction::KeyDown(raw),
+                Kind::Up => MkAction::KeyUp(raw),
+                Kind::Delay
+                | Kind::Hotkey
+                | Kind::Text
+                | Kind::Notify
+                | Kind::PlaySound
+                | Kind::Process
+                | Kind::Return
+                | Kind::CallMacro
+                | Kind::LauncherCommand
+                | Kind::MouseScroll
+                | Kind::MouseClick
+                | Kind::MouseDown
+                | Kind::MouseUp
+                    | Kind::ClickWithinRegion
+                    | Kind::Repeat
+                    | Kind::If
+                | Kind::While
+                | Kind::WaitUntil
+                | Kind::SetVariable
+                | Kind::UnsetVariable
+                | Kind::MouseMove
+                    | Kind::MouseDrag => {
+                    unreachable!()
+                }
+            };
+            let editor = Payload::from_action(action.clone()).unwrap();
+            assert_eq!(editor.compose(["", "0", "0"]).unwrap(), action);
+        }
+        assert!(raw_key("0", "", false).is_err());
+        assert!(raw_key("10000", "1", false).is_err());
+        assert!(
+            matching_keys("NUMPAD")
+                .iter()
+                .any(|(_, key, _)| *key == MkKey::Numpad(0))
+        );
+    }
+
+    #[test]
+    fn mkmacro_hotkey_draft_preserves_stock_default_order_toggle_and_empty_chord() {
+        let default = Kind::Hotkey.default_action();
+        assert_eq!(Kind::of(&default), Some(Kind::Hotkey));
+        assert_eq!(Kind::ALL[4], Kind::Hotkey);
+        assert_eq!(
+            default,
+            MkAction::Hotkey(vec![MkKey::Control, MkKey::Character("C".into())])
+        );
+        assert_eq!(
+            Payload::from_action(default.clone())
+                .unwrap()
+                .compose(["", "", ""])
+                .unwrap(),
+            default
+        );
+        let Payload::Hotkey { keys, .. } = Payload::from_action(default).unwrap() else {
+            panic!("Hotkey should open in the retained Hotkey editor")
+        };
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("C".into())]);
+
+        let mut keys = keys;
+        toggle_hotkey_key(&mut keys, MkKey::Character("V".into()));
+        assert_eq!(
+            keys,
+            vec![
+                MkKey::Control,
+                MkKey::Character("C".into()),
+                MkKey::Character("V".into()),
+            ]
+        );
+        toggle_hotkey_key(&mut keys, MkKey::Character("C".into()));
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
+        toggle_hotkey_key(&mut keys, MkKey::Control);
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
+        let raw = raw_key("A3", "1D", true).unwrap();
+        append_hotkey_key(&mut keys, raw.clone());
+        append_hotkey_key(&mut keys, raw.clone());
+        assert_eq!(
+            keys,
+            vec![MkKey::Control, MkKey::Character("V".into()), raw]
+        );
+
+        let empty = Payload::Hotkey {
+            keys: Vec::new(),
+            picker: true,
+            extended: false,
+        };
+        assert_eq!(
+            empty.compose(["", "", ""]).unwrap(),
+            MkAction::Hotkey(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mkmacro_mouse_scroll_draft_roundtrips_direction_notches_and_raw_delta() {
+        use multi_launcher::mkmacro::{
+            MkMouseScrollAxis::{Horizontal, Vertical},
+            editor_mutation::{MouseScrollDirection as Direction, apply_mouse_scroll_direction},
+        };
+
+        let default = Kind::MouseScroll.default_action();
+        assert_eq!(
+            default,
+            MkAction::MouseScroll {
+                axis: Vertical,
+                i32_delta: -120,
+            }
+        );
+        let default_draft = Payload::from_action(default.clone()).unwrap();
+        assert_eq!(default_draft.values(), ["1", "", ""]);
+        assert_eq!(default_draft.compose(["1", "", ""]).unwrap(), default);
+
+        let mut axis = Vertical;
+        let mut delta = -360;
+        apply_mouse_scroll_direction(&mut axis, &mut delta, Direction::HorizontalLeft);
+        let horizontal = MkAction::MouseScroll {
+            axis,
+            i32_delta: delta,
+        };
+        assert_eq!(
+            horizontal,
+            MkAction::MouseScroll {
+                axis: Horizontal,
+                i32_delta: -360
+            }
+        );
+        assert_eq!(
+            Payload::from_action(horizontal.clone())
+                .unwrap()
+                .compose(["3", "", ""])
+                .unwrap(),
+            horizontal
+        );
+
+        let raw = MkAction::MouseScroll {
+            axis: Horizontal,
+            i32_delta: -137,
+        };
+        let raw_draft = Payload::from_action(raw.clone()).unwrap();
+        assert_eq!(raw_draft.values(), ["", "", ""]);
+        assert_eq!(raw_draft.compose(["", "", ""]).unwrap(), raw);
+        assert_eq!(
+            raw_draft.compose(["2", "", ""]).unwrap(),
+            raw,
+            "an untouched legacy raw value must stay exact"
+        );
+        assert!(default_draft.compose(["0", "", ""]).is_err());
+        assert!(default_draft.compose(["17895698", "", ""]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_step_settings_apply_exact_annotations_and_preserve_custom_retry() {
+        let mut delay = MkDelayPayload::default();
+        delay.fixed_ms = 750;
+        let custom_retry = MkErrorPolicy::Retry(MkRetry {
+            attempts: 9,
+            delay_ms: 675,
+        });
+        let mut step = MkStep {
+            id: 74,
+            enabled: false,
+            breakpoint: true,
+            repeat: 6,
+            delay_after_ms: 850,
+            on_error: custom_retry.clone(),
+            metadata: MkStepMetadata {
+                label: "Old label".into(),
+                comment: "Old comment".into(),
+                accent: MkStepAccent::Blue,
+                bookmarked: false,
+            },
+            action: MkAction::Delay(delay.clone()),
+        };
+        let mut settings = StepSettings::from_step(&step);
+        settings.metadata = MkStepMetadata {
+            label: "Wait for fixture".into(),
+            comment: "First line\nSecond line".into(),
+            accent: MkStepAccent::Blue,
+            bookmarked: true,
+        };
+        settings.select_error_policy(ErrorChoice::Retry);
+        settings.apply(&mut step);
+
+        assert_eq!(step.metadata.label, "Wait for fixture");
+        assert_eq!(step.metadata.comment, "First line\nSecond line");
+        assert_eq!(step.metadata.accent, MkStepAccent::Blue);
+        assert!(step.metadata.bookmarked);
+        assert_eq!(step.on_error, custom_retry);
+        assert_eq!(
+            (
+                step.id,
+                step.enabled,
+                step.breakpoint,
+                step.repeat,
+                step.delay_after_ms
+            ),
+            (74, false, true, 6, 850)
+        );
+        assert_eq!(step.action, MkAction::Delay(delay));
+
+        settings.select_error_policy(ErrorChoice::Continue);
+        settings.select_error_policy(ErrorChoice::Retry);
+        assert_eq!(
+            settings.on_error,
+            MkErrorPolicy::Retry(MkRetry {
+                attempts: 3,
+                delay_ms: 100,
+            })
+        );
+        let mut new_settings = StepSettings::default();
+        new_settings.select_error_policy(ErrorChoice::Retry);
+        assert_eq!(new_settings.on_error, settings.on_error);
+    }
+
+    fn compose_variable_fields(
+        payload: &Payload,
+        fields: &[String],
+    ) -> Result<MkAction, &'static str> {
+        payload.compose(fields.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn mkmacro_variable_action_catalog_defaults_and_typed_payloads_roundtrip() {
+        let set = Kind::SetVariable;
+        let unset = Kind::UnsetVariable;
+        assert_eq!(set.index(), 19);
+        assert_eq!(unset.index(), 20);
+        assert_eq!(set.name(), "Set Variable");
+        assert_eq!(unset.name(), "Unset Variable");
+        assert_eq!(set.category(), "Variables");
+        assert_eq!(unset.category(), "Variables");
+        assert_eq!(
+            Kind::ALL
+                .into_iter()
+                .filter(|kind| kind.category() == "Variables")
+                .collect::<Vec<_>>(),
+            [set, unset],
+        );
+        assert!(set.matches_query("set variable"));
+        assert!(unset.matches_query("unset variable"));
+        assert!(set.matches_query("variables"));
+        assert!(unset.matches_query("variables"));
+        assert!(set.matches_query("store a value"));
+        assert!(unset.matches_query("remove a value"));
+        assert!(!set.matches_query("remove a value"));
+        assert!(!unset.matches_query("store a value"));
+
+        let default_set = MkAction::SetVariable {
+            name: "value".into(),
+            value: MkValue::Null,
+        };
+        let default_unset = MkAction::UnsetVariable {
+            name: "value".into(),
+        };
+        assert_eq!(set.default_action(), default_set);
+        assert_eq!(unset.default_action(), default_unset);
+
+        for (value, value_kind, expected_fields) in [
+            (
+                MkValue::String("raw ${name}".into()),
+                VariableValueKind::String,
+                ["value", "raw ${name}", "", ""],
+            ),
+            (
+                MkValue::Number(-12.5),
+                VariableValueKind::Number,
+                ["value", "-12.5", "", ""],
+            ),
+            (
+                MkValue::Boolean(true),
+                VariableValueKind::Boolean,
+                ["value", "", "", ""],
+            ),
+            (
+                MkValue::Point(MkPoint { x: -30, y: 82 }),
+                VariableValueKind::Point,
+                ["value", "", "-30", "82"],
+            ),
+            (
+                MkValue::Null,
+                VariableValueKind::Null,
+                ["value", "", "", ""],
+            ),
+        ] {
+            let original = MkAction::SetVariable {
+                name: "value".into(),
+                value,
+            };
+            assert_eq!(Kind::of(&original), Some(set));
+            let draft = Payload::from_action(original.clone()).unwrap();
+            assert_eq!(draft.variable_value_kind(), Some(value_kind));
+            let fields = draft.values();
+            assert_eq!(fields.len(), VARIABLE_FIELD_COUNT);
+            assert_eq!(fields, expected_fields);
+            assert_eq!(compose_variable_fields(&draft, &fields), Ok(original));
+        }
+
+        let unset_draft = Payload::from_action(default_unset.clone()).unwrap();
+        assert_eq!(Kind::of(&default_unset), Some(unset));
+        assert_eq!(unset_draft.values(), ["value"]);
+        assert_eq!(unset_draft.compose(["value"]), Ok(default_unset));
+    }
+
+    #[test]
+    fn mkmacro_set_variable_type_changes_reset_values_and_boolean_is_checked() {
+        let mut draft = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert_eq!(draft.variable_value_kind(), Some(VariableValueKind::Null));
+
+        assert!(draft.select_variable_value_kind(VariableValueKind::String));
+        assert_eq!(draft.values(), ["value", "", "", ""]);
+        assert!(draft.select_variable_value_kind(VariableValueKind::Number));
+        assert_eq!(draft.values(), ["value", "0", "", ""]);
+        assert!(!draft.select_variable_value_kind(VariableValueKind::Number));
+        assert!(draft.select_variable_value_kind(VariableValueKind::Boolean));
+        assert!(draft.select_variable_boolean_value(false, true));
+        assert!(!draft.select_variable_boolean_value(false, false));
+        let fields = draft.values();
+        assert_eq!(
+            compose_variable_fields(&draft, &fields),
+            Ok(MkAction::SetVariable {
+                name: "value".into(),
+                value: MkValue::Boolean(true),
+            }),
+        );
+
+        assert!(draft.select_variable_value_kind(VariableValueKind::Point));
+        assert_eq!(draft.values(), ["value", "", "0", "0"]);
+        assert!(draft.select_variable_value_kind(VariableValueKind::Null));
+        assert_eq!(draft.values(), ["value", "", "", ""]);
+    }
+
+    #[test]
+    fn mkmacro_variable_action_uses_canonical_name_validation_and_rejects_invalid_values() {
+        let unset = Payload::from_action(Kind::UnsetVariable.default_action()).unwrap();
+        for invalid in ["", "macro.name", "contains.dot"] {
+            assert!(
+                unset.compose([invalid]).is_err(),
+                "invalid variable name must not apply: {invalid:?}",
+            );
+        }
+        assert_eq!(
+            unset.compose(["valid_name2"]),
+            Ok(MkAction::UnsetVariable {
+                name: "valid_name2".into(),
+            }),
+        );
+        assert!(unset.compose(["value", "unexpected"]).is_err());
+
+        let set = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(set.compose([""]).is_err());
+        assert!(set.compose(["value", "", ""]).is_err());
+        for invalid in ["macro.name", "contains.dot"] {
+            assert!(set.compose([invalid, "", "", ""]).is_err());
+        }
+
+        let mut number = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(number.select_variable_value_kind(VariableValueKind::Number));
+        for invalid in ["", "NaN", "inf", "1e999"] {
+            assert!(number.compose(["count", invalid, "", ""]).is_err());
+        }
+        assert_eq!(
+            number.compose(["count", "1.25e2", "", ""]),
+            Ok(MkAction::SetVariable {
+                name: "count".into(),
+                value: MkValue::Number(125.),
+            }),
+        );
+
+        let mut point = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(point.select_variable_value_kind(VariableValueKind::Point));
+        for (x, y) in [("2147483648", "0"), ("0", "invalid")] {
+            assert!(point.compose(["position", "", x, y]).is_err());
+        }
+        assert_eq!(
+            point.compose(["position", "", "-15", "24"]),
+            Ok(MkAction::SetVariable {
+                name: "position".into(),
+                value: MkValue::Point(MkPoint { x: -15, y: 24 }),
+            }),
+        );
+    }
+
+    #[test]
+    fn mkmacro_variable_action_payload_helper_composition_keeps_kind_and_baseline() {
+        let original = MkAction::SetVariable {
+            name: "source".into(),
+            value: MkValue::String("before".into()),
+        };
+        let draft = Payload::from_action(original.clone()).unwrap();
+        let mut fields = draft.values();
+        fields[VARIABLE_NAME_FIELD] = "target".into();
+        fields[VARIABLE_VALUE_FIELD] = "after".into();
+        let replacement = compose_variable_fields(&draft, &fields).unwrap();
+        assert!(action_edit_matches(&original, &replacement));
+        assert!(!action_edit_matches(
+            &MkAction::UnsetVariable {
+                name: "source".into(),
+            },
+            &replacement,
+        ));
+        assert_eq!(
+            replacement,
+            MkAction::SetVariable {
+                name: "target".into(),
+                value: MkValue::String("after".into()),
+            },
+        );
+        drop(draft);
+
+        let reopened = Payload::from_action(original.clone()).unwrap();
+        let fields = reopened.values();
+        assert_eq!(compose_variable_fields(&reopened, &fields), Ok(original));
+
+        let point = Payload::from_action(MkAction::SetVariable {
+            name: "position".into(),
+            value: MkValue::Point(MkPoint { x: 1, y: 2 }),
+        })
+        .unwrap();
+        let mut fields = point.values();
+        fields[VARIABLE_POINT_X_FIELD] = "-100".into();
+        fields[VARIABLE_POINT_Y_FIELD] = "200".into();
+        assert_eq!(
+            compose_variable_fields(&point, &fields),
+            Ok(MkAction::SetVariable {
+                name: "position".into(),
+                value: MkValue::Point(MkPoint { x: -100, y: 200 }),
+            }),
+        );
+    }
+}

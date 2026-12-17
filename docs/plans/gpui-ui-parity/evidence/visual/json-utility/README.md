@@ -1,0 +1,30 @@
+# JSON Utility visual evidence
+
+## Stock floating window and essential JSON workflow
+
+An explicit egui launch used executable SHA-256 `7B63F2F942B6A992FC55E3E3F22AA3363AD97C30CCFAD4687C949BAEF89279C6` with an owned 1516 × 937 launcher at 100% scaling. The passive saved JSON Utility pin opened a blank 700 × 480 attached window with its own title, close control, Pop Out and resize grip. Both Paste Sequences shortcuts were disabled before startup. [Attached default](egui/floating-default.jpg)
+
+Format expanded the synthetic source `{"fixture":["β",2]}`. Tree search for `β` reported one match and selected the exact JSON Pointer `/fixture/0`. Minify and Text restored the exact compact source. [Formatted source](egui/formatted-source.jpg) · [Tree pointer](egui/tree-pointer.jpg) · [Minified source](egui/minified-source.jpg)
+
+Pop Out opened the owned native JSON Utility window with the same source. Dock restored the same source in the attached frame. The disposable process exited 0. The replay did not request clipboard access. [Native](egui/native-retained-source.jpg) · [Docked](egui/docked-retained-source.jpg)
+
+## GPUI inline baseline
+
+Artifact `61A99EC8FCDE92D6750CF939F6CA8EA7B9C0EFE3F9692B7A5C532B02405E89A9` opened the passive saved pin below the Dashboard in the root scroll. Search retained startup focus and the editor was blank. The utility had no attached title or resize grip of its own. [Inline baseline](gpui/inline-baseline.jpg)
+
+Selecting the last four characters of `{"fixture":["β",2]}` and using Pop Out kept the source but lost its selection. Direct typing prepended `,3]}` at the start of the native input. Dock retained that edited source, and the disposable fixture retired without clipboard use.
+
+## GPUI floating window and retained editor
+
+The matched attached fixture used artifact `D6463FE4BF66E3D51BA06FB8A91F337B2CE99AB2C84F73660A500037967D07AC`. The saved pin created a blank 700 × 480 floating frame while Search kept startup focus. Format showed the exact structured source, Tree search for `β` selected `/fixture/0`, and Minify restored the exact compact text. The frame moved and resized independently as Search results replaced the Dashboard and clearing Search brought it back. The source remained intact. [Default](gpui/floating-default.jpg) · [Format](gpui/formatted-source.jpg) · [Tree](gpui/tree-pointer.jpg) · [Minify](gpui/minified-source.jpg) · [Moved frame](gpui/floating-moved-search.jpg) · [Resized over Search](gpui/floating-resized-search.jpg)
+
+The final artifact `97135C6334949FBD990BEF29D1C7A0B616AAF48262656474BBB8EDC70AC9C4A3` opened the native JSON window at the stock 702 × 512 outer bounds at 100% scaling. In Text mode, typing immediately after each native host change replaced the exact selected suffix and Undo restored the original bytes. In Tree mode, replacing selected `β` with `2` moved the active pointer to `/fixture/1`; Undo restored `/fixture/0` in both hosts. The stock and GPUI fixtures exited 0. Clipboard effects were left for isolated replay. [Native Text](gpui/native-retained-source.jpg) · [Native Tree](gpui/native-tree-retained.jpg) · [Docked Text](gpui/docked-retained-source.jpg) · [Docked Tree](gpui/docked-tree-retained.jpg)
+
+The stock native Text editor fills the window. The GPUI native Text editor can remain short at its default window size, and compact Tree details require scrolling. Keep those visual refinements with the remaining G14 acceptance work.
+
+
+## Native Text viewport
+
+The same locked Windows launcher (SHA-256 `FD74B7ABAD65E858586586FCE7EE6FB80E86972C03249E3CEC26053B30CFAA31`) opened the passive JSON pin at 702 × 512 and at matched 506 × 393 visible compact bounds. GPUI Text now reaches the bottom of the native window for short and long documents. Both modes revealed `omega-final` in the long document. In the compact stock run wheel scrolling reached the ending. GPUI Ctrl+End reached it. Shift+Space showed the GPUI Source A badge at the filled editor edge and the Format B badge above it. Selecting A preserved the source. GPUI preserved an exact eight-character suffix across each host transfer. Direct typing replaced `omega` with `delta`, and Undo restored the original. Stock preserved the source across transfers and required a new editor focus for typing in this replay. The modes still differ in toolbar spacing and source typography. All disposable launchers retired.
+
+[Stock short](egui/native-viewport-short.jpg) · [GPUI short](gpui/native-viewport-short.jpg) · [Stock long](egui/native-viewport-long.jpg) · [GPUI long](gpui/native-viewport-long.jpg) · [Stock compact](egui/native-viewport-compact.jpg) · [GPUI compact](gpui/native-viewport-compact.jpg) · [GPUI compact Jump](gpui/native-viewport-compact-jump.jpg)

@@ -1,0 +1,368 @@
+[package]
+name = "multi_launcher"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+autobins = false
+default-run = "multi_launcher"
+
+[[bin]]
+name = "multi_launcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "multi_launcher_test_fixture"
+path = "src/bin/multi_launcher_test_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "coordinate_tool_smoke"
+path = "src/bin/coordinate_tool_smoke.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "passive_overlay_smoke"
+path = "src/bin/passive_overlay_smoke.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "pin_opacity_smoke"
+path = "src/bin/pin_opacity_smoke.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "image_compare_smoke"
+path = "src/bin/image_compare_smoke.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "duplicate_finder_smoke"
+path = "src/bin/duplicate_finder_smoke.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "radial_acceptance"
+path = "src/bin/radial_acceptance.rs"
+required-features = ["dev-smoke-binaries"]
+
+[[bin]]
+name = "perf_probe_runner"
+path = "src/bin/perf_probe_runner.rs"
+required-features = ["perf-harness"]
+
+[[bin]]
+name = "perf_hotfolder_probe"
+path = "src/bin/perf_hotfolder_probe.rs"
+required-features = ["perf-harness"]
+
+[[bin]]
+name = "perf_radial_probe"
+path = "src/bin/perf_radial_probe.rs"
+required-features = ["perf-harness"]
+
+[[bin]]
+name = "perf_dashboard_probe"
+path = "src/bin/perf_dashboard_probe.rs"
+required-features = ["perf-harness"]
+
+# Isolated fixture generation and typed safety checks for the M01 GUI harness.
+[[bin]]
+name = "jump_mode_fixture"
+path = "dev/jump_mode/fixture_generator/src/main.rs"
+required-features = ["dev-smoke-binaries"]
+
+[dependencies]
+gpui-kit = { version = "=0.10.0" }
+eframe = {
+    version = "0.36.2",
+    default-features = false,
+    features = [
+        "accesskit",
+        "default_fonts",
+        "glow",
+        "links",
+        "wayland",
+        "web_screen_reader",
+        "x11",
+    ],
+} # egui-based GUI; preserve Glow instead of enabling the new Wgpu default
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "raw_value"] }
+multi_launcher_table_core = { path = "crates/multi_launcher_table_core" }
+fuzzy-matcher = "0.3"
+fst = { version = "0.4", features = ["levenshtein"] }
+open = "5.0"                   # Open files/folders/apps cross-platform
+anyhow = "1.0"
+num-bigint = "0.4.6"
+num-rational = "0.4.2"
+num-integer = "0.1.46"
+num-traits = "0.2.19"
+walkdir = "2.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+tracing-appender = "0.2"
+exmex = "0.20"
+libloading = "0.8"
+notify = "6"
+winit = "0.30.13"
+once_cell = "1"
+regex = "1"
+regex-syntax = "0.8"
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"] }
+pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
+quick-xml = { version = "=0.41.0", default-features = false }
+slug = "0.1"
+hashlink = "0.8"
+siphasher = "0.3"
+urlencoding = "2"
+url = "2"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "System_UserProfile",
+    "Foundation_Collections",
+    "ApplicationModel",
+    "ApplicationModel_DataTransfer",
+    "Storage_Streams",
+    "Security_Cryptography",
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Magnification",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_RestartManager",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemServices",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_WinRT",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_Data_Xml_MsXml",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Devices_Display",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+] }
+log = "0.4"
+raw-window-handle = "0.6"
+arboard = "3"
+egui-toast = { version = "0.22.0", default-features = false }
+egui_extras = {
+    version = "0.36.2",
+    default-features = false,
+    features = ["file"],
+}
+figlet-rs = "0.1"
+dirs-next = "2"
+shlex = "1.3"
+similar = "2.7"
+unicode-segmentation = "1.12"
+unicode-bidi = "=0.3.18"
+unicode-script = "=0.5.9"
+rustybuzz = "=0.20.1"
+krilla = { version = "=0.8.2", default-features = false, features = ["raster-images"] }
+epaint_default_fonts = "=0.36.2"
+unicode-general-category = "1.1.0"
+unicode_names2 = { version = "4.0.0", default-features = false }
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "parsing", "regex-fancy"] }
+# `trash` deliberately fails its Windows build unless one COM apartment model
+# is selected. Keep the optional chrono integration disabled while matching
+# the crate's default, UI-friendly apartment-threaded initialization.
+trash = { version = "5.2", default-features = false, features = ["coinit_apartmentthreaded"] }
+sysinfo = "0.35"
+chrono = "0.4"
+chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
+iana-time-zone = "=0.1.63"
+screenshots = "0.8.10"
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "bmp", "ico", "gif", "tiff"] }
+gif = "=0.13.3"
+# Keep egui_extras' image 0.25 loader on the decoder formats used before the egui upgrade.
+# This stays separate from image 0.24, which screenshot and application paths still use.
+image_025 = { package = "image", version = "0.25.6", default-features = false, features = [
+    "bmp",
+    "dds",
+    "exr",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
+tempfile = "3"
+ipconfig = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+base64 = "0.21"
+hex = "0.4"
+rand = "0.10.1"
+lipsum = "0.9"
+egui_commonmark = {
+    version = "0.25.0",
+    default-features = false,
+    features = ["load-images", "pulldown_cmark"],
+}
+rfd = { version = "0.15.3", features = ["common-controls-v6"] }
+slab = "0.4.11"
+rdev = { git = "https://github.com/Narsil/rdev", rev = "c14f2dc5c8100a96c5d7e3013de59d6aa0b9eae2", features = ["x11"] }
+rodio = { version = "0.17", default-features = false, features = ["wav"] }
+ab_glyph = "0.2"
+time = ">=0.3.47, <0.4"
+bytes = ">=1.11.1, <2"
+sha2 = "0.10"
+sha1 = "0.10"
+zip = { version = "=9.1.2", default-features = false, features = ["deflate-flate2"] }
+# Raw bounded ZIP entry decoding; zip's public readers do not expose this boundary.
+flate2 = { version = "=1.1.2", default-features = false, features = ["rust_backend"] }
+qrcode = { version = "0.14.1", default-features = false }
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+resvg = { version = "=0.47.0", default-features = false, features = ["text", "system-fonts"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# std mpsc has no stable absolute-deadline receive; preserve the read admission Instant.
+crossbeam-channel = "0.5.15"
+gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12", default-features = false }
+
+[features]
+unstable_grab = ["rdev/unstable_grab"]
+qa-framebuffer-capture = []
+qa-mkmacro-recording-review = []
+dev-smoke-binaries = []
+perf-harness = [
+    "windows/Win32_System_JobObjects",
+    "windows/Win32_System_Pipes",
+    "windows/Win32_System_IO",
+]
+
+[dev-dependencies]
+image = { version = "0.24", default-features = false, features = ["jpeg"] }
+criterion = "0.5"
+serial_test = "2"
+
+[build-dependencies]
+embed-resource = "2"
+
+[[bench]]
+name = "search"
+harness = false
+
+[[bench]]
+name = "omni_search"
+harness = false
+[[bench]]
+name = "todo_widget_filtering"
+harness = false
+
+[[bench]]
+name = "radial_runtime"
+harness = false
+
+# Group only side-effect-free cases; Cargo auto-discovers every top-level tests/*.rs target.
+[[test]]
+name = "plugin_queries"
+path = "tests/suites/plugin_queries.rs"
+
+[[test]]
+name = "domain"
+path = "tests/suites/domain.rs"
+
+[[test]]
+name = "pure"
+path = "tests/suites/pure.rs"
+
+# One reduced-symbol candidate shared by iterative launcher builds and Nextest.
+# Inheriting dev keeps its safety checks and other development settings.
+[profile.fast-dev]
+inherits = "dev"
+debug = "line-tables-only"
+
+[profile.fast-dev.package."*"]
+debug = false
+
+# Production settings for ordinary release builds; retain panic unwinding.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+panic = "unwind"
+
+# Measured opt-in local iteration profile with its original unstripped symbols.
+[profile.iteration]
+inherits = "release"
+opt-level = 2
+codegen-units = 64
+lto = "off"
+incremental = true
+strip = "none"
+
+# Local lifecycle seam for hidden-root prompt viewport bootstrapping.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+accesskit_windows = { path = "vendor/accesskit_windows" }
+epaint = { path = "vendor/epaint" }
+egui = { path = "vendor/egui" }
+eframe = { path = "vendor/eframe" }
+# Align image 0.25 DDS capability reporting with its existing decoder.
+image = { path = "vendor/image" }
+# Preserve toast hover-pause behavior with egui 0.36's full-rect close interaction.
+egui-toast = { path = "vendor/egui-toast" }
+# Allow bounded Timeline event-card color configuration.
+mermaid-rs-renderer = { path = "vendor/mermaid-rs-renderer" }
+# Keep the Hash editor-state transfer seam local to the published GPUI Textarea engine.
+gpui-base = { path = "vendor/gpui-base" }
+
+[workspace]
+members = [".", "crates/multi_launcher_table_core"]
+default-members = [".", "crates/multi_launcher_table_core"]
+exclude = ["vendor/gpui-base"]

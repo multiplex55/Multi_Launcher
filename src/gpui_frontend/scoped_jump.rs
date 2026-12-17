@@ -1,0 +1,479 @@
+//! Shared mounted utility Jump transport; feature adapters own scopes and targets.
+use super::*;
+use multi_launcher::launcher::jump_mode::{
+    SemanticTargetId, SurfaceId, TargetGeneration, TargetId, TargetKind, TargetMetadata,
+};
+use std::{cell::RefCell, rc::Rc};
+static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
+pub(super) fn target_id(kind: &str, generation: u64, name: impl Into<String>) -> TargetId {
+    TargetId::new(
+        SurfaceId::dialog(kind, generation),
+        SemanticTargetId::named(name),
+        TargetGeneration(generation),
+    )
+}
+// The stock list includes both partially visible edge rows. Badges are
+// positioned in the viewport's right gutter, independently of scrolled text.
+// An edge row must still have a positive measured intersection before it can
+// use a slot. Inset its badge horizontally if it could overlap the next one.
+pub(super) fn badge_slot(
+    visible: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    height: Pixels,
+    inset: Pixels,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let mut slot = visible.intersect(&viewport);
+    // Kit snaps the badge's position and dimensions to device pixels. Project
+    // the clipped slot onto that same grid so a snapped badge still fits the
+    // strict paint-time containment check at either edge.
+    let height = px((height.as_f32() * scale).ceil() / scale);
+    if slot.size.height <= px(0.) || slot.size.width <= px(0.) || viewport.size.height < height {
+        return None;
+    }
+    if slot.size.height < height {
+        slot.origin.y = slot.origin.y.min(viewport.bottom() - height);
+        slot.size.height = height;
+        slot.size.width = px(((slot.size.width - inset).as_f32() * scale).floor() / scale);
+    }
+    (slot.size.width > px(0.)).then_some(slot)
+}
+
+pub(super) struct ScopedJump {
+    pub controller: JumpModeController,
+    pub generation: u64,
+    pub frame: Rc<RefCell<Option<JumpGeometryFrame>>>,
+    kind: &'static str,
+}
+impl ScopedJump {
+    pub fn new(kind: &'static str, controller: JumpModeController) -> Self {
+        Self {
+            controller,
+            generation: NEXT_MOUNT.fetch_add(1, Ordering::Relaxed),
+            frame: Rc::new(RefCell::new(None)),
+            kind,
+        }
+    }
+    pub fn id(&self, name: impl Into<String>) -> TargetId {
+        target_id(self.kind, self.generation, name)
+    }
+    pub fn begin(&self) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+        self.controller
+            .enabled
+            .then(|| Rc::new(RefCell::new(JumpGeometryDraft::new(self.generation))))
+    }
+    pub fn wrap<E: IntoElement>(
+        &self,
+        element: E,
+        name: String,
+        label: &str,
+        kind: TargetKind,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        self.wrap_inner(element, name, label, kind, order, draft, false, app)
+    }
+
+    pub fn wrap_button_above(
+        &self,
+        button: impl IntoElement,
+        name: &str,
+        label: &str,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let Some(draft) = draft else { return button.into_any_element() };
+        let theme = appearance::current(app);
+        let badge_space = jump_mode::jump_badge_height(theme.metrics) + 2.;
+        let target = self.id(name);
+        let badge = jump_hint_badge(
+            self.controller.hint_for(&target), &target, self.generation, self.frame.clone(),
+            theme.palette, theme.metrics,
+        );
+        // Measure a strip above the button for its hint. The matching
+        // negative margin keeps the real button and its hitbox in place.
+        let row = div()
+            .id(format!("{}-jump-{name}", self.kind))
+            .relative().mt(px(-badge_space)).pt(px(badge_space))
+            .child(button).children(badge);
+        JumpGeometryElement::observe(
+            row,
+            TargetMetadata::new(target, label, TargetKind::Button, order),
+            move |target, _, _| {
+                // The hint strip alone must never expose a clipped action.
+                if let Some(target) = target
+                    && jump_mode::bounds_are_contained_by(&target.bounds, &target.visible_bounds)
+                {
+                    draft.borrow_mut().targets.push(target);
+                }
+            },
+        ).into_any_element()
+    }
+
+    pub fn wrap_filling<E: IntoElement>(
+        &self,
+        element: E,
+        name: String,
+        label: &'static str,
+        kind: TargetKind,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        self.wrap_inner(element, name, label, kind, order, draft, true, app)
+    }
+
+    fn wrap_inner<E: IntoElement>(
+        &self,
+        element: E,
+        name: String,
+        label: &str,
+        kind: TargetKind,
+        order: u64,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        fill_available_height: bool,
+        app: &App,
+    ) -> AnyElement {
+        let Some(draft) = draft else {
+            return element.into_any_element();
+        };
+        let id = self.id(name.clone());
+        let resolved = appearance::current(app);
+        let badge = jump_hint_badge(
+            self.controller.hint_for(&id),
+            &id,
+            self.generation,
+            self.frame.clone(),
+            resolved.palette,
+            resolved.metrics,
+        );
+        let body = div()
+            .id(SharedString::from(format!("{}-jump-{name}", self.kind)))
+            .relative()
+            .when(fill_available_height, |body| {
+                body.flex().flex_col().flex_1().min_h(px(0.))
+            })
+            .child(element)
+            .children(badge);
+        JumpGeometryElement::new(body, TargetMetadata::new(id, label, kind, order), draft)
+            .into_any_element()
+    }
+    pub fn publish<T: 'static>(
+        &self,
+        draft: Rc<RefCell<JumpGeometryDraft>>,
+        cx: &mut Context<T>,
+        callback: impl Fn(&mut T, &JumpGeometryFrame, &Window, &mut Context<T>, bool) + 'static,
+    ) -> AnyElement {
+        let resolved = appearance::current(cx);
+        jump_geometry_publisher(
+            draft,
+            self.frame.clone(),
+            cx.entity().downgrade(),
+            self.controller.session_generation(),
+            Rc::new(self.controller.target_ids().to_vec()),
+            self.controller.alphabet.clone(),
+            resolved.metrics,
+            callback,
+        )
+        .into_any_element()
+    }
+}
+fn exact_host(
+    root: &RootWindow,
+    popup: Option<&utility_mount::UtilityPopup>,
+    popout: bool,
+    receipt: PhysicalKeydown,
+    window: &Window,
+) -> bool {
+    let (native, matches, visible) = if popout {
+        let Some(popup) = popup else {
+            return false;
+        };
+        (
+            popup.native,
+            popup.window.window_id() == window.window_handle().window_id(),
+            true,
+        )
+    } else {
+        (
+            root.native_window,
+            root.root_window
+                .is_some_and(|host| host.window_id() == window.window_handle().window_id()),
+            root.root_visibility.active.load(Ordering::Acquire)
+                && root.root_visibility.visible.load(Ordering::Acquire),
+        )
+    };
+    host_matches(
+        native,
+        matches,
+        visible,
+        !popout || window.is_window_active(),
+        receipt,
+    )
+}
+pub(super) fn dispatch(
+    root: &WeakEntity<RootWindow>,
+    contexts: &[KeyContext],
+    receipt: PhysicalKeydown,
+    window: &mut Window,
+    app: &mut App,
+) -> bool {
+    let dialog = context_stack_has_primary(contexts, "Dialog")
+        || context_stack_has_primary(contexts, "AlertDialog");
+    let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if popup && !dialog && context_stack_has_primary(contexts, "DashboardTodoFilter") {
+        return root.update(app, |root, cx| {
+            exact_host(root, None, false, receipt, window)
+                && root.handle_todo_filter_key(receipt, window, cx)
+        }).unwrap_or(false);
+    }
+    let timer_sound = popup && context_stack_has_primary(contexts, "TimerSoundChooser");
+    let slot_chooser = popup && context_stack_has_primary(contexts, "DashboardSlotChooser");
+    let pinned_chooser = popup && context_stack_has_primary(contexts, "DashboardPinnedChooser");
+    let todo_chooser = popup && context_stack_has_primary(contexts, "DashboardTodoChooser");
+    let mode_chooser = popup && context_stack_has_primary(contexts, "DashboardModeChooser");
+    let results_chooser = popup && context_stack_has_primary(contexts, "DashboardResultsChooser");
+    let note_close = context_stack_has_primary(contexts, "NoteCloseDecision");
+    let note_pane = context_stack_has_primary(contexts, "NoteEditorPane");
+    let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
+    let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
+    let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
+    let image = context_stack_has_primary(contexts, "NoteImageViewer");
+    let timer = context_stack_has_primary(contexts, "TimerWindow");
+    let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
+    let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
+        || context_stack_has_primary(contexts, "DashboardSlotRemove");
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer && !dashboard && !dashboard_review {
+        return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
+            .unwrap_or(false);
+    }
+    let mut note = None;
+    let mut timer_view = None;
+    let mut dashboard_editor = None;
+    let handled = root.update(app, |root, cx| {
+        if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
+            && root.retire_dashboard_pinned_jump()
+        {
+            cx.notify();
+        }
+        // The custom Dashboard reviews disable Kit's default dialog key map.
+        // Capture its exact editor before the generic XML review route.
+        if dashboard_review {
+            if !popup && !context_stack_has_primary(contexts, "AlertDialog")
+                && let Some(view) = &root.dashboard_editor
+                && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
+            {
+                dashboard_editor = Some(view.clone());
+            }
+            return false;
+        }
+        if dialog {
+            let Some(view) = root.xml_view.clone() else {
+                return false;
+            };
+            let state = view.read(cx);
+            if !state.save_review_pending()
+                || !window.is_window_active()
+                || !exact_host(root, root.xml_popup.as_ref(), state.popout, receipt, window)
+            {
+                return false;
+            }
+            return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
+        }
+        if popup && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
+            && !mode_chooser && !results_chooser
+        {
+            note = root.note_editors.focused_image_menu(window, cx);
+            return false;
+        }
+        if note_close || note_pane {
+            note = root.note_editors.focused_editor(window, cx);
+            return false;
+        }
+        if image {
+            return root.handle_note_image_jump(receipt, window, cx);
+        }
+        if dashboard || slot_chooser || pinned_chooser || todo_chooser || mode_chooser || results_chooser {
+            if let Some(view) = &root.dashboard_editor
+                && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
+            {
+                dashboard_editor = Some(view.clone());
+            }
+            return false;
+        }
+        if timer || timer_sound {
+            if let Some(view) = &root.timer_view
+                && exact_host(root, root.timer_popup.as_ref(), view.read(cx).host_popout, receipt, window)
+            {
+                timer_view = Some(view.clone());
+            }
+            return false;
+        }
+        if json {
+            let Some(view) = root.json_view.clone() else {
+                return false;
+            };
+            let state = view.read(cx);
+            if !exact_host(
+                root,
+                root.json_popup.as_ref(),
+                state.popout,
+                receipt,
+                window,
+            ) {
+                return false;
+            }
+            return view.update(cx, |view, cx| view.handle_json_jump(receipt, window, cx));
+        }
+        if regex {
+            let Some(view) = root.regex_view.clone() else {
+                return false;
+            };
+            let state = view.read(cx);
+            if !exact_host(
+                root,
+                root.regex_popup.as_ref(),
+                state.popout,
+                receipt,
+                window,
+            ) {
+                return false;
+            }
+            return view.update(cx, |view, cx| view.handle_regex_jump(receipt, window, cx));
+        }
+        if xml {
+            let Some(view) = root.xml_view.clone() else {
+                return false;
+            };
+            let state = view.read(cx);
+            if !exact_host(root, root.xml_popup.as_ref(), state.popout, receipt, window) {
+                return false;
+            }
+            return view.update(cx, |view, cx| view.handle_xml_jump(receipt, window, cx));
+        }
+        false
+    })
+    .unwrap_or(false);
+    // These editors revalidate the root owner outside its update.
+    if let Some(view) = dashboard_editor {
+        return view.update(app, |view, cx| {
+            if dashboard_review {
+                view.handle_review_jump(receipt, window, cx)
+            } else if results_chooser {
+                view.handle_results_chooser_key(receipt, window, cx)
+            } else if mode_chooser {
+                view.handle_mode_chooser_key(receipt, window, cx)
+            } else if todo_chooser {
+                view.handle_todo_chooser_key(receipt, window, cx)
+            } else if pinned_chooser {
+                view.handle_pinned_chooser_key(receipt, window, cx)
+            } else if slot_chooser {
+                view.handle_slot_chooser_key(receipt, window, cx)
+            } else {
+                view.handle_toolbar_jump(receipt, window, cx)
+            }
+        });
+    }
+    if let Some(view) = timer_view {
+        return view.update(app, |view, cx| {
+            if timer_sound {
+                view.handle_sound_jump(receipt, window, cx)
+            } else {
+                view.handle_timer_jump(receipt, window, cx)
+            }
+        });
+    }
+    handled || note.is_some_and(|editor| {
+        editor.update(app, |view, cx| {
+            if popup {
+                view.handle_image_menu_jump(receipt, window, cx)
+            } else if note_close {
+                view.handle_close_decision_jump(receipt, window, cx)
+            } else {
+                view.handle_details_jump(receipt, window, cx)
+            }
+        })
+    })
+}
+pub(super) fn consume_owned_held(
+    controller: &mut JumpModeController,
+    receipt: PhysicalKeydown,
+) -> bool {
+    if !controller.owns_key(receipt.virtual_key) {
+        return false;
+    }
+    if receipt.held {
+        return true;
+    }
+    controller.release_fresh_key(receipt);
+    false
+}
+fn ownership_allows(host: bool, visible: bool, active: bool, hwnd: bool, foreground: bool) -> bool {
+    host && visible && active && hwnd && foreground
+}
+pub(super) fn host_matches(
+    native: Option<NativeWindow>,
+    host_matches: bool,
+    visible: bool,
+    active: bool,
+    receipt: PhysicalKeydown,
+) -> bool {
+    native
+        .filter(|native| native_window_is_valid(*native))
+        .is_some_and(|native| {
+            ownership_allows(
+                host_matches,
+                visible,
+                active,
+                receipt.hwnd == native.identity.hwnd,
+                current_foreground_identity() == Some(native.identity),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{consume_owned_held, ownership_allows};
+    use crate::gpui_frontend::{JumpModeController, Modifiers, PhysicalKeydown};
+    use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+    #[test]
+    fn modal_latch_consumes_only_owned_held_and_releases_on_fresh() {
+        let mut controller =
+            JumpModeController::new(true, JumpModeChord::default(), HintAlphabet::default());
+        controller.held_owned_vkeys.insert(0x1b);
+        let held = PhysicalKeydown {
+            hwnd: 1,
+            virtual_key: 0x1b,
+            scan_code: 0,
+            extended: false,
+            modifiers: Modifiers::default(),
+            held: true,
+        };
+        assert!(consume_owned_held(&mut controller, held));
+        assert!(!consume_owned_held(
+            &mut controller,
+            PhysicalKeydown {
+                held: false,
+                ..held
+            }
+        ));
+        assert!(!consume_owned_held(&mut controller, held));
+    }
+    #[test]
+    fn scoped_native_dispatch_requires_exact_active_foreground_owner() {
+        assert!(ownership_allows(true, true, true, true, true));
+        for denied in [
+            (false, true, true, true, true),
+            (true, false, true, true, true),
+            (true, true, false, true, true),
+            (true, true, true, false, true),
+            (true, true, true, true, false),
+        ] {
+            assert!(!ownership_allows(
+                denied.0, denied.1, denied.2, denied.3, denied.4
+            ));
+        }
+    }
+}

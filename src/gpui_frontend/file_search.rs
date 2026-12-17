@@ -1,0 +1,3656 @@
+//! Retained File Search workspace and native host.
+use super::*;
+use gpui_kit::{KeyUpEvent, base::Selectable};
+use multi_launcher::file_search::{
+    coordinator::SearchCoordinator,
+    model::{
+        ContentFileResult, ContentMatch, FileKind, FileSearchResultKey, FilenameResult, PathIdentity,
+        SearchEvent, SearchId, SearchKind, SearchResult, SearchStatus,
+    },
+    request::{RequestInput, RootScope},
+    settings::FileSearchSettings,
+};
+
+mod diagnostics;
+mod export_results;
+mod filename_columns;
+mod floating;
+mod form;
+mod matching_modes;
+mod search_source;
+mod result_navigation;
+mod metadata_filters;
+mod refinement;
+mod request_filters;
+
+static NEXT_FILE_SEARCH_INSTANCE: AtomicU64 = AtomicU64::new(1);
+mod row_menu;
+mod result_sort;
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct OperationsGesture(row_menu::OperationsOrigin);
+
+#[cfg(windows)]
+impl OperationsGesture {
+    pub(super) fn feedback_current(&self, view: &FileSearchView, receipt: &SelectionReceipt) -> bool {
+        self.0.retained_source(view, receipt.owner) == Some(receipt)
+    }
+
+    pub(super) fn current(&self, view: &FileSearchView, receipt: &SelectionReceipt, window: &Window) -> bool {
+        !view.form.picker_pending && !view.rehosting && view.pending_launch.is_none()
+            && self.0.current_source(view, receipt.owner, window) == Some(receipt)
+    }
+}
+pub(super) use floating::{
+    DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
+    MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
+};
+
+const EVENT_BATCH: usize = 128;
+const MOUNTED_ROWS: usize = 100;
+const PREVIEW_CLIENT_SIZE: (f32, f32) = (860.0, 620.0);
+const PREVIEW_MINIMUM: (i32, i32) = (320, 240);
+
+fn preview_popup_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            size(px(PREVIEW_CLIENT_SIZE.0), px(PREVIEW_CLIENT_SIZE.1)),
+            cx,
+        )),
+        window_min_size: Some(size(
+            px(PREVIEW_MINIMUM.0 as f32),
+            px(PREVIEW_MINIMUM.1 as f32),
+        )),
+        titlebar: Some(TitlebarOptions {
+            title: Some("File Search Preview".into()),
+            ..Default::default()
+        }),
+        show: false,
+        focus: false,
+        ..Default::default()
+    }
+}
+
+fn restore_preview_popup_geometry(
+    native: NativeWindow,
+    saved_geometry: Option<NativeWindowGeometry>,
+) -> Result<(), String> {
+    let target = checked_geometry_target(native)
+        .ok_or_else(|| "Preview HWND could not be checked.".to_owned())?;
+    // Showing the native HWND bypasses GPUI's deferred placement for a hidden window.
+    let geometry = saved_geometry
+        .or_else(|| {
+            native_window_metrics(target, 1.0).ok().flatten().and_then(|metrics| {
+                utility_host::default_popup_geometry(metrics, PREVIEW_CLIENT_SIZE)
+            })
+        })
+        .ok_or_else(|| "Could not bound the Preview window geometry.".to_owned())?;
+    restore_native_window_geometry(target, Some(geometry), PREVIEW_MINIMUM, 1.0)?;
+    Ok(())
+}
+
+pub(super) fn current_row(
+    open: bool,
+    current_generation: u64,
+    current_search: Option<SearchId>,
+    row_generation: u64,
+    row_search: Option<SearchId>,
+    index: usize,
+    visible: std::ops::Range<usize>,
+) -> bool {
+    open && row_search.is_some()
+        && current_search == row_search
+        && current_generation == row_generation
+        && visible.contains(&index)
+}
+
+fn preview_prefers_popup(preference: Option<multi_launcher::settings::RememberedPresentation>) -> bool {
+    preference == Some(multi_launcher::settings::RememberedPresentation::Popout)
+}
+
+fn preview_host_transition_current(pending: bool, current_ticket: u64, ticket: u64, mount: bool, load: bool) -> bool {
+    pending && current_ticket == ticket && mount && load
+}
+
+fn popup_return_allowed<T: PartialEq>(
+    retired_child: T,
+    child_still_current: bool,
+    parent_current: bool,
+    foreground: Option<T>,
+) -> bool {
+    child_still_current && parent_current && foreground == Some(retired_child)
+}
+
+fn pending_popup_ready(mount: bool, intent: bool, accepted: bool, active: bool, foreground: bool) -> bool {
+    mount && intent && accepted && active && foreground
+}
+
+fn mounted_search_row_current(
+    mount: &utility_mount::MountReceipt, open: bool, generation: u64, search: Option<SearchId>,
+    rendered_generation: u64, rendered_search: Option<SearchId>, index: usize, visible: std::ops::Range<usize>,
+) -> bool {
+    mount.is_current() && current_row(open, generation, search, rendered_generation, rendered_search, index, visible)
+}
+
+pub(super) fn eligible_file_row(row: &FilenameResult, expected: &std::path::Path) -> bool {
+    row.kind == FileKind::File && row.path == expected
+}
+fn eligible_single_file_candidate(kind: FileKind, has_content: bool, current: bool, row: Option<&FilenameResult>, path: &std::path::Path) -> bool {
+    kind == FileKind::File && !has_content && current && row.is_some_and(|row| eligible_file_row(row, path))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectionReceipt {
+    pub owner: EntityId,
+    pub search: SearchId,
+    pub generation: u64,
+    selection_revision: u64,
+    pub index: usize,
+    pub path: PathBuf,
+    pub kind: FileKind,
+    pub content_key: Option<FileSearchResultKey>,
+}
+
+impl SelectionReceipt {
+    fn same_result(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.search == other.search
+            && self.generation == other.generation
+            && self.index == other.index
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.content_key == other.content_key
+    }
+}
+
+fn manual_arrival_defers_entry_focus(
+    rehosting: bool, manual: bool, destination: Option<&utility_mount::MountReceipt>,
+    current: &utility_mount::MountReceipt,
+) -> bool {
+    rehosting && manual
+        && destination.is_some_and(|mount| mount.is_current() && mount.matches(current))
+}
+
+fn installed_preview_source_current(
+    installed_source: Option<&SelectionReceipt>,
+    current_child: bool,
+    raw_row: Option<&SelectionReceipt>,
+    source: &SelectionReceipt,
+) -> bool {
+    current_child
+        && installed_source.is_some_and(|installed| installed.same_result(source))
+        && raw_row.is_some_and(|row| row.same_result(source))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultResultAction { Explorer, Preview }
+
+#[derive(Clone)]
+enum ResultLaunch {
+    Explorer(SelectionReceipt),
+    Configured(row_menu::ConfiguredRequest),
+    ContainingDirectory(row_menu::ContainingDirectoryRequest),
+}
+
+impl ResultLaunch {
+    fn row(&self) -> &SelectionReceipt {
+        match self {
+            Self::Explorer(row) => row,
+            Self::Configured(request) => request.row(),
+            Self::ContainingDirectory(request) => request.row(),
+        }
+    }
+
+    fn current(&self, view: &FileSearchView, owner: EntityId) -> bool {
+        match self {
+            Self::Explorer(row) => view.receipt_is_current(row, owner),
+            Self::Configured(request) => request.is_current(view, owner),
+            Self::ContainingDirectory(request) => request.is_current(view, owner),
+        }
+    }
+
+    fn pending_message(&self) -> &'static str {
+        match self {
+            Self::Explorer(_) => "Opening in Explorer…",
+            Self::Configured(request) => request.pending_message(),
+            Self::ContainingDirectory(_) => "Opening containing directory…",
+        }
+    }
+
+    fn run(self, current: impl Fn() -> bool) -> anyhow::Result<()> {
+        anyhow::ensure!(current(), "File Search result is no longer current.");
+        match self {
+            Self::Configured(request) => request.run(current),
+            Self::ContainingDirectory(request) => request.run(current),
+            Self::Explorer(receipt) => {
+                #[cfg(windows)]
+                {
+                    let directory = receipt.kind == FileKind::Directory;
+                    anyhow::ensure!(directory || receipt.kind == FileKind::File, "Unsupported result type");
+                    if directory {
+                        let target = multi_launcher::file_search::actions::checked_explorer_target(&receipt.path, true)?;
+                        multi_launcher::actions::exec::launch_association_if_current(target.as_os_str(), current)
+                    } else {
+                        multi_launcher::file_search::actions::reveal_checked_file_if_current(&receipt.path, current)
+                    }
+                }
+                #[cfg(not(windows))]
+                { let _ = receipt; anyhow::bail!("Explorer requires Windows"); }
+            }
+        }
+    }
+}
+
+fn default_result_action(kind: SearchKind) -> DefaultResultAction {
+    match kind {
+        SearchKind::Filename => DefaultResultAction::Explorer,
+        SearchKind::Content => DefaultResultAction::Preview,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ContentRow {
+    path: PathBuf,
+    key: FileSearchResultKey,
+    found: ContentMatch,
+    heading: String,
+    group_start: usize,
+}
+
+fn match_excerpt(found: &ContentMatch) -> String {
+    let line = &found.line;
+    let mut split = found.byte_start.min(line.len());
+    while !line.is_char_boundary(split) { split -= 1; }
+    let left_reversed: String = line[..split].chars().rev().take(60).collect();
+    let left: String = left_reversed.chars().rev().collect();
+    let right: String = line[split..].chars().take(120).collect();
+    let mut excerpt = String::new();
+    if left.len() < split { excerpt.push('…'); }
+    excerpt.extend(left.chars().map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch }));
+    excerpt.extend(right.chars().map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch }));
+    if right.len() < line.len() - split { excerpt.push('…'); }
+    excerpt
+}
+
+fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(PathIdentity, usize, usize, usize), usize>, mut file: ContentFileResult) -> result_sort::ContentGroup {
+    let identity = PathIdentity::from_path(&file.path);
+    let heading = format!("{} — {} · {} matches{}", file.file_name, file.path.display(), file.total_matches,
+        if file.truncated { " (per-file limit reached)" } else { "" });
+    let group_start = rows.len();
+    let matches = std::mem::take(&mut file.matches);
+    let count = matches.len();
+    for found in matches {
+        let count = occurrences.entry((identity.clone(), found.line_number, found.byte_start, found.byte_end)).or_default();
+        let occurrence = *count;
+        *count = count.saturating_add(1);
+        let key = FileSearchResultKey::Content { path: identity.clone(), line_number: found.line_number,
+            byte_start: found.byte_start, byte_end: found.byte_end, occurrence };
+        rows.push(ContentRow { path: file.path.clone(), key, found, heading: heading.clone(), group_start });
+    }
+    result_sort::ContentGroup { file, count }
+}
+
+struct SearchSource {
+    term: String,
+    scope: RootScope,
+    roots: Vec<PathBuf>,
+    kind: SearchKind,
+    scope_check: search_source::ScopeCheck,
+}
+
+fn typed_source(
+    draft: multi_launcher::file_search::query::SearchRequestDraft,
+    canonical_root: Option<PathBuf>, current_scope: RootScope, current_roots: Vec<PathBuf>,
+) -> Option<SearchSource> {
+    let (scope, roots) = match (draft.root, canonical_root.as_ref()) {
+        (Some(directory), Some(_)) => (RootScope::Directory, vec![directory]),
+        (None, None) => (current_scope, current_roots),
+        _ => return None,
+    };
+    let scope_check = canonical_root.map_or(search_source::ScopeCheck::Form, search_source::ScopeCheck::Typed);
+    Some(SearchSource { term: draft.search_text, scope, roots, kind: draft.kind, scope_check })
+}
+
+#[derive(Clone)]
+enum PreviewReturnRole { Open, Toolbar, Content(FileSearchResultKey), Other }
+
+struct PopupPreviewReturn {
+    source: SelectionReceipt,
+    selection_revision: u64,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    mount: utility_mount::MountReceipt,
+    root_visibility_revision: Option<u64>,
+    focus: FocusHandle,
+    baseline: Option<FocusHandle>,
+}
+
+struct PreviewDockStage {
+    host: utility_mount::MountReceipt,
+    action: utility_mount::MountReceipt,
+    parent: utility_mount::MountReceipt,
+    child: EntityId,
+    source: AnyWindowHandle,
+    source_native: NativeWindow,
+    target: AnyWindowHandle,
+    target_native: NativeWindow,
+}
+
+impl PopupPreviewReturn {
+    fn focus_unchanged(&self, window: &mut Window, app: &mut App) -> bool {
+        window.window_handle().window_id() == self.host.window_id()
+            && !window.has_active_dialog(app)
+            && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            && window.focused(app) == self.baseline
+    }
+}
+
+pub(super) struct FileSearchView {
+    row_menu: row_menu::RowMenuState,
+    pub open: bool,
+    owner: EntityId,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) admission: Arc<RestartAdmission>,
+    settings: FileSearchSettings,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) presentation_error: Option<String>,
+    pub(super) host_rehost_error: Option<String>,
+    manual_rehost: bool,
+    manual_destination_focus: Option<(utility_mount::MountReceipt, Option<FocusHandle>)>,
+    pub(super) geometry_error: Option<String>,
+    pub(super) activation_revision: Arc<AtomicU64>,
+    pending_popup_typed: Option<(ScopedReceipt, utility_mount::MountReceipt, Arc<AtomicBool>, Arc<AtomicBool>)>,
+    mount_owner: utility_mount::MountOwner,
+    mount_receipt: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    pub(super) outer_scroll: ScrollHandle,
+    collapsed: bool,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    coordinator: SearchCoordinator,
+    term: Entity<InputState>,
+    filter: Entity<InputState>,
+    refinement: refinement::Refinement,
+    form: form::SearchForm,
+    mode_preferences: matching_modes::ModePreferences,
+    instance: u64,
+    applied_matching_modes: Option<matching_modes::MatchingModes>,
+    request_filters: request_filters::FilterState,
+    focus: FocusHandle,
+    calculate_focus: FocusHandle,
+    folder_size_focus: FocusHandle,
+    file_lock_focus: FocusHandle,
+    #[cfg(windows)]
+    file_operations_focus: FocusHandle,
+    explorer_focus: FocusHandle,
+    open_focus: FocusHandle,
+    preview_focus: FocusHandle,
+    filename_focus: HashMap<usize, FocusHandle>,
+    content_focus: HashMap<FileSearchResultKey, FocusHandle>,
+    preview: Option<Entity<file_search_preview::FileSearchPreview>>,
+    preview_source: Option<SelectionReceipt>,
+    preview_popup: Option<AnyWindowHandle>,
+    preview_geometry: Option<utility_host::ShellGeometry>,
+    preview_host_pending: bool,
+    preview_host_ticket: u64,
+    preview_dock: Option<PreviewDockStage>,
+    preview_return_role: PreviewReturnRole,
+    preview_needs_baseline: bool,
+    preview_retiring: Vec<RetiringHashWindow>,
+    preview_owner: utility_mount::MountOwner,
+    launch_authority: Arc<AtomicBool>,
+    pending_launch: Option<ResultLaunch>,
+    escape_waiting_for_release: bool,
+    generation: u64,
+    active: Option<SearchId>,
+    validating: bool,
+    pending_row_search: Option<search_source::RowSearchOwner>,
+    applied_metadata: Option<multi_launcher::file_search::predicate::ResolvedMetadata>,
+    status: String,
+    diagnostics: diagnostics::DiagnosticsState,
+    export_state: export_results::ExportState,
+    filename_columns: filename_columns::ColumnState,
+    file_lock_error: Option<(SelectionReceipt, String)>,
+    results: Vec<FilenameResult>,
+    content_rows: Vec<ContentRow>,
+    content_groups: Vec<result_sort::ContentGroup>,
+    content_files: usize,
+    content_total_matches: usize,
+    content_occurrences: HashMap<(PathIdentity, usize, usize, usize), usize>,
+    kind: SearchKind,
+    selected: Option<usize>,
+    selection_revision: u64,
+    page: usize,
+    results_scroll: ScrollHandle,
+    arrow_reveal: Option<(u64, usize)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl FileSearchView {
+    pub(super) fn apply_configuration(&mut self, settings: FileSearchSettings, cx: &mut Context<Self>) {
+        self.cancel_search(cx);
+        self.coordinator.reconfigure_from_settings(settings.clone());
+        self.form.match_options.case_sensitive = settings.case_sensitive;
+        self.form.match_options.include_hidden = settings.include_hidden_files;
+        self.settings = settings;
+        cx.notify();
+    }
+
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        settings: FileSearchSettings,
+        native: Option<NativeWindow>,
+    ) -> Self {
+        let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
+        let filter = refinement::input(window, cx);
+        let focus = cx.focus_handle();
+        let explorer_focus = cx.focus_handle();
+        let mut subscriptions = vec![
+            cx.on_focus_out(&focus, window, |this, _, _, _| {
+                this.escape_waiting_for_release = false;
+            }),
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.escape_waiting_for_release = false;
+                    this.launch_authority.store(false, Ordering::Release);
+                }
+            }),
+            cx.on_blur(&explorer_focus, window, |this, _, _| {
+                this.launch_authority.store(false, Ordering::Release);
+            }),
+        ];
+        {
+            subscriptions.push(cx.subscribe(
+                &term,
+                |this, _, event: &InputEvent, cx| { if this.rehosting || this.form.picker_pending { return; } match event {
+                    InputEvent::Change => {
+                        this.invalidate("Search changed. Search again.", cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } => {
+                        this.start(cx);
+                    }
+                    _ => {}
+                } },
+            ));
+        }
+        let mount_owner = utility_mount::MountOwner::default();
+        let mount_receipt = mount_owner.attach();
+        let host = window.window_handle();
+        let form = form::SearchForm::new(&settings);
+        let mode_preferences = matching_modes::ModePreferences::new(&settings.ui_preferences);
+        let request_filters = request_filters::FilterState::new(&settings.ui_preferences);
+        let mut view = Self {
+            open: true,
+            owner: cx.entity_id(),
+            popout: false, rehosting: false, presentation_error: None, host_rehost_error: None, manual_rehost: false, manual_destination_focus: None, geometry_error: None,
+            activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, mount_owner, mount_receipt, host, native,
+            outer_scroll: ScrollHandle::new(),
+            collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
+            root,
+            admission,
+            coordinator: SearchCoordinator::from_settings(settings.clone()),
+            settings,
+            term,
+            filter,
+            refinement: refinement::Refinement::default(),
+            row_menu: row_menu::RowMenuState::default(),
+            form,
+            mode_preferences,
+            instance: NEXT_FILE_SEARCH_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            applied_matching_modes: None,
+            request_filters,
+            focus,
+            calculate_focus: cx.focus_handle(),
+            folder_size_focus: cx.focus_handle(),
+            file_lock_focus: cx.focus_handle(),
+            #[cfg(windows)]
+            file_operations_focus: cx.focus_handle(),
+            explorer_focus,
+            open_focus: cx.focus_handle(),
+            preview_focus: cx.focus_handle(),
+            filename_focus: HashMap::new(),
+            content_focus: HashMap::new(),
+            preview: None,
+            preview_source: None,
+            preview_popup: None,
+            preview_geometry: None,
+            preview_host_pending: false,
+            preview_host_ticket: 0,
+            preview_dock: None,
+            preview_return_role: PreviewReturnRole::Other,
+            preview_needs_baseline: false,
+            preview_retiring: Vec::new(),
+            preview_owner: utility_mount::MountOwner::default(),
+            launch_authority: Arc::new(AtomicBool::new(false)),
+            pending_launch: None,
+            escape_waiting_for_release: false,
+            generation: 0,
+            active: None,
+            validating: false,
+            pending_row_search: None,
+            applied_metadata: None,
+            status: String::new(),
+            diagnostics: diagnostics::DiagnosticsState::new(cx),
+            export_state: export_results::ExportState::new(cx.focus_handle()),
+            filename_columns: filename_columns::ColumnState::default(),
+            file_lock_error: None,
+            results: Vec::new(),
+            content_rows: Vec::new(),
+            content_groups: Vec::new(),
+            content_files: 0,
+            content_total_matches: 0,
+            content_occurrences: HashMap::new(),
+            kind: SearchKind::Filename,
+            selected: None,
+            selection_revision: 0,
+            page: 0,
+            results_scroll: ScrollHandle::new(),
+            arrow_reveal: None,
+            _subscriptions: subscriptions,
+        };
+        let subscription = view.subscribe_refinement(cx);
+        view._subscriptions.push(subscription);
+        view.initialize_request_filters(cx);
+        view
+    }
+
+    pub(super) fn native_title(&self) -> SharedString {
+        format!("File Search — {}", self.instance).into()
+    }
+
+    pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt.clone() }
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.mount_receipt.is_current() && self.host.window_id() == id
+    }
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let term_value = self.term.read(cx).value().to_string();
+        let roots = self.directory_draft(cx);
+        let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
+        term.update(cx, |input, cx| input.set_value(term_value, window, cx));
+        self.replace_refinement_input(window, cx);
+        if self.rehosting {
+            term.update(cx, |input, cx| input.set_readonly(true, cx));
+        }
+        self.retire_explorer();
+        self.pending_popup_typed = None;
+        self.mount_receipt = self.mount_owner.attach();
+        self.filename_columns.cancel_resize();
+        self.manual_destination_focus = self.manual_rehost.then(|| {
+            (self.mount_receipt.clone(), window.focused(cx))
+        });
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.calculate_focus = cx.focus_handle();
+        self.folder_size_focus = cx.focus_handle();
+        self.file_lock_focus = cx.focus_handle();
+        #[cfg(windows)]
+        { self.file_operations_focus = cx.focus_handle(); }
+        self.explorer_focus = cx.focus_handle();
+        self.open_focus = cx.focus_handle();
+        self.preview_focus = cx.focus_handle();
+        self.filename_focus.clear();
+        self.content_focus.clear();
+        if let PreviewReturnRole::Content(key) = &self.preview_return_role {
+            self.content_focus.insert(key.clone(), cx.focus_handle());
+        }
+        self.term = term;
+        self.restore_directory_rows(roots, window, cx);
+        self.rebind_filter_inputs(window, cx);
+        let receipt = self.mount_receipt.clone();
+        let mut subscriptions = Vec::new();
+        let focus_receipt = receipt.clone();
+        subscriptions.push(cx.on_focus_out(&self.focus, window, move |this, _, _, _| {
+            if focus_receipt.is_current() { this.escape_waiting_for_release = false; }
+        }));
+        let activation_receipt = receipt.clone();
+        subscriptions.push(cx.observe_window_activation(window, move |this, window, _| {
+            if activation_receipt.is_current() && !window.is_window_active() {
+                this.escape_waiting_for_release = false; this.retire_explorer();
+            }
+        }));
+        let blur_receipt = receipt.clone();
+        subscriptions.push(cx.on_blur(&self.explorer_focus, window, move |this, _, _| {
+            if blur_receipt.is_current() { this.retire_explorer(); }
+        }));
+        {
+            let receipt = receipt.clone();
+            subscriptions.push(cx.subscribe(&self.term, move |this, _, event: &InputEvent, cx| {
+                if !receipt.is_current() || this.rehosting || this.form.picker_pending { return; }
+                match event {
+                    InputEvent::Change => { this.invalidate("Search changed. Search again.", cx); cx.notify(); }
+                    InputEvent::PressEnter { secondary: false, shift: false } => this.start(cx),
+                    _ => {}
+                }
+            }));
+        }
+        subscriptions.push(self.subscribe_refinement(cx));
+        self._subscriptions = subscriptions;
+    }
+    fn manual_arrival_owns_initial_focus(&self) -> bool {
+        manual_arrival_defers_entry_focus(
+            self.rehosting, self.manual_rehost,
+            self.manual_destination_focus.as_ref().map(|(mount, _)| mount),
+            &self.mount_receipt,
+        )
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manual_arrival_owns_initial_focus() { return; }
+        if self.mount_receipt.is_current() && self.host.window_id() == window.window_handle().window_id() {
+            if !self.popout && self.collapsed {
+                self.collapsed = false;
+                cx.notify();
+            }
+            self.term.focus_handle(cx).focus(window, cx);
+        }
+    }
+    pub(super) fn complete_host_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_rehost_error.take().is_some() {
+            cx.notify();
+        }
+        if std::mem::take(&mut self.manual_rehost) {
+            // The stock manual transition lands on the pane rather than
+            // redirecting the first keystroke to an editor in the new host.
+            if self.manual_destination_focus.take().is_some_and(|(mount, focus)| {
+                mount.is_current() && mount.matches(&self.mount_receipt)
+                    && focus == window.focused(cx)
+            }) && self.is_mounted_in(window.window_handle().window_id(), self.popout)
+                && window.is_window_active() && !window.has_active_dialog(cx)
+            {
+                self.focus.focus(window, cx);
+            }
+            self.settle_preview_focus_baseline(window, cx);
+        } else {
+            self.settle_host_focus(window, cx);
+        }
+    }
+
+    pub(super) fn settle_host_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The shown native shell requests interim focus before after_popout;
+        // likewise the launcher can reapply its docked top-pane focus.
+        if self.manual_arrival_owns_initial_focus() { return; }
+        self.focus_host(window, cx);
+        self.settle_preview_focus_baseline(window, cx);
+    }
+
+    fn settle_preview_focus_baseline(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preview_needs_baseline {
+            let baseline = window.focused(cx);
+            if let Some(child) = self.preview.clone().filter(|_| self.preview_popup.is_some()) {
+                child.update(cx, |child, _| child.set_return_baseline(baseline));
+            }
+            self.preview_needs_baseline = false;
+        }
+    }
+
+    pub(super) fn wake_pending_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() || !self.is_mounted_in(window.window_handle().window_id(), true) || self.rehosting { return; }
+        let Some((_, mount, intent, accepted)) = self.pending_popup_typed.as_ref() else { return; };
+        if !mount.is_current() || !intent.load(Ordering::Acquire) { self.pending_popup_typed = None; return; }
+        if !pending_popup_ready(mount.is_current(), intent.load(Ordering::Acquire), accepted.load(Ordering::Acquire),
+            window.is_window_active(), self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))) { return; }
+        let Some((typed, mount, intent, _)) = self.pending_popup_typed.take() else { return; };
+        let root = self.root.clone();
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if !intent.load(Ordering::Acquire) || !mount.is_current() || !root.file_search_typed_receipt_current(&typed, cx) { return; }
+                let _ = view.update(cx, |view, cx| {
+                    if mount.is_current() && view.is_mounted_in(window.window_handle().window_id(), true) && window.is_window_active()
+                        && view.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) {
+                        view.start_typed(typed, window, cx);
+                    }
+                });
+            });
+        });
+    }
+    pub(super) fn host_native(&self) -> Option<NativeWindow> { self.native }
+    pub(super) fn focus_dock_destination(
+        &mut self, destination: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if !destination.is_current() || !destination.matches(&self.mount_receipt)
+            || !self.is_mounted_in(window.window_handle().window_id(), false)
+            || self.admission.is_fenced() || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        if self.manual_rehost {
+            if !self.manual_arrival_owns_initial_focus() { return false; }
+            if !self.focus.is_focused(window) {
+                if !self.manual_destination_focus.as_ref().is_some_and(|(mount, arrival)| {
+                    mount.matches(destination) && *arrival == window.focused(cx)
+                }) {
+                    return false;
+                }
+                // The transport verifies native activation after this focus
+                // delivery. A manual Dock must acknowledge the neutral pane.
+                self.focus.focus(window, cx);
+            }
+            return self.focus.is_focused(window);
+        }
+        self.focus_host(window, cx);
+        self.term.focus_handle(cx).is_focused(window)
+    }
+    pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value { self.retire_explorer(); }
+        self.rehosting = value;
+        self.term.update(cx, |input, cx| input.set_readonly(value, cx));
+        self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
+        self.set_directory_readonly(value, cx);
+        self.set_request_filter_inputs_readonly(value, cx);
+        if !value {
+            self.refresh_global_roots(cx);
+            if let Some(child) = self.preview.clone() {
+                let mount = self.mount_receipt.clone();
+                let focus = if self.preview_popup.is_none() && self.popout { None } else { match &self.preview_return_role {
+                    PreviewReturnRole::Open => Some(self.open_focus.clone()),
+                    PreviewReturnRole::Toolbar => Some(self.preview_focus.clone()),
+                    PreviewReturnRole::Content(key) => self.content_focus.get(key).cloned(),
+                    PreviewReturnRole::Other => None,
+                }};
+                self.preview_needs_baseline = !child.read(cx).parent_matches(&mount);
+                child.update(cx, |child, cx| { child.bind_parent(mount, focus); cx.notify(); });
+            }
+        }
+    }
+    pub(super) fn host_effect_pending(&self, cx: &App) -> bool {
+        self.form.picker_pending || self.pending_launch.is_some() || self.export_state.pending || self.preview_host_pending
+            || self.preview_retiring.iter().any(|item| item.native_window.is_none())
+            || self.preview.as_ref().is_some_and(|preview| preview.read(cx).effect_pending())
+    }
+    pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
+        self.request_rehost_from(popout, false, cx);
+    }
+
+    fn request_rehost_from(&mut self, popout: bool, manual: bool, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.pending_launch.is_some()
+            || self.export_state.pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
+        if !self.settle_request_filter_inputs(cx) { return; }
+        let filter = self.filter.read(cx);
+        if filter.preflight_transfer_to(filter).is_err() {
+            self.presentation_error = Some("Finish editing the result filter before moving File Search.".into());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        if self.preview.as_ref().is_some_and(|child| child.read(cx).effect_pending())
+            || root.read(cx).external_launch.auxiliary_effect_pending() { self.status = "Wait for the Preview action to finish.".into(); cx.notify(); return; }
+        if let Some(child) = self.preview.clone() {
+            child.update(cx, |child, cx| { child.suspend_actions(); cx.notify(); });
+        }
+        let visibility_revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source, foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
+            visibility_revision,
+        });
+        self.manual_rehost = manual;
+        self.retire_explorer();
+        self.set_host_rehosting(true, cx);
+        self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        let source = self.mount_receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_file_search_rehost(popout, gesture, source, cx)); }).detach();
+        cx.notify();
+    }
+
+    fn invalidate(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.invalidate_export_projection();
+        self.set_page(0, cx);
+        self.generation = self.generation.wrapping_add(1).max(1);
+        if self.active.take().is_some() {
+            self.coordinator.cancel_and_retire();
+            // Close the retired receiver so queued results cannot delay the next search.
+            self.coordinator = SearchCoordinator::from_settings(self.settings.clone());
+        }
+        self.validating = false;
+        self.pending_row_search = None;
+        self.applied_matching_modes = None;
+        self.request_filters.applied = None;
+        self.applied_metadata = None;
+        self.results.clear();
+        self.content_rows.clear();
+        self.content_groups.clear();
+        self.refinement.reset_results();
+        self.content_files = 0;
+        self.content_total_matches = 0;
+        self.content_occurrences.clear();
+        self.diagnostics.reset();
+        self.status = message.to_owned();
+    }
+
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            self.status = match self.kind {
+                SearchKind::Filename => "Enter filename text, then search.",
+                SearchKind::Content => "Enter content text, then search.",
+            }.to_owned();
+        }
+        self.open = true;
+        self.collapsed = false;
+        self.refresh_global_roots(cx);
+        self.term.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open && (self.row_menu.owns_focus(window, cx) || (!self.popout && (self.title_focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)))
+            || self.focus.contains_focused(window, cx) || (self.preview_popup.is_none()
+            && self.preview.as_ref().is_some_and(|child| {
+                let child = child.read(cx);
+                child.host() == window.window_handle().window_id() && child.owns_focus(window, cx)
+            })))
+    }
+
+    pub(super) fn hash_action_focus(&self, _: &App) -> FocusHandle { self.calculate_focus.clone() }
+    pub(super) fn hash_action_is_focused(&self, window: &Window) -> bool {
+        self.calculate_focus.is_focused(window)
+    }
+
+    pub(super) fn retire_explorer(&self) {
+        if let Some(owner) = &self.pending_row_search { owner.revoke(); }
+        self.launch_authority.store(false, Ordering::Release);
+        self.row_menu.revoke_copy();
+    }
+
+    fn track_retiring_preview(&mut self, popup: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) -> Option<Arc<HashWakeSignal>> {
+        let id = popup.window_id();
+        if self.preview_retiring.iter().any(|item| item.window.window_id() == id) { return None; }
+        self.preview_retiring.push(RetiringHashWindow { window: popup, native_window: native });
+        let weak = cx.entity().downgrade();
+        if native.is_none() {
+            let signal = Arc::new(HashWakeSignal::default());
+            let closed_signal = signal.clone();
+            let subscription = cx.on_window_closed(move |app, closed| {
+                if closed == id {
+                    let _ = weak.update(app, |view, _| view.preview_retiring.retain(|item| item.window.window_id() != id));
+                    closed_signal.notify();
+                }
+            });
+            let waiter = signal.clone();
+            cx.spawn(async move |_, _| { let _subscription = subscription; waiter.wait().await; }).detach();
+            Some(signal)
+        } else {
+            cx.spawn(async move |_, cx| {
+                if wait_for_hash_window_retirement(cx, native).await {
+                    let _ = weak.update(cx, |view, _| view.preview_retiring.retain(|item| item.window.window_id() != id));
+                }
+            }).detach();
+            None
+        }
+    }
+    fn remove_retiring_preview(&mut self, popup: AnyWindowHandle, signal: Option<Arc<HashWakeSignal>>, cx: &mut Context<Self>) {
+        if popup.update(cx, |_, window, _| window.remove_window()).is_err() {
+            self.preview_retiring.retain(|item| item.window.window_id() != popup.window_id());
+            if let Some(signal) = signal { signal.notify(); }
+        }
+    }
+    pub(super) fn report_preview_presentation_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.status = format!("Could not save Preview presentation: {error}"); cx.notify();
+    }
+    pub(super) fn set_preview_geometry_error(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        if let Some(message) = message { self.status = format!("Preview geometry: {message}"); }
+        else if self.status.starts_with("Preview geometry:") { self.status = "Preview geometry saved.".into(); }
+        cx.notify();
+    }
+    pub(super) fn take_preview_retiring(&mut self) -> Vec<RetiringHashWindow> { std::mem::take(&mut self.preview_retiring) }
+    pub(super) fn preview_windows_for_restart(&mut self, cx: &App) -> Result<Vec<(AnyWindowHandle, NativeWindow)>, String> {
+        if self.preview_host_pending {
+            return Err("File Search Preview is changing its host.".into());
+        }
+        self.preview_retiring.retain(|item| item.native_window.is_none_or(native_window_is_valid));
+        if !self.preview_retiring.is_empty() { return Err("A File Search Preview window has not retired.".into()); }
+        match (self.preview_popup, self.preview.as_ref()) {
+            (Some(host), Some(child)) => child.read(cx).native().map(|native| vec![(host, native)])
+                .ok_or_else(|| "File Search Preview has no checked native handle.".to_owned()),
+            _ => Ok(Vec::new()),
+        }
+    }
+    pub(super) fn retire_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(retiring) = self.detach_preview(cx) {
+            let signal = self.track_retiring_preview(retiring.window, retiring.native_window, cx);
+            self.remove_retiring_preview(retiring.window, signal, cx);
+        }
+    }
+
+    fn detach_preview(&mut self, cx: &mut Context<Self>) -> Option<RetiringHashWindow> {
+        self.preview_dock = None;
+        self.preview_source = None;
+        if let Some(sample) = self.take_preview_geometry(true) {
+            let root = self.root.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| root.record_file_preview_geometry(sample, cx));
+            }).detach();
+        }
+        let native_window = if let Some(child) = self.preview.take() {
+            let native = child.read(cx).transferring_source_native().or_else(|| child.read(cx).native());
+            child.update(cx, |child, _| child.retire());
+            cx.notify();
+            native
+        } else {
+            // Also revoke a reserved load while a fresh popup is still opening.
+            self.preview_owner.retire();
+            None
+        };
+        self.preview_popup.take().map(|window| RetiringHashWindow { window, native_window })
+    }
+
+    pub(super) fn take_preview_geometry(&mut self, detach: bool) -> Option<(UtilityNativeGeometrySample, Option<PreferredWindowSize>)> {
+        let sample = self.preview_geometry.as_ref().and_then(utility_host::ShellGeometry::take);
+        if detach { self.preview_geometry = None; }
+        sample
+    }
+
+    fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.launch_authority.store(false, Ordering::Release);
+        self.set_selection(Some(index), cx);
+        cx.notify();
+    }
+
+    fn update_selection(&mut self, selected: Option<usize>) -> bool {
+        if self.selected == selected { return false; }
+        self.invalidate_export_projection();
+        self.retire_explorer();
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.selected = selected;
+        true
+    }
+
+    fn set_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        if self.update_selection(selected) {
+            self.retire_preview(cx);
+        }
+    }
+
+    fn set_refined_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        if !self.update_selection(selected) { return; }
+        if let Some(child) = self.preview.as_ref().filter(|_| {
+            self.preview_source.as_ref().is_some_and(|source| selected.is_none_or(|index| index == source.index))
+        }) {
+            child.update(cx, |child, _| child.revoke_effect_lease());
+        } else {
+            // A native candidate that has not installed its document still needs a live row.
+            self.retire_preview(cx);
+        }
+    }
+
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.invalidate("Search closed.", cx);
+        self.escape_waiting_for_release = false;
+        self.open = false;
+        self.mount_owner.retire();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || self.form.picker_pending || self.pending_launch.is_some() || self.export_state.pending
+            || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return; }
+        if self.popout {
+            let _ = self.root.update(cx, |root, cx| root.drain_file_search_geometry(cx, true));
+            self.shutdown(cx); window.remove_window(); return;
+        }
+        self.shutdown(cx);
+        let _ = self.root.update(cx, |root, cx| {
+            root.floating_workspace.unmount(FLOATING_KEY);
+            root.query.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn selected_receipt(&self, owner: EntityId) -> Option<SelectionReceipt> {
+        let index = self.selected?;
+        let position = self.refinement.position(index)?;
+        let search = self.active?;
+        if !current_row(
+            self.open,
+            self.generation,
+            self.active,
+            self.generation,
+            Some(search),
+            position,
+            self.visible_rows(),
+        ) {
+            return None;
+        }
+        self.raw_row_receipt(owner, index)
+    }
+
+    fn raw_row_receipt(&self, owner: EntityId, index: usize) -> Option<SelectionReceipt> {
+        let search = self.active?;
+        match self.kind {
+            SearchKind::Filename => {
+                let row = self.results.get(index)?;
+                matches!(row.kind, FileKind::File | FileKind::Directory).then(|| SelectionReceipt {
+                    owner, search, generation: self.generation, selection_revision: self.selection_revision, index, path: row.path.clone(), kind: row.kind, content_key: None,
+                })
+            }
+            SearchKind::Content => {
+                let row = self.content_rows.get(index)?;
+                Some(SelectionReceipt { owner, search, generation: self.generation, selection_revision: self.selection_revision, index,
+                    path: row.path.clone(), kind: FileKind::File, content_key: Some(row.key.clone()) })
+            }
+        }
+    }
+
+    pub(super) fn preview_is_current(&self, child: EntityId, receipt: &SelectionReceipt) -> bool {
+        self.open && installed_preview_source_current(
+            self.preview_source.as_ref(),
+            self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child),
+            self.raw_row_receipt(self.owner, receipt.index).as_ref(),
+            receipt,
+        )
+    }
+
+    fn install_preview(&mut self, preview: Entity<file_search_preview::FileSearchPreview>, cx: &App) {
+        self.preview_source = Some(preview.read(cx).receipt().clone());
+        self.preview = Some(preview);
+    }
+
+    pub(super) fn preview_entity(&self, cx: &App) -> Option<Entity<file_search_preview::FileSearchPreview>> {
+        self.preview.as_ref().filter(|child| self.preview_is_current(child.entity_id(), child.read(cx).receipt())).cloned()
+    }
+
+    pub(super) fn preview_dock_destination(
+        &self, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App,
+    ) -> Option<Entity<file_search_preview::FileSearchPreview>> {
+        let stage = self.preview_dock.as_ref()?;
+        let child = self.preview_entity(cx)?;
+        if self.preview_host_pending && !self.rehosting && self.mount_receipt.matches(&stage.parent)
+            && stage.parent.is_current() && stage.host.matches(receipt) && stage.target.window_id() == window
+            && child.entity_id() == stage.child
+            && self.preview_popup.is_some_and(|popup| popup.window_id() == stage.source.window_id())
+            && child.read(cx).transferring_source_native() == Some(stage.source_native)
+            && child.read(cx).staged_dock_current(receipt, &stage.action, window, stage.target_native)
+        {
+            Some(child)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_child_rehost(
+        &mut self, id: EntityId, action: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.rehosting || self.preview_host_pending || !self.mount_receipt.is_current() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(child) = self.preview_entity(cx).filter(|child| child.entity_id() == id) else { return };
+        let view = child.read(cx);
+        let Some(native) = view.native() else { return };
+        if !view.action_is_current(action) || !view.scope_current() || view.effect_pending()
+            || view.host() != window.window_handle().window_id() || !view.owns_focus(window, cx)
+            || !window.is_window_active() || current_foreground_identity() != Some(native.identity)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return };
+        let Some(focus) = window.focused(cx) else { return };
+        if root.read(cx).external_launch.auxiliary_effect_pending()
+            || !root.read(cx).external_owner_is_current(Some(&focus), window, cx)
+        {
+            return;
+        }
+        if let Some(popup) = self.preview_popup.filter(|popup| popup.window_id() == view.host()) {
+            self.dock_popup_preview(child, popup, native, cx);
+        } else if self.preview_popup.is_none() {
+            let receipt = view.receipt().clone();
+            self.promote_inline_preview(child, receipt, focus, window, cx, true);
+        }
+    }
+
+    fn dock_popup_preview(
+        &mut self, child: Entity<file_search_preview::FileSearchPreview>, source: AnyWindowHandle,
+        source_native: NativeWindow, cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.upgrade() else { return };
+        let state = root.read(cx);
+        let (Some(target), Some(target_native)) = (state.root_window, state.native_window) else { return };
+        if target_native == source_native || !native_window_is_valid(target_native) { return; }
+        let visibility = state.root_visibility.clone();
+        let Some(permit) = self.admission.admit() else { return };
+        let Some((host, action)) = child.update(cx, |child, cx| {
+            let stage = child.stage_dock(target, target_native);
+            cx.notify();
+            stage
+        }) else { return };
+        self.preview_host_pending = true;
+        self.preview_host_ticket = self.preview_host_ticket.wrapping_add(1).max(1);
+        let ticket = self.preview_host_ticket;
+        self.preview_dock = Some(PreviewDockStage {
+            host: host.clone(), action, parent: self.mount_receipt.clone(), child: child.entity_id(),
+            source, source_native, target, target_native,
+        });
+        let gesture = hash_dock::Gesture {
+            source: source_native,
+            foreground_authorized: true,
+            visibility_revision: visibility.request_revision.load(Ordering::Acquire),
+        };
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let revision = if let Some((ack, accepted)) =
+                visibility.request_utility_visible(utility_mount::UtilityKind::FileSearch, gesture, host.clone())
+            {
+                ack.wait().await;
+                accepted.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let committed = weak.update(cx, |view, cx| {
+                if view.preview_host_ticket != ticket { return None; }
+                let Some(stage) = view.preview_dock.as_ref() else {
+                    view.preview_host_pending = false;
+                    return None;
+                };
+                let destination_current = view.preview_dock_destination(&host, stage.target.window_id(), cx).is_some();
+                let accepted = revision != 0 && destination_current
+                    && json_utility::native_host_current(&visibility, revision, Some(target_native), false)
+                    && current_foreground_identity() == Some(target_native.identity);
+                view.preview_dock = None;
+                view.preview_host_pending = false;
+                let committed = if accepted {
+                    child.update(cx, |child, cx| { child.finish_dock(true); cx.notify(); });
+                    view.preview_popup = None;
+                    let sample = view.take_preview_geometry(true);
+                    let signal = view.track_retiring_preview(source, Some(source_native), cx);
+                    view.remove_retiring_preview(source, signal, cx);
+                    Some((view.root.clone(), sample))
+                } else if destination_current {
+                    child.update(cx, |child, cx| { child.finish_dock(false); cx.notify(); });
+                    view.status = "Could not dock Preview.".into();
+                    None
+                } else {
+                    view.retire_preview(cx);
+                    None
+                };
+                cx.notify();
+                committed
+            });
+            if let Ok(Some((root, sample))) = committed {
+                let _ = root.update(cx, |root, cx| {
+                    if let Some(sample) = sample { root.record_file_preview_geometry(sample, cx); }
+                    root.remember_host_presentation("file-preview", RememberedPresentation::Docked, cx);
+                });
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn preview_role_for_focus(&self, focus: &FocusHandle) -> PreviewReturnRole {
+        if &self.open_focus == focus { return PreviewReturnRole::Open; }
+        if &self.preview_focus == focus { return PreviewReturnRole::Toolbar; }
+        self.content_focus.iter().find_map(|(key, candidate)| (candidate == focus).then(|| PreviewReturnRole::Content(key.clone())))
+            .unwrap_or(PreviewReturnRole::Other)
+    }
+
+    fn open_preview(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || self.preview_host_pending || !matches!(receipt.kind, FileKind::File | FileKind::Directory) || !self.receipt_is_current(&receipt, cx.entity_id())
+            || !window.is_window_active() || window.has_active_dialog(cx) || !self.owns_focus(window, cx) { return; }
+        let Some(return_focus) = window.focused(cx) else { return; };
+        if self.preview.is_none() { self.preview_return_role = self.preview_role_for_focus(&return_focus); }
+        let remembered_popup = self.preview.is_none() && self.root.upgrade().is_some_and(|root| {
+            UtilityToolKey::parse("file-preview").ok().is_some_and(|key|
+                preview_prefers_popup(root.read(cx).utility_presentations.preference(key)))
+        });
+        if self.preview_popup.is_some() || self.popout || remembered_popup { self.open_popup_preview(receipt, return_focus, window, cx); return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let root_state = root.read(cx);
+        let host = window.window_handle();
+        let Some(native) = root_state.native_window else { return; };
+        if root_state.root_window.is_none_or(|current| current.window_id() != host.window_id())
+            || !root_state.external_owner_is_current(Some(&return_focus), window, cx)
+            || current_foreground_identity() != Some(native.identity) { return; }
+        if let Some(preview) = self.preview.as_ref().cloned() {
+            let child = preview.read(cx);
+            if !child.receipt().same_result(&receipt) || child.host() != host.window_id() || !child.scope_current() { return; }
+            self.preview_return_role = self.preview_role_for_focus(&return_focus);
+            preview.update(cx, |child, cx| { child.retarget_return(return_focus); child.expand_and_focus(window, cx); });
+            let root = self.root.clone();
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    if let Some((current, _)) = root.sync_file_preview_workspace(cx)
+                        && current.entity_id() == preview.entity_id()
+                        && current.read(cx).owns_focus(window, cx)
+                    {
+                        root.floating_workspace.raise(file_search_preview::FLOATING_KEY);
+                        cx.notify();
+                    }
+                });
+            });
+            cx.notify();
+            return;
+        }
+        let found = if receipt.content_key.is_some() {
+            let Some(row) = self.content_rows.get(receipt.index).filter(|row| Some(&row.key) == receipt.content_key.as_ref() && row.path == receipt.path) else { return; };
+            Some(row.found.clone())
+        } else { None };
+        let Some(permit) = self.admission.admit() else { return; };
+        let return_scroll = self.outer_scroll.offset();
+        let visibility = root_state.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        if !json_utility::native_host_current(&visibility, revision, Some(native), false) { return; }
+        let request = multi_launcher::file_search::preview::PreviewRequest::from_search_result(
+            &receipt.path, found.as_ref(), self.settings.max_full_preview_file_size_bytes);
+        let parent = cx.entity().downgrade();
+        let root_weak = self.root.clone();
+        let owner = self.preview_owner.clone();
+        let mount = owner.attach();
+        let preview = cx.new(|cx| file_search_preview::FileSearchPreview::new(parent, root_weak, receipt, return_focus, return_scroll,
+            host, found, owner, mount, visibility, Some(native), self.admission.clone(), self.mount_receipt.clone(), false, cx));
+        self.install_preview(preview.clone(), cx);
+        preview.update(cx, |preview, cx| { preview.focus(window, cx); preview.load(request, permit, cx); });
+        cx.notify();
+    }
+
+    fn preview_reuse_origin_current(&self, receipt: &SelectionReceipt, child: EntityId,
+        mount: &utility_mount::MountReceipt, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool,
+        cx: &mut Context<Self>) -> bool {
+        self.preview_is_current(child, receipt)
+            && self.preview_source_current(receipt, mount, focus, host, require_active, cx)
+    }
+
+    fn preview_source_current(
+        &self,
+        receipt: &SelectionReceipt,
+        mount: &utility_mount::MountReceipt,
+        focus: &FocusHandle,
+        host: AnyWindowHandle,
+        require_active: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.rehosting || !mount.matches(&self.mount_receipt)
+            || !self.is_mounted_in(host.window_id(), self.popout)
+            || !self.receipt_is_current(receipt, cx.entity_id())
+            || self.admission.is_fenced()
+        {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        host.update(cx, |_, window, app| {
+            (!require_active || window.is_window_active()) && !window.has_active_dialog(app)
+                && root.read(app).external_owner_is_current(Some(focus), window, app)
+        }).unwrap_or(false)
+    }
+
+    fn preview_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.rehosting || self.preview_host_pending
+            || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return false; }
+        let Some(child) = self.preview.as_ref()
+            .filter(|child| child.read(cx).host() == window.window_handle().window_id())
+            .cloned()
+        else {
+            return true;
+        };
+        if self.preview_popup.is_none_or(|popup| popup.window_id() != window.window_handle().window_id()) {
+            return true;
+        }
+        self.close_popup_preview(&child, window, cx);
+        // The deferred close owns this exact child, including its native retirement.
+        false
+    }
+
+    fn preview_promotion_origin_current(
+        &self, child: &Entity<file_search_preview::FileSearchPreview>, receipt: &SelectionReceipt,
+        mount: &utility_mount::MountReceipt, focus: &FocusHandle, host: AnyWindowHandle,
+        child_origin: bool, active: bool, cx: &mut Context<Self>,
+    ) -> bool {
+        if !child_origin {
+            return self.preview_reuse_origin_current(receipt, child.entity_id(), mount, focus, host, active, cx);
+        }
+        if self.rehosting || !mount.matches(&self.mount_receipt) || !mount.is_current()
+            || !self.preview_is_current(child.entity_id(), receipt) || child.read(cx).host() != host.window_id()
+            || self.admission.is_fenced()
+        {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false };
+        host.update(cx, |_, window, app| {
+            (!active || window.is_window_active()) && !window.has_active_dialog(app)
+                && child.read(app).owns_focus(window, app)
+                && root.read(app).external_owner_is_current(Some(focus), window, app)
+        }).unwrap_or(false)
+    }
+
+    fn promote_inline_preview(&mut self, child: Entity<file_search_preview::FileSearchPreview>, receipt: SelectionReceipt,
+        return_focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>, child_origin: bool) {
+        if self.preview_host_pending || self.rehosting || (!self.popout && !child_origin) || self.preview_popup.is_some()
+            || !self.preview_is_current(child.entity_id(), &receipt) || !child.read(cx).inline_promotion_current() { return; }
+        if child.read(cx).effect_pending() || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) {
+            self.status = "Wait for the Preview action to finish.".into(); cx.notify(); return;
+        }
+        let Some(source_native) = (if child_origin { child.read(cx).native() } else { self.native }) else { return; };
+        if !window.is_window_active() || current_foreground_identity() != Some(source_native.identity) { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let (geometry, sequence, wake) = {
+            let root = root.read(cx);
+            let geometry = UtilityToolKey::parse("file-preview").ok().and_then(|key| {
+                let mut store = root.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.track_key(key); store.effective_native_geometry(key)
+            });
+            (geometry, root.hash_geometry_sequence.clone(), root.hash_wake_signal.clone())
+        };
+        let role = self.preview_role_for_focus(&return_focus);
+        let parent_mount = self.mount_receipt.clone();
+        let source_host = window.window_handle();
+        let load_receipt = child.read(cx).load_receipt();
+        self.preview_host_pending = true;
+        self.preview_host_ticket = self.preview_host_ticket.wrapping_add(1).max(1);
+        let ticket = self.preview_host_ticket;
+        child.update(cx, |child, cx| { child.suspend_actions(); cx.notify(); });
+        let revision = self.activation_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let guard = self.activation_revision.clone(); let admission = self.admission.clone();
+        let parent = cx.entity().downgrade(); let close_parent = parent.clone();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let shell_child = child.clone();
+            let opened = cx.update(|app| {
+                gpui_kit::open_window(preview_popup_options(app), app, move |window, app| {
+                    let native = checked_native_window(window).ok().flatten();
+                    window.on_window_should_close(app, move |window, app| {
+                        close_parent.update(app, |parent, cx| parent.preview_window_should_close(window, cx)).unwrap_or(true)
+                    });
+                    app.new(|_| file_search_preview::PreviewPopupShell { child: shell_child, native })
+                })
+            });
+            let (popup, shell) = match opened {
+                Ok(opened) => opened,
+                Err(_) => {
+                    let _ = parent.update(cx, |parent, cx| parent.finish_preview_promotion_failure(&child, &receipt, &parent_mount, ticket, cx));
+                    return;
+                }
+            };
+            let native = cx.update(|app| shell.read(app).native);
+            let mut binding = None;
+            if let Some(native) = native {
+                if let Err(error) = restore_preview_popup_geometry(native, geometry) {
+                    tracing::warn!(%error, "could not restore Preview window geometry");
+                }
+                if let Ok(key) = UtilityToolKey::parse("file-preview") {
+                    binding = utility_host::ShellGeometry::attach(native, key, load_receipt.clone(), sequence, wake).ok();
+                }
+            }
+            let valid = parent.update(cx, |parent, cx| {
+                preview_host_transition_current(parent.preview_host_pending, parent.preview_host_ticket, ticket,
+                    parent_mount.is_current(), load_receipt.is_current()) && guard.load(Ordering::Acquire) == revision
+                    && child.read(cx).inline_promotion_current()
+                    && parent.preview_promotion_origin_current(&child, &receipt, &parent_mount, &return_focus, source_host, child_origin, true, cx)
+            }).unwrap_or(false);
+            let accepted = native.is_some_and(|native| valid && binding.is_some() && native_window_is_valid(native)
+                && current_foreground_identity() == Some(source_native.identity)
+                && set_native_window_visible(native, true).is_ok()
+                && parent_mount.is_current() && load_receipt.is_current() && !admission.is_fenced()
+                && current_foreground_identity() == Some(source_native.identity)
+                && activate_native_window(native).is_ok() && current_foreground_identity() == Some(native.identity));
+            let committed = if let Some(native) = native.filter(|_| accepted) {
+                parent.update(cx, |parent, cx| {
+                    if !preview_host_transition_current(parent.preview_host_pending, parent.preview_host_ticket, ticket,
+                        parent_mount.is_current(), load_receipt.is_current()) || guard.load(Ordering::Acquire) != revision
+                        || !child.read(cx).inline_promotion_current() || !native_window_is_valid(native)
+                        || current_foreground_identity() != Some(native.identity)
+                        || !parent.preview_promotion_origin_current(&child, &receipt, &parent_mount, &return_focus, source_host, child_origin, false, cx) { return false; }
+                    if !child_origin { parent.preview_return_role = role; }
+                    parent.preview_popup = Some(popup); parent.preview_geometry = binding.take(); parent.preview_host_pending = false;
+                    child.update(cx, |child, cx| { child.promote_to_popup(popup, native, parent_mount.clone(),
+                        (!child_origin).then(|| return_focus.clone()), cx); cx.notify(); });
+                    let _ = parent.root.update(cx, |root, cx| root.remember_host_presentation(
+                        "file-preview", multi_launcher::settings::RememberedPresentation::Popout, cx));
+                    cx.notify(); true
+                }).unwrap_or(false)
+            } else { false };
+            if committed {
+                let _ = update_kit_window_content(popup, &child, cx, |child, window, cx| { if child.scope_current() { child.focus(window, cx); } });
+                return;
+            }
+            drop(binding);
+            let _ = parent.update(cx, |parent, cx| {
+                let signal = parent.track_retiring_preview(popup, native, cx);
+                parent.remove_retiring_preview(popup, signal, cx);
+                parent.finish_preview_promotion_failure(&child, &receipt, &parent_mount, ticket, cx);
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn finish_preview_promotion_failure(&mut self, child: &Entity<file_search_preview::FileSearchPreview>, receipt: &SelectionReceipt,
+        mount: &utility_mount::MountReceipt, ticket: u64, cx: &mut Context<Self>) {
+        if self.preview_host_ticket != ticket || !self.preview_host_pending { return; }
+        self.preview_host_pending = false;
+        if mount.is_current() && mount.matches(&self.mount_receipt) && self.preview_is_current(child.entity_id(), receipt)
+            && child.read(cx).inline_promotion_current() {
+            child.update(cx, |child, cx| { child.bind_parent(mount.clone(), None); cx.notify(); });
+            self.status = "Could not open Preview window.".into();
+        }
+        cx.notify();
+    }
+
+    fn open_popup_preview(&mut self, receipt: SelectionReceipt, return_focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_mounted_in(window.window_handle().window_id(), self.popout) || self.rehosting { return; }
+        let Some(parent_native) = self.native else { return; };
+        if !self.popout {
+            let Some(root) = self.root.upgrade() else { return; };
+            let root = root.read(cx); let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+            if !json_utility::native_host_current(&root.root_visibility, revision, Some(parent_native), false) { return; }
+        }
+        if !native_window_is_valid(parent_native) || current_foreground_identity() != Some(parent_native.identity) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        if !root.read(cx).external_owner_is_current(Some(&return_focus), window, cx) { return; }
+        if let (Some(popup), Some(child)) = (self.preview_popup, self.preview.clone()) {
+            if !child.read(cx).receipt().same_result(&receipt) || !child.read(cx).scope_current() { return; }
+            let Some(native) = child.read(cx).native() else { return; };
+            let parent_mount = self.mount_receipt.clone();
+            let action_mount = child.read(cx).action_receipt();
+            let admission = self.admission.clone();
+            let Some(permit) = self.admission.admit() else { return; };
+            let role = self.preview_role_for_focus(&return_focus);
+            let parent = cx.entity().downgrade();
+            let parent_host = self.host;
+            let revision = self.activation_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let guard = self.activation_revision.clone();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let valid = parent.update(cx, |parent, cx| parent.preview_reuse_origin_current(&receipt, child.entity_id(),
+                    &parent_mount, &return_focus, parent_host, true, cx)).unwrap_or(false);
+                if !valid || !action_mount.is_current() || current_foreground_identity() != Some(parent_native.identity) { return; }
+                let active = activate_for_secondary_window_if(&guard, revision, native, Some(parent_native.identity), &||
+                    parent_mount.is_current() && action_mount.is_current() && !admission.is_fenced());
+                if active && guard.load(Ordering::Acquire) == revision && current_foreground_identity() == Some(native.identity) {
+                    let accepted = parent.update(cx, |parent, cx| {
+                        if !action_mount.is_current() || !parent.preview_reuse_origin_current(&receipt, child.entity_id(),
+                            &parent_mount, &return_focus, parent_host, false, cx) { return false; }
+                        parent.preview_return_role = role;
+                        child.update(cx, |child, cx| { child.retarget_return(return_focus); cx.notify(); });
+                        true
+                    }).unwrap_or(false);
+                    if accepted { let _ = update_kit_window_content(popup, &child, cx, |child, window, cx| {
+                        if child.scope_current() { child.focus(window, cx); }
+                    }); }
+                }
+            }).detach();
+            return;
+        }
+        if let Some(child) = self.preview.clone() {
+            self.promote_inline_preview(child, receipt, return_focus, window, cx, false); return;
+        }
+        let found = if receipt.content_key.is_some() {
+            let Some(row) = self.content_rows.get(receipt.index).filter(|row| Some(&row.key) == receipt.content_key.as_ref() && row.path == receipt.path) else { return; };
+            Some(row.found.clone())
+        } else { None };
+        let Some(permit) = self.admission.admit() else { return; };
+        let request = multi_launcher::file_search::preview::PreviewRequest::from_search_result(
+            &receipt.path,
+            found.as_ref(),
+            self.settings.max_full_preview_file_size_bytes,
+        );
+        let (visibility, saved_geometry, sequence, wake) = {
+            let root = root.read(cx);
+            let saved_geometry = UtilityToolKey::parse("file-preview").ok().and_then(|key| {
+                let mut store = root.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.track_key(key);
+                store.effective_native_geometry(key)
+            });
+            (
+                root.root_visibility.clone(),
+                saved_geometry,
+                root.hash_geometry_sequence.clone(),
+                root.hash_wake_signal.clone(),
+            )
+        };
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let parent = cx.entity().downgrade();
+        let root_weak = self.root.clone();
+        let owner = self.preview_owner.clone();
+        let load_mount = owner.attach();
+        let parent_mount = self.mount_receipt.clone();
+        let parent_host = self.host;
+        let admission = self.admission.clone();
+        let parent_popup = self.popout;
+        let role = self.preview_role_for_focus(&return_focus);
+        self.preview_host_pending = true;
+        self.preview_host_ticket = self.preview_host_ticket.wrapping_add(1).max(1);
+        let ticket = self.preview_host_ticket;
+
+        // USER32 may request a frame synchronously during native placement, show and
+        // activation. Run those operations on the GUI thread with no App borrow.
+        cx.spawn(async move |_, cx| {
+            let failed = |cx: &mut AsyncApp, message: &str| {
+                let _ = parent.update(cx, |view, cx| {
+                    if view.preview_host_pending && view.preview_host_ticket == ticket {
+                        view.preview_host_pending = false;
+                        if load_mount.is_current() {
+                            view.preview_owner.retire();
+                            view.status = message.into();
+                        }
+                        cx.notify();
+                    }
+                });
+            };
+            let source_current = |view: &Self, active, cx: &mut Context<Self>| {
+                preview_host_transition_current(
+                    view.preview_host_pending,
+                    view.preview_host_ticket,
+                    ticket,
+                    parent_mount.is_current(),
+                    load_mount.is_current(),
+                ) && view.preview.is_none()
+                    && view.preview_popup.is_none()
+                    && view.native == Some(parent_native)
+                    && native_window_is_valid(parent_native)
+                    && (parent_popup || json_utility::native_host_current(
+                        &visibility, visibility_revision, Some(parent_native), false,
+                    ))
+                    && view.preview_source_current(&receipt, &parent_mount, &return_focus, parent_host, active, cx)
+            };
+            let can_show = |cx: &mut AsyncApp| {
+                parent.update(cx, |view, cx| source_current(view, true, cx)).unwrap_or(false)
+                    && current_foreground_identity() == Some(parent_native.identity)
+            };
+            if !can_show(cx) {
+                failed(cx, "File Search changed before Preview could open.");
+                return;
+            }
+
+            let close_parent = parent.clone();
+            let child_parent = parent.clone();
+            let child_receipt = receipt.clone();
+            let child_focus = return_focus.clone();
+            let child_mount = load_mount.clone();
+            let child_parent_mount = parent_mount.clone();
+            let child_visibility = visibility.clone();
+            let child_admission = admission.clone();
+            let opened = cx.update(|app| {
+                gpui_kit::open_window(preview_popup_options(app), app, move |child_window, app| {
+                    let native = checked_native_window(child_window).ok().flatten();
+                    let host = child_window.window_handle();
+                    child_window.on_window_should_close(app, move |window, app| {
+                        close_parent.update(app, |parent, cx| parent.preview_window_should_close(window, cx)).unwrap_or(true)
+                    });
+                    let child = app.new(|cx| file_search_preview::FileSearchPreview::new(
+                        child_parent, root_weak, child_receipt, child_focus, point(px(0.0), px(0.0)),
+                        host, found, owner, child_mount, child_visibility,
+                        native, child_admission, child_parent_mount, true, cx,
+                    ));
+                    app.new(|_| file_search_preview::PreviewPopupShell { child, native })
+                })
+            });
+            let Ok((popup, shell)) = opened else {
+                failed(cx, "Could not open Preview window.");
+                return;
+            };
+            let child = cx.update(|app| shell.read(app).child.clone());
+            let native = cx.update(|app| {
+                let child = child.read(app);
+                child.native().filter(|native| {
+                    !child.native_matches(parent_native) && native_window_is_valid(*native)
+                })
+            });
+            let mut binding = None;
+            let mut geometry_error = None;
+            let shown = native.is_some_and(|native| {
+                if !can_show(cx) {
+                    return false;
+                }
+                if let Err(error) = restore_preview_popup_geometry(native, saved_geometry) {
+                    geometry_error = Some(format!("Could not restore Preview geometry: {error}"));
+                }
+                if let Ok(key) = UtilityToolKey::parse("file-preview") {
+                    match utility_host::ShellGeometry::attach(native, key, load_mount.clone(), sequence, wake) {
+                        Ok(geometry) => binding = Some(geometry),
+                        Err(error) => geometry_error = Some(format!("Could not observe Preview geometry: {error}")),
+                    }
+                }
+                can_show(cx)
+                    && set_native_window_visible(native, true).is_ok()
+                    && can_show(cx)
+                    && activate_native_window(native).is_ok()
+                    && checked_hash_popup_visible(native)
+                    && current_foreground_identity() == Some(native.identity)
+            });
+            let committed = shown && native.is_some_and(|native| {
+                parent.update(cx, |view, cx| {
+                    if !source_current(view, false, cx)
+                        || !checked_hash_popup_visible(native)
+                        || current_foreground_identity() != Some(native.identity)
+                    {
+                        return false;
+                    }
+                    view.preview_host_pending = false;
+                    view.preview_return_role = role;
+                    view.install_preview(child.clone(), cx);
+                    view.preview_popup = Some(popup);
+                    view.preview_geometry = binding.take();
+                    if let Some(error) = geometry_error {
+                        view.status = error;
+                    }
+                    cx.notify();
+                    true
+                }).unwrap_or(false)
+            });
+            if committed {
+                let _ = update_kit_window_content(popup, &child, cx, |child, window, cx| {
+                    child.focus(window, cx);
+                    child.load(request, permit, cx);
+                });
+                return;
+            }
+
+            drop(binding);
+            failed(cx, "Could not present Preview window.");
+            if parent.update(cx, |view, cx| {
+                let signal = view.track_retiring_preview(popup, native, cx);
+                view.remove_retiring_preview(popup, signal, cx);
+            }).is_err() {
+                let _ = remove_and_wait_for_hash_window(cx, RetiringHashWindow {
+                    window: popup,
+                    native_window: native,
+                }).await;
+            }
+        }).detach();
+    }
+
+    fn popup_return_parent_current(&self, target: &PopupPreviewReturn, cx: &Context<Self>) -> bool {
+        let root_visible = target.root_visibility_revision.is_none_or(|revision| {
+            self.root.upgrade().is_some_and(|root| {
+                json_utility::native_host_current(
+                    &root.read(cx).root_visibility, revision, Some(target.native), false,
+                )
+            })
+        });
+        !self.rehosting
+            && !self.admission.is_fenced()
+            && target.mount.matches(&self.mount_receipt)
+            && self.is_mounted_in(target.host.window_id(), target.root_visibility_revision.is_none())
+            && self.native == Some(target.native)
+            && checked_hash_popup_visible(target.native)
+            && root_visible
+            && self.selection_revision == target.selection_revision
+            && self.raw_row_receipt(self.owner, target.source.index)
+                .is_some_and(|row| row.same_result(&target.source))
+    }
+
+    fn popup_return_host_current(&self, target: &PopupPreviewReturn, cx: &mut Context<Self>) -> bool {
+        self.popup_return_parent_current(target, cx)
+            && target.host.update(cx, |_, window, app| target.focus_unchanged(window, app)).unwrap_or(false)
+    }
+
+    fn close_popup_preview(
+        &mut self,
+        preview: &Entity<file_search_preview::FileSearchPreview>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
+            let child = preview.read(cx);
+            (|| {
+                let child_current = self.preview_is_current(preview.entity_id(), child.receipt())
+                    && child.scope_current()
+                    && child.owns_focus(window, cx)
+                    && window.is_window_active()
+                    && child.native().is_some_and(|native| {
+                        current_foreground_identity() == Some(native.identity)
+                    });
+                if !child_current { return None; }
+                let root_visibility_revision = if self.popout { None } else {
+                    let root = self.root.upgrade()?;
+                    Some(root.read(cx).root_visibility.request_revision.load(Ordering::Acquire))
+                };
+                Some(PopupPreviewReturn {
+                    source: child.receipt().clone(),
+                    selection_revision: self.selection_revision,
+                    host: self.host,
+                    native: self.native?,
+                    mount: self.mount_receipt.clone(),
+                    root_visibility_revision,
+                    focus: if self.preview_source_is_selected(child.receipt()) {
+                        child.return_focus.clone()?
+                    } else {
+                        self.term.focus_handle(cx)
+                    },
+                    baseline: child.return_baseline.clone()?,
+                })
+            })()
+        }.filter(|target| self.popup_return_host_current(target, cx));
+
+        let Some(retiring) = self.detach_preview(cx) else { return; };
+        let signal = self.track_retiring_preview(retiring.window, retiring.native_window, cx);
+        cx.spawn(async move |weak, cx| {
+            let return_allowed = target.as_ref().is_some_and(|target| {
+                let parent_current = weak.update(cx, |view, cx| {
+                    view.preview.is_none() && !view.preview_host_pending
+                        && view.preview_retiring.iter().any(|item| {
+                            item.window.window_id() == retiring.window.window_id()
+                                && item.native_window == retiring.native_window
+                        })
+                        && view.popup_return_host_current(target, cx)
+                }).unwrap_or(false);
+                retiring.native_window.is_some_and(|native| {
+                    let child_current = native_window_is_valid(native)
+                        && retiring.window.update(cx, |_, window, _| {
+                            window.is_window_active()
+                                && checked_native_window(window).ok().flatten() == Some(native)
+                        }).unwrap_or(false);
+                    popup_return_allowed(
+                        native.identity,
+                        child_current,
+                        parent_current,
+                        current_foreground_identity(),
+                    )
+                })
+            });
+            if return_allowed && let Some(target) = &target {
+                // SetForegroundWindow can synchronously dispatch input. No App or
+                // Window update callback may be live while it runs.
+                let _ = activate_native_window(target.native);
+            }
+            if retiring.window.update(cx, |_, window, _| window.remove_window()).is_err() {
+                let _ = weak.update(cx, |view, _| {
+                    view.preview_retiring.retain(|item| item.window.window_id() != retiring.window.window_id());
+                });
+                if let Some(signal) = signal { signal.notify(); }
+            }
+            let Some(target) = target.filter(|_| return_allowed) else { return; };
+            let Some(view) = weak.upgrade() else { return; };
+            let _ = update_kit_window_content(target.host, &view, cx, |view, window, cx| {
+                if view.preview.is_none() && !view.preview_host_pending
+                    && view.popup_return_parent_current(&target, cx)
+                    && target.focus_unchanged(window, cx)
+                    && window.is_window_active()
+                    && current_foreground_identity() == Some(target.native.identity)
+                {
+                    target.focus.focus(window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn close_preview_if_action(&mut self, child: EntityId, receipt: &utility_mount::MountReceipt, escape: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child
+            && preview.read(cx).action_is_current(receipt) && preview.read(cx).scope_current()) { return; }
+        if escape { self.escape_waiting_for_release = true; }
+        self.close_preview(child, window, cx);
+    }
+
+    pub(super) fn park_attached_preview_actions(&mut self, cx: &mut Context<Self>) {
+        if let Some(child) = self.preview.as_ref().filter(|_| self.preview_popup.is_none()) {
+            child.update(cx, |child, cx| child.park_attached_actions(cx));
+        }
+    }
+
+    pub(super) fn close_preview(&mut self, child: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref().filter(|preview| preview.entity_id() == child).cloned() else { return; };
+        if self.preview_popup.is_some_and(|popup| popup.window_id() == window.window_handle().window_id()) {
+            if self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return; }
+            self.close_popup_preview(&preview, window, cx);
+            return;
+        }
+        let view = preview.read(cx);
+        let owns_focus = view.owns_focus(window, cx);
+        let same_host = view.host() == window.window_handle().window_id() && view.scope_current();
+        let current = self.preview_is_current(child, view.receipt());
+        let source_selected = self.preview_source_is_selected(view.receipt());
+        let return_focus = if source_selected { view.return_focus.clone() } else { Some(self.term.focus_handle(cx)) };
+        let return_scroll = view.return_scroll;
+        let child_focus = window.focused(cx);
+        preview.update(cx, |view, _| view.retire());
+        self.preview_source = None;
+        self.preview = None;
+        if owns_focus && same_host && current && self.popout && window.is_window_active() && !window.has_active_dialog(cx) {
+            let root = self.root.clone();
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                    let valid = root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                        && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)
+                            && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
+                        && !root.restart_admission.is_fenced() && root.action_sheet.is_none()
+                        && root.context_favorite_popup.is_none() && !window.has_active_dialog(cx)
+                        && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        && window.focused(cx).is_none_or(|focus| child_focus.as_ref() == Some(&focus));
+                    if valid { root.query.focus_handle(cx).focus(window, cx); cx.notify(); }
+                });
+            });
+        }
+        if owns_focus && same_host && current && !self.popout && window.is_window_active() && !window.has_active_dialog(cx) {
+            let valid = self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                    && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                    && !root.restart_admission.is_fenced()
+            });
+            if valid {
+                if source_selected { self.outer_scroll.set_offset(return_scroll); }
+                if let Some(return_focus) = return_focus { return_focus.focus(window, cx); }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn receipt_is_current(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
+        self.selected_receipt(owner).as_ref() == Some(receipt)
+    }
+
+    fn preview_source_is_selected(&self, source: &SelectionReceipt) -> bool {
+        self.selected_receipt(self.owner).is_some_and(|receipt| receipt.same_result(source))
+    }
+
+    pub(super) fn restore_receipt_focus(
+        &mut self,
+        receipt: &SelectionReceipt,
+        owner: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if receipt.kind != FileKind::File || receipt.content_key.is_some() || !self.receipt_is_current(receipt, owner) {
+            return false;
+        }
+        if !self.popout {
+            self.collapsed = false;
+        }
+        self.calculate_focus.focus(window, cx);
+        true
+    }
+
+    pub(super) fn clear_hash_error(&mut self, cx: &mut Context<Self>) {
+        if self.status.starts_with("Could not open Hash Generator:") {
+            self.status = "Hash Generator opened.".into(); cx.notify();
+        }
+    }
+
+    pub(super) fn report_hash_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.status = format!("Could not open Hash Generator: {error}");
+        cx.notify();
+    }
+
+    pub(super) fn folder_action_focus(&self) -> FocusHandle { self.folder_size_focus.clone() }
+    pub(super) fn folder_action_is_focused(&self, window: &Window) -> bool { self.folder_size_focus.is_focused(window) }
+    pub(super) fn report_folder_size_error(&mut self, error: &str, cx: &mut Context<Self>) {
+        self.status = format!("Could not open Folder Size: {error}"); cx.notify();
+    }
+    fn analyze_selected(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || !window.is_window_active() || window.has_active_dialog(cx) || self.admission.is_fenced()
+            || receipt.kind != FileKind::Directory || receipt.content_key.is_some()
+            || !self.receipt_is_current(&receipt, cx.entity_id())
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || !self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+            || self.root.upgrade().is_none_or(|root| {
+                let root = root.read(cx);
+                root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+                    || (!self.popout && !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+            }) { return; }
+        self.folder_size_focus.focus(window, cx);
+        let root = self.root.clone(); let source = cx.entity().downgrade();
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| root.open_folder_size_from_file_search(source, receipt, window, cx)); });
+    }
+
+    pub(super) fn lock_action_focus(&self) -> FocusHandle { self.file_lock_focus.clone() }
+    pub(super) fn lock_action_is_focused(&self, window: &Window) -> bool { self.file_lock_focus.is_focused(window) }
+    pub(super) fn report_file_lock_error(&mut self, error: &str, cx: &mut Context<Self>) {
+        if let Some(receipt) = self.selected_receipt(cx.entity_id()) {
+            self.file_lock_error = Some((receipt, format!("Could not open File Lock Inspector: {error}"))); cx.notify();
+        }
+    }
+    pub(super) fn clear_file_lock_error(&mut self, receipt: &SelectionReceipt, cx: &mut Context<Self>) {
+        if self.file_lock_error.as_ref().is_some_and(|(issued, _)| issued == receipt) {
+            self.file_lock_error = None; cx.notify();
+        }
+    }
+    pub(super) fn eligible_lock_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
+        self.eligible_single_file_receipt(receipt, owner)
+    }
+    fn eligible_single_file_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
+        eligible_single_file_candidate(receipt.kind, receipt.content_key.is_some(), self.receipt_is_current(receipt, owner),
+            self.results.get(receipt.index), &receipt.path)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn report_operations_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.status = format!("Could not open File Operations: {message}");
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn stage_file_operations(&mut self, origin: row_menu::OperationsOrigin,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.entity_id();
+        if !self.form_gesture_current(origin.mount(), window, cx)
+            || origin.current_source(self, owner, window).is_none() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let destination = root.read(cx).operations_destination(cx);
+        let Some(native) = self.native else { return; };
+        let popout = self.popout;
+        let root = root.downgrade();
+        if matches!(&origin, row_menu::OperationsOrigin::Toolbar(..)) {
+            self.file_operations_focus.focus(window, cx);
+        }
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if window.has_active_prompt() || window.has_active_dialog(cx) { return; }
+                let Some(source) = root.file_search.as_ref().filter(|view| view.entity_id() == owner)
+                    else { return; };
+                let view = source.read(cx);
+                let Some(receipt) = origin.current_source(view, owner, window) else { return; };
+                let focus = match &origin {
+                    row_menu::OperationsOrigin::Toolbar(..) => &view.file_operations_focus,
+                    row_menu::OperationsOrigin::Menu(_, focus) => focus,
+                };
+                let host = window.window_handle();
+                if !view.is_mounted_in(host.window_id(), popout)
+                    || view.rehosting || view.form.picker_pending || !window.is_window_active()
+                    || view.pending_launch.is_some()
+                    || root.restart_admission.is_fenced() || root.operations_destination(cx) != destination
+                    || !root.external_owner_is_current(Some(focus), window, cx)
+                    || view.native != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                    || current_foreground_identity() != Some(native.identity)
+                    || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), popout)
+                    || !root.file_search_host_current(view, host.window_id())
+                { return; }
+                if popout || root.file_operations_popup.is_some() {
+                    let handoff = file_search_handoff::FileSearchOrigin {
+                        receipt: receipt.clone(), mount: origin.mount().clone(), host, native,
+                        focus: focus.clone(), popout, root_revision: revision,
+                        fresh: root.file_operations_center_view.as_ref().is_none_or(|v| !v.read(cx).open()),
+                        target: file_search_handoff::HandoffTarget::Operations(OperationsGesture(origin)),
+                    };
+                    root.open_operations_from_search(handoff, cx);
+                } else {
+                    root.open_file_operations_center_view(Some(receipt.path.clone()), window, cx);
+                }
+            });
+        });
+    }
+    fn inspect_file_users(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || !window.is_window_active() || window.has_active_dialog(cx) || self.admission.is_fenced()
+            || !self.eligible_lock_receipt(&receipt, cx.entity_id())
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || !self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+            || self.root.upgrade().is_none_or(|root| { let root = root.read(cx);
+                root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+                    || (!self.popout && !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)) }) { return; }
+        self.file_lock_focus.focus(window, cx);
+        let root = self.root.clone(); let source = cx.entity().downgrade();
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| root.open_file_lock_from_file_search(source, receipt, window, cx)); });
+    }
+
+    fn calculate_selected(
+        &mut self,
+        receipt: SelectionReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout) || !window.is_window_active()
+            || self.admission.is_fenced()
+            || receipt.kind != FileKind::File || receipt.content_key.is_some() || !self.receipt_is_current(&receipt, cx.entity_id())
+            || !self.results.get(receipt.index).is_some_and(|row| eligible_file_row(row, &receipt.path))
+        {
+            return;
+        }
+        self.calculate_focus.focus(window, cx);
+        let root = self.root.clone();
+        let source = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                root.open_hash_from_file_search(source, receipt, window, cx)
+            });
+        });
+    }
+
+    fn open_selected_in_explorer(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_result(ResultLaunch::Explorer(receipt), self.explorer_focus.clone(), window, cx);
+    }
+
+    fn open_result(&mut self, launch: ResultLaunch, focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_launch.is_some() || self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || !window.is_window_active() || self.admission.is_fenced() || !launch.current(self, cx.entity_id()) { return; }
+        match &launch {
+            ResultLaunch::Explorer(_) => focus.focus(window, cx),
+            ResultLaunch::Configured(_) if !focus.is_focused(window) => return,
+            ResultLaunch::Configured(_) => {},
+            ResultLaunch::ContainingDirectory(_) if !focus.is_focused(window) => return,
+            ResultLaunch::ContainingDirectory(_) => {}
+        }
+        let root = self.root.clone();
+        let source = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| root.open_file_search_result(source, launch, focus, window, cx));
+        });
+    }
+
+    fn open_default_result(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.form_gesture_current(&self.mount_receipt, window, cx)
+            || !self.receipt_is_current(&receipt, cx.entity_id())
+        {
+            return;
+        }
+        match default_result_action(self.kind) {
+            DefaultResultAction::Explorer => self.open_selected_in_explorer(receipt, window, cx),
+            DefaultResultAction::Preview => self.open_preview(receipt, window, cx),
+        }
+    }
+
+    fn begin_result_launch(&mut self, launch: ResultLaunch, focus: FocusHandle, visibility: RootVisibility,
+        revision: u64, permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_launch.is_some() { return; }
+        let authority = Arc::new(AtomicBool::new(true));
+        self.launch_authority = authority.clone();
+        let blur_lease = authority.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| blur_lease.store(false, Ordering::Release));
+        let native = self.native;
+        self.pending_launch = Some(launch.clone());
+        let admission = self.admission.clone();
+        let mount = self.mount_receipt.clone();
+        let popout = self.popout;
+        let worker_authority = authority.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || {
+                worker_authority.load(Ordering::Acquire)
+                    && !admission.is_fenced() && mount.is_current() && (popout || visibility.is_current(revision, true))
+                    && native.is_some_and(|native| native_window_is_valid(native)
+                        && current_foreground_identity() == Some(native.identity))
+            };
+            let result = launch.run(current);
+            drop(permit);
+            result
+        });
+        let owner = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _blur = blur;
+            let result = task.await;
+            let _ = owner.update(cx, |this, cx| {
+                if !Arc::ptr_eq(&authority, &this.launch_authority) { return; }
+                if let Some(launch) = this.pending_launch.take()
+                    && authority.load(Ordering::Acquire) && launch.current(this, cx.entity_id())
+                {
+                    match launch {
+                        ResultLaunch::Explorer(_) => this.status = match result {
+                            Ok(()) => "Opened in Explorer.".into(),
+                            Err(error) => format!("Could not open in Explorer: {error:#}"),
+                        },
+                        ResultLaunch::Configured(request) => request.finish(this, result),
+                        ResultLaunch::ContainingDirectory(request) => request.finish(this, result),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        if self.validating {
+            self.invalidate("Search cancelled.", cx);
+        } else if self.running() {
+            self.coordinator.cancel_active();
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.validating
+            || (self.active.is_some() && self.coordinator.active_status() == SearchStatus::Running)
+    }
+
+    pub(super) fn handle_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: Option<bool>,
+    ) -> bool {
+        if self.row_menu.owns_focus(window, cx) {
+            self.escape_waiting_for_release = true;
+            return false;
+        }
+        if !self.owns_focus(window, cx) || self.rehosting || self.form.picker_pending || self.admission.is_fenced() {
+            return false;
+        }
+        if self.escape_waiting_for_release || held == Some(true) { return true; }
+        if let Some(preview) = self.preview.as_ref().filter(|preview| preview.read(cx).owns_focus(window, cx)) {
+            let child = preview.entity_id();
+            if !(self.popout && self.preview_popup.is_none()) { self.escape_waiting_for_release = true; }
+            self.close_preview(child, window, cx);
+            return true;
+        }
+        if !held.unwrap_or(self.escape_waiting_for_release) {
+            if self.running() {
+                self.escape_waiting_for_release = true;
+                self.cancel_search(cx);
+                cx.notify();
+            } else {
+                self.close(window, cx);
+            }
+        }
+        true
+    }
+
+    fn row_count(&self) -> usize {
+        match self.kind { SearchKind::Filename => self.results.len(), SearchKind::Content => self.content_rows.len() }
+    }
+
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        let start = self.page.saturating_mul(MOUNTED_ROWS);
+        let end = start.saturating_add(MOUNTED_ROWS).min(self.refinement.count(self.row_count()));
+        start..end
+    }
+
+    fn page_revision(&self) -> (u64, u64, usize) {
+        (self.generation, self.refinement.revision(), self.page)
+    }
+
+    fn set_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if !self.update_selection(None) {
+            self.retire_explorer();
+        }
+        self.retire_preview(cx);
+        self.page = page;
+        self.filename_focus.clear();
+        self.content_focus.clear();
+        self.results_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.form.picker_pending || self.running()
+            || !self.settle_request_filter_inputs(cx)
+        {
+            return;
+        }
+        if !self.metadata_allows_search(self.kind, cx) { return; }
+        let source = SearchSource { term: self.term.read(cx).value().to_string(),
+            scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, scope_check: search_source::ScopeCheck::Form };
+        self.start_source(source, None, cx);
+    }
+
+    fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.picker_pending { return; }
+        let (draft, canonical_root) = match receipt.intent {
+            TypedIntent::Mode(kind) => {
+                if self.kind != kind {
+                    self.invalidate("Mode changed. Search again.", cx);
+                    self.kind = kind;
+                }
+                self.show(window, cx);
+                return;
+            }
+            TypedIntent::Start { draft, canonical_root } => (draft, canonical_root),
+        };
+        if !self.settle_request_filter_inputs(cx) { return; }
+        let Some(source) = typed_source(draft, canonical_root, self.form.scope, self.directory_draft(cx)) else {
+            self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return;
+        };
+        if !self.metadata_allows_search(source.kind, cx) { return; }
+        self.open = true;
+        self.collapsed = false;
+        self.kind = source.kind;
+        self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
+        self.term.focus_handle(cx).focus(window, cx);
+        self.refresh_global_roots(cx);
+        self.start_source(source, None, cx);
+    }
+
+    fn start_source(&mut self, source: SearchSource, row_owner: Option<search_source::RowSearchOwner>, cx: &mut Context<Self>) {
+        let Some(permit) = self.admission.admit() else {
+            self.status = "Application is closing.".into();
+            cx.notify();
+            return;
+        };
+        let submitted_filters = self.request_filters.draft.clone();
+        // Capture the instant and local timezone at acceptance, before root
+        // validation or first-mount preference resolution can delay the worker.
+        let previous = self.request_filters.applied.as_ref()
+            .map(|criteria| &criteria.metadata).zip(self.applied_metadata.as_ref());
+        let (preferences_metadata, metadata) = match source.submission_metadata(
+            &submitted_filters.metadata, self.settings.max_content_search_file_size_bytes.max(1), previous,
+        ) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.request_filters.metadata_submission_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        // Row validation must keep the actual issuing row and its focus node
+        // mounted. Retire the previous search only after the final ownership check.
+        let from_row = row_owner.is_some();
+        if from_row {
+            self.pending_row_search = row_owner;
+        } else {
+            self.invalidate("Validating search roots…", cx);
+        }
+        self.validating = true;
+        let mut generation = self.generation;
+        let kind = source.kind;
+        let settings = self.settings.clone();
+        let options = self.form.match_options;
+        let matching_modes = self.mode_preferences.draft;
+        if !from_row { self.applied_matching_modes = Some(matching_modes); }
+        let unresolved_root = (!self.request_filters.loaded).then(|| self.root.clone());
+        let owner = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let unresolved_settings_path = unresolved_root.and_then(|root| {
+                cx.update(|app| root.upgrade().map(|root| root.read(app).settings_path.clone()))
+            });
+            let task = cx.background_executor().spawn(async move {
+                let mut preferences = settings.ui_preferences.clone();
+                matching_modes.apply(&mut preferences);
+                let mut filters = submitted_filters;
+                if let Some(path) = unresolved_settings_path.as_deref() {
+                    // The startup typed settings already supplied the submitted
+                    // criteria. Resolve only the exclusion leaf's raw presence.
+                    filters.resolve_directory_override(path);
+                }
+                filters.apply(&mut preferences);
+                preferences.metadata = preferences_metadata;
+                let request = source.prepare(options, &settings, &preferences,
+                    filters.directories(&settings.excluded_directory_names), metadata);
+                (request, permit, filters)
+            });
+            let (request, permit, filters) = task.await;
+            let Some(view) = owner.upgrade() else { return };
+            let host = cx.update(|cx| view.read(cx).host);
+            let started = update_kit_window_content(host, &view, cx, |this, window, cx| {
+                    if !this.open || this.generation != generation || this.admission.is_fenced() {
+                        return false;
+                    }
+                    this.validating = false;
+                    if from_row && (this.pending_row_search.take().is_none_or(|issued| !issued.current(this, window, cx))
+                        || this.mode_preferences.draft.differs_for(matching_modes, kind)
+                        || this.request_filters.draft.differs_for(&filters, kind, &this.settings.excluded_directory_names))
+                    {
+                        cx.notify();
+                        return false;
+                    }
+                    match request {
+                        Ok(prepared) if !prepared.root_matches() => {
+                            this.status = "The search directory changed; enter the query again.".into();
+                            cx.notify();
+                            false
+                        }
+                        Ok(prepared) => {
+                            if from_row {
+                                this.invalidate("Validating search roots…", cx);
+                                generation = this.generation;
+                                this.applied_matching_modes = Some(matching_modes);
+                            }
+                            let request = prepared.request;
+                            this.kind = request.kind;
+                            // Keep later metadata edits dirty against the accepted
+                            // criteria, including a repeated single-file search.
+                            let mut applied = filters;
+                            applied.metadata = request.metadata_preferences.clone();
+                            this.request_filters.applied = Some(applied);
+                            this.applied_metadata = Some(request.metadata.clone());
+                            this.reset_refinement_before_search(window, cx);
+                            if let Some(explicit) = prepared.explicit {
+                                this.form.scope = RootScope::Directory;
+                                this.restore_directory_rows(vec![explicit], window, cx);
+                            }
+                            this.diagnostics.begin(request.max_results);
+                            let id = this
+                                .coordinator
+                                .start_search_with_retirement_guard(request, permit);
+                            this.active = Some(id);
+                            this.status.clear();
+                            cx.notify();
+                            true
+                        }
+                        Err(error) => {
+                            this.status = error.message();
+                            cx.notify();
+                            false
+                        }
+                    }
+                }).unwrap_or(false);
+            drop(view);
+            if !started {
+                return;
+            }
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+                match owner.update(cx, |this, cx| this.poll(generation, cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn poll(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        if !self.open || self.generation != generation || self.active.is_none() {
+            return false;
+        }
+        let events = self.coordinator.drain_current_events_bounded(EVENT_BATCH);
+        let changed = !events.is_empty();
+        if events.iter().any(|event| matches!(event, SearchEvent::Result { .. })) {
+            self.invalidate_export_projection();
+        }
+        let previous_count = self.row_count();
+        let mut finalized = false;
+        for event in events {
+            if Some(multi_launcher::file_search::coordinator::event_id(&event)) != self.active {
+                continue;
+            }
+            self.diagnostics.record(&event, self.kind);
+            match event {
+                SearchEvent::Result {
+                    result: SearchResult::Filename(row),
+                    ..
+                } => self.results.push(row),
+                SearchEvent::Result { result: SearchResult::ContentFile(file), .. } => {
+                    self.content_files = self.content_files.saturating_add(1);
+                    self.content_total_matches = self.content_total_matches.saturating_add(file.total_matches);
+                    self.content_groups.push(append_content_rows(&mut self.content_rows, &mut self.content_occurrences, file));
+                }
+                SearchEvent::Completed { .. } => {
+                    self.finalize_sorted_results(cx);
+                    finalized = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            if !finalized {
+                self.refinement.append(previous_count, self.kind, &self.results, &self.content_rows);
+            }
+            cx.notify();
+        }
+        self.coordinator.active_status() == SearchStatus::Running
+    }
+}
+
+impl Drop for FileSearchView {
+    fn drop(&mut self) {
+        self.retire_explorer();
+        self.coordinator.cancel_and_retire();
+    }
+}
+
+impl FileSearchView {
+    fn search_choice(id: &'static str, selected: bool, cx: &App) -> Button {
+        let palette = appearance::current(cx).palette;
+        let style = gpui_kit::component::button::ButtonCustomVariant::new(cx)
+            .hover(appearance::to_hsla(palette.control_hover_fill))
+            .active(appearance::to_hsla(palette.selection_fill));
+        Button::new(id).small().custom(style).selected(selected)
+    }
+
+    // Keep builders on separate frames to bound stack use when mounting the pane.
+    #[inline(never)]
+    fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
+        div().flex().gap(px(6.0))
+                .child(Self::search_choice("file-search-filename-mode", self.kind == SearchKind::Filename, cx).label("Filename")
+                    .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Filename {
+                        this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Filename; cx.notify();
+                    } }) }))
+                .child(Self::search_choice("file-search-content-mode", self.kind == SearchKind::Content, cx).label("Content")
+                    .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Content {
+                        this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Content; cx.notify();
+                    } }) }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_search_fields(&self) -> AnyElement {
+        let term_name = match self.kind {
+            SearchKind::Filename => "Filename search text",
+            SearchKind::Content => "Content search text",
+        };
+        let term = Input::new(&self.term).readonly(self.rehosting || self.form.picker_pending).aria_label(term_name)
+            .small().h(px(24.0));
+        div().flex().items_center().gap_2()
+            .child(Label::new("Search").id("file-search-term-label"))
+            .child(div().flex_1().min_w(px(0.0)).max_w(px(280.0)).child(term))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_action_toolbar(
+        &self,
+        selected_receipt: Option<SelectionReceipt>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.render_match_options(cx))
+            .children(self.render_search_run_actions(cx))
+            .children(self.render_search_result_controls(selected_receipt.as_ref(), cx))
+            .children(
+                self.render_search_file_actions(selected_receipt.as_ref(), cx)
+                    .into_iter()
+                    .flatten(),
+            )
+            .children(self.render_search_open_actions(selected_receipt, cx))
+            .child(self.render_export_menu(cx))
+            .when(self.popout, |toolbar| toolbar.child(self.render_search_close(cx)))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_search_result_controls(
+        &self,
+        selected: Option<&SelectionReceipt>,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let generation = self.generation;
+        let mount = self.mount_receipt.clone();
+        let open_mount = mount.clone();
+        let can_clear = self.running() || self.active.is_some() || self.preview.is_some()
+            || !self.filter.read(cx).value().is_empty();
+        let can_open = selected.is_some() && match default_result_action(self.kind) {
+            DefaultResultAction::Explorer => self.pending_launch.is_none(),
+            DefaultResultAction::Preview => !self.preview_host_pending,
+        };
+        let selected = selected.cloned();
+        let blocked = self.rehosting || self.form.picker_pending;
+        [
+            Button::new("file-search-clear-results")
+                .tab_stop(true)
+                .label("Clear results")
+                .disabled(blocked || !can_clear)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.generation == generation && view.form_gesture_current(&mount, window, cx) {
+                        view.invalidate("Ready — 0 results", cx);
+                        view.reset_refinement_before_search(window, cx);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+            Button::new("file-search-open-default")
+                .tab_stop(true)
+                .track_focus(&self.open_focus)
+                .label("Open")
+                .disabled(blocked || !can_open)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if open_mount.is_current() && open_mount.matches(&view.mount_receipt)
+                        && let Some(receipt) = selected.clone()
+                    {
+                        view.open_default_result(receipt, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_search_run_actions(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let running = self.running();
+        let start_mount = self.mount_receipt.clone();
+        let cancel_mount = start_mount.clone();
+        [
+            Button::new("file-search-start")
+                .tab_stop(true)
+                .label("Search")
+                    .disabled(running || self.form.picker_pending || self.metadata_error_for(self.kind).is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if start_mount.is_current()
+                        && this.is_mounted_in(window.window_handle().window_id(), this.popout)
+                        && !this.rehosting
+                    {
+                        this.start(cx);
+                    }
+                }))
+                .into_any_element(),
+            Button::new("file-search-cancel")
+                .tab_stop(true)
+                .label("Cancel")
+                .disabled(!running)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if cancel_mount.is_current()
+                        && this.is_mounted_in(window.window_handle().window_id(), this.popout)
+                        && !this.rehosting
+                    {
+                        this.cancel_search(cx);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_search_file_actions(
+        &self,
+        selected_receipt: Option<&SelectionReceipt>,
+        cx: &mut Context<Self>,
+    ) -> [Option<AnyElement>; 4] {
+        let hash_receipt = selected_receipt
+            .filter(|receipt| receipt.kind == FileKind::File && receipt.content_key.is_none())
+            .cloned();
+        let lock_receipt = hash_receipt.clone();
+        #[cfg(windows)]
+        let operations_receipt = hash_receipt.clone();
+        let folder_receipt = selected_receipt
+            .filter(|receipt| receipt.kind == FileKind::Directory && receipt.content_key.is_none())
+            .cloned();
+        let hash_mount = self.mount_receipt.clone();
+        let lock_mount = hash_mount.clone();
+        #[cfg(windows)]
+        let operations_mount = hash_mount.clone();
+        let folder_mount = hash_mount.clone();
+        [
+            Some(
+                Button::new("file-search-calculate-hash")
+                    .tab_stop(true)
+                    .track_focus(&self.calculate_focus)
+                    .label("Calculate hash")
+                    .disabled(self.rehosting || hash_receipt.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if hash_mount.is_current()
+                            && this.is_mounted_in(window.window_handle().window_id(), this.popout)
+                            && !this.rehosting
+                            && let Some(receipt) = hash_receipt.clone()
+                        {
+                            this.calculate_selected(receipt, window, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            ),
+            cfg!(windows).then(|| {
+                Button::new("file-search-inspect-file-users")
+                    .tab_stop(true)
+                    .track_focus(&self.file_lock_focus)
+                    .label("Inspect file users…")
+                    .disabled(self.rehosting || lock_receipt.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if lock_mount.is_current()
+                            && lock_mount.matches(&this.mount_receipt)
+                            && !this.rehosting
+                            && let Some(receipt) = lock_receipt.clone()
+                        {
+                            this.inspect_file_users(receipt, window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }),
+            Some(
+                Button::new("file-search-analyze-folder-size")
+                    .tab_stop(true)
+                    .track_focus(&self.folder_size_focus)
+                    .label("Analyze folder size…")
+                    .disabled(self.rehosting || folder_receipt.is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if folder_mount.is_current()
+                            && folder_mount.matches(&this.mount_receipt)
+                            && !this.rehosting
+                            && let Some(receipt) = folder_receipt.clone()
+                        {
+                            this.analyze_selected(receipt, window, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            ),
+            #[cfg(windows)]
+            (!self.popout).then(|| {
+                Button::new("file-search-file-operations")
+                    .tab_stop(true)
+                    .track_focus(&self.file_operations_focus)
+                    .label("File Operations…")
+                    .disabled(self.rehosting || operations_receipt.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(receipt) = operations_receipt.clone() {
+                            view.stage_file_operations(
+                                row_menu::OperationsOrigin::Toolbar(operations_mount.clone(), receipt),
+                                window, cx,
+                            );
+                        }
+                    }))
+                    .into_any_element()
+            }),
+            #[cfg(not(windows))]
+            None,
+        ]
+    }
+
+    #[inline(never)]
+    fn render_search_open_actions(
+        &self,
+        selected_receipt: Option<SelectionReceipt>,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let preview_receipt = selected_receipt
+            .as_ref()
+            .filter(|receipt| matches!(receipt.kind, FileKind::File | FileKind::Directory))
+            .cloned();
+        let preview_mount = self.mount_receipt.clone();
+        let explorer_mount = preview_mount.clone();
+        [
+            Button::new("file-search-preview-selected")
+                .tab_stop(true)
+                .track_focus(&self.preview_focus)
+                .label("Preview")
+                .disabled(self.rehosting || preview_receipt.is_none())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if preview_mount.is_current()
+                        && this.is_mounted_in(window.window_handle().window_id(), this.popout)
+                        && !this.rehosting
+                        && let Some(receipt) = preview_receipt.clone()
+                    {
+                        this.open_preview(receipt, window, cx);
+                    }
+                }))
+                .into_any_element(),
+            Button::new("file-search-open-explorer")
+                .tab_stop(true)
+                .track_focus(&self.explorer_focus)
+                .label("Open in Explorer")
+                .disabled(selected_receipt.is_none() || self.pending_launch.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if explorer_mount.is_current()
+                        && this.is_mounted_in(window.window_handle().window_id(), this.popout)
+                        && !this.rehosting
+                        && let Some(receipt) = selected_receipt.clone()
+                    {
+                        this.open_selected_in_explorer(receipt, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_search_rehost(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pop_out = !self.popout;
+        let rehost_mount = self.mount_receipt.clone();
+        Button::new("file-search-rehost")
+            .label(if pop_out { "Pop Out" } else { "Dock" })
+            .small()
+            .disabled(self.rehosting || self.pending_launch.is_some() || self.form.picker_pending)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if rehost_mount.is_current()
+                    && this.is_mounted_in(window.window_handle().window_id(), !pop_out)
+                {
+                    this.request_rehost_from(pop_out, true, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_search_close(&self, cx: &mut Context<Self>) -> AnyElement {
+        let close_mount = self.mount_receipt.clone();
+        Button::new("file-search-close")
+            .tab_stop(true)
+            .label("Close")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if close_mount.is_current() {
+                    this.close(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_search_results(&self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.generation;
+        let active = self.active;
+        let refinement_revision = self.refinement.revision();
+        let filename_mode = self.kind == SearchKind::Filename;
+        let show_filename_header = filename_mode && !visible.is_empty();
+        let filename_layout = filename_mode.then(|| self.filename_column_layout());
+        let rows = if filename_mode {
+            visible.map(|position| {
+                let index = self.refinement.original_index(position);
+                let row = &self.results[index];
+                let row_focus = self.filename_focus.get(&index).cloned();
+                let label = format!("{}  —  {}", row.file_name, row.path.display());
+                let layout = filename_layout.as_ref().expect("filename layout");
+                let button = Button::new(SharedString::from(format!(
+                    "file-search-result-{generation}-{index}"
+                )))
+                .accessibility_label(format!("File search result: {label}"))
+                .ghost()
+                .w_full()
+                .px_2()
+                .child(layout.render_row(row))
+                .tab_stop(true)
+                .selected(self.selected == Some(index))
+                .when_some(row_focus, |button, focus| button.track_focus(&focus))
+                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, event: &ClickEvent, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
+                    if this.refinement.rendered_index_matches(refinement_revision, position, index) && mounted_search_row_current(
+                        &mount, this.open,
+                        this.generation,
+                        this.active,
+                        generation,
+                        active,
+                        position,
+                        this.visible_rows(),
+                    ) {
+                        this.select_row(index, cx);
+                        if let Some(focus) = this.filename_focus.get(&index) {
+                            focus.focus(window, cx);
+                        }
+                        if event.click_count() == 2 && let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                            this.open_default_result(receipt, window, cx);
+                        }
+                    }
+                }) });
+                self.render_row_menu_target(button, position, index, Some(layout.width()), cx)
+            })
+            .collect::<Vec<_>>()
+        } else {
+            let mut previous_group = None;
+            visible.map(|position| {
+                let index = self.refinement.original_index(position);
+                let row = &self.content_rows[index];
+                let key = row.key.clone();
+                let row_focus = self.content_focus.get(&key).cloned();
+                let path = row.path.clone();
+                let label = format!("{}:{}  {}", row.found.line_number,
+                    row.found.column.map(|column| column.saturating_add(1)).unwrap_or(1), match_excerpt(&row.found));
+                let button = Button::new(SharedString::from(format!("file-search-content-{generation}-{index}")))
+                    .accessibility_label(format!("Content match: {label}"))
+                    .label(label).tab_stop(true).selected(self.selected == Some(index))
+                    .when_some(row_focus, |button, focus| button.track_focus(&focus))
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, event: &ClickEvent, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
+                        if this.kind == SearchKind::Content && this.refinement.rendered_index_matches(refinement_revision, position, index)
+                            && mounted_search_row_current(&mount, this.open, this.generation, this.active,
+                            generation, active, position, this.visible_rows())
+                            && this.content_rows.get(index).is_some_and(|row| row.key == key && row.path == path) {
+                            this.select_row(index, cx);
+                            if let Some(focus) = this.content_focus.get(&key) {
+                                focus.focus(window, cx);
+                            }
+                            if event.click_count() == 2 && let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                                this.open_default_result(receipt, window, cx);
+                            }
+                        }
+                    }) });
+                let heading = (previous_group != Some(row.group_start)).then(|| row.heading.clone());
+                previous_group = Some(row.group_start);
+                div().flex_shrink_0().flex().flex_col()
+                    .when_some(heading, |row, heading| {
+                        row.child(Label::new(heading).id(("file-search-content-heading", index)))
+                    })
+                    .child(self.render_row_menu_target(button, position, index, None, cx))
+                    .into_any_element()
+            }).collect::<Vec<_>>()
+        };
+        let viewport = self.attach_arrow_outer_reveal(div(), cx)
+            .id("file-search-results")
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .max_h(px(300.0))
+            .track_scroll(&self.results_scroll);
+        if let Some(layout) = &filename_layout {
+            // ScrollHandle measures and reveals immediate children. Give
+            // the header and every row the same extent without nesting them.
+            let viewport = viewport.overflow_scroll()
+                .when(show_filename_header, |table| {
+                    table.child(
+                        div()
+                            .id("file-search-filename-columns")
+                            .flex_shrink_0()
+                            .w(px(layout.width()))
+                            .min_w_full()
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.render_filename_column_header(layout, cx)),
+                    )
+                })
+                .children(rows);
+            // The scrollbar overlay stays fixed outside the translated content.
+            let bars = gpui_kit::component::scroll::Scrollbar::new(&self.results_scroll)
+                .viewport_from_layout();
+            div().relative().w_full().min_w(px(0.0))
+                .child(viewport)
+                .child(div().absolute().inset_0().child(bars))
+                .into_any_element()
+        } else {
+            viewport.overflow_y_scroll().children(rows)
+                .vertical_scrollbar(&self.results_scroll)
+                .into_any_element()
+        }
+    }
+}
+
+impl Render for FileSearchView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_filter_inputs(window, cx);
+        if self.pending_row_search.is_some() && (!window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt())
+        {
+            self.retire_explorer();
+        }
+        if self.pending_launch.as_ref().is_some_and(|launch| !launch.current(self, cx.entity_id())
+            || self.rehosting || self.form.picker_pending || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt())
+        {
+            self.retire_explorer();
+        }
+        let row_menu = self.render_row_menu(window, cx);
+        if self.file_lock_error.as_ref().is_some_and(|(receipt, _)| !self.receipt_is_current(receipt, cx.entity_id())) {
+            self.file_lock_error = None;
+        }
+        let visible = self.visible_rows();
+        let start = visible.start;
+        let end = visible.end;
+        let shown = self.refinement.count(self.row_count());
+        let page_revision = self.page_revision();
+        for position in visible.clone() {
+            let index = self.refinement.original_index(position);
+            match self.kind {
+                SearchKind::Filename => { self.filename_focus.entry(index).or_insert_with(|| cx.focus_handle()); }
+                SearchKind::Content => {
+                    let row = &self.content_rows[index];
+                    self.content_focus.entry(row.key.clone()).or_insert_with(|| cx.focus_handle());
+                }
+            }
+        }
+        let selected_receipt = self.selected_receipt(cx.entity_id());
+        let selected_path = selected_receipt.as_ref().map(|receipt| receipt.path.display().to_string());
+        div()
+            .id("file-search-pane")
+            .key_context("FileSearchPane")
+            .track_focus(&self.focus)
+            .capture_action(
+                cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if this.handle_escape(window, cx, None) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MoveUp, window, cx| {
+                if this.handle_result_direction(result_navigation::Direction::Previous, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::MoveDown, window, cx| {
+                if this.handle_result_direction(result_navigation::Direction::Next, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_result_arrow(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::default()
+                    && !event.is_held && !this.rehosting {
+                    let focused = this.visible_rows().map(|position| this.refinement.original_index(position))
+                        .find(|&index| {
+                            let focus = match this.kind {
+                                SearchKind::Filename => this.filename_focus.get(&index),
+                                SearchKind::Content => this.content_rows.get(index)
+                                    .and_then(|row| this.content_focus.get(&row.key)),
+                            };
+                            focus.is_some_and(|focus| focus.is_focused(window))
+                        });
+                    if let Some(index) = focused {
+                        this.select_row(index, cx);
+                        if let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                            window.prevent_default(); cx.stop_propagation();
+                            this.open_default_result(receipt, window, cx); return;
+                        }
+                    }
+                }
+                if event.keystroke.key != "escape"
+                    || event.keystroke.modifiers != Modifiers::default()
+                    || !this.owns_focus(window, cx)
+                {
+                    return;
+                }
+                if this.handle_escape(window, cx, event.is_held.then_some(true)) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "escape" {
+                    this.escape_waiting_for_release = false;
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_2().gap(px(6.0))
+            .child(div().flex().child(self.render_search_rehost(cx)))
+            .child({
+                let metrics = appearance::current(cx).metrics;
+                div().flex().flex_col().gap(px(3.0))
+                    .child(Label::new("Search").text_size(px(metrics.heading_text_size)))
+                    .child(Label::new("Choose what to search and where to look.")
+                        .text_size(px(metrics.small_text_size)))
+            })
+            .child(div().flex().items_center().flex_wrap().gap(px(8.0))
+                .child(self.render_search_modes(cx))
+                .child(div().w(px(1.0)).h(px(28.0))
+                    .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
+                .child(self.render_scope_controls(cx)))
+            .child(self.render_search_fields())
+            .child(self.render_scope_roots(cx))
+            .child(self.render_action_toolbar(selected_receipt, cx))
+            .child(self.render_result_refinement(cx))
+            .child(self.render_matching_filters(cx))
+            .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
+            .when_some(self.host_rehost_error.clone(), |pane, error| {
+                pane.child(Label::new(error).id("file-search-host-rehost-error"))
+            })
+            .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
+            .child(self.render_search_diagnostics(cx))
+            .when(self.pending_launch.is_some() || !self.status.is_empty(), |pane| {
+                let message = self.pending_launch.as_ref()
+                    .filter(|_| self.launch_authority.load(Ordering::Acquire))
+                    .map(|launch| launch.pending_message().to_owned())
+                    .unwrap_or_else(|| self.status.clone());
+                pane.child(Label::new(message).id("file-search-feedback"))
+            })
+            .when(self.refinement.active(), |pane| pane.child(Label::new(
+                format!("Filter shows {shown} of {} returned {}", self.row_count(),
+                    if self.kind == SearchKind::Filename { "results" } else { "matches" }),
+            ).id("file-search-refinement-count")))
+            .when(shown > MOUNTED_ROWS, |pane| {
+                pane.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("file-search-previous-page")
+                                .tab_stop(true)
+                                .label("Previous page")
+                                .disabled(self.page == 0)
+                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision || this.page == 0 { return; }
+                                    this.set_page(this.page.saturating_sub(1), cx);
+                                    cx.notify();
+                                }) }),
+                        )
+                        .child(Label::new(format!(
+                            "Results {}–{} of {}",
+                            start + 1,
+                            end,
+                            shown
+                        )))
+                        .child(
+                            Button::new("file-search-next-page")
+                                .tab_stop(true)
+                                .label("Next page")
+                                .disabled(end >= shown)
+                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision { return; }
+                                    if (this.page + 1) * MOUNTED_ROWS < this.refinement.count(this.row_count()) {
+                                        this.set_page(this.page + 1, cx);
+                                        cx.notify();
+                                    }
+                                }) }),
+                        ),
+                )
+            })
+            .when(self.kind == SearchKind::Filename, |pane| pane.child(self.render_filename_columns_menu(cx)))
+            .child(self.render_search_results(visible, cx))
+            .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
+            .when_some(selected_path, |pane, path| {
+                pane.child(Label::new("Selected result"))
+                    .child(Label::new(path).id("file-search-selected-path"))
+            })
+            .children(self.row_menu_feedback(cx))
+            .when_some(self.export_state.feedback.clone(), |pane, message| {
+                pane.child(Label::new(message).id("file-search-export-feedback"))
+            })
+            .children(row_menu)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ScopedReceipt {
+    query: String,
+    action: Action,
+    generation: u64,
+    intent: TypedIntent,
+}
+
+#[derive(Clone)]
+enum TypedIntent {
+    Mode(SearchKind),
+    Start { draft: multi_launcher::file_search::query::SearchRequestDraft, canonical_root: Option<PathBuf> },
+}
+
+struct ProbeRequest {
+    query: String,
+    generation: u64,
+    revision: u64,
+    other: Vec<(String, Action)>,
+    enabled: Option<HashSet<String>>,
+    caps: Option<HashMap<String, Vec<String>>>,
+}
+
+#[derive(Default)]
+pub(super) struct ProbeOwner {
+    active: bool,
+    pending: Option<ProbeRequest>,
+    receipt: Option<ScopedReceipt>,
+    revision: u64,
+}
+
+impl ProbeOwner {
+    pub(super) fn retire(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = None;
+        self.receipt = None;
+    }
+
+    pub(super) fn receipt(&self, generation: u64, query: &str, action: &Action,
+        plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+        fenced: bool) -> Option<ScopedReceipt> {
+        self.receipt.as_ref().filter(|receipt| !fenced && enabled(plugins, caps)
+            && receipt.generation == generation && receipt.query == query && receipt.action == *action
+            && match &receipt.intent {
+                TypedIntent::Start { draft, canonical_root: Some(_) } =>
+                    multi_launcher::plugins::file_search::scoped_search_start(query, action).as_ref() == Some(draft),
+                TypedIntent::Start { draft, canonical_root: None } =>
+                    draft.root.is_none() && multi_launcher::plugins::file_search::start_action(draft.clone()) == *action,
+                TypedIntent::Mode(_) => true,
+            }
+        ).cloned()
+    }
+}
+
+pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    plugins.is_none_or(|plugins| plugins.contains("file_search"))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, "file_search")
+}
+
+pub(super) fn typed_query(query: &str) -> bool {
+    let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    let mut words = filtered.split_whitespace();
+    words.next().is_some_and(|prefix| prefix.eq_ignore_ascii_case("fs")) && words.next().is_some()
+}
+
+fn local_absolute(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    { multi_launcher::actions::exec::ordinary_local_path_is_admissible(path) }
+    #[cfg(not(windows))]
+    { path.is_absolute() && !path.to_string_lossy().starts_with(r"\\") }
+}
+
+fn checked_root(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    { multi_launcher::actions::exec::checked_local_directory(path).is_ok() }
+    #[cfg(not(windows))]
+    { local_absolute(path) && path.is_dir() }
+}
+
+fn checked_directory_identity(path: &std::path::Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    if !local_absolute(&absolute) || !checked_root(&absolute) { return None; }
+    multi_launcher::file_search::request::resolve_valid_roots([absolute]).into_iter().next()
+}
+
+fn stock_mode_action(filtered: &str) -> Option<Action> {
+    use multi_launcher::plugin::Plugin;
+    multi_launcher::plugins::file_search::FileSearchPlugin::default()
+        .search(filtered).into_iter().next()
+}
+
+pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
+    use multi_launcher::file_search::query::{FileSearchCommand, parse_file_search_query_with};
+    use multi_launcher::plugins::file_search::{scoped_search_start, start_action};
+    if scoped_search_start(query, action).is_some() { return true; }
+    let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    match parse_file_search_query_with(&filtered, |_| false) {
+        // Mode-only syntax never invokes the stock parser's directory probe.
+        Some(FileSearchCommand::OpenWindowWithMode { .. }) => stock_mode_action(&filtered).as_ref() == Some(action),
+        Some(FileSearchCommand::StartSearch(draft)) if draft.root.is_none() && !draft.search_text.trim().is_empty() =>
+            start_action(draft) == *action,
+        _ => false,
+    }
+}
+
+fn classify_typed_search(filtered: &str) -> Option<(Action, TypedIntent)> {
+    use multi_launcher::file_search::query::{FileSearchCommand, parse_file_search_query_with};
+    use multi_launcher::plugins::file_search::start_action;
+    let checked = std::cell::RefCell::new(None);
+    let command = parse_file_search_query_with(filtered, |path| {
+        let identity = checked_directory_identity(path).map(|root| (path.to_owned(), root));
+        let accepted = identity.is_some();
+        *checked.borrow_mut() = identity;
+        accepted
+    })?;
+    match command {
+        FileSearchCommand::OpenWindowWithMode { kind } => {
+            let action = stock_mode_action(filtered)?;
+            Some((action, TypedIntent::Mode(kind)))
+        }
+        FileSearchCommand::StartSearch(draft) if !draft.search_text.trim().is_empty() => {
+            let canonical_root = match draft.root.as_ref() {
+                Some(root) => Some(checked.into_inner().filter(|(original, _)| original == root)?.1),
+                None => None,
+            };
+            Some((start_action(draft.clone()), TypedIntent::Start { draft, canonical_root }))
+        }
+        _ => None,
+    }
+}
+
+fn validated_root_matches(expected: Option<&std::path::Path>, scope: &multi_launcher::file_search::model::SearchScope) -> bool {
+    expected.is_none_or(|expected| matches!(scope, multi_launcher::file_search::model::SearchScope::Roots { roots } if roots.len() == 1 && roots[0] == expected))
+}
+
+struct ScopedStockRow(Action);
+impl multi_launcher::plugin::Plugin for ScopedStockRow {
+    fn name(&self) -> &str { "file_search" }
+    fn description(&self) -> &str { "Open local filename/content search" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["fs"] }
+    fn search(&self, _: &str) -> Vec<Action> { vec![self.0.clone()] }
+}
+
+impl RootWindow {
+    pub(super) fn record_file_preview_geometry(&mut self, (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>), cx: &mut Context<Self>) {
+        let Ok(key) = UtilityToolKey::parse("file-preview") else { return; };
+        let result = {
+            let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = store.effective_native_geometry(key).is_none().then_some(factory).flatten();
+            store.observe_native_geometry(key, sample, factory)
+        };
+        match result {
+            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+            Err(error) => {
+                if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.set_preview_geometry_error(Some(error.to_string()), cx)); }
+            },
+            _ => {}
+        }
+    }
+    pub(super) fn drain_file_preview_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        let sample = self.file_search.clone().and_then(|view| view.update(cx, |view, _| view.take_preview_geometry(detach)));
+        if let Some(sample) = sample { self.record_file_preview_geometry(sample, cx); }
+    }
+
+    fn file_search_typed_receipt_current(&self, typed: &ScopedReceipt, cx: &App) -> bool {
+        self.query.read(cx).value().as_str() == typed.query && self.launcher_results.query == typed.query
+            && self.launcher_results.generation == typed.generation
+            && self.file_search_probe.receipt(typed.generation, &typed.query, &typed.action,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.restart_admission.is_fenced()).is_some()
+    }
+
+    pub(super) fn file_search_prefers_popout(&self) -> bool {
+        multi_launcher::settings::UtilityToolKey::parse("file-search").ok().is_some_and(|key|
+            self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
+                == multi_launcher::settings::RememberedPresentation::Popout)
+    }
+
+    pub(super) fn reveal_file_search_popup(&mut self, typed: Option<ScopedReceipt>, cx: &mut Context<Self>) -> bool {
+        let (Some(popup), Some(view), Some(root_native)) = (&self.file_search_popup, &self.file_search, self.native_window) else { return false; };
+        let Some(native) = popup.native else { return true; };
+        if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting { return true; }
+        let Some(permit) = self.restart_admission.admit() else { return true; };
+        let popup_window = popup.window;
+        let view = view.clone();
+        let receipt = view.read(cx).mount_receipt();
+        let worker_receipt = receipt.clone();
+        let visibility = self.root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        self.file_search_popup_intent.store(false, Ordering::Release);
+        let intent = Arc::new(AtomicBool::new(true));
+        self.file_search_popup_intent = intent.clone();
+        let worker_intent = intent.clone();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let root = cx.entity().downgrade();
+        if let Some(typed) = typed.as_ref() {
+            view.update(cx, |view, _| view.pending_popup_typed = Some((typed.clone(), receipt.clone(), intent.clone(), accepted.clone())));
+        }
+        let guard = view.read(cx).activation_revision.clone();
+        let revision = guard.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let worker = guard.clone();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let activated = cx.background_executor().spawn(async move {
+                activate_for_secondary_window_if(&worker, revision, native, Some(root_native.identity), &||
+                    worker_intent.load(Ordering::Acquire) && worker_receipt.is_current() && !admission.is_fenced()
+                        && json_utility::native_host_current(&visibility, visibility_revision, Some(root_native), false))
+            }).await;
+            if !activated {
+                intent.store(false, Ordering::Release);
+                let _ = view.update(cx, |view, _| {
+                    if view.pending_popup_typed.as_ref().is_some_and(|(_, _, pending, _)| Arc::ptr_eq(pending, &intent)) { view.pending_popup_typed = None; }
+                });
+                return;
+            }
+            accepted.store(true, Ordering::Release);
+            if !intent.load(Ordering::Acquire) || !receipt.is_current() || guard.load(Ordering::Acquire) != revision { return; }
+            if current_foreground_identity() != Some(native.identity) { return; }
+            let current = root.update(cx, |root, cx| {
+                root.file_search_popup.as_ref().is_some_and(|popup| popup.window.window_id() == popup_window.window_id())
+                    && root.file_search.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && !root.restart_admission.is_fenced()
+                    && typed.as_ref().is_none_or(|typed| root.file_search_typed_receipt_current(typed, cx))
+            }).unwrap_or(false);
+            if !current || !intent.load(Ordering::Acquire) { return; }
+            let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                if view.is_mounted_in(window.window_handle().window_id(), true) && !view.rehosting {
+                    if typed.is_some() { view.wake_pending_popup(window, cx); } else { view.focus_host(window, cx); }
+                }
+            });
+        }).detach();
+        true
+    }
+
+    pub(super) fn file_search_host_current(&self, source: &FileSearchView, host: WindowId) -> bool {
+        if !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == source.owner) {
+            return false;
+        }
+        if source.popout {
+            self.file_search_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == host && popup.native == source.native
+            })
+        } else {
+            !source.collapsed && self.root_window.is_some_and(|window| window.window_id() == host)
+                && self.native_window == source.native
+                && self.floating_workspace.mounted_identity(FLOATING_KEY)
+                    .is_some_and(|mount| source.floating_mount_is_current(mount))
+        }
+    }
+
+    fn open_file_search_result(&mut self, source: WeakEntity<FileSearchView>, launch: ResultLaunch,
+        focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = source.upgrade() else { return; };
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+        let source = view.read(cx);
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.file_search_host_current(source, window.window_handle().window_id())
+            || view.entity_id() != launch.row().owner
+            || !source.is_mounted_in(window.window_handle().window_id(), source.popout) || source.rehosting
+            || (!source.popout && !self.root_visibility.is_current(revision, true)) || !window.is_window_active()
+            || source.form.picker_pending || source.pending_launch.is_some()
+            || !launch.current(source, view.entity_id())
+            || matches!(&launch, ResultLaunch::Configured(request) if !request.settings_match(&self.file_search_settings))
+        { return; }
+        if !source.native.is_some_and(|native| native_window_is_valid(native)
+            && current_foreground_identity() == Some(native.identity)) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let visibility = self.root_visibility.clone();
+        view.update(cx, |view, cx| view.begin_result_launch(launch, focus, visibility, revision, permit, window, cx));
+    }
+
+    pub(super) fn start_file_search_probe(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
+        self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
+        self.file_search_probe.pending = Some(ProbeRequest {
+            query, generation: self.launcher_results.generation, revision: self.file_search_probe.revision, other,
+            enabled: self.enabled_plugins.clone(), caps: self.enabled_capabilities.clone(),
+        });
+        self.launch_file_search_probe(cx);
+    }
+
+    fn launch_file_search_probe(&mut self, cx: &mut Context<Self>) {
+        if self.file_search_probe.active { return; }
+        if self.restart_admission.is_fenced() { self.file_search_probe.retire(); return; }
+        let Some(request) = self.file_search_probe.pending.take() else { return; };
+        self.file_search_probe.active = true;
+        let query = request.query.clone();
+        let plugins = request.enabled.clone();
+        let caps = request.caps.clone();
+        let task = cx.background_executor().spawn(async move {
+            let (filtered, _) = multi_launcher::common::query::split_action_filters(&query);
+            let (action, intent) = classify_typed_search(&filtered)?;
+            let plugin = ScopedStockRow(action.clone());
+            let rows = search_providers::search_routed(
+                [&plugin as &dyn multi_launcher::plugin::Plugin], &query,
+                plugins.as_ref(), caps.as_ref(),
+            );
+            rows.into_iter().any(|(name, row)| name == "file_search" && row == action)
+                .then_some((action, intent))
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                root.file_search_probe.active = false;
+                let current = root.file_search_probe.revision == request.revision
+                    && root.launcher_results.generation == request.generation
+                    && root.launcher_results.query == request.query
+                    && root.query.read(cx).value().as_str() == request.query
+                    && root.root_visibility.active.load(Ordering::Acquire)
+                    && root.root_visibility.visible.load(Ordering::Acquire)
+                    && !root.restart_admission.is_fenced()
+                    && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref());
+                if current {
+                    if let Some((action, intent)) = result {
+                        let mut rows = request.other;
+                        let names: Vec<_> = root.search_catalog.providers.plugins().map(|p| p.name().to_owned()).collect();
+                        let position = names.iter().position(|name| name == "file_search").unwrap_or(names.len());
+                        let index = rows.iter().position(|(name, _)| names.iter().position(|n| n == name).is_some_and(|i| i > position)).unwrap_or(rows.len());
+                        rows.insert(index, ("file_search".into(), action.clone()));
+                        root.publish_launcher_provider_results(request.query.clone(), rows, false, cx);
+                        root.file_search_probe.receipt = Some(ScopedReceipt {
+                            query: request.query, action, generation: root.launcher_results.generation, intent,
+                        });
+                        cx.notify();
+                    }
+                }
+                root.launch_file_search_probe(cx);
+            });
+        }).detach();
+    }
+
+    pub(super) fn open_typed_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        if self.file_search_popup.is_some() { self.reveal_file_search_popup(Some(receipt), cx); return; }
+        if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
+        let was_open = self.file_search.as_ref().is_some_and(|view| view.read(cx).open);
+        let view = if let Some(view) = &self.file_search { view.clone() } else {
+            let root = cx.entity().downgrade();
+            let admission = Arc::clone(&self.restart_admission);
+            let settings = self.file_search_settings.clone();
+            let native = self.native_window;
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, native));
+            self.file_search = Some(view.clone());
+            view
+        };
+        view.update(cx, |view, cx| {
+            if !view.open { view.popout = false; view.replace_mount(window.window_handle(), self.native_window, window, cx); }
+            view.start_typed(receipt, window, cx);
+        });
+        if !was_open && self.file_search_prefers_popout() {
+            let weak = view.downgrade(); cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_rehost(true, cx)); }).detach();
+        }
+        self.raise_file_search_workspace(window, cx);
+        self.query_history.reset();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::{ProbeOwner, ProbeRequest, ScopedReceipt, TypedIntent, validated_root_matches};
+    use multi_launcher::file_search::request::RootScope;
+    use std::{collections::HashSet, path::PathBuf};
+    use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
+
+    #[test]
+    fn file_operations_toolbar_and_file_lock_handoffs_reject_stale_directory_content_and_wrong_file() {
+        use super::eligible_single_file_candidate;
+        use multi_launcher::file_search::model::{FileKind, FilenameRank, FilenameResult};
+        let path = PathBuf::from("owned-file");
+        let mut row = FilenameResult { path: path.clone(), file_name: "owned-file".into(), parent_directory: None,
+            kind: FileKind::File, size: None, modified: None, rank: FilenameRank::ExactFilename,
+            match_quality: FilenameRank::ExactFilename, filename_match_ranges: Vec::new(), path_match_ranges: Vec::new(), arrival_index: 0 };
+        assert!(eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, true, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, false, false, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::Directory, false, true, Some(&row), &path));
+        assert!(!eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &PathBuf::from("other")));
+        row.kind = FileKind::Directory;
+        assert!(!eligible_single_file_candidate(FileKind::File, false, true, Some(&row), &path));
+    }
+
+    #[test]
+    fn remount_and_rollback_preserve_search_identity_but_retire_old_rows() {
+        use super::{mounted_search_row_current, utility_mount::MountOwner};
+        use multi_launcher::file_search::model::SearchId;
+        let owner = MountOwner::default();
+        let dock = owner.attach();
+        let search = Some(SearchId(41));
+        assert!(mounted_search_row_current(&dock, true, 7, search, 7, search, 2, 0..10));
+        let candidate = owner.attach();
+        assert!(!mounted_search_row_current(&dock, true, 7, search, 7, search, 2, 0..10));
+        assert!(mounted_search_row_current(&candidate, true, 7, search, 7, search, 2, 0..10));
+        let rollback = owner.attach();
+        assert!(!mounted_search_row_current(&candidate, true, 7, search, 7, search, 2, 0..10));
+        assert!(mounted_search_row_current(&rollback, true, 7, search, 7, search, 2, 0..10));
+        assert!(!mounted_search_row_current(&rollback, true, 7, search, 7, Some(SearchId(42)), 2, 0..10));
+    }
+
+    #[test]
+    fn fresh_preview_honors_only_explicit_saved_popout() {
+        use multi_launcher::settings::RememberedPresentation;
+        assert!(super::preview_prefers_popup(Some(RememberedPresentation::Popout)));
+        assert!(!super::preview_prefers_popup(Some(RememberedPresentation::Docked)));
+        assert!(!super::preview_prefers_popup(None));
+    }
+
+    #[test]
+    fn preview_promotion_requires_exact_live_reservation_and_receipts() {
+        use super::preview_host_transition_current as current;
+        assert!(current(true, 4, 4, true, true));
+        assert!(!current(false, 4, 4, true, true));
+        assert!(!current(true, 5, 4, true, true));
+        assert!(!current(true, 4, 4, false, true));
+        assert!(!current(true, 4, 4, true, false));
+    }
+
+    #[test]
+    fn ordinary_file_search_open_uses_the_stock_action_for_each_mode() {
+        use super::{DefaultResultAction, default_result_action};
+        use multi_launcher::file_search::model::SearchKind;
+        assert_eq!(default_result_action(SearchKind::Filename), DefaultResultAction::Explorer);
+        assert_eq!(default_result_action(SearchKind::Content), DefaultResultAction::Preview);
+    }
+
+    #[test]
+    fn installed_preview_keeps_its_result_but_never_reads_a_different_raw_row() {
+        use super::{SelectionReceipt, installed_preview_source_current};
+        use gpui_kit::EntityId;
+        use multi_launcher::file_search::model::{FileKind, FileSearchResultKey, PathIdentity, SearchId};
+        let path = PathBuf::from("owned/exact.txt");
+        let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path),
+            line_number: 2, byte_start: 1, byte_end: 2, occurrence: 0 };
+        let original = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+            selection_revision: 7, index: 1, path, kind: FileKind::File, content_key: Some(key) };
+        let refined = SelectionReceipt { selection_revision: 8, ..original.clone() };
+        assert_ne!(original, refined);
+        assert!(installed_preview_source_current(Some(&original), true, Some(&refined), &original));
+        assert!(!installed_preview_source_current(None, true, Some(&refined), &original));
+        assert!(!installed_preview_source_current(Some(&original), false, Some(&refined), &original));
+        assert!(!installed_preview_source_current(Some(&original), true, None, &original));
+        for different in [
+            SelectionReceipt { owner: EntityId::from(4), ..refined.clone() },
+            SelectionReceipt { search: SearchId(12), ..refined.clone() },
+            SelectionReceipt { generation: 7, ..refined.clone() },
+            SelectionReceipt { index: 2, ..refined.clone() },
+            SelectionReceipt { path: PathBuf::from("owned/different.txt"), ..refined.clone() },
+            SelectionReceipt { kind: FileKind::Directory, ..refined.clone() },
+            SelectionReceipt { content_key: None, ..refined.clone() },
+        ] {
+            assert!(!installed_preview_source_current(Some(&original), true, Some(&different), &original));
+            assert!(!installed_preview_source_current(Some(&original), true, Some(&different), &different));
+        }
+    }
+
+    #[test]
+    fn popup_return_requires_exact_current_child_parent_selection_and_focus() {
+        use super::popup_return_allowed as allowed;
+        assert!(allowed(8, true, true, Some(8)));
+        assert!(!allowed(8, false, true, Some(8)));
+        assert!(!allowed(8, true, false, Some(8)));
+        assert!(!allowed(8, true, true, Some(9)));
+        assert!(!allowed(8, true, true, None));
+    }
+
+    #[test]
+    fn popup_delivery_waits_for_accepted_activation_and_current_mount() {
+        use super::pending_popup_ready;
+        assert!(!super::super::secondary_activation_request_allowed(true, false, true));
+        assert!(super::super::secondary_activation_request_allowed(false, true, true));
+        assert!(!super::super::secondary_activation_request_allowed(false, true, false));
+        assert!(!pending_popup_ready(true, true, false, true, true));
+        assert!(pending_popup_ready(true, true, true, true, true));
+        assert!(!pending_popup_ready(false, true, true, true, true));
+        assert!(!pending_popup_ready(true, false, true, true, true));
+        assert!(!pending_popup_ready(true, true, true, false, true));
+        assert!(!pending_popup_ready(true, true, true, true, false));
+    }
+
+    #[test]
+    fn content_excerpt_is_bounded_utf8_and_keeps_match_near_center() {
+        let line = format!("{}éneedle{}", "λ".repeat(1000), "界".repeat(1000));
+        let found = multi_launcher::file_search::model::ContentMatch::new(1, line, 2001, 2008);
+        let excerpt = super::match_excerpt(&found);
+        assert!(excerpt.chars().count() <= 182);
+        assert!(excerpt.contains("éneedle"));
+        assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+    }
+
+    #[test]
+    fn file_search_manual_rehost_defers_only_interim_focus_for_current_destination() {
+        use super::{manual_arrival_defers_entry_focus, utility_mount};
+        let owner = utility_mount::MountOwner::default();
+        let source = owner.attach();
+        let destination = owner.attach();
+        assert!(manual_arrival_defers_entry_focus(true, true, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, false, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(false, true, Some(&destination), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, true, Some(&source), &destination));
+        assert!(!manual_arrival_defers_entry_focus(true, true, None, &destination));
+    }
+
+    #[test]
+    fn content_rows_keep_exact_file_match_and_duplicate_occurrence() {
+        use super::{append_content_rows, ContentRow};
+        use multi_launcher::file_search::model::{ContentFileResult, ContentMatch, FileSearchResultKey};
+        let found = ContentMatch::new(7, "café needle".into(), 6, 12);
+        let file = ContentFileResult { path: PathBuf::from("folder/é.txt"), file_name: "é.txt".into(),
+            modified: None, filename_relevance: None, arrival_index: 0, total_matches: 2,
+            matches: vec![found.clone(), found.clone()], truncated: false };
+        let mut rows: Vec<ContentRow> = Vec::new();
+        let mut occurrences = std::collections::HashMap::new();
+        append_content_rows(&mut rows, &mut occurrences, file.clone());
+        append_content_rows(&mut rows, &mut occurrences, file);
+        assert_eq!(rows.len(), 4);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.path, PathBuf::from("folder/é.txt"));
+            assert_eq!(row.found, found);
+            assert!(matches!(&row.key, FileSearchResultKey::Content { occurrence, .. } if *occurrence == index));
+        }
+        assert_eq!(rows.iter().map(|row| row.group_start).collect::<Vec<_>>(), [0, 0, 2, 2]);
+    }
+
+    #[test]
+    fn typed_receipt_allows_repeat_and_rejects_stale_authority() {
+        let query = r#"fs file "Café Marker" "C:\Owned Corpus""#;
+        let draft = SearchRequestDraft { kind: SearchKind::Filename, root: Some(PathBuf::from(r"C:\Owned Corpus")), search_text: "Café Marker".into() };
+        let action = multi_launcher::plugins::file_search::start_action(draft.clone());
+        let mut owner = ProbeOwner::default();
+        owner.receipt = Some(ScopedReceipt { query: query.into(), action: action.clone(), generation: 7,
+            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) } });
+        assert!(owner.receipt(6, query, &action, None, None, false).is_none());
+        let mut forged = action.clone();
+        forged.desc.push('!');
+        assert!(owner.receipt(7, query, &forged, None, None, false).is_none());
+        assert!(owner.receipt(7, query, &action, Some(&HashSet::new()), None, false).is_none());
+        assert!(owner.receipt(7, query, &action, None, None, true).is_none());
+        assert!(owner.receipt(7, query, &action, None, None, false).is_some());
+        assert!(owner.receipt(7, query, &action, None, None, false).is_some());
+        owner.retire();
+        assert!(owner.receipt(7, query, &action, None, None, false).is_none());
+    }
+
+    #[test]
+    fn typed_content_receipts_require_exact_alias_action_and_live_scope() {
+        use std::collections::HashMap;
+        let draft = SearchRequestDraft { kind: SearchKind::Content,
+            root: Some(PathBuf::from(r"C:\Owned Corpus")), search_text: "café needle".into() };
+        let action = multi_launcher::plugins::file_search::start_action(draft.clone());
+        for alias in ["content", "contents", "text"] {
+            let query = format!(r#"fs {alias} "café needle" "C:\Owned Corpus""#);
+            let mut owner = ProbeOwner::default();
+            owner.receipt = Some(ScopedReceipt { query: query.clone(), action: action.clone(), generation: 7,
+                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) } });
+            assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
+            assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
+            assert!(owner.receipt(8, &query, &action, None, None, false).is_none());
+            assert!(owner.receipt(7, &query, &action, None, None, true).is_none());
+            assert!(owner.receipt(7, &query, &action, Some(&HashSet::new()), None, false).is_none());
+            let caps = HashMap::from([("file_search".to_owned(), Vec::new())]);
+            assert!(owner.receipt(7, &query, &action, None, Some(&caps), false).is_none());
+            let mut forged = action.clone(); forged.desc.push('!');
+            assert!(owner.receipt(7, &query, &forged, None, None, false).is_none());
+            let wrong_query = query.replace("café needle", "other");
+            assert!(owner.receipt(7, &wrong_query, &action, None, None, false).is_none());
+            let wrong_root = query.replace("Owned Corpus", "Other Corpus");
+            assert!(owner.receipt(7, &wrong_root, &action, None, None, false).is_none());
+            let filename = multi_launcher::plugins::file_search::start_action(SearchRequestDraft { kind: SearchKind::Filename, ..draft.clone() });
+            assert!(owner.receipt(7, &query, &filename, None, None, false).is_none());
+            owner.retire();
+            assert!(owner.receipt(7, &query, &action, None, None, false).is_none());
+        }
+    }
+
+    #[test]
+    fn typed_file_search_source_preserves_scope_without_root_and_replaces_on_explicit_path() {
+        let root = PathBuf::from("owned/é directory");
+        let draft = SearchRequestDraft { kind: SearchKind::Content, root: Some(root.clone()), search_text: "café needle".into() };
+        let source = super::typed_source(draft.clone(), Some(PathBuf::from("canonical")), RootScope::Global, vec![]).unwrap();
+        assert_eq!(source.kind, SearchKind::Content);
+        assert_eq!(source.term, "café needle");
+        assert_eq!(source.scope, RootScope::Directory);
+        assert_eq!(source.roots, vec![root]);
+        assert_eq!(source.scope_check, super::search_source::ScopeCheck::Typed(PathBuf::from("canonical")));
+        let unscoped = SearchRequestDraft { root: None, ..draft };
+        let roots = vec![PathBuf::from("one"), PathBuf::from("two")];
+        for scope in [RootScope::Global, RootScope::Directory] {
+            let source = super::typed_source(unscoped.clone(), None, scope, roots.clone()).unwrap();
+            assert_eq!(source.scope, scope);
+            assert_eq!(source.roots, roots);
+            assert_eq!(source.scope_check, super::search_source::ScopeCheck::Form);
+        }
+        assert!(super::typed_source(unscoped, Some(PathBuf::from("canonical")), RootScope::Global, vec![]).is_none());
+    }
+
+    #[test]
+    fn typed_file_search_probe_projects_stock_mode_and_no_root_actions() {
+        let (action, intent) = super::classify_typed_search("fs content").unwrap();
+        assert_eq!(action.label, "Open file search (content)");
+        assert!(matches!(intent, TypedIntent::Mode(SearchKind::Content)));
+        let (action, intent) = super::classify_typed_search("fs contents owned-fixture-unscoped-term").unwrap();
+        assert_eq!(action.label, "Start content search");
+        assert!(matches!(intent, TypedIntent::Start { draft, canonical_root: None }
+            if draft.root.is_none() && draft.search_text == "owned-fixture-unscoped-term"));
+        assert!(super::classify_typed_search("fs here content owned-fixture-unscoped-term").is_none());
+    }
+
+    #[test]
+    fn typed_content_explicit_roots_share_filename_admission_and_recheck() {
+        let root = std::env::current_dir().unwrap();
+        for mode in ["content", "contents", "text"] {
+            let query = format!("fs {mode} \"café needle\" \"{}\"", root.display());
+            assert!(super::typed_query(&query));
+        }
+        assert!(super::typed_query("fs content needle"));
+        assert!(!super::typed_query("fs"));
+        assert!(validated_root_matches(Some(&root), &SearchScope::Roots { roots: vec![root.clone()] }));
+        assert!(!validated_root_matches(Some(&root), &SearchScope::Roots { roots: vec![root.join("replacement")] }));
+    }
+
+    #[test]
+    fn typed_root_must_match_validated_canonical_identity() {
+        let expected = std::path::Path::new("one");
+        assert!(validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![expected.into()] }));
+        assert!(!validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![PathBuf::from("replacement")] }));
+        assert!(!validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![] }));
+    }
+
+    #[test]
+    fn typed_probe_retirement_invalidates_receipt_and_pending_generation() {
+        let mut owner = ProbeOwner::default();
+        owner.pending = Some(ProbeRequest {
+            query: "fs file needle /root".into(), generation: 1, revision: owner.revision,
+            other: Vec::new(), enabled: None, caps: None,
+        });
+        let previous = owner.revision;
+        owner.retire();
+        assert_ne!(owner.revision, previous);
+        assert!(owner.receipt.is_none());
+        assert!(owner.pending.is_none());
+    }
+}

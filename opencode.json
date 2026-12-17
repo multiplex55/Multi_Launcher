@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orchestrator",
+  "model": "openai/gpt-6.2-sol",
+  "agents": {
+    "plan": {
+      "model": "openai/gpt-6.2-sol#high"
+    },
+    "general": {
+      "model": "openai/gpt-6.2-sol#low"
+    }
+  }
+}

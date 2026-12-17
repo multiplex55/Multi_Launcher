@@ -1,0 +1,901 @@
+//! GPUI's session-scoped admission to the shared timer and Inbox owners.
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::notifications::{
+    Content, FactId, InboxCommand, InboxCommandOutcome, InboxService, InboxServiceSnapshot,
+    PersistenceStatus, Record, SubmitError,
+};
+use crate::platform::app_data::AppDataRoot;
+use crate::plugins::timer::{self, ACTIVE_TIMERS};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerKind {
+    Countdown,
+    Alarm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionRead {
+    /// A bounded, newest-first view of the pending queue.
+    Recent(usize),
+    /// Consume the pending batch in completion order.
+    Drain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerRow {
+    pub id: u64,
+    pub generation: u64,
+    pub label: String,
+    pub remaining: Duration,
+    pub start_ts: u64,
+    pub kind: TimerKind,
+    pub paused: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardTimerAction {
+    Pause(u64),
+    Cancel(u64),
+}
+
+impl DashboardTimerAction {
+    pub fn id(self) -> u64 {
+        match self {
+            Self::Pause(id) | Self::Cancel(id) => id,
+        }
+    }
+
+    pub fn query(self) -> &'static str {
+        match self {
+            Self::Pause(_) => "timer pause",
+            Self::Cancel(_) => "timer cancel",
+        }
+    }
+
+    pub fn command(self) -> crate::commands::TimerCommand {
+        match self {
+            Self::Pause(id) => crate::commands::TimerCommand::Pause(id),
+            Self::Cancel(id) => crate::commands::TimerCommand::Cancel(id),
+        }
+    }
+
+    pub fn action(self) -> crate::actions::Action {
+        let (verb, wire) = match self {
+            Self::Pause(_) => ("Pause", "pause"),
+            Self::Cancel(_) => ("Cancel", "cancel"),
+        };
+        let id = self.id();
+        crate::actions::Action {
+            label: format!("{verb} timer {id}"),
+            desc: "Timer".into(),
+            action: format!("timer:{wire}:{id}"),
+            args: None,
+        }
+    }
+}
+
+/// Opaque identity of a fact in one live profile. Row positions are never identities.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InboxFactId {
+    session: [u8; 16],
+    fact: FactId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxPersistence {
+    Loading,
+    Durable,
+    MemoryOnly,
+    WriteFailed,
+}
+
+/// Retain only in the view that submitted the change. Closing that view discards
+/// its receipt ownership without cancelling work already accepted by the worker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InboxReadRequest {
+    id: InboxFactId,
+    request: u64,
+    read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxReadOutcome {
+    Applied,
+    MemoryOnly,
+    WriteFailed,
+    Stale,
+}
+
+#[derive(Clone)]
+pub struct InboxSnapshot {
+    session: [u8; 16],
+    published: Arc<InboxServiceSnapshot>,
+}
+
+#[derive(Clone, Copy)]
+pub struct InboxRecord<'a> {
+    session: [u8; 16],
+    record: &'a Record,
+}
+
+impl<'a> InboxRecord<'a> {
+    pub fn id(&self) -> InboxFactId {
+        InboxFactId {
+            session: self.session,
+            fact: self.record.id.clone(),
+        }
+    }
+
+    pub fn read(&self) -> bool {
+        self.record.read
+    }
+
+    pub fn occurred_at(&self) -> i64 {
+        self.record.occurred_at
+    }
+
+    pub fn updated_at(&self) -> i64 {
+        self.record.updated_at
+    }
+
+    pub fn summary(&self) -> &'a str {
+        match &self.record.content {
+            Content::Internal(fact) => fact.summary(),
+            Content::External { title, .. } => title.as_deref().unwrap_or("Windows notification"),
+        }
+    }
+
+    pub fn app(&self) -> Option<&'a str> {
+        match &self.record.id {
+            FactId::Windows { app, .. } => Some(app),
+            _ => None,
+        }
+    }
+
+    pub fn body(&self) -> Option<&'a str> {
+        match &self.record.content {
+            Content::External { body, .. } => body.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn source_details(&self) -> String {
+        format!(
+            "{:?} · {:?} · {:?}",
+            self.record.id.source(),
+            self.record.category,
+            self.record.status
+        )
+    }
+}
+
+impl InboxSnapshot {
+    pub fn persistence(&self) -> InboxPersistence {
+        match self.published.persistence {
+            PersistenceStatus::Loading => InboxPersistence::Loading,
+            PersistenceStatus::Durable => InboxPersistence::Durable,
+            PersistenceStatus::MemoryOnly => InboxPersistence::MemoryOnly,
+            PersistenceStatus::WriteFailed => InboxPersistence::WriteFailed,
+        }
+    }
+
+    pub fn windows_access_label(&self) -> &'static str {
+        self.published.windows_capture.access.label()
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.published.inbox.unmuted_unread_count()
+    }
+
+    pub fn records(&self) -> impl ExactSizeIterator<Item = InboxRecord<'_>> {
+        self.published.inbox.records().iter().map(move |record| InboxRecord {
+            session: self.session,
+            record,
+        })
+    }
+
+    pub fn record(&self, id: &InboxFactId) -> Option<InboxRecord<'_>> {
+        if id.session != self.session {
+            return None;
+        }
+        self.records().find(|row| row.record.id == id.fact)
+    }
+
+    /// None means pending. Never infer success from the read flag in isolation.
+    pub fn read_outcome(&self, pending: &InboxReadRequest) -> Option<InboxReadOutcome> {
+        if pending.id.session != self.session {
+            return Some(InboxReadOutcome::Stale);
+        }
+        let receipts = &self.published.receipts;
+        let Some(receipt) = receipts.iter().find(|r| r.request == pending.request) else {
+            // TimerSession serializes submissions to this worker. A later receipt
+            // in the bounded history means this request has already aged out.
+            return receipts
+                .last()
+                .filter(|r| r.request > pending.request)
+                .map(|_| InboxReadOutcome::Stale);
+        };
+        Some(match receipt.outcome {
+            InboxCommandOutcome::StoreFailed => InboxReadOutcome::WriteFailed,
+            InboxCommandOutcome::Applied
+                if self.record(&pending.id).is_some_and(|row| row.read() == pending.read) =>
+            {
+                if self.persistence() == InboxPersistence::MemoryOnly {
+                    InboxReadOutcome::MemoryOnly
+                } else {
+                    InboxReadOutcome::Applied
+                }
+            }
+            _ => InboxReadOutcome::Stale,
+        })
+    }
+}
+
+pub struct TimerSession {
+    session: [u8; 16],
+    alarm_path: String,
+    owned: Mutex<Option<HashSet<u64>>>,
+    inbox: Mutex<Option<InboxService>>,
+    restore_started: AtomicBool,
+}
+
+impl TimerSession {
+    pub fn start(root: AppDataRoot, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let alarm_path = root
+            .path()
+            .join(timer::ALARMS_FILE)
+            .to_str()
+            .ok_or("Alarm path is not valid Unicode")?
+            .to_owned();
+        let session = rand::random::<u128>().max(1).to_le_bytes();
+        if !timer::reserve_gpui_timer(session) {
+            return Err("Timer notifications already have an owner".into());
+        }
+        let mut inbox = match InboxService::start(root, wake.clone()) {
+            Ok(inbox) => inbox,
+            Err(error) => {
+                timer::release_gpui_timer(session);
+                return Err(error.to_string());
+            }
+        };
+        if !timer::attach_gpui_timer_inbox(inbox.publisher(), session, wake, alarm_path.clone()) {
+            let _ = inbox.shutdown_checked();
+            timer::release_gpui_timer(session);
+            return Err("Timer notifications already have an owner".into());
+        }
+        Ok(Self {
+            session,
+            alarm_path,
+            owned: Mutex::new(Some(HashSet::new())),
+            inbox: Mutex::new(Some(inbox)),
+            restore_started: AtomicBool::new(false),
+        })
+    }
+
+    /// During publication keep the previous view and retry on the worker wake.
+    pub fn try_inbox_snapshot(&self) -> Option<InboxSnapshot> {
+        let inbox = self.inbox.try_lock().ok()?;
+        Some(InboxSnapshot {
+            session: self.session,
+            published: inbox.as_ref()?.try_snapshot()?,
+        })
+    }
+
+    /// Submit only an explicit read change for an exact, currently displayed fact.
+    /// The worker checks retention and commits the canonical store before publishing.
+    pub fn set_inbox_read(&self, id: &InboxFactId, read: bool) -> Result<InboxReadRequest, String> {
+        if id.session != self.session {
+            return Err("This notification belongs to a previous session.".into());
+        }
+        let inbox = self.inbox.try_lock().map_err(|_| "Inbox is busy.")?;
+        let inbox = inbox.as_ref().ok_or("Inbox is closed.")?;
+        let request = inbox
+            .submit(InboxCommand::SetRead { id: id.fact.clone(), read })
+            .map_err(|error| match error {
+                SubmitError::Full => "Inbox is busy.",
+                SubmitError::Closed => "Inbox is closed.",
+                SubmitError::Invalid => "Invalid notification.",
+                SubmitError::Exhausted => "Inbox request limit reached.",
+            })?;
+        Ok(InboxReadRequest { id: id.clone(), request, read })
+    }
+
+    pub fn restore_alarms(&self) -> Result<(), String> {
+        if self.restore_started.swap(true, Ordering::AcqRel) {
+            return Err("Alarms were already restored".into());
+        }
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_mut().ok_or("Timer session closed")?;
+        owned.extend(
+            timer::restore_session_alarms(&self.alarm_path).map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    pub fn start_alarm(&self, input: &str, label: &str, sound: &str) -> Result<u64, String> {
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_mut().ok_or("Timer session closed")?;
+        let spec = timer::parse_alarm_spec(input).map_err(|error| error.to_string())?;
+        if !crate::sound::SOUND_NAMES.contains(&sound) {
+            return Err("Choose a valid sound".into());
+        }
+        let name = (!label.is_empty()).then(|| label.to_owned());
+        let id = timer::start_session_alarm(&self.alarm_path, spec, name, sound.to_owned())
+            .map_err(|error| error.to_string())?;
+        owned.insert(id);
+        Ok(id)
+    }
+
+    pub fn start_timer(&self, duration: &str, label: &str, sound: &str) -> Result<u64, String> {
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_mut().ok_or("Timer session closed")?;
+        let duration =
+            timer::parse_duration(duration).ok_or("Enter a positive, valid duration.")?;
+        if !crate::sound::SOUND_NAMES.contains(&sound) {
+            return Err("Choose a valid sound".into());
+        }
+        let label = if label.is_empty() {
+            None
+        } else {
+            Some(label.to_owned())
+        };
+        let id = timer::try_start_timer_named(duration, label, sound.to_owned())
+            .map_err(|error| error.to_string())?;
+        owned.insert(id);
+        Ok(id)
+    }
+
+    /// Start a typed countdown only after the caller's final effect claim.
+    pub fn start_typed_timer_if(
+        &self,
+        duration: &str,
+        label: &str,
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> Result<u64, String> {
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_mut().ok_or("Timer session closed")?;
+        let duration = timer::parse_duration(duration)
+            .ok_or("invalid or non-positive timer duration")?;
+        let name = (!label.is_empty()).then(|| label.to_owned());
+        let id = timer::start_session_timer_if(duration, name, "None".into(), current, claim)
+            .map_err(|error| error.to_string())?;
+        owned.insert(id);
+        Ok(id)
+    }
+
+    /// Persist a typed alarm before publishing its exact session occurrence.
+    /// `current` must remain a liveness check after `claim` succeeds, because
+    /// a transient atomic rename failure can retry without claiming twice.
+    pub fn start_typed_alarm_if(
+        &self,
+        input: &str,
+        label: &str,
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> Result<u64, String> {
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_mut().ok_or("Timer session closed")?;
+        let spec = timer::parse_alarm_spec(input).map_err(|error| error.to_string())?;
+        let name = (!label.is_empty()).then(|| label.to_owned());
+        let id = timer::start_session_alarm_if(
+            &self.alarm_path, spec, name, "None".into(), current, claim,
+        ).map_err(|error| error.to_string())?;
+        owned.insert(id);
+        Ok(id)
+    }
+
+    pub fn rows(&self) -> Vec<TimerRow> {
+        self.try_rows().unwrap_or_default()
+    }
+
+    /// None means the snapshot is temporarily unavailable, not that timers ended.
+    pub fn try_rows(&self) -> Option<Vec<TimerRow>> {
+        let owned = self.owned.try_lock().ok()?;
+        let Some(owned) = owned.as_ref() else {
+            return Some(Vec::new());
+        };
+        let active = ACTIVE_TIMERS.try_lock().ok()?;
+        let now = Instant::now();
+        let mut rows: Vec<_> = owned
+            .iter()
+            .filter_map(|id| active.get(id))
+            .map(|entry| TimerRow {
+                id: entry.id,
+                generation: entry.generation,
+                label: entry.label.clone(),
+                start_ts: entry.start_ts,
+                kind: if entry.persist { TimerKind::Alarm } else { TimerKind::Countdown },
+                paused: entry.paused,
+                remaining: if entry.paused {
+                    entry.remaining
+                } else {
+                    entry.deadline.saturating_duration_since(now)
+                },
+            })
+            .collect();
+        rows.sort_by_key(|row| row.id);
+        Some(rows)
+    }
+
+    pub fn cancel(&self, id: u64, generation: u64) -> Result<bool, String> {
+        self.cancel_if(id, generation, || true, || true)
+    }
+
+    pub fn cancel_if(
+        &self,
+        id: u64,
+        generation: u64,
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let Ok(mut owned) = self.owned.lock() else {
+            return Err("Timer session unavailable".into());
+        };
+        let Some(owned) = owned.as_mut() else {
+            return Err("Timer session closed".into());
+        };
+        if !owned.contains(&id) {
+            return Ok(false);
+        }
+        if !timer::cancel_session_entry_if(&self.alarm_path, id, generation, current, claim)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(false);
+        }
+        owned.remove(&id);
+        Ok(true)
+    }
+
+    /// Toggle an exact countdown receipt from the Timer form.
+    pub fn set_countdown_paused_if(&self, id: u64, generation: u64, expected_paused: bool, current: impl Fn() -> bool) -> Result<bool, String> {
+        self.set_timer_paused_if(id, generation, TimerKind::Countdown, expected_paused, current, || true)
+    }
+
+    /// Toggle the captured live occurrence without changing the alarm file.
+    pub fn set_timer_paused_if(
+        &self,
+        id: u64,
+        generation: u64,
+        kind: TimerKind,
+        expected_paused: bool,
+        current: impl Fn() -> bool,
+        claim: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        let owned = owned.as_ref().ok_or("Timer session closed")?;
+        if !owned.contains(&id) { return Ok(false); }
+        timer::set_session_timer_paused_if(
+            std::path::Path::new(&self.alarm_path), id, generation, kind == TimerKind::Alarm,
+            expected_paused, current, claim,
+        ).map_err(|error| error.to_string())
+    }
+
+    /// None means the exact session queue is temporarily locked. The UI uses
+    /// this nonblocking boundary to check capability at the point of consumption.
+    pub fn try_completion_messages(&self, read: CompletionRead) -> Option<Vec<String>> {
+        timer::try_gpui_timer_messages(self.session, read)
+    }
+
+    /// Keep blocking session maintenance on the timer wake worker.
+    pub fn settle_wake(&self) -> Option<String> {
+        if let Ok(mut owned) = self.owned.lock()
+            && let Some(owned) = owned.as_mut()
+            && let Ok(active) = ACTIVE_TIMERS.lock()
+        {
+            owned.retain(|id| active.contains_key(id));
+        }
+        timer::take_gpui_alarm_error(self.session)
+    }
+
+    /// Retire the exact timer/Inbox session; call off the UI thread.
+    pub fn shutdown(&self) -> Result<(), String> {
+        let mut owned = self.owned.lock().map_err(|_| "Timer session unavailable")?;
+        if let Some(ids) = owned.take() {
+            timer::detach_gpui_timer_inbox(self.session, &ids.into_iter().collect::<Vec<_>>());
+        }
+        let result = if let Some(mut inbox) = self
+            .inbox
+            .lock()
+            .map_err(|_| "Timer Inbox unavailable")?
+            .take()
+        {
+            inbox.shutdown_checked()
+        } else {
+            Ok(())
+        };
+        timer::release_gpui_timer(self.session);
+        result
+    }
+}
+
+impl Drop for TimerSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompletionRead, InboxPersistence, InboxReadOutcome, InboxSnapshot, TimerSession};
+    use crate::platform::app_data::AppDataRoot;
+    use crate::plugins::timer;
+    use std::sync::Arc;
+
+    fn wait_for_inbox(session: &TimerSession, ready: impl Fn(&InboxSnapshot) -> bool) -> InboxSnapshot {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(snapshot) = session.try_inbox_snapshot()
+                && ready(&snapshot)
+            {
+                return snapshot;
+            }
+            assert!(std::time::Instant::now() < limit, "Inbox publication timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn completed_timer_inbox(session: &TimerSession) -> InboxSnapshot {
+        let id = session.start_timer("1h", "local timer", "None").unwrap();
+        let generation = timer::session_heap_generation_for_test(id).unwrap();
+        timer::fire_session_timer_for_test(id, generation);
+        wait_for_inbox(session, |snapshot| snapshot.records().len() == 1)
+    }
+
+    #[test]
+    fn inbox_read_is_explicit_durable_and_bound_to_its_worker() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        let before = completed_timer_inbox(&session);
+        assert_eq!(before.windows_access_label(), "Off");
+        assert_eq!(before.unread_count(), 1);
+        let id = before.records().next().unwrap().id();
+        let selected = before.record(&id).unwrap();
+        assert_eq!(selected.summary(), "Timer finished");
+        assert!(!selected.read());
+        let mark = session.set_inbox_read(&id, true).unwrap();
+        assert_eq!(before.read_outcome(&mark), None);
+        let after = wait_for_inbox(&session, |view| view.read_outcome(&mark).is_some());
+        assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::Applied));
+        assert_eq!(after.unread_count(), 0);
+        assert!(after.record(&id).unwrap().read());
+        assert!(!selected.read());
+        session.shutdown().unwrap();
+        assert!(session.try_inbox_snapshot().is_none());
+        assert!(session.set_inbox_read(&id, false).is_err());
+
+        let reopened = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let restored = wait_for_inbox(&reopened, |view| view.records().len() == 1);
+        assert!(restored.record(&id).is_none());
+        assert!(reopened.set_inbox_read(&id, false).is_err());
+        let row = restored.records().next().unwrap();
+        assert!(row.read());
+        let undo = reopened.set_inbox_read(&row.id(), false).unwrap();
+        let unread = wait_for_inbox(&reopened, |view| view.read_outcome(&undo).is_some());
+        assert_eq!(unread.read_outcome(&undo), Some(InboxReadOutcome::Applied));
+        assert_eq!(unread.read_outcome(&mark), Some(InboxReadOutcome::Stale));
+        assert_eq!(unread.unread_count(), 1);
+        // Simulate a removal queued before the view's stale click is processed.
+        let restored_id = row.id();
+        reopened
+            .inbox
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .submit(super::InboxCommand::Dismiss(restored_id.fact.clone()))
+            .unwrap();
+        let deleted = reopened.set_inbox_read(&restored_id, true).unwrap();
+        let empty = wait_for_inbox(&reopened, |view| view.read_outcome(&deleted).is_some());
+        assert_eq!(empty.read_outcome(&deleted), Some(InboxReadOutcome::Stale));
+        assert_eq!(empty.read_outcome(&undo), Some(InboxReadOutcome::Stale));
+        assert_eq!(empty.records().len(), 0);
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn inbox_read_distinguishes_memory_only_from_failed_commit() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        for memory_only in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(crate::notifications::HISTORY_FILE);
+            if memory_only {
+                std::fs::write(&path, b"{broken").unwrap();
+            }
+            let session = TimerSession::start(AppDataRoot::from_path(dir.path()), Arc::new(|| {})).unwrap();
+            let before = completed_timer_inbox(&session);
+            let id = before.records().next().unwrap().id();
+            if !memory_only {
+                // Block atomic replacement of the disposable history after initial adoption.
+                std::fs::rename(&path, dir.path().join("original.json")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            let mark = session.set_inbox_read(&id, true).unwrap();
+            let after = wait_for_inbox(&session, |view| view.read_outcome(&mark).is_some());
+            if memory_only {
+                assert_eq!(after.persistence(), InboxPersistence::MemoryOnly);
+                assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::MemoryOnly));
+                assert!(after.record(&id).unwrap().read());
+                assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+            } else {
+                assert_eq!(after.persistence(), InboxPersistence::WriteFailed);
+                assert_eq!(after.read_outcome(&mark), Some(InboxReadOutcome::WriteFailed));
+                assert!(!after.record(&id).unwrap().read());
+            }
+            session.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn typed_creation_checks_effect_before_publish_and_preserves_alarm_bytes() {
+        let _owner = crate::plugins::timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let session = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        session.restore_alarms().unwrap();
+        let claims = std::cell::Cell::new(0);
+        assert!(session.start_typed_timer_if("1h", "tea", || false, || { claims.set(claims.get() + 1); true }).is_err());
+        assert_eq!(claims.get(), 0);
+        assert!(session.start_typed_timer_if("1h", "tea", || true, || false).is_err());
+        assert!(session.rows().is_empty());
+        assert!(session.start_typed_alarm_if("1d 12:00", "alarm", || true, || false).is_err());
+        assert!(session.rows().is_empty());
+        let alarm_path = dir.path().join("alarms.json");
+        assert!(!alarm_path.exists());
+
+        let timer_id = session.start_typed_timer_if("1h", "tea", || true, || true).unwrap();
+        assert_eq!(timer::ACTIVE_TIMERS.lock().unwrap().get(&timer_id).unwrap().sound, "None");
+        let alarm_claims = std::cell::Cell::new(0);
+        let alarm_id = session.start_typed_alarm_if("1d 12:00", "alarm", || true, || {
+            alarm_claims.set(alarm_claims.get() + 1);
+            true
+        }).unwrap();
+        assert_eq!(alarm_claims.get(), 1);
+        assert_eq!(timer::ACTIVE_TIMERS.lock().unwrap().get(&alarm_id).unwrap().sound, "None");
+        let changed = b"[]";
+        std::fs::write(&alarm_path, changed).unwrap();
+        let before = session.rows();
+        assert!(session.start_typed_alarm_if("1d 13:00", "other", || true, || { claims.set(claims.get() + 1); true }).is_err());
+        assert_eq!(claims.get(), 0);
+        assert_eq!(session.rows().iter().map(|row| row.id).collect::<Vec<_>>(), before.iter().map(|row| row.id).collect::<Vec<_>>());
+        assert_eq!(std::fs::read(&alarm_path).unwrap(), changed);
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn session_start_cancel_is_generation_checked_and_retired() {
+        let _owner = crate::plugins::timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let session = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let second = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        assert!(TimerSession::start(second, Arc::new(|| {})).is_err());
+        assert!(session.start_timer("invalid", "label", "None").is_err());
+        assert!(session.rows().is_empty());
+        let id = session.start_timer("1h", "exact label", "None").unwrap();
+        let row = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.label, "exact label");
+        assert!(!session.cancel(id, row.generation.wrapping_add(1)).unwrap());
+        assert!(session.cancel(id, row.generation).unwrap());
+        assert!(!session.cancel(id, row.generation).unwrap());
+        let still_active = session.start_timer("1h", "retire", "None").unwrap();
+        session.shutdown().unwrap();
+        assert!(
+            !crate::plugins::timer::ACTIVE_TIMERS
+                .lock()
+                .unwrap()
+                .contains_key(&still_active)
+        );
+        assert!(session.start_timer("1h", "", "None").is_err());
+        let next_root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let next = TimerSession::start(next_root.clone(), Arc::new(|| {})).unwrap();
+        drop(session);
+        assert!(TimerSession::start(next_root, Arc::new(|| {})).is_err());
+        drop(next);
+        let final_root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let last = TimerSession::start(final_root, Arc::new(|| {})).unwrap();
+        last.shutdown().unwrap();
+    }
+
+    #[test]
+    fn dashboard_timer_cancel_checks_occurrence_and_effect_before_mutation() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let session = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let id = session.start_timer("1h", "owned", "None").unwrap();
+        let row = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(Some(row.start_ts), timer::timer_start_ts(id));
+        assert!(!session.cancel_if(id, row.generation + 1, || true, || panic!("stale row claimed")).unwrap());
+        assert!(session.cancel_if(id, row.generation, || false, || panic!("revoked row claimed")).is_err());
+        assert!(session.cancel_if(id, row.generation, || true, || false).is_err());
+        assert_eq!(session.rows().into_iter().find(|current| current.id == id).unwrap().generation, row.generation);
+        assert!(session.cancel_if(id, row.generation, || true, || true).unwrap());
+        assert!(!session.cancel_if(id, row.generation, || true, || panic!("missing row claimed")).unwrap());
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn countdown_pause_resume_rejects_stale_receipts_and_preserves_alarm_bytes() {
+        use super::TimerKind;
+        let _owner = crate::plugins::timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let session = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        session.restore_alarms().unwrap();
+        let alarm = session.start_alarm("1d 12:00", "alarm", "None").unwrap();
+        let alarm_bytes = std::fs::read(dir.path().join("alarms.json")).unwrap();
+        let id = session.start_timer("1h", "timer", "None").unwrap();
+        let original = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(original.kind, TimerKind::Countdown);
+        assert!(!original.paused);
+        assert!(!session.set_countdown_paused_if(id, original.generation + 1, false, || true).unwrap());
+        assert!(session.set_countdown_paused_if(id, original.generation, false, || false).is_err());
+        assert!(session.set_countdown_paused_if(id, original.generation, false, || true).unwrap());
+        assert_eq!(timer::session_heap_generation_for_test(id), None);
+        let paused = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.generation, original.generation.wrapping_add(1));
+        assert_eq!(session.rows().into_iter().find(|row| row.id == id).unwrap().remaining, paused.remaining);
+        crate::plugins::timer::fire_session_timer_for_test(id, original.generation);
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
+        assert!(!session.set_countdown_paused_if(id, original.generation, false, || true).unwrap());
+        assert!(session.set_countdown_paused_if(id, paused.generation, true, || true).unwrap());
+        assert_eq!(timer::session_heap_generation_for_test(id), Some(paused.generation.wrapping_add(1)));
+        let resumed = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.generation, paused.generation.wrapping_add(1));
+        crate::plugins::timer::fire_session_timer_for_test(id, paused.generation);
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
+        let alarm_row = session.rows().into_iter().find(|row| row.id == alarm).unwrap();
+        assert_eq!(alarm_row.kind, TimerKind::Alarm);
+        assert!(session.set_countdown_paused_if(alarm, alarm_row.generation, false, || true).is_err());
+        assert_eq!(std::fs::read(dir.path().join("alarms.json")).unwrap(), alarm_bytes);
+        session.shutdown().unwrap();
+        assert!(session.set_countdown_paused_if(id, resumed.generation, false, || true).is_err());
+    }
+
+    #[test]
+    fn dashboard_alarm_pause_keeps_wall_preimage_and_rejects_due_or_stale_occurrences() {
+        use super::TimerKind;
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join("alarms.json");
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        session.restore_alarms().unwrap();
+        let id = session.start_alarm("1d 12:00", "pause target", "None").unwrap();
+        let before = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut external = original.clone();
+        external.push(b' ');
+        let no_claim = || -> bool { panic!("stale alarm attempted to claim pause") };
+        assert!(!session.set_timer_paused_if(id, before.generation + 1, TimerKind::Alarm, false, || true, no_claim).unwrap());
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Countdown, false, || true, no_claim).is_err());
+        std::fs::write(&path, &external).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, no_claim).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        std::fs::write(&path, &original).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, || {
+            std::fs::write(&path, &external).unwrap();
+            true
+        }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        let unchanged = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(unchanged.generation, before.generation);
+        assert!(!unchanged.paused);
+
+        std::fs::write(&path, &original).unwrap();
+        assert!(session.set_timer_paused_if(id, before.generation, TimerKind::Alarm, false, || true, || true).unwrap());
+        let paused = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.generation, before.generation + 1);
+        assert_eq!(paused.start_ts, before.start_ts);
+        assert_eq!(timer::session_heap_generation_for_test(id), None);
+        timer::fire_session_timer_for_test(id, before.generation);
+        timer::fire_session_timer_for_test(id, paused.generation);
+        let still_paused = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(still_paused, paused);
+        assert!(session.try_completion_messages(CompletionRead::Drain).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        assert!(session.set_timer_paused_if(id, paused.generation, TimerKind::Alarm, true, || true, || true).unwrap());
+        let resumed = session.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.start_ts, paused.start_ts);
+        assert_eq!(timer::session_heap_generation_for_test(id), Some(resumed.generation));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(session.set_timer_paused_if(id, resumed.generation, TimerKind::Alarm, false, || true, || true).unwrap());
+        session.shutdown().unwrap();
+
+        let next = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        next.restore_alarms().unwrap();
+        let restored = next.rows().into_iter().find(|row| row.label == "pause target").unwrap();
+        assert!(!restored.paused);
+        assert_eq!(restored.start_ts, before.start_ts);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        timer::fire_session_timer_for_test(restored.id, restored.generation);
+        assert!(!next.set_timer_paused_if(restored.id, restored.generation, TimerKind::Alarm, false, || true, no_claim).unwrap());
+        timer::fire_session_timer_for_test(restored.id, restored.generation);
+        assert_eq!(next.try_completion_messages(CompletionRead::Drain).unwrap(), ["Alarm triggered: pause target"]);
+        next.shutdown().unwrap();
+    }
+
+    #[test]
+    fn alarm_persists_restores_and_failed_cancel_keeps_exact_bytes_and_entry() {
+        let _owner = crate::plugins::timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let first = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        std::fs::write(dir.path().join("alarms.json"), b" \r\n").unwrap();
+        first.restore_alarms().unwrap();
+        let id = first.start_alarm("1d 12:00", "saved", "None").unwrap();
+        first.start_alarm("1d 13:00", "untouched", "None").unwrap();
+        let path = dir.path().join("alarms.json");
+        let saved = std::fs::read(&path).unwrap();
+        first.shutdown().unwrap();
+        assert!(
+            !crate::plugins::timer::ACTIVE_TIMERS
+                .lock()
+                .unwrap()
+                .contains_key(&id)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let second = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        second.restore_alarms().unwrap();
+        assert!(second.restore_alarms().is_err());
+        let row = second
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "saved")
+            .unwrap();
+        let still_live = || second.rows().into_iter().any(|current| {
+            current.id == row.id && current.generation == row.generation
+        });
+        assert!(!second.cancel_if(row.id, row.generation.wrapping_add(1), || true, || {
+            panic!("stale alarm receipt attempted to claim the write")
+        }).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(still_live());
+
+        for replacement in [b"[]".as_slice(), b"{broken".as_slice()] {
+            std::fs::write(&path, replacement).unwrap();
+            assert!(second.cancel_if(row.id, row.generation, || true, || {
+                panic!("changed alarm file attempted to claim the write")
+            }).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+            assert!(still_live());
+        }
+        std::fs::write(&path, &saved).unwrap();
+        assert!(second.cancel_if(row.id, row.generation, || false, || {
+            panic!("revoked alarm receipt attempted to claim the write")
+        }).is_err());
+        assert!(second.cancel_if(row.id, row.generation, || true, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(still_live());
+
+        let claims = std::cell::Cell::new(0);
+        assert!(second.cancel_if(row.id, row.generation, || true, || {
+            claims.set(claims.get() + 1);
+            true
+        }).unwrap());
+        assert_eq!(claims.get(), 1);
+        assert!(!still_live());
+        let committed = std::fs::read(&path).unwrap();
+        second.shutdown().unwrap();
+
+        let third = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        third.restore_alarms().unwrap();
+        let restored = third.rows();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].label, "untouched");
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        third.shutdown().unwrap();
+    }
+}

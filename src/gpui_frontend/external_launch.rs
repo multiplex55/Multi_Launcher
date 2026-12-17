@@ -1,0 +1,5814 @@
+//! Single-flight ownership for ordinary external launcher actions.
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}};
+
+use gpui_kit::{AnyWindowHandle, AppContext as _, Context, FocusHandle, Focusable as _, WeakEntity, Window, WindowId};
+use multi_launcher::actions::Action;
+use multi_launcher::commands::{
+    ActivationSource, CommandBus, CommandError, CommandOutcome, ExternalCommand,
+    ExternalCommandHost, HistoryPolicy,
+};
+use multi_launcher::history::HistoryEntry;
+
+use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility_mount, window_search};
+use crate::gpui_restart::{EffectPermit, RestartAdmission};
+use gpui_kit::component::{
+    WindowExt as _,
+    input::InputEvent,
+    notification::{Notification, NotificationDelivery},
+};
+
+pub(super) fn copy_if_current(backend: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+    payload: &str, current: &dyn Fn() -> bool) -> Result<(), String> {
+    if payload.contains('\0') { return Err("Cannot copy text containing a NUL character.".into()); }
+    if !current() { return Err("Action was superseded.".into()); }
+    #[cfg(windows)]
+    let result = backend.write_text_acquired_if(payload, current);
+    #[cfg(not(windows))]
+    let result = backend.write_text_if(payload, current);
+    match result { Ok(true) => Ok(()), Ok(false) => Err("Action was superseded.".into()),
+        Err(error) => Err(format!("Could not copy: {error}")) }
+}
+
+pub(super) fn saved_external(action: &Action) -> Option<ExternalCommand> {
+    ordinary_external(&multi_launcher::commands::parse_action(action).ok()?).cloned()
+}
+
+/// Pure classifier shared by saved-action owners. File and owner checks belong at launch.
+pub(super) fn saved_local_application(action: &Action) -> Option<ExternalCommand> {
+    #[cfg(windows)]
+    {
+        let command = saved_external(action)?;
+        let target = std::path::Path::new(&command.target);
+        (command.target == action.action && command.args == action.args
+            && multi_launcher::actions::exec::ordinary_local_path_is_admissible(target))
+            .then_some(command)
+    }
+    #[cfg(not(windows))]
+    { let _ = action; None }
+}
+
+#[cfg(windows)]
+pub(super) fn saved_shortcut(action: &Action) -> Option<ExternalCommand> {
+    let command = multi_launcher::commands::parse_action(action).ok()?;
+    shortcut_external(action, &command).cloned()
+}
+
+#[cfg(windows)]
+pub(super) fn shortcut_external<'a>(
+    action: &Action,
+    command: &'a multi_launcher::commands::Command,
+) -> Option<&'a ExternalCommand> {
+    if action
+        .args
+        .as_deref()
+        .is_some_and(|args| !args.trim().is_empty())
+    {
+        return None;
+    }
+    let multi_launcher::commands::Command::External(command) = command else {
+        return None;
+    };
+    (command.namespace.is_none()
+        && command.target == action.action
+        && command
+            .args
+            .as_deref()
+            .is_none_or(|args| args.trim().is_empty())
+        && multi_launcher::actions::exec::shortcut_path_is_admissible(&command.target))
+    .then_some(command)
+}
+
+pub(super) fn saved_url(action: &Action) -> Option<ExternalCommand> {
+    let command = multi_launcher::commands::parse_action(action).ok()?;
+    url_external(action, &command).cloned()
+}
+
+pub(super) fn url_external<'a>(
+    action: &Action,
+    command: &'a multi_launcher::commands::Command,
+) -> Option<&'a ExternalCommand> {
+    let multi_launcher::commands::Command::External(command) = command else {
+        return None;
+    };
+    (action.args.as_deref().is_none_or(|args| args.trim().is_empty())
+        && command.namespace.is_none()
+        && command.target == action.action
+        && command.args.as_deref().is_none_or(|args| args.trim().is_empty())
+        && parse_http_target(&command.target, true).is_some())
+        .then_some(command)
+}
+
+fn parse_http_target(raw: &str, strict: bool) -> Option<url::Url> {
+    let authority = raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .then(|| &raw[7..])
+        .or_else(|| {
+            raw.get(..8)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+                .map(|_| &raw[8..])
+        });
+    if raw.trim() != raw
+        || raw.chars().any(char::is_control)
+        || !authority.is_some_and(|rest| {
+            !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\')
+        })
+    {
+        return None;
+    }
+    if strict {
+        if raw.chars().any(|ch| ch.is_whitespace() || ch == '\\') {
+            return None;
+        }
+        let bytes = raw.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'%'
+                && !(index + 2 < bytes.len()
+                    && bytes[index + 1].is_ascii_hexdigit()
+                    && bytes[index + 2].is_ascii_hexdigit())
+            {
+                return None;
+            }
+        }
+    }
+    let violation = std::cell::Cell::new(false);
+    let mark_violation = |_| violation.set(true);
+    let parsed = url::Url::options()
+        .syntax_violation_callback(strict.then_some(&mark_violation as &dyn Fn(_)))
+        .parse(raw)
+        .ok()?;
+    if violation.get()
+        || !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Match the established saved-document final-leaf extension rule.
+pub(super) fn document_extension_supported(target: &str) -> bool {
+    target.rsplit(['\\', '/']).next()
+        .and_then(|leaf| leaf.rsplit_once('.').map(|(_, extension)| extension))
+        .is_some_and(|extension| {
+            ["txt", "rtf", "pdf", "docx", "xlsx", "pptx"]
+                .iter().any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
+}
+
+/// Admit only saved document paths whose external arguments are absent or blank.
+pub(super) fn saved_document(action: &Action) -> Option<ExternalCommand> {
+    let command = multi_launcher::commands::parse_action(action).ok()?;
+    document_external(action, &command).cloned()
+}
+
+pub(super) fn document_external<'a>(
+    action: &Action,
+    command: &'a multi_launcher::commands::Command,
+) -> Option<&'a ExternalCommand> {
+    if action
+        .args
+        .as_deref()
+        .is_some_and(|args| !args.trim().is_empty())
+    {
+        return None;
+    }
+    let multi_launcher::commands::Command::External(command) = command else {
+        return None;
+    };
+    if command.namespace.is_some()
+        || command.target != action.action
+        || command
+            .args
+            .as_deref()
+            .is_some_and(|args| !args.trim().is_empty())
+        || !ordinary_path(&command.target, false)
+    {
+        return None;
+    }
+    document_extension_supported(&command.target).then_some(command)
+}
+
+pub(super) fn ordinary_external(
+    command: &multi_launcher::commands::Command,
+) -> Option<&ExternalCommand> {
+    let multi_launcher::commands::Command::External(command) = command else {
+        return None;
+    };
+    (command.namespace.is_none() && ordinary_executable(&command.target)).then_some(command)
+}
+
+fn ordinary_executable(target: &str) -> bool {
+    ordinary_path(target, true)
+}
+
+fn ordinary_path(target: &str, executable: bool) -> bool {
+    if target.is_empty()
+        || target.trim() != target
+        || target.starts_with("\\\\?\\")
+        || target.starts_with("\\\\.\\")
+        || target.starts_with("//?/")
+        || target.starts_with("//./")
+        || target
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let bytes = target.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if target
+        .bytes()
+        .enumerate()
+        .any(|(i, b)| b == b':' && !(drive && i == 1))
+    {
+        return false;
+    }
+    let path = if drive { &target[2..] } else { target };
+    if path.is_empty() {
+        return false;
+    }
+    let unc = path.starts_with("\\\\") || path.starts_with("//");
+    let parts: Vec<_> = path
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let drive_root = drive && path.chars().all(|c| c == '\\' || c == '/');
+    let current_drive_root = !drive && (path == "\\" || path == "/");
+    if (parts.is_empty() && (executable || !(drive_root || current_drive_root)))
+        || (unc && parts.len() < if executable { 3 } else { 2 })
+        || (executable
+            && !std::path::Path::new(parts[parts.len() - 1])
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+    {
+        return false;
+    }
+    parts.iter().all(|part| {
+        if *part == "." || *part == ".." {
+            return true;
+        }
+        if part.ends_with(' ') || part.ends_with('.') {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        !matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    })
+}
+
+fn presentation_owner_matches<T: PartialEq>(
+    origin: Option<&T>,
+    current: Option<&T>,
+    blocked: bool,
+) -> bool {
+    !blocked && origin.is_some() && origin == current
+}
+
+fn deferred_inline_is_current(
+    expected_generation: u64,
+    generation: u64,
+    expected_query: &str,
+    results_query: &str,
+    live_query: &str,
+    owner_current: bool,
+) -> bool {
+    owner_current
+        && generation == expected_generation
+        && results_query == expected_query
+        && live_query == expected_query
+}
+
+pub(super) const CLOSE_STATUS: &str =
+    "Wait for the application launch to finish before closing Multi Launcher.";
+
+#[derive(Clone)]
+pub(crate) struct Settings {
+    pub(crate) preserve_command: bool,
+    pub(crate) clear_query_after_run: bool,
+    pub(crate) hide_after_run: bool,
+    pub(crate) history_limit: usize,
+    pub(crate) enable_toasts: bool,
+    pub(crate) show_error_toasts: bool,
+    pub(crate) show_inline_errors: bool,
+    pub(crate) toast_duration: f32,
+    pub(crate) clipboard_modify_hide_after_apply: bool,
+}
+
+pub(super) struct Stamp {
+    pub root: WindowId,
+    pub generation: u64,
+    pub visibility_revision: u64,
+    pub query: String,
+    pub focus: Option<FocusHandle>,
+}
+
+impl Stamp {
+    pub fn presentation_is_current(
+        &self,
+        root: WindowId,
+        generation: u64,
+        revision: u64,
+        query: &str,
+        visible: bool,
+    ) -> bool {
+        visible
+            && self.root == root
+            && self.generation == generation
+            && self.visibility_revision == revision
+            && self.query == query
+    }
+
+    pub fn may_refocus(&self, root: WindowId, active: bool) -> bool {
+        active && self.root == root
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AssociationKind {
+    Folder,
+    Bookmark,
+    SavedDocument,
+    SavedFolder,
+    SavedUrl,
+    #[cfg(windows)]
+    SavedShortcut,
+    Web(super::search_providers::WebProvider),
+}
+
+impl AssociationKind {
+    pub(super) fn from_provider_name(name: &str) -> Option<Self> {
+        match name {
+            "folders" => Some(Self::Folder),
+            "bookmarks" => Some(Self::Bookmark),
+            _ => super::search_providers::WebProvider::from_name(name).map(Self::Web),
+        }
+    }
+}
+
+pub(super) fn provider_association(
+    origin: &super::LauncherResultOrigin,
+    action: &Action,
+) -> Option<(AssociationKind, ExternalCommand)> {
+    match origin {
+        super::LauncherResultOrigin::Provider(name) => provider_association_by_name(name, action),
+        _ => None,
+    }
+}
+
+pub(super) fn provider_association_by_name(
+    name: &str,
+    action: &Action,
+) -> Option<(AssociationKind, ExternalCommand)> {
+    let kind = AssociationKind::from_provider_name(name)?;
+    association_command(kind, action).map(|command| (kind, command))
+}
+
+fn association_command(kind: AssociationKind, action: &Action) -> Option<ExternalCommand> {
+    if action.args.is_some() {
+        return None;
+    }
+    let multi_launcher::commands::Command::External(command) =
+        multi_launcher::commands::parse_action(action).ok()?
+    else {
+        return None;
+    };
+    if command.namespace.is_some() || command.args.is_some() || command.target != action.action {
+        return None;
+    }
+    let valid = match kind {
+        AssociationKind::Folder => ordinary_path(&command.target, false),
+        AssociationKind::SavedDocument | AssociationKind::SavedFolder => false,
+        #[cfg(windows)]
+        AssociationKind::SavedShortcut => false,
+        AssociationKind::SavedUrl => false,
+        AssociationKind::Bookmark | AssociationKind::Web(_) => {
+            parse_http_target(&command.target, false).is_some_and(|url| {
+                !matches!(kind, AssociationKind::Web(_)) || url.scheme() == "https"
+            })
+        }
+    };
+    valid.then_some(command)
+}
+
+fn checked_association(
+    kind: AssociationKind,
+    action: &Action,
+    command: &ExternalCommand,
+    query: &str,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if kind == AssociationKind::SavedShortcut {
+        anyhow::ensure!(
+            saved_shortcut(action).as_ref() == Some(command),
+            "Invalid saved shortcut target"
+        );
+        return multi_launcher::actions::exec::launch_shortcut(&command.target);
+    }
+    if kind == AssociationKind::SavedFolder {
+        return super::saved_folder::checked_association_with(action, command, |target| {
+            multi_launcher::actions::exec::launch_association(target)
+        });
+    }
+    if kind == AssociationKind::SavedUrl {
+        return checked_saved_url_with(action, command, |target| {
+            multi_launcher::actions::exec::launch_association(target)
+        });
+    }
+    if kind == AssociationKind::SavedDocument {
+        return checked_document_association_with(action, command, |target| {
+            multi_launcher::actions::exec::launch_association(target)
+        });
+    }
+    if let AssociationKind::Web(provider) = kind {
+        return checked_web_association_with(provider, action, command, query, |target| {
+            multi_launcher::actions::exec::launch_association(target)
+        });
+    }
+    checked_association_with(
+        kind,
+        action,
+        command,
+        multi_launcher::plugins::folders::FOLDERS_FILE,
+        multi_launcher::plugins::bookmarks::BOOKMARKS_FILE,
+        |target| multi_launcher::actions::exec::launch_association(target),
+    )
+}
+
+fn checked_association_with(
+    kind: AssociationKind,
+    action: &Action,
+    command: &ExternalCommand,
+    folder_path: &str,
+    bookmark_path: &str,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        association_command(kind, action).as_ref() == Some(command),
+        "Invalid provider target"
+    );
+    let current = match kind {
+        AssociationKind::Folder => {
+            multi_launcher::plugins::folders::folder_search_result_is_current(folder_path, action)?
+        }
+        AssociationKind::Bookmark => {
+            multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(
+                bookmark_path,
+                action,
+            )?
+        }
+        AssociationKind::Web(_) | AssociationKind::SavedDocument | AssociationKind::SavedFolder | AssociationKind::SavedUrl => false,
+        #[cfg(windows)]
+        AssociationKind::SavedShortcut => false,
+    };
+    anyhow::ensure!(current, "The Search result is stale; refresh and try again");
+    if kind == AssociationKind::Folder {
+        anyhow::ensure!(
+            std::path::Path::new(&command.target).is_dir(),
+            "The folder is unavailable"
+        );
+    }
+    launch(&command.target)
+}
+
+/// An exact stock Folder row and its typed literal association destination.
+#[derive(Clone, Debug)]
+pub(super) struct GuardedFolder {
+    row: Action,
+    command: ExternalCommand,
+    store_path: String,
+}
+
+impl GuardedFolder {
+    pub(super) fn prepare(store_path: &str, row: Action) -> anyhow::Result<Self> {
+        let Some((AssociationKind::Folder, command)) = provider_association_by_name("folders", &row) else {
+            anyhow::bail!("Invalid saved Folder target");
+        };
+        checked_association_with(
+            AssociationKind::Folder, &row, &command, store_path, "", |_| Ok(()),
+        )?;
+        Ok(Self { row, command, store_path: store_path.to_owned() })
+    }
+
+    pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool) -> anyhow::Result<()> {
+        checked_folder_effect_with(
+            &self.row, &self.command, &self.store_path,
+            || guard.current(), canonical, || guard.effect_current(),
+            |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
+        )
+    }
+}
+
+fn checked_folder_effect_with(
+    row: &Action,
+    command: &ExternalCommand,
+    store_path: &str,
+    current: impl Fn() -> bool,
+    canonical: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(current(), "Saved Folder launch is no longer current");
+    checked_association_with(AssociationKind::Folder, row, command, store_path, "", |target| {
+        let mut refused = false;
+        // Called by the platform association immediately before opening the literal path.
+        let result = launch(target, &mut || {
+            let admitted = current()
+                && multi_launcher::plugins::folders::folder_search_result_is_current(store_path, row).unwrap_or(false)
+                && canonical()
+                && std::path::Path::new(target).is_dir()
+                && claim();
+            refused |= !admitted;
+            admitted
+        });
+        anyhow::ensure!(!refused, "Saved Folder launch is no longer current");
+        result
+    })
+}
+
+fn checked_document_association_with(
+    action: &Action,
+    command: &ExternalCommand,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        saved_document(action).as_ref() == Some(command),
+        "Invalid saved document target"
+    );
+    let path = std::path::absolute(&command.target)
+        .map_err(|error| anyhow::anyhow!("Document path is unavailable: {error}"))?;
+    for ancestor in path.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+        let metadata = std::fs::symlink_metadata(ancestor)
+            .map_err(|error| anyhow::anyhow!("Document path is unavailable: {error}"))?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = metadata.file_type().is_symlink();
+        anyhow::ensure!(!reparse, "Document path contains a reparse point");
+        if ancestor == path.as_path() {
+            anyhow::ensure!(metadata.is_file(), "Document target is not a file");
+        }
+    }
+    launch(&command.target)
+}
+
+fn checked_saved_url_with(
+    action: &Action,
+    command: &ExternalCommand,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(saved_url(action).as_ref() == Some(command), "Invalid saved URL");
+    launch(&command.target)
+}
+
+fn checked_saved_association_with(
+    kind: AssociationKind, action: &Action, command: &ExternalCommand,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+    shortcut: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match kind {
+        AssociationKind::SavedFolder => super::saved_folder::checked_association_with(action, command, launch),
+        AssociationKind::SavedDocument => checked_document_association_with(action, command, launch),
+        AssociationKind::SavedUrl => checked_saved_url_with(action, command, launch),
+        #[cfg(windows)]
+        AssociationKind::SavedShortcut => {
+            anyhow::ensure!(saved_shortcut(action).as_ref() == Some(command), "Invalid saved shortcut");
+            shortcut(&command.target)
+        }
+        _ => { let _ = shortcut; anyhow::bail!("Unsupported saved association") }
+    }
+}
+
+fn checked_web_association_with(
+    provider: super::search_providers::WebProvider,
+    action: &Action,
+    command: &ExternalCommand,
+    query: &str,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        association_command(AssociationKind::Web(provider), action).as_ref() == Some(command),
+        "Invalid provider target"
+    );
+    anyhow::ensure!(
+        provider.is_current(query, action, None, None),
+        "The Search result is stale; refresh and try again"
+    );
+    launch(&command.target)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DiagnosticKind {
+    Date,
+    Unit,
+}
+
+/// Dashboard associations share launcher admission and completion. Each
+/// variant validates its own catalog, provider page or layout provenance.
+#[derive(Clone)]
+pub(super) enum DashboardAssociation {
+    Document(super::dashboard::DocumentOrigin),
+    SavedPin(super::dashboard::SavedPinOrigin),
+    FrequentSaved(super::dashboard::FrequentSavedOrigin),
+    PinnedFolder(super::dashboard::PinnedResultOrigin),
+    Weather(super::dashboard::WeatherOrigin),
+}
+
+impl DashboardAssociation {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Document(origin) => origin.revision(),
+            Self::SavedPin(origin) => origin.revision(),
+            Self::FrequentSaved(origin) => origin.revision(),
+            Self::PinnedFolder(origin) => origin.revision(),
+            Self::Weather(origin) => origin.revision,
+        }
+    }
+
+    fn action(&self) -> &Action {
+        match self {
+            Self::Document(origin) => origin.action(),
+            Self::SavedPin(origin) => origin.action(),
+            Self::FrequentSaved(origin) => origin.action(),
+            Self::PinnedFolder(origin) => origin.action(),
+            Self::Weather(origin) => &origin.projected.action,
+        }
+    }
+
+    fn query_override(&self) -> Option<&str> {
+        match self {
+            Self::Document(origin) => Some(&origin.action().label),
+            Self::SavedPin(origin) => Some(&origin.action().label),
+            Self::FrequentSaved(origin) => Some(&origin.action().label),
+            Self::PinnedFolder(origin) => Some(&origin.action().label),
+            Self::Weather(origin) => origin.projected.query_override.as_deref(),
+        }
+    }
+
+    fn current(&self, root: &RootWindow, window: &Window, cx: &gpui_kit::App) -> bool {
+        match self {
+            Self::Document(origin) => origin.current(root, window, cx),
+            Self::SavedPin(origin) => origin.current(root, window, cx),
+            Self::FrequentSaved(origin) => origin.current(root, window, cx),
+            Self::PinnedFolder(origin) => origin.folder_command().is_some() && origin.current(root, window, cx),
+            Self::Weather(origin) => origin.current(root, window, cx),
+        }
+    }
+
+    fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+        match self {
+            Self::Document(origin) => origin.handoff_current(root, window),
+            Self::SavedPin(origin) => origin.handoff_current(root, window),
+            Self::FrequentSaved(origin) => origin.handoff_current(root, window),
+            Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
+            Self::Weather(origin) => origin.layout_current(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum RunCommand {
+    GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
+    GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
+    TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
+    DashboardTimer {
+        session: Arc<multi_launcher::plugins::timer_session::TimerSession>,
+        operation: multi_launcher::plugins::timer_session::DashboardTimerAction,
+        generation: u64,
+        kind: multi_launcher::plugins::timer_session::TimerKind,
+        origin: super::dashboard::TimerActionOrigin,
+        guard: OmniGuard,
+        _lane: Arc<super::timer_view::TypedTimerLane>,
+    },
+    TimerSearchMutation {
+        session: Arc<multi_launcher::plugins::timer_session::TimerSession>,
+        entry: super::timer_search::SearchRow,
+        generation: u64,
+        index: usize,
+        input_epoch: u64,
+        input_epoch_signal: Arc<AtomicU64>,
+        guard: OmniGuard,
+        _lane: Arc<super::timer_view::TypedTimerLane>,
+    },
+    StopwatchSearch {
+        entry: super::stopwatch_search::SearchRow,
+        command: multi_launcher::commands::TimerCommand,
+        generation: u64,
+        index: usize,
+        input_epoch: u64,
+        input_epoch_signal: Arc<AtomicU64>,
+        guard: OmniGuard,
+    },
+    HistoryClear { snapshot: Arc<std::collections::VecDeque<HistoryEntry>>, guard: OmniGuard },
+    HistoryReplay {
+        receipt: Arc<super::history_search::Receipt>,
+        epoch: Arc<AtomicU64>,
+        guard: OmniGuard,
+        dashboard: Option<super::dashboard::RecentCommandOrigin>,
+    },
+    DashboardDocument {
+        command: ExternalCommand,
+        origin: DashboardAssociation,
+        guard: OmniGuard,
+    },
+    External { command: ExternalCommand, association: Option<AssociationKind> },
+    Omni { command: ExternalCommand, target: OmniTarget, guard: OmniGuard },
+    Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority },
+    Favorite(ExternalCommand),
+    FavoriteAssociation { command: ExternalCommand, origin: super::favorite_search::AssociationOrigin, guard: OmniGuard },
+    TempfileCreate { command: multi_launcher::commands::StorageCommand, guard: OmniGuard },
+    TempfileOpen {
+        guard: OmniGuard,
+        dashboard: Option<(multi_launcher::actions::tempfiles::ListedTempFile, super::dashboard::TempfilesOrigin)>,
+    },
+    TempfileMutation {
+        command: multi_launcher::commands::StorageCommand,
+        row: multi_launcher::actions::tempfiles::ListedTempFile,
+        guard: OmniGuard,
+        dashboard: Option<super::dashboard::TempfilesMutationOrigin>,
+    },
+    TempfileClear {
+        receipt: Arc<std::sync::Mutex<Option<multi_launcher::actions::tempfiles::CheckedTempClear>>>,
+        guard: OmniGuard,
+        serial: u64,
+        origin: super::tempfile_clear::Origin,
+    },
+    RecycleClean { delivery: super::recycle_clean::Delivery, guard: OmniGuard },
+    BrowserSwitch { delivery: super::browser_tabs::Delivery, guard: OmniGuard },
+    Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard },
+    CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
+    Copy(String),
+    WindowSwitch(multi_launcher::window_activation::CheckedWindowSwitch),
+    WindowClose(multi_launcher::window_close::CheckedWindowClose, window_search::CloseInvocation),
+    Calculator(super::calculator_search::ScalarResult),
+    CalculatorHistory(super::calculator_search::HistoryResult),
+    DashboardClipboardCopy { origin: super::dashboard::ClipboardHistoryCopyOrigin, guard: OmniGuard },
+    ClipboardUndo(Arc<dyn Fn() -> bool + Send + Sync>, Arc<std::sync::atomic::AtomicBool>),
+    ClipboardExecute {
+        intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
+        catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>,
+        canonical: String,
+        hide: bool,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        lease: Arc<std::sync::atomic::AtomicBool>,
+    },
+    SnippetRun {
+        entry: multi_launcher::plugins::snippets::SnippetEntry,
+        dashboard: Option<super::dashboard::ClipboardSnippetOrigin>,
+        path: std::path::PathBuf,
+        history_query: String,
+        timestamp: chrono::DateTime<chrono::FixedOffset>,
+        origin: Option<multi_launcher::active_window::ExternalForegroundWindow>,
+        owner: Arc<multi_launcher::plugins::snippets::SnippetSearchOwner>,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        lease: Arc<std::sync::atomic::AtomicBool>,
+    },
+    SnippetUpsert {
+        alias: String,
+        text: String,
+        owner: Arc<multi_launcher::plugins::snippets::SnippetSearchOwner>,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        epoch: u64,
+        authority_epoch: Arc<AtomicU64>,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        receipt_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        lease: Arc<AtomicBool>,
+    },
+    Diagnostic { kind: DiagnosticKind, message: String },
+}
+
+#[derive(Clone)]
+pub(super) enum OmniTarget {
+    Saved(Option<AssociationKind>),
+    Indexed(super::indexed_applications::LaunchAuthority),
+    Folder,
+    Bookmark,
+    Tempfile(multi_launcher::actions::tempfiles::ListedTempFile),
+}
+
+#[derive(Clone)]
+pub(super) struct OmniGuard {
+    pub catalog: Arc<AtomicBool>,
+    pub lease: Arc<AtomicBool>,
+    pub effect_gate: Arc<EffectGate>,
+    pub visibility: super::RootVisibility,
+    pub revision: u64,
+    pub native: super::NativeWindow,
+    pub admission: Arc<super::RestartAdmission>,
+}
+
+#[derive(Clone)]
+pub(super) struct GestureSavedReceipt {
+    pub request: super::gesture_query::Request,
+    pub turn: super::invocation::Turn,
+    pub generation: u64,
+    pub activation_epoch: u64,
+    pub generation_signal: Arc<AtomicU64>,
+    pub activation_signal: Arc<AtomicU64>,
+    pub canonical: Arc<[Action]>,
+    pub canonical_revision: u64,
+    pub canonical_epoch: Arc<AtomicU64>,
+}
+
+impl GestureSavedReceipt {
+    fn current(&self, guard: &OmniGuard) -> bool {
+        #[cfg(windows)]
+        {
+            guard.current() && self.generation_signal.load(Ordering::Acquire) == self.generation
+                && self.activation_signal.load(Ordering::Acquire) == self.activation_epoch
+                && self.canonical_epoch.load(Ordering::Acquire) == self.canonical_revision
+                && self.request.owner.is_current(&self.request.release)
+                && !guard.visibility.has_current_visibility_request()
+                && !self.turn.pending() && !self.turn.help_pending()
+        }
+        #[cfg(not(windows))]
+        { let _ = guard; false }
+    }
+
+    fn saved_on_disk(&self, action: &Action) -> bool {
+        saved_gesture_catalog_matches(
+            std::path::Path::new(super::add_action::ACTIONS_FILE), &self.canonical, action,
+        )
+    }
+}
+
+fn saved_gesture_catalog_matches(path: &std::path::Path, canonical: &[Action], action: &Action) -> bool {
+    use multi_launcher::common::persistence::LoadState;
+    matches!(multi_launcher::actions::load_actions_typed(path),
+        Ok(LoadState::Loaded(rows)) if rows.as_slice() == canonical
+            && rows.iter().filter(|row| *row == action).take(2).count() == 1)
+}
+impl OmniGuard {
+    pub(super) fn current(&self) -> bool {
+        self.catalog.load(Ordering::Acquire) && self.lease.load(Ordering::Acquire)
+            && !self.admission.is_fenced()
+            && super::current_foreground_identity() == Some(self.native.identity)
+            && super::json_utility::native_host_current(&self.visibility, self.revision, Some(self.native), false)
+    }
+    fn effect_current(&self) -> bool {
+        claim_omni_effect(&self.effect_gate, || self.current()) && self.current()
+    }
+    pub(super) fn receipt_current(&self) -> bool {
+        self.catalog.load(Ordering::Acquire) && self.visible_lease_current()
+    }
+    fn visible_lease_current(&self) -> bool {
+        self.lease.load(Ordering::Acquire)
+            && !self.admission.is_fenced()
+            && super::json_utility::native_host_current(&self.visibility, self.revision, Some(self.native), false)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EffectGate(AtomicU8);
+const EFFECT_PENDING: u8 = 0;
+const EFFECT_ENTERED: u8 = 1;
+const EFFECT_REVOKED: u8 = 2;
+impl EffectGate {
+    pub(super) fn is_entered(&self) -> bool {
+        self.0.load(Ordering::Acquire) == EFFECT_ENTERED
+    }
+
+    pub(super) fn revoke_pending(&self) -> bool {
+        self.0.compare_exchange(EFFECT_PENDING, EFFECT_REVOKED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    pub(super) fn claim(&self, current: impl FnOnce() -> bool) -> bool {
+        claim_omni_effect(self, current)
+    }
+}
+fn claim_omni_effect(gate: &EffectGate, current: impl FnOnce() -> bool) -> bool {
+    if !current() { return false; }
+    gate.0.compare_exchange(EFFECT_PENDING, EFFECT_ENTERED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+// The first check precedes the source reread; later checks run immediately
+// before each native replace attempt. A successful claim is retained across
+// sharing-violation retries, but current authority is checked every time.
+fn todo_effect_current(checked: &AtomicBool, entered: &AtomicBool, current: impl Fn() -> bool, claim: impl FnOnce() -> bool) -> bool {
+    if !current() { return false; }
+    if !checked.swap(true, Ordering::AcqRel) { return current(); }
+    if !entered.load(Ordering::Acquire) {
+        if !claim() { return false; }
+        entered.store(true, Ordering::Release);
+    }
+    current()
+}
+
+#[derive(Clone)]
+pub(super) struct Request {
+    pub action: Action,
+    pub history_label: Option<String>,
+    pub command: RunCommand,
+    pub query: String,
+    pub source: ActivationSource,
+    pub settings: Settings,
+}
+
+impl Request {
+    fn dashboard_query_override(&self) -> Option<&str> {
+        let from_dashboard_card = match &self.command {
+            RunCommand::DashboardTimer { operation, .. } => return Some(operation.query()),
+            RunCommand::DashboardClipboardCopy { .. } => return Some("cb list"),
+            RunCommand::SnippetRun { dashboard: Some(_), history_query, .. } => return Some(history_query),
+            RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
+            RunCommand::DashboardDocument { origin, .. } => return origin.query_override(),
+            RunCommand::TempfileOpen { dashboard, .. } => dashboard.is_some(),
+            RunCommand::TempfileClear { origin, .. } => matches!(origin, super::tempfile_clear::Origin::Dashboard { .. }),
+            RunCommand::TempfileMutation { dashboard, .. } => dashboard.is_some(),
+            _ => false,
+        };
+        from_dashboard_card.then_some(self.action.label.as_str())
+    }
+}
+
+fn clipboard_modify_hide(intent: &multi_launcher::clipboard_modify::parser::ClipboardModifyIntent, named_hide: bool) -> bool {
+    matches!(intent, multi_launcher::clipboard_modify::parser::ClipboardModifyIntent::Stages(_)) || named_hide
+}
+
+pub(super) struct WorkerResult {
+    pub outcome: Result<CommandOutcome, CommandError>,
+    pub history_error: Option<String>,
+    pub usage_result: Option<Result<u32, String>>,
+}
+
+pub(super) struct Receipt {
+    pub stamp: Stamp,
+    pub request: Request,
+    pub result: WorkerResult,
+    // The restart fence remains held until the caller consumes this receipt.
+    _permit: EffectPermit,
+}
+
+struct Pending {
+    ticket: u64,
+    stamp: Stamp,
+    permit: EffectPermit,
+    window_catalog: bool,
+    clipboard_effect: bool,
+    clipboard_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
+    focus_guard: Option<gpui_kit::Subscription>,
+    query_guard: Option<gpui_kit::Subscription>,
+    snippet_effect: bool,
+    omni_lease: Option<Arc<AtomicBool>>,
+    omni_gate: Option<Arc<EffectGate>>,
+    omni_category_effect: bool,
+    query_retire_lease: bool,
+    shell_handoff: bool,
+    history_effect: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ExternalLaunch {
+    pending: Option<Pending>,
+    next_ticket: u64,
+    notes_wake_deferred: bool,
+    preview_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
+    auxiliary_effect: Option<(Arc<std::sync::atomic::AtomicBool>, bool)>,
+    usage_repair_gate: Option<u64>,
+    usage_repair_serial: u64,
+}
+
+impl ExternalLaunch {
+    pub(super) fn defer_notes_wake_for_omni(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|pending| pending.omni_lease.is_some() && !pending.query_retire_lease) {
+            self.notes_wake_deferred = true;
+            true
+        } else { false }
+    }
+
+    fn take_deferred_notes_wake(&mut self) -> bool {
+        if self.pending.is_some() { false } else { std::mem::take(&mut self.notes_wake_deferred) }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Reserve `usage.json` for a whole-file repair transaction.
+    ///
+    /// Every admitted external command eventually records Usage, including
+    /// typed folder/bookmark actions. Wait until its receipt has been consumed,
+    /// then prevent all new commands from entering until the repair settles.
+    pub(super) fn begin_usage_repair(&mut self) -> Option<u64> {
+        if self.usage_repair_gate.is_some() || self.pending.is_some() {
+            return None;
+        }
+        self.usage_repair_serial = self.usage_repair_serial.wrapping_add(1).max(1);
+        let serial = self.usage_repair_serial;
+        self.usage_repair_gate = Some(serial);
+        Some(serial)
+    }
+
+    pub(super) fn usage_repair_pending(&self) -> bool {
+        self.usage_repair_gate.is_some()
+    }
+
+    pub(super) fn finish_usage_repair(&mut self, serial: u64) {
+        if self.usage_repair_gate == Some(serial) {
+            self.usage_repair_gate = None;
+        }
+    }
+
+    pub fn window_catalog_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.window_catalog)
+    }
+    pub fn clipboard_effect_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.clipboard_effect)
+            || self.auxiliary_effect.as_ref().is_some_and(|(_, clipboard)| *clipboard)
+    }
+    pub fn retire_clipboard_effect(&self) {
+        if let Some((lease, true)) = &self.auxiliary_effect { lease.store(false, Ordering::Release); }
+        if let Some(lease) = self.pending.as_ref().and_then(|pending| pending.clipboard_lease.as_ref()) { lease.store(false, Ordering::Release); }
+    }
+    pub fn retire_focus_bound_effects(&self) {
+        self.retire_timer_before_effect();
+        self.retire_other_focus_effects();
+    }
+
+    pub fn retire_on_os_deactivation(&self) {
+        if let Some(pending) = &self.pending && pending.query_retire_lease {
+            let revoked = pending.omni_gate.as_ref().is_some_and(|gate| gate.revoke_pending());
+            if (!pending.shell_handoff || revoked) && let Some(lease) = &pending.omni_lease {
+                lease.store(false, Ordering::Release);
+            }
+        }
+        self.retire_other_focus_effects();
+    }
+
+    fn retire_other_focus_effects(&self) {
+        if let Some((lease, _)) = &self.auxiliary_effect { lease.store(false, Ordering::Release); }
+        if let Some(lease) = &self.preview_lease { lease.store(false, Ordering::Release); }
+        if let Some(pending) = self.pending.as_ref().filter(|pending| pending.snippet_effect) {
+            if let Some(lease) = &pending.clipboard_lease { lease.store(false, Ordering::Release); }
+        }
+    }
+
+    pub(super) fn retire_omni(&self) {
+        if let Some(pending) = self.pending.as_ref() {
+            if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
+            if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+        }
+    }
+
+    pub(super) fn retire_omni_before_effect(&self) {
+        if let Some(pending) = &self.pending
+            && pending.omni_gate.as_ref().is_some_and(|gate| gate.revoke_pending())
+            && let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+    }
+
+    pub(super) fn retire_history_before_effect(&self) {
+        if let Some(pending) = &self.pending && pending.history_effect
+            && pending.omni_gate.as_ref().is_some_and(|gate| gate.revoke_pending())
+            && let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+    }
+
+    pub(super) fn retire_omni_categories_before_effect(&self) {
+        if let Some(pending) = &self.pending
+            && pending.omni_category_effect
+            && pending.omni_gate.as_ref().is_some_and(|gate| gate.revoke_pending())
+            && let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+    }
+
+    pub(super) fn retire_timer_before_effect(&self) {
+        if let Some(pending) = &self.pending
+            && pending.query_retire_lease
+        {
+            if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
+            if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+        }
+    }
+
+    pub(super) fn set_snippet_preview_lease(&mut self, lease: Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(previous) = self.preview_lease.replace(lease) { previous.store(false, Ordering::Release); }
+    }
+    pub(super) fn clear_snippet_preview_lease(&mut self, lease: &Arc<std::sync::atomic::AtomicBool>) {
+        if self.preview_lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease)) { self.preview_lease = None; }
+    }
+
+    pub(super) fn operation_pending(&self) -> bool { self.pending.is_some() || self.auxiliary_effect.is_some() }
+
+    pub(super) fn auxiliary_effect_pending(&self) -> bool { self.auxiliary_effect.is_some() }
+
+    pub(super) fn begin_auxiliary_effect(&mut self, lease: Arc<std::sync::atomic::AtomicBool>, clipboard: bool) -> bool {
+        if self.auxiliary_effect.is_some() || (clipboard && self.clipboard_effect_pending()) { return false; }
+        self.auxiliary_effect = Some((lease, clipboard));
+        true
+    }
+
+    pub(super) fn finish_auxiliary_effect(&mut self, lease: &Arc<std::sync::atomic::AtomicBool>) {
+        if self.auxiliary_effect.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, lease)) {
+            self.auxiliary_effect = None;
+        }
+    }
+
+    pub fn begin(
+        &mut self,
+        admission: &Arc<RestartAdmission>,
+        stamp: Stamp,
+        request: &Request,
+    ) -> Option<u64> {
+        let clipboard = matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. });
+        if self.pending.is_some()
+            || request.query != stamp.query
+            || (clipboard && self.clipboard_effect_pending())
+            || self.usage_repair_gate.is_some()
+        {
+            return None;
+        }
+        let permit = admission.admit()?;
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        let ticket = self.next_ticket;
+        self.pending = Some(Pending {
+            ticket,
+            stamp,
+            permit,
+            window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..)),
+            clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
+            clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
+            focus_guard: None,
+            query_guard: None,
+            snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
+            omni_lease: match &request.command {
+                RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
+                RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
+            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            query_retire_lease: matches!(&request.command,
+                RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
+                | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+            shell_handoff: matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+                || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
+            history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
+        });
+        Some(ticket)
+    }
+
+    pub fn finish(
+        &mut self,
+        ticket: u64,
+        request: Request,
+        result: WorkerResult,
+    ) -> Option<Receipt> {
+        if self.pending.as_ref()?.ticket != ticket {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        Some(Receipt {
+            stamp: pending.stamp,
+            request,
+            result,
+            _permit: pending.permit,
+        })
+    }
+}
+
+struct Host {
+    settings: Settings,
+    association: Option<AssociationKind>,
+    query: String,
+}
+impl ExternalCommandHost for Host {
+    fn execute_external_command(
+        &mut self,
+        command: &ExternalCommand,
+        action: &Action,
+    ) -> anyhow::Result<()> {
+        if let Some(kind) = self.association {
+            return checked_association(kind, action, command, &self.query);
+        }
+        multi_launcher::actions::exec::launch(&command.target, command.args.as_deref())
+    }
+    fn external_clear_query_after_run(&self) -> bool {
+        self.settings.clear_query_after_run
+    }
+    fn external_hide_after_run(&self) -> bool {
+        self.settings.hide_after_run
+    }
+    fn external_launcher_should_refocus(&self) -> bool {
+        true
+    }
+}
+
+struct IndexedHost<'a> {
+    host: &'a Host,
+    authority: &'a super::indexed_applications::LaunchAuthority,
+}
+
+fn checked_indexed_effect(action: &Action, authority: &super::indexed_applications::LaunchAuthority,
+    current: impl Fn() -> bool, effect_current: impl Fn() -> bool) -> anyhow::Result<()> {
+    super::indexed_applications::checked_launch_with(
+        action, &authority.roots, || current() && authority.is_current(),
+        |target| multi_launcher::actions::exec::launch_with_identity_if_current(target, None, || authority.is_current() && effect_current()).map(|_| ()),
+        |path| {
+            #[cfg(windows)]
+            { multi_launcher::actions::exec::launch_shortcut_if_current(path, || authority.is_current() && effect_current()) }
+            #[cfg(not(windows))]
+            { let _ = path; anyhow::bail!("Indexed shortcuts require Windows") }
+        },
+        |path| multi_launcher::actions::exec::launch_association_if_current(path, || authority.is_current() && effect_current()),
+    )
+}
+
+fn open_listed_tempfile(row: &multi_launcher::actions::tempfiles::ListedTempFile, action: &Action, guard: &OmniGuard) -> anyhow::Result<()> {
+    use multi_launcher::actions::tempfiles::{CreateAndOpenOutcome, open_listed_with_effect};
+    anyhow::ensure!(row.action == *action, "Temporary file result changed");
+    match open_listed_with_effect(row, || guard.current(), || guard.effect_current())? {
+        CreateAndOpenOutcome::Opened(_) => Ok(()),
+        CreateAndOpenOutcome::Published { reason, .. } => anyhow::bail!("Could not open temporary file: {reason:?}"),
+    }
+}
+
+struct OmniHost<'a> { host: &'a Host, target: &'a OmniTarget, guard: &'a OmniGuard }
+impl ExternalCommandHost for OmniHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(self.guard.current(), "Omni result is no longer current");
+        anyhow::ensure!(command.namespace.is_none() && command.target == action.action && command.args == action.args, "Invalid Omni target");
+        let current = || self.guard.current();
+        match self.target {
+            OmniTarget::Tempfile(row) => open_listed_tempfile(row, action, self.guard),
+            OmniTarget::Folder => checked_folder_effect_with(
+                action, command, multi_launcher::plugins::folders::FOLDERS_FILE,
+                current, || true, || self.guard.effect_current(),
+                |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
+            ),
+            OmniTarget::Bookmark => {
+                let path = multi_launcher::plugins::bookmarks::BOOKMARKS_FILE;
+                checked_association_with(AssociationKind::Bookmark, action, command, "", path,
+                    |target| multi_launcher::actions::exec::launch_association_if_current(target, || {
+                        current()
+                            && multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(path, action).unwrap_or(false)
+                            && self.guard.effect_current()
+                    }))
+            }
+            OmniTarget::Indexed(authority) => checked_indexed_effect(action, authority, current, || self.guard.effect_current()),
+            OmniTarget::Saved(Some(kind)) => checked_saved_association_with(*kind, action, command,
+                |target| multi_launcher::actions::exec::launch_association_if_current(target, || self.guard.effect_current()),
+                |target| {
+                    #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current(target, || self.guard.effect_current()) }
+                    #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
+                }),
+            OmniTarget::Saved(None) => multi_launcher::actions::exec::launch_with_identity_if_current(
+                &command.target, command.args.as_deref(), || self.guard.effect_current()).map(|_| ()),
+        }
+    }
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
+}
+
+struct FavoriteHost<'a> {
+    host: &'a Host,
+    association_guard: Option<(&'a OmniGuard, &'a super::favorite_search::AssociationOrigin)>,
+}
+
+struct GestureHost<'a> {
+    host: &'a Host,
+    guard: &'a super::gesture_query::Request,
+    visibility: &'a super::RootVisibility,
+    admission: &'a RestartAdmission,
+    gate: &'a EffectGate,
+}
+
+struct SavedGestureHost<'a> {
+    host: &'a Host,
+    guard: &'a OmniGuard,
+    receipt: &'a GestureSavedReceipt,
+}
+
+struct DashboardDocumentHost<'a> {
+    host: &'a Host,
+    guard: &'a OmniGuard,
+    origin: &'a DashboardAssociation,
+}
+
+fn claim_dashboard_document(
+    action: &Action,
+    command: &ExternalCommand,
+    gate: &EffectGate,
+    current: impl Fn() -> bool,
+    durable: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(current(), "Dashboard document is no longer current.");
+    durable()?;
+    checked_document_association_with(action, command, |_| {
+        anyhow::ensure!(gate.claim(&current) && current(), "Dashboard document is no longer current.");
+        Ok(())
+    })
+}
+
+fn checked_dashboard_application(
+    action: &Action,
+    command: &ExternalCommand,
+    admit: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid saved application.");
+    #[cfg(windows)]
+    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?;
+    admit(&command.target)
+}
+
+fn claim_dashboard_saved_action(
+    kind: super::dashboard::SavedActionKind,
+    action: &Action,
+    expected: &Action,
+    command: &ExternalCommand,
+    gate: &EffectGate,
+    current: impl Fn() -> bool,
+    durable: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(action == expected && current(), "Dashboard saved action is no longer current.");
+    durable()?;
+    let admit = |_: &str| {
+        anyhow::ensure!(gate.claim(&current) && current(), "Dashboard saved action is no longer current.");
+        Ok(())
+    };
+    match kind {
+        super::dashboard::SavedActionKind::Application => checked_dashboard_application(action, command, admit),
+        super::dashboard::SavedActionKind::Folder => super::saved_folder::checked_association_with(action, command, admit),
+        super::dashboard::SavedActionKind::Url => checked_saved_url_with(action, command, admit),
+    }
+}
+
+fn dashboard_weather_with(
+    action: &Action,
+    expected: &Action,
+    command: &ExternalCommand,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&str, &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(action == expected && command.target == action.action
+        && command.namespace.is_none() && command.args.is_none() && action.args.is_none(),
+        "Dashboard Weather action changed.");
+    // The stock Google query includes literal city text. Preserve the action for
+    // history and valid authored escapes for the shell, encoding only transport.
+    let target = command.target.replace(' ', "%20");
+    let parsed = parse_http_target(&target, true)
+        .ok_or_else(|| anyhow::anyhow!("Weather requires a valid HTTP or HTTPS URL."))?;
+    launch(if target.is_ascii() { &target } else { parsed.as_str() }, &claim)
+}
+
+// Validate after shell preparation, immediately before the association handoff.
+fn launch_checked_dashboard_association(
+    command: &ExternalCommand,
+    claim: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    launch_dashboard_association_with(command, claim, |target, admit| {
+        multi_launcher::actions::exec::launch_association_if_current(target, admit)
+    })
+}
+
+fn launch_dashboard_association_with(
+    command: &ExternalCommand,
+    mut claim: impl FnMut() -> anyhow::Result<()>,
+    launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut admission = Ok(());
+    let launched = launch(&command.target, &mut || {
+        admission = claim();
+        admission.is_ok()
+    });
+    admission.and(launched)
+}
+
+fn spawn_dashboard_application(
+    target: &str, args: Option<&str>, admit: &mut dyn FnMut() -> bool,
+) -> anyhow::Result<()> {
+    multi_launcher::actions::exec::launch_with_identity_if_current(target, args, admit).map(|_| ())
+}
+
+fn launch_dashboard_application_with(
+    command: &ExternalCommand,
+    mut claim: impl FnMut() -> anyhow::Result<()>,
+    spawn: impl FnOnce(&str, Option<&str>, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Command builds argv first. Recheck the literal file and owner in its
+    // final pre-spawn callback, preserving a precise denial or spawn error.
+    let mut admission = Err(anyhow::anyhow!("Application launch was not admitted."));
+    let launched = spawn(&command.target, command.args.as_deref(), &mut || {
+        admission = claim();
+        admission.is_ok()
+    });
+    admission.and(launched)
+}
+
+fn launch_dashboard_saved_action(
+    kind: super::dashboard::SavedActionKind,
+    command: &ExternalCommand,
+    claim: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match kind {
+        super::dashboard::SavedActionKind::Application =>
+            launch_dashboard_application_with(command, claim, spawn_dashboard_application),
+        super::dashboard::SavedActionKind::Folder | super::dashboard::SavedActionKind::Url =>
+            launch_checked_dashboard_association(command, claim),
+    }
+}
+
+impl ExternalCommandHost for DashboardDocumentHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        match self.origin {
+            DashboardAssociation::Weather(weather) => {
+                return dashboard_weather_with(action, &weather.projected.action, command,
+                    || weather.claim(|| self.guard.effect_current()),
+                    |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify));
+            }
+            DashboardAssociation::PinnedFolder(origin) => {
+                anyhow::ensure!(origin.action() == action && origin.folder_command() == Some(command)
+                    && origin.layout_current() && self.guard.current(), "Pinned Folder result changed.");
+                let folder = GuardedFolder::prepare(
+                    multi_launcher::plugins::folders::FOLDERS_FILE, action.clone(),
+                )?;
+                return folder.run(self.guard, || origin.durable_folder());
+            }
+            DashboardAssociation::Document(origin) => launch_checked_dashboard_association(command, || {
+                claim_dashboard_document(
+                    action, command, &self.guard.effect_gate,
+                    || self.guard.current() && origin.layout_current(),
+                    || origin.durable_document(action, command),
+                )
+            }),
+            DashboardAssociation::SavedPin(origin) => launch_dashboard_saved_action(origin.kind, command, || {
+                claim_dashboard_saved_action(
+                    origin.kind, action, origin.action(), command, &self.guard.effect_gate,
+                    || self.guard.current() && origin.layout_current(),
+                    || origin.durable_association(command),
+                )
+            }),
+            DashboardAssociation::FrequentSaved(origin) => launch_dashboard_saved_action(origin.kind, command, || {
+                claim_dashboard_saved_action(
+                    origin.kind, action, origin.action(), command, &self.guard.effect_gate,
+                    || self.guard.current() && origin.layout_current(),
+                    || origin.durable_association(command),
+                )
+            }),
+        }
+    }
+
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
+}
+
+impl ExternalCommandHost for SavedGestureHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid saved gesture target");
+        let current = || self.receipt.current(self.guard);
+        anyhow::ensure!(current(), "Gesture Search result is no longer current");
+        multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
+            if !current() || !self.receipt.saved_on_disk(action) { return false; }
+            #[cfg(windows)]
+            if multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).is_err() { return false; }
+            self.guard.effect_gate.claim(current) && current()
+        }).map(|_| ())
+    }
+
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { false }
+    fn external_launcher_should_refocus(&self) -> bool { false }
+}
+impl GestureHost<'_> {
+    fn current(&self) -> bool {
+        self.visibility.active.load(Ordering::Acquire)
+            && !self.visibility.retired.load(Ordering::Acquire)
+            && super::native_window_is_valid(self.guard.root)
+            && self.guard.current(self.guard.root, current_foreground_identity(),
+                self.visibility.request_revision.load(Ordering::Acquire), self.admission.is_fenced())
+    }
+}
+impl ExternalCommandHost for GestureHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(command.namespace.is_none() && command.target == action.action && command.args == action.args, "Gesture target changed");
+        #[cfg(windows)]
+        multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?;
+        multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
+            #[cfg(windows)]
+            if multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).is_err() { return false; }
+            self.gate.claim(|| self.current())
+        }).map(|_| ())
+    }
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { false }
+}
+impl ExternalCommandHost for FavoriteHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(command.namespace.is_none() && command.target == action.action && command.args == action.args, "Invalid favorite command");
+        if let Some((guard, origin)) = self.association_guard {
+            // Re-read the selected Favorite after shell preparation and before ShellExecuteW.
+            let mut admission = Ok(());
+            let launched = multi_launcher::actions::exec::launch_association_if_current(&command.target, || {
+                admission = super::favorite_search::claim_association(
+                    action, command, multi_launcher::plugins::fav::FAV_FILE,
+                    &guard.effect_gate, || guard.current() && origin.current(),
+                );
+                admission.is_ok()
+            });
+            return admission.and(launched);
+        }
+        super::favorite_search::checked_launch_with(action, multi_launcher::plugins::fav::FAV_FILE, multi_launcher::actions::exec::launch)
+    }
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
+}
+impl ExternalCommandHost for IndexedHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(command.namespace.is_none() && command.args.is_none() && command.target == action.action, "Invalid indexed application command");
+        checked_indexed_effect(action, self.authority, || true, || true)
+    }
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
+}
+
+fn clipboard_undo_outcome(result: Result<bool, multi_launcher::clipboard_modify::clipboard::ClipboardError>) -> Result<CommandOutcome, CommandError> {
+    use multi_launcher::clipboard_modify::clipboard::ClipboardError;
+    match result {
+        Ok(true) => Ok(CommandOutcome { visibility: multi_launcher::commands::VisibilityPolicy::Hide, toasts: vec![multi_launcher::commands::ToastPolicy::Success("Undid Clipboard Modify".into())], ..CommandOutcome::default() }),
+        Ok(false) => Err(CommandError::new("clipboard_modify", "Clipboard Undo was superseded. Try again.").with_gui_failure_policy()),
+        Err(error) => {
+            let message = match error {
+                ClipboardError::NoUndo => "Nothing to undo.",
+                ClipboardError::ProtectedItem => "This clipboard item was copied privately.",
+                ClipboardError::NonText => "Clipboard does not contain text.",
+                ClipboardError::TimedOut => "The clipboard did not respond in time.",
+                ClipboardError::Busy(_) | ClipboardError::Transient(_) => "The clipboard is busy. Try again.",
+                _ => "Clipboard Undo failed. Try again.",
+            };
+            Err(CommandError::new("clipboard_modify", message).with_gui_failure_policy())
+        }
+    }
+}
+
+fn clipboard_execute_outcome(result: Result<bool, multi_launcher::clipboard_modify::clipboard::ClipboardError>, label: &str, hide: bool) -> Result<CommandOutcome, CommandError> {
+    match result {
+        Ok(true) => Ok(CommandOutcome {
+            history: HistoryPolicy::Record,
+            visibility: if hide { multi_launcher::commands::VisibilityPolicy::Hide } else { multi_launcher::commands::VisibilityPolicy::Keep },
+            focus: !hide, move_cursor_end: !hide,
+            toasts: vec![multi_launcher::commands::ToastPolicy::Success(format!("{label} complete"))],
+            ..CommandOutcome::default()
+        }),
+        Ok(false) => Err(CommandError::new("clipboard_modify", "Clipboard Modify was superseded. Try again.").with_gui_failure_policy()),
+        Err(error) => {
+            use multi_launcher::clipboard_modify::clipboard::ClipboardError;
+            let message = match error {
+                ClipboardError::ProtectedItem => "This clipboard item was copied privately.",
+                ClipboardError::NonText => "Clipboard does not contain text.",
+                ClipboardError::TimedOut => "The clipboard did not respond in time.",
+                ClipboardError::Busy(_) | ClipboardError::Transient(_) => "The clipboard is busy. Try again.",
+                _ => "Clipboard Modify failed. Try again.",
+            };
+            Err(CommandError::new("clipboard_modify", message).with_gui_failure_policy())
+        }
+    }
+}
+
+fn window_close_outcome(
+    invocation: &window_search::CloseInvocation,
+    outcome: CommandOutcome,
+) -> CommandOutcome {
+    match invocation {
+        window_search::CloseInvocation::Search => outcome,
+        // Stock universal secondary commands keep the launcher and skip run bookkeeping.
+        window_search::CloseInvocation::ActionSheet(_) => CommandOutcome {
+            toasts: outcome.toasts.into_iter().filter(|toast| {
+                !matches!(toast, multi_launcher::commands::ToastPolicy::Launched(_))
+            }).collect(),
+            ..CommandOutcome::default()
+        },
+    }
+}
+
+fn execute_request(
+    request: &Request,
+    host: &mut Host,
+    copy: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> Result<CommandOutcome, CommandError> {
+    match &request.command {
+        RunCommand::GestureSaved { command, guard, receipt } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None,
+            &mut SavedGestureHost { host, guard, receipt },
+        ),
+        RunCommand::GestureExternal { command, guard, visibility, admission, gate } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None,
+            &mut GestureHost { host, guard, visibility, admission, gate },
+        ),
+        RunCommand::TimerCreate { session, command, guard, .. } => {
+            let effect = match command {
+                multi_launcher::commands::TimerCommand::Start { duration, name } =>
+                    session.start_typed_timer_if(duration, name, || guard.current(), || guard.effect_current()),
+                multi_launcher::commands::TimerCommand::AlarmSet { time, name } =>
+                    session.start_typed_alarm_if(time, name, || guard.current(), || guard.effect_current()),
+                _ => Err("Invalid Timer request".into()),
+            }.map(|_| ()).map_err(anyhow::Error::msg);
+            CommandBus.complete_checked_timer_start(
+                command.clone(), &request.action, &request.query, request.source,
+                request.settings.preserve_command,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
+        RunCommand::DashboardTimer { session, operation, generation, kind, origin, guard, .. } => {
+            use multi_launcher::plugins::timer_session::DashboardTimerAction;
+            if request.action != operation.action() || request.source != ActivationSource::Dashboard {
+                return Err(CommandError::new("launcher", "Invalid checked Dashboard Timer action"));
+            }
+            let current = || guard.current() && origin.layout_current();
+            let claim = || guard.effect_current() && origin.layout_current();
+            let effect = match *operation {
+                DashboardTimerAction::Pause(id) => session.set_timer_paused_if(id, *generation, *kind, false, current, claim),
+                DashboardTimerAction::Cancel(id) => session.cancel_if(id, *generation, current, claim),
+            }.map_err(anyhow::Error::msg).and_then(|changed| {
+                anyhow::ensure!(changed, "Timer changed; try again.");
+                Ok(())
+            });
+            CommandBus.complete_checked_dashboard_timer_action(
+                *operation, &request.action,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
+        RunCommand::TimerSearchMutation { session, entry, input_epoch, input_epoch_signal, guard, .. } => {
+            let Some(exact) = entry.occurrence else {
+                return Err(CommandError::new("launcher", "The exact Timer result is no longer available."));
+            };
+            if request.action != entry.action || !matches!(request.source, ActivationSource::Click | ActivationSource::Enter) {
+                return Err(CommandError::new("launcher", "Invalid checked Timer Search action"));
+            }
+            let current = || guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+            let claim = || current() && guard.effect_current();
+            let effect = session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                .map_err(anyhow::Error::msg).and_then(|changed| {
+                    anyhow::ensure!(changed, "Timer changed; choose the current result again.");
+                    Ok(())
+                });
+            CommandBus.complete_checked_timer_search_mutation(
+                entry.command(), &request.action, request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
+        RunCommand::StopwatchSearch { entry, command, input_epoch, input_epoch_signal, guard, .. } => {
+            if request.action != entry.action
+                || entry.command().as_ref() != Some(command)
+                || !matches!(request.source, ActivationSource::Click | ActivationSource::Enter)
+            {
+                return Err(CommandError::new("launcher", "Invalid checked Stopwatch Search action"));
+            }
+            let current = || {
+                guard.current()
+                    && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                    && super::stopwatch_search::current_watches().is_some_and(|watches| {
+                        super::stopwatch_search::row_is_current(
+                            entry,
+                            &request.query,
+                            &watches,
+                            None,
+                            None,
+                        )
+                    })
+            };
+            let effect = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(current(), "The exact current Stopwatch result is no longer available.");
+                anyhow::ensure!(
+                    guard.effect_gate.claim(|| current()) && current(),
+                    "The Stopwatch result changed; choose the current result again."
+                );
+                match command {
+                    multi_launcher::commands::TimerCommand::StopwatchStart(name) => {
+                        multi_launcher::actions::stopwatch::start(name);
+                        Ok(())
+                    }
+                    multi_launcher::commands::TimerCommand::StopwatchShow(_) => Ok(()),
+                    multi_launcher::commands::TimerCommand::StopwatchPause(id) => {
+                        multi_launcher::actions::stopwatch::pause_checked(*id)
+                    }
+                    multi_launcher::commands::TimerCommand::StopwatchResume(id) => {
+                        multi_launcher::actions::stopwatch::resume_checked(*id)
+                    }
+                    multi_launcher::commands::TimerCommand::StopwatchStop(id) => {
+                        multi_launcher::actions::stopwatch::stop_checked(*id)
+                    }
+                    _ => anyhow::bail!("Unsupported Stopwatch Search action"),
+                }
+            })();
+            CommandBus.complete_checked_stopwatch_search_action(
+                command.clone(),
+                &request.action,
+                request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+                effect,
+            )
+        }
+        RunCommand::HistoryClear { snapshot, guard } => {
+            let audit = HistoryEntry { query: request.query.clone(), query_lc: String::new(), action: request.action.clone(), source: Some(request.source.label().to_owned()), timestamp: 0 };
+            let effect = multi_launcher::history::checked_clear_with_audit(snapshot, audit, request.settings.history_limit, || guard.current(), || guard.effect_current());
+            CommandBus.complete_checked_history_clear(&request.action, request.source,
+                multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: request.settings.clear_query_after_run, hide_after_run: request.settings.hide_after_run, refocus: true }, effect)
+        }
+        RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => {
+            let current = || guard.current()
+                && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                && dashboard.as_ref().is_none_or(|origin| origin.layout_current());
+            let effect = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(current(), "History result changed; search History again");
+                if dashboard.is_some() {
+                    anyhow::ensure!(request.action == receipt.entry.action && request.source == ActivationSource::Dashboard,
+                        "Recent command changed");
+                }
+                use super::history_search::SavedKind;
+                let action = &receipt.inner;
+                let (command, association) = match receipt.kind {
+                    SavedKind::Executable => (saved_external(action), None),
+                    SavedKind::Document => (saved_document(action), Some(AssociationKind::SavedDocument)),
+                    SavedKind::Folder => (super::saved_folder::candidate(action), Some(AssociationKind::SavedFolder)),
+                    SavedKind::Url => (saved_url(action), Some(AssociationKind::SavedUrl)),
+                    SavedKind::Shortcut => {
+                        #[cfg(windows)] { (saved_shortcut(action), Some(AssociationKind::SavedShortcut)) }
+                        #[cfg(not(windows))] { (None, None) }
+                    }
+                };
+                let command = command.ok_or_else(|| anyhow::anyhow!("Saved target is no longer available"))?;
+                super::history_search::checked_launch_with(
+                    receipt,
+                    std::path::Path::new(super::add_action::ACTIONS_FILE),
+                    std::path::Path::new(multi_launcher::history::HISTORY_FILE),
+                    current,
+                    |shortcut_paths| {
+                        #[cfg(windows)]
+                        match receipt.kind {
+                            SavedKind::Executable | SavedKind::Document => multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?,
+                            SavedKind::Folder => multi_launcher::actions::exec::checked_local_directory(std::path::Path::new(&command.target))?,
+                            SavedKind::Shortcut => {
+                                multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?;
+                                let (target, directory) = shortcut_paths.ok_or_else(|| anyhow::anyhow!("Shortcut target is unavailable"))?;
+                                multi_launcher::actions::exec::checked_local_file(target)?;
+                                multi_launcher::actions::exec::checked_local_directory(directory)?;
+                            }
+                            SavedKind::Url => {},
+                        }
+                        #[cfg(not(windows))]
+                        let _ = shortcut_paths;
+                        Ok(())
+                    },
+                    || guard.effect_current(),
+                    |entry| {
+                        let Some(kind) = association else {
+                            return multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || entry(None)).map(|_| ());
+                        };
+                        checked_saved_association_with(kind, action, &command,
+                            |target| multi_launcher::actions::exec::launch_association_if_current(target, || entry(None)),
+                            |target| {
+                                #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current_with_paths(target, |target, directory| entry(Some((target, directory)))) }
+                                #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
+                            })
+                    },
+                )
+            })();
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
+                clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run,
+                refocus: true,
+            };
+            if dashboard.is_some() {
+                CommandBus.complete_checked_dashboard_history_replay(&receipt.entry, effect, preferences)
+            } else {
+                CommandBus.complete_checked_history_replay(
+                    receipt.index, &request.action, request.source, effect, preferences,
+                )
+            }
+        }
+        RunCommand::External { command, .. } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None, host,
+        ),
+        RunCommand::DashboardDocument { command, origin, guard } => CommandBus.dispatch_external(
+            command, &request.action, request.source, origin.query_override(),
+            &mut DashboardDocumentHost { host, guard, origin },
+        ),
+        RunCommand::Omni { command, target, guard } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None, &mut OmniHost { host, target, guard },
+        ),
+        RunCommand::Indexed { command, authority } => {
+            CommandBus.dispatch_external(command, &request.action, request.source, None,
+                &mut IndexedHost { host, authority })
+        }
+        RunCommand::Favorite(command) => CommandBus.dispatch_external(command, &request.action, request.source, None, &mut FavoriteHost { host, association_guard: None }),
+        RunCommand::FavoriteAssociation { command, guard, origin } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None, &mut FavoriteHost { host, association_guard: Some((guard, origin)) },
+        ),
+        RunCommand::TempfileOpen { guard, dashboard } => {
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run, refocus: true,
+            };
+            if let Some((row, _)) = dashboard {
+                let effect = open_listed_tempfile(row, &request.action, guard);
+                CommandBus.complete_checked_dashboard_tempfile_open(row, preferences, effect)
+            } else {
+                let effect = multi_launcher::actions::tempfiles::open_directory_checked(|| guard.current(), || guard.effect_current());
+                CommandBus.complete_checked_tempfile_open(&request.action, request.source, preferences, effect)
+            }
+        }
+        RunCommand::TempfileCreate { command, guard } => {
+            let effect = match command {
+                multi_launcher::commands::StorageCommand::TempfileNew(alias) => {
+                    multi_launcher::actions::tempfiles::create_immediate_and_open_with_effect(
+                        alias.as_deref(), || guard.current(), || guard.effect_current(),
+                    ).and_then(|outcome| match outcome {
+                        multi_launcher::actions::tempfiles::CreateAndOpenOutcome::Opened(_) => Ok(()),
+                        multi_launcher::actions::tempfiles::CreateAndOpenOutcome::Published { path, reason } => {
+                            let reason = match reason {
+                                multi_launcher::actions::tempfiles::PublishedReason::Superseded => "request was superseded",
+                                multi_launcher::actions::tempfiles::PublishedReason::Changed => "the created file changed",
+                                multi_launcher::actions::tempfiles::PublishedReason::OpenFailed => "the file association failed",
+                            };
+                            anyhow::bail!("File created at {} but not opened: {reason}", path.display())
+                        },
+                    })
+                }
+                _ => Err(anyhow::anyhow!("Invalid temporary file creation")),
+            };
+            CommandBus.complete_checked_tempfile_new(command.clone(), &request.action, request.source,
+                request.settings.preserve_command, multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run, refocus: true,
+                }, effect)
+        }
+        RunCommand::TempfileMutation { command, row, guard, dashboard } => {
+            let effect = if row.action == request.action {
+                let layout_current = || dashboard.as_ref().is_none_or(|origin| origin.current());
+                multi_launcher::actions::tempfiles::mutate_listed_with_effect(
+                    row, || layout_current() && guard.current(), || layout_current() && guard.effect_current(),
+                )
+            } else { Err(anyhow::anyhow!("Temporary file result changed")) };
+            CommandBus.complete_checked_tempfile_mutation(command.clone(), &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                })
+        }
+        RunCommand::BrowserSwitch { delivery, guard } => {
+            let effect = delivery.execute(request, guard);
+            CommandBus.complete_checked_browser_switch(
+                &delivery.receipt, &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: false,
+                },
+            )
+        }
+        RunCommand::RecycleClean { delivery, guard } => {
+            let effect = multi_launcher::actions::system::recycle_clean_checked(|| {
+                delivery.claim(&guard.effect_gate, &request.query, &request.action, request.source, || guard.current())
+            });
+            CommandBus.complete_checked_recycle_clean(
+                &request.action,
+                request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+                effect,
+            )
+        }
+        RunCommand::TempfileClear { receipt, guard, origin, .. } => {
+            let effect = (|| {
+                let receipt = receipt.lock()
+                    .map_err(|_| anyhow::anyhow!("Temporary-file clear review was unavailable"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Temporary-file clear review expired"))?;
+                multi_launcher::actions::tempfiles::clear_checked_tempfiles_with_effect(
+                    receipt,
+                    || origin.worker_scope_current() && guard.current(),
+                    || origin.worker_scope_current() && guard.effect_current(),
+                )
+            })();
+            CommandBus.complete_checked_tempfile_clear(
+                &request.action,
+                request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+                effect,
+            )
+        }
+        RunCommand::Todo { owner, receipt, scope, revision, guard } => {
+            let command = multi_launcher::commands::parse_action(&request.action).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
+            let checked = AtomicBool::new(false);
+            let entered = AtomicBool::new(false);
+            owner.toggle(receipt, || {
+                todo_effect_current(&checked, &entered,
+                    || scope.load(Ordering::Acquire) == *revision && guard.current(),
+                    || guard.effect_current())
+            }).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
+            let invocation = multi_launcher::commands::CommandInvocation { command, original_action: request.action.clone(), query_override: None, source: request.source };
+            Ok(multi_launcher::commands::handlers::checked_todo_done_outcome(&invocation, &request.query))
+        }
+        RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day } => {
+            let checked = AtomicBool::new(false); let entered = AtomicBool::new(false);
+            let now = chrono::Local::now().naive_local();
+            owner.write_state_if_current(snapshot, *day, now, || todo_effect_current(&checked, &entered,
+                || scope.load(Ordering::Acquire) == *revision && guard.current(), || guard.effect_current()))
+                .map_err(|error| CommandError::new("calendar", error.to_string()).with_gui_failure_policy())?;
+            Ok(multi_launcher::commands::handlers::calendar_jump_outcome(*day, true, None))
+        }
+        RunCommand::WindowSwitch(checked) => {
+            let effect = multi_launcher::window_activation::activate_checked_window_switch(checked.clone())
+                .map_err(anyhow::Error::new);
+            CommandBus.complete_checked_window_switch(
+                checked.selected.native.hwnd as isize, &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: false,
+                },
+            )
+        }
+        RunCommand::WindowClose(checked, invocation) => {
+            let effect = multi_launcher::window_close::post_checked_window_close(checked.clone())
+                .map_err(anyhow::Error::new);
+            CommandBus.complete_checked_window_close(
+                checked.selected.native.hwnd as isize, &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+            ).map(|outcome| window_close_outcome(invocation, outcome))
+        }
+        RunCommand::Copy(text) => {
+            let effect = copy(text);
+            CommandBus.complete_checked_clipboard_text(text.clone(), &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                })
+        }
+        RunCommand::Calculator(scalar) => {
+            let effect = multi_launcher::actions::calc::copy_result(&scalar.result, scalar.expression.as_deref());
+            CommandBus.complete_checked_calculator_result(
+                multi_launcher::commands::CalculatorCommand::CopyResult {
+                    result: scalar.result.clone(),
+                    expression: scalar.expression.clone(),
+                },
+                &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+            )
+        }
+        RunCommand::CalculatorHistory(history) => {
+            let effect = super::calculator_search::copy_checked_history_with(
+                history,
+                || multi_launcher::plugins::calc_history::load_history(
+                    multi_launcher::plugins::calc_history::CALC_HISTORY_FILE,
+                ),
+                copy,
+            );
+            CommandBus.complete_checked_calculator_result(
+                multi_launcher::commands::CalculatorCommand::CopyHistory { index: history.index },
+                &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+            )
+        }
+        RunCommand::Diagnostic { kind, message } => {
+            let domain = match kind {
+                DiagnosticKind::Date => "date_arithmetic",
+                DiagnosticKind::Unit => "unit_convert",
+            };
+            Err(CommandError::new(domain, message.clone()).with_gui_failure_policy())
+        }
+        RunCommand::DashboardClipboardCopy { origin, guard } => {
+            use multi_launcher::plugins::clipboard::GuardedHistoryOutcome;
+            let exact = multi_launcher::dashboard::widgets::clipboard_history_widget_action(origin.index());
+            if request.action != exact.action || request.source != ActivationSource::Dashboard {
+                return Err(CommandError::new("clipboard", "Invalid checked Dashboard clipboard copy"));
+            }
+            let current = || guard.current() && origin.current();
+            let effect = match origin.copy(&multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend, &current) {
+                GuardedHistoryOutcome::Updated => Ok(()),
+                GuardedHistoryOutcome::Conflict | GuardedHistoryOutcome::Stale => Err(anyhow::anyhow!("Clipboard history changed. Choose the current row again.")),
+                GuardedHistoryOutcome::Unreadable | GuardedHistoryOutcome::Failed => Err(anyhow::anyhow!("Clipboard history could not be copied.")),
+            };
+            CommandBus.complete_checked_dashboard_clipboard_copy(
+                origin.index(), &request.action,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
+        RunCommand::ClipboardUndo(current, _) => {
+            clipboard_undo_outcome(multi_launcher::clipboard_modify::runtime::clipboard_service().undo_checked(current.as_ref()))
+        }
+        RunCommand::ClipboardExecute { intent, catalog, hide, current, .. } => {
+            let result = multi_launcher::clipboard_modify::runtime::clipboard_service().execute_checked(
+                intent, catalog, &request.action.label, &|| false, current.as_ref(),
+            );
+            clipboard_execute_outcome(result, &request.action.label, *hide)
+        }
+        RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, .. } => {
+            use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
+            let definition = match multi_launcher::snippet_prompt::prepare(entry) {
+                Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition)) => definition,
+                _ => return Err(CommandError::new("snippet", "The snippet is unavailable. Refresh and try again.").with_gui_failure_policy()),
+            };
+            if !current() {
+                return Err(CommandError::new("snippet", "The snippet request is no longer current.").with_gui_failure_policy());
+            }
+            let context = definition.has_system_variables().then(|| {
+                multi_launcher::snippet_prompt::capture_protected_context_guarded(
+                    *timestamp, definition.uses_clipboard(),
+                    definition.uses_window_title(), current.clone(), || multi_launcher::snippet_prompt::select_origin_window(
+                        request.source, true, multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone(),
+                    ),
+                )
+            }).flatten();
+            if !current() {
+                return Err(CommandError::new("snippet", "The snippet request is no longer current.").with_gui_failure_policy());
+            }
+            let mut session = definition.begin_execution(path, context, PromptAttribution {
+                source: request.source, history_query: history_query.clone(),
+                root_policy: multi_launcher::universal_actions::RootLauncherPolicy::Legacy,
+            }).map_err(|_| CommandError::new("snippet", "The snippet could not be prepared.").with_gui_failure_policy())?;
+            let completion = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, current.as_ref())
+                .map_err(|_| CommandError::new("snippet", "The snippet could not be copied. Refresh and try again.").with_gui_failure_policy())?;
+            CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
+                clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run,
+                refocus: true,
+            })
+        }
+        RunCommand::SnippetUpsert { alias, text, owner, snapshot, current, .. } => {
+            let effect = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(current(), "Snippet request is no longer current");
+                match multi_launcher::plugins::snippets::upsert_snippet_snapshot_checked(
+                    owner.as_ref(),
+                    snapshot,
+                    alias,
+                    text,
+                    || current(),
+                )? {
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Saved(_)
+                    | multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Unchanged(_) => Ok(()),
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Rejected(
+                        multi_launcher::plugins::snippets::SnapshotRejection::DuplicateAlias,
+                    ) => anyhow::bail!("A snippet with this exact alias already exists."),
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Rejected(
+                        multi_launcher::plugins::snippets::SnapshotRejection::StaleSnapshot,
+                    ) | multi_launcher::plugins::snippets::CheckedSnapshotUpdate::DiskChanged => {
+                        anyhow::bail!("Snippets changed on disk. Refresh and try again.")
+                    }
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Superseded => {
+                        anyhow::bail!("Snippet request is no longer current. Refresh and try again.")
+                    }
+                }
+            })();
+            let command = multi_launcher::commands::StorageCommand::SnippetAdd {
+                alias: alias.clone(), text: text.clone(),
+            };
+            CommandBus.complete_checked_snippet_add(
+                command, &request.action, request.source, request.settings.preserve_command,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
+    }
+}
+
+pub(super) fn run(request: &Request) -> WorkerResult {
+    let mut host = Host {
+        settings: request.settings.clone(),
+        association: match &request.command {
+            RunCommand::External { association, .. } => *association,
+        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
+        },
+        query: request.query.clone(),
+    };
+    let outcome = execute_request(request, &mut host, multi_launcher::actions::clipboard::set_text);
+    if let Ok(outcome) = &outcome {
+        if let multi_launcher::commands::FavoriteLogPolicy::Ran { label, command } =
+            &outcome.favorite_log
+        {
+            tracing::info!(fav = %label, command = %command, "ran favorite");
+        }
+    } else if let Err(error) = &outcome {
+        multi_launcher::toast_log::append_toast_log(&format!("[error:launcher] {}", error.message));
+        if let Some(favorite) = &error.favorite {
+            tracing::warn!(fav = %favorite, error = %error.message, "favorite failed");
+        }
+    }
+    let result = bookkeep(
+        outcome,
+        &request,
+        |entry, limit| {
+            multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string())
+        },
+        |key| {
+            let path = multi_launcher::usage::USAGE_FILE;
+            match &request.command {
+                RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(origin), .. } =>
+                    origin.record_usage(path, key),
+                _ => multi_launcher::usage::record_usage(path, key),
+            }.map_err(|error| error.to_string())
+        },
+    );
+    for error in result
+        .history_error
+        .iter()
+        .chain(result.usage_result.as_ref().and_then(|r| r.as_ref().err()))
+    {
+        multi_launcher::toast_log::append_toast_log(&format!("[error:launcher] {error}"));
+    }
+    result
+}
+
+fn switch_receipt_foreground_current(
+    success: bool, current: bool, foreground: Option<ForegroundIdentity>,
+    initiating: ForegroundIdentity, target: ForegroundIdentity, root_active: bool,
+) -> bool {
+    current && if success { foreground == Some(target) } else { root_active && foreground == Some(initiating) }
+}
+
+struct ExternalNotification;
+struct NoteRemovalNotification;
+struct MultiManagerSaveNotification;
+
+static NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
+
+impl RootWindow {
+    pub(super) fn start_gesture_external(&mut self, guard: super::gesture_query::Request, cx: &mut Context<Self>) {
+        let source = guard.source();
+        if source.process_id == std::process::id() && source != guard.root.identity { return; }
+        if self.native_window != Some(guard.root) || !guard.current(guard.root, current_foreground_identity(),
+            self.root_visibility.request_revision.load(Ordering::Acquire), self.restart_admission.is_fenced()) { return; }
+        let action = guard.release.action.clone();
+        let Ok(parsed) = multi_launcher::commands::parse_action(&action) else { return; };
+        let Some(command) = ordinary_external(&parsed).cloned() else { return; };
+        let Some(root) = self.root_window else { return; };
+        let query = self.query.read(cx).value().to_string();
+        let focus = if source == guard.root.identity && self.root_visibility.visible.load(Ordering::Acquire) {
+            root.update(cx, |_, window, app| window.is_window_active().then(|| window.focused(app)).flatten()).ok().flatten()
+        } else { None };
+        let stamp = Stamp { root: root.window_id(), generation: self.launcher_results.generation,
+            visibility_revision: guard.revision, query: query.clone(), focus };
+        let request = Request { action, history_label: None,
+            command: RunCommand::GestureExternal { command, guard, visibility: self.root_visibility.clone(),
+                admission: self.restart_admission.clone(), gate: Arc::new(EffectGate::default()) },
+            query, source: ActivationSource::Gesture, settings: self.external_launch_preferences.clone() };
+        let Some(ticket) = self.external_launch.begin(&self.restart_admission, stamp, &request) else { return; };
+        self.spawn_run_worker(ticket, request, root, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_saved(
+        &mut self, action: Action, command: ExternalCommand, receipt: GestureSavedReceipt,
+        guard: OmniGuard, query: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::GestureSaved { command, guard, receipt },
+            query, ActivationSource::Gesture, None, window, cx);
+    }
+    pub(super) fn start_typed_timer(
+        &mut self, action: Action, query: String, source: ActivationSource,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Ok(multi_launcher::commands::Command::Timer(command @ (
+            multi_launcher::commands::TimerCommand::Start { .. }
+            | multi_launcher::commands::TimerCommand::AlarmSet { .. }
+        ))) = multi_launcher::commands::parse_action(&action) else { return; };
+        if !super::timer_view::current_provider(&query, &action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let Some(session) = self.timer_session.clone() else {
+            self.restart_status = Some("Timer notifications are unavailable.".into());
+            cx.notify();
+            return;
+        };
+        let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone(),
+        };
+        self.start_run(action, RunCommand::TimerCreate { session, command, guard, lane }, query, source, None, window, cx);
+    }
+    pub(super) fn start_dashboard_timer_action(
+        &mut self,
+        operation: multi_launcher::plugins::timer_session::DashboardTimerAction,
+        generation: u64,
+        kind: multi_launcher::plugins::timer_session::TimerKind,
+        origin: super::dashboard::TimerActionOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || !self.dashboard_timer_origin_current(&origin, window, cx) {
+            return;
+        }
+        let Some(native) = self.native_window else { return; };
+        let Some(session) = self.timer_session.clone() else { return; };
+        let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        // The lane stays owned through receipt delivery so the focused card
+        // row cannot disappear before the query and notification settle.
+        self.start_run(operation.action(), RunCommand::DashboardTimer {
+            session, operation, generation, kind, origin, guard, _lane: lane,
+        }, query, ActivationSource::Dashboard, None, window, cx);
+    }
+
+    pub(super) fn start_timer_search_mutation(
+        &mut self,
+        entry: super::timer_search::SearchRow,
+        query: String,
+        generation: u64,
+        index: usize,
+        input_epoch: u64,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !self.timer_search_selection_current(&entry, &query, generation, index, cx)
+        {
+            return;
+        }
+        if entry.occurrence.is_none() {
+            self.launcher_search_error = Some("The timer is no longer available in the requested state.".into());
+            cx.notify();
+            return;
+        }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let Some(session) = self.timer_session.clone() else { return; };
+        let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        self.start_run(entry.action.clone(), RunCommand::TimerSearchMutation {
+            session, entry, generation, index, input_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(), guard, _lane: lane,
+        }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_stopwatch_search_run(
+        &mut self,
+        entry: super::stopwatch_search::SearchRow,
+        command: multi_launcher::commands::TimerCommand,
+        query: String,
+        generation: u64,
+        index: usize,
+        input_epoch: u64,
+        source: ActivationSource,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(
+            entry.action.clone(),
+            RunCommand::StopwatchSearch {
+                entry,
+                command,
+                generation,
+                index,
+                input_epoch,
+                input_epoch_signal: self.search_command_epoch_signal.clone(),
+                guard,
+            },
+            query,
+            source,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn start_dashboard_clipboard_copy(
+        &mut self, action: Action, origin: super::dashboard::ClipboardHistoryCopyOrigin,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_modify_startup.pending
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open)
+            || window.has_active_dialog(cx)
+            || !self.dashboard_clipboard_history_origin_current(&origin, window, cx)
+            || !origin.current()
+        {
+            return;
+        }
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(action, RunCommand::DashboardClipboardCopy { origin, guard }, query, ActivationSource::Dashboard, None, window, cx);
+    }
+
+    fn settle_snippet_lane(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
+            self.launcher_search_error = None;
+        }
+        if let Some(view) = &self.clipboard_modify_view {
+            view.update(cx, |view, cx| view.launcher_effect_settled(cx));
+        }
+        if self.restart_status.as_deref() == Some(CLOSE_STATUS) { self.restart_status = None; }
+        if self.window_search.take_deferred_update() { self.root_visibility.notify_window_search(); }
+        cx.notify();
+    }
+
+    fn bind_dashboard_snippet_query(
+        &mut self, ticket: u64, request: &Request, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let RunCommand::SnippetRun { dashboard: Some(_), lease, .. } = &request.command else { return; };
+        let lease = lease.clone();
+        let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+            if matches!(event, InputEvent::Change) {
+                lease.store(false, Ordering::Release);
+            }
+        });
+        if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+            pending.query_guard = Some(subscription);
+        }
+    }
+
+    fn prepare_snippet_fill(&mut self, action: Action, command: RunCommand, query: String,
+        source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open) { return; }
+        let Some(host) = self.root_window else { return; };
+        let stamp = Stamp { root: host.window_id(), generation: self.launcher_results.generation,
+            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            query: query.clone(), focus: window.focused(cx) };
+        let request = Request { action, history_label: None, command, query, source,
+            settings: self.external_launch_preferences.clone() };
+        let Some(ticket) = self.external_launch.begin(&self.restart_admission, stamp, &request) else { return; };
+        self.bind_dashboard_snippet_query(ticket, &request, window, cx);
+        if let RunCommand::SnippetRun { lease, .. } = &request.command {
+            if let Some(focus) = window.focused(cx) {
+                let lease = lease.clone();
+                let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
+                if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                    pending.focus_guard = Some(guard);
+                }
+            } else { lease.store(false, Ordering::Release); }
+        }
+        let worker_request = request.clone();
+        let task = cx.background_executor().spawn(async move {
+            use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
+            let RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, snapshot, .. } = &worker_request.command else { return None; };
+            if !current() { return None; }
+            let rows = match multi_launcher::plugins::snippets::load_snippets_for_reload(path) {
+                Ok(multi_launcher::common::persistence::LoadState::Loaded(rows)) => rows,
+                _ => return None,
+            };
+            if !super::snippets::exact_named_index(&rows, &snapshot.entries, &entry.alias)
+                .and_then(|index| rows.get(index)).is_some_and(|row| row == entry) || !current() { return None; }
+            let Ok(PreparedInvocation::Prompted(definition)) = multi_launcher::snippet_prompt::prepare(entry) else { return None; };
+            let context = definition.has_system_variables().then(|| {
+                multi_launcher::snippet_prompt::capture_protected_context_guarded(*timestamp, definition.uses_clipboard(), definition.uses_window_title(), current.clone(), || {
+                    multi_launcher::snippet_prompt::select_origin_window(worker_request.source, true,
+                        multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone())
+                })
+            }).flatten();
+            if !current() { return None; }
+            definition.begin_execution(path, context, PromptAttribution { source: worker_request.source,
+                history_query: history_query.clone(), root_policy: multi_launcher::universal_actions::RootLauncherPolicy::Legacy }).ok()
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let session = task.await;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let result = WorkerResult { outcome: Ok(CommandOutcome::default()), history_error: None, usage_result: None };
+                    let Some(receipt) = root.external_launch.finish(ticket, request, result) else { return; };
+                    root.settle_snippet_lane(cx);
+                    let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                    let native = root.native_window;
+                    let current = match &receipt.request.command { RunCommand::SnippetRun { current, .. } => current(), _ => false };
+                    let eligible = current && !root.restart_admission.is_fenced() && window.is_window_active()
+                        && !window.has_active_dialog(cx) && root.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx)
+                        && receipt.stamp.presentation_is_current(host.window_id(), root.launcher_results.generation, revision,
+                            root.query.read(cx).value().as_str(), root.root_visibility.visible.load(Ordering::Acquire))
+                        && native.is_some_and(|native| current_foreground_identity() == Some(native.identity));
+                    if !eligible { return; }
+                    let Some(session) = session else {
+                        root.launcher_search_error = Some("Could not prepare the snippet. Refresh and try again.".into());
+                        cx.notify(); return;
+                    };
+                    let root_weak = cx.entity().downgrade();
+                    let return_focus = if let Some(query) = receipt.request.dashboard_query_override() {
+                        root.query_history.reset();
+                        root.search_completion.clear_for_query_replacement();
+                        root.query.update(cx, |state, cx| state.replace_all(query.to_owned(), window, cx));
+                        Some(root.query.focus_handle(cx))
+                    } else {
+                        receipt.stamp.focus.clone()
+                    };
+                    let view = cx.new(|cx| super::snippet_fill::SnippetFill::new(session, receipt.request, root_weak, return_focus, window, cx));
+                    view.update(cx, |view, cx| view.focus_initial(window, cx));
+                    root.snippet_fill = Some(view);
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
+
+    pub(super) fn submit_snippet_fill(&mut self, weak: WeakEntity<super::snippet_fill::SnippetFill>,
+        mount: utility_mount::MountReceipt, issued_host: gpui_kit::AnyWindowHandle, issued_native: super::NativeWindow,
+        issued_revision: u64, issued_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = weak.upgrade() else { return; };
+        let view_state = view.read(cx);
+        let installed = self.snippet_fill.as_ref().is_some_and(|current| current.entity_id() == view.entity_id());
+        let issued_current = super::snippet_fill::issued_mount_is_current(&mount, &view_state.mount, installed, view_state.open, view_state.pending);
+        if self.clipboard_modify_startup.pending
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || !issued_current || window.has_active_dialog(cx) || !window.is_window_active()
+            || !self.external_owner_is_current(issued_focus.as_ref(), window, cx) { return; }
+        let Some(host) = self.root_window else { return; };
+        let Some(native) = self.native_window else { return; };
+        if host.window_id() != issued_host.window_id() || host.window_id() != window.window_handle().window_id()
+            || native != issued_native || self.root_visibility.request_revision.load(Ordering::Acquire) != issued_revision
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let Some(mut request) = view.read(cx).request.clone() else { return; };
+        let dashboard = match &request.command {
+            RunCommand::SnippetRun { dashboard: Some(origin), owner, snapshot, history_query, .. } => {
+                if !origin.host_revision_current(issued_revision)
+                    || !origin.layout_current() || !super::snippets::search_snapshot_current(owner, snapshot)
+                {
+                    view.update(cx, |view, cx| view.refuse_stale_source(&mount, cx));
+                    return;
+                }
+                if history_query != self.query.read(cx).value().as_str() {
+                    return;
+                }
+                Some((origin.clone(), owner.clone(), snapshot.clone()))
+            }
+            _ => None,
+        };
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let worker_mount = mount.clone();
+        let dashboard_copy_source = dashboard.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_lease.load(Ordering::Acquire) && worker_mount.is_current()
+            && !admission.is_fenced() && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity)
+            && dashboard.as_ref().is_none_or(|(origin, owner, snapshot)| {
+                origin.layout_current() && super::snippets::search_snapshot_current(owner, snapshot)
+            }));
+        if let RunCommand::SnippetRun { current: command_current, lease: command_lease, .. } = &mut request.command {
+            *command_current = current.clone(); *command_lease = lease.clone();
+        } else { return; }
+        request.query = self.query.read(cx).value().to_string();
+        let stamp = Stamp { root: host.window_id(), generation: self.launcher_results.generation,
+            visibility_revision: revision, query: request.query.clone(), focus: window.focused(cx) };
+        let Some(ticket) = self.external_launch.begin(&self.restart_admission, stamp, &request) else { return; };
+        self.bind_dashboard_snippet_query(ticket, &request, window, cx);
+        let Some(mut session) = view.update(cx, |view, cx| view.take_session(cx)) else {
+            self.external_launch.pending.take(); return;
+        };
+        if let Some(modify) = &self.clipboard_modify_view {
+            modify.update(cx, |modify, cx| { modify.retire_read_for_effect(); cx.notify(); });
+        }
+        if let Some(focus) = window.focused(cx) {
+            let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) { pending.focus_guard = Some(guard); }
+        }
+        let worker_request = request.clone();
+        let task = cx.background_executor().spawn(async move {
+            let copied = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, current.as_ref());
+            let (outcome, error, written) = match copied {
+                Ok(completion) => (CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
+                        clear_query_after_run: worker_request.settings.clear_query_after_run,
+                        hide_after_run: worker_request.settings.hide_after_run, refocus: true,
+                    }), None, true),
+                Err(error) => {
+                    use multi_launcher::snippet_prompt::PromptError;
+                    let error = if error == PromptError::Superseded
+                        && dashboard_copy_source.as_ref().is_some_and(|(origin, owner, snapshot)| {
+                            !origin.layout_current() || !super::snippets::search_snapshot_current(owner, snapshot)
+                        })
+                    {
+                        PromptError::StaleSnippet
+                    } else {
+                        error
+                    };
+                    (Err(CommandError::new("snippet", "The snippet could not be copied.").with_gui_failure_policy()), Some(error), false)
+                },
+            };
+            let result = bookkeep(outcome, &worker_request,
+                |entry, limit| multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string()),
+                |key| multi_launcher::usage::record_usage(multi_launcher::usage::USAGE_FILE, key).map_err(|error| error.to_string()));
+            (result, (!written).then_some(session), error)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (result, session, error) = task.await;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let Some(receipt) = root.external_launch.finish(ticket, request, result) else { return; };
+                    root.settle_snippet_lane(cx);
+                    let view_state = view.read(cx);
+                    let exact = mount.is_current() && mount.matches(&view_state.mount) && view_state.open && view_state.pending
+                        && root.snippet_fill.as_ref().is_some_and(|current| current.entity_id() == view.entity_id());
+                    if let Some(session) = session {
+                        if exact { view.update(cx, |view, cx| view.restore(session, error.unwrap_or(multi_launcher::snippet_prompt::PromptError::ClipboardUnavailable), cx)); }
+                    } else {
+                        root.apply_external_receipt(ticket, receipt, window, cx);
+                        if exact { view.update(cx, |view, cx| view.retire(cx)); }
+                        return;
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
+
+    pub(super) fn start_plain_snippet_run(
+        &mut self, action: Action, entry: multi_launcher::plugins::snippets::SnippetEntry,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_snippet_run(action, entry, snapshot, query.clone(), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_snippet_run(
+        &mut self,
+        action: Action,
+        entry: multi_launcher::plugins::snippets::SnippetEntry,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        origin: super::dashboard::ClipboardSnippetOrigin,
+        query_override: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_query = self.query.read(cx).value().to_string();
+        self.start_snippet_run(action, entry, snapshot, current_query, query_override, ActivationSource::Dashboard, Some(origin), window, cx);
+    }
+
+    fn start_snippet_run(
+        &mut self,
+        action: Action,
+        entry: multi_launcher::plugins::snippets::SnippetEntry,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        query: String,
+        history_query: String,
+        source: ActivationSource,
+        dashboard: Option<super::dashboard::ClipboardSnippetOrigin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_modify_startup.pending
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || self.snippets_view.as_ref().is_some_and(|view| view.read(cx).blocks_snippet_run())
+            || self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open)
+            || window.has_active_dialog(cx) || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
+        if !super::snippets::search_snapshot_current(&owner, &snapshot) { return; }
+        let Some(native) = self.native_window else { return; };
+        if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let origin = visibility.snippet_origin.lock().ok().and_then(|origin| {
+            origin.as_ref().filter(|(issued, _)| *issued == revision).map(|(_, origin)| origin.clone())
+        });
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker_dashboard = dashboard.clone();
+        let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+            && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity)
+            && super::snippets::search_snapshot_current(&worker_owner, &worker_snapshot)
+            && worker_dashboard.as_ref().is_none_or(|origin| origin.layout_current()));
+        #[cfg(windows)]
+        let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
+        #[cfg(not(windows))]
+        let path = std::path::PathBuf::from(multi_launcher::plugins::snippets::SNIPPETS_FILE);
+        let prompted = matches!(multi_launcher::snippet_prompt::prepare(&entry), Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_)));
+        let command = RunCommand::SnippetRun { entry, dashboard, path, history_query, timestamp: chrono::Local::now().fixed_offset(), origin, owner, snapshot, current, lease };
+        if prompted {
+            self.prepare_snippet_fill(action, command, query, source, window, cx);
+        } else {
+            self.start_run(action, command, query, source, None, window, cx);
+        }
+    }
+
+    pub(super) fn start_checked_snippet_add(
+        &mut self,
+        action: Action,
+        query: String,
+        generation: u64,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_membership_pending.is_some()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        let Some((published_query, effective, published_generation, published_snapshot)) = &self.snippets_search.published else { return; };
+        if published_query != &query || *published_generation != generation
+            || generation != self.launcher_results.generation
+            || self.launcher_results.query != query
+            || self.query.read(cx).value().as_str() != query
+            || published_snapshot.generation != snapshot.generation
+            || !Arc::ptr_eq(&published_snapshot.entries, &snapshot.entries)
+        { return; }
+        let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
+        if !super::snippets::search_snapshot_current(&owner, &snapshot)
+            || !super::snippets::named_row_is_current(
+                &query, &action, &snapshot, Some(&owner),
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            )
+        { return; }
+        let Some((alias, text)) = super::snippets::typed_add_result_is_current(
+            &query, published_query, effective, *published_generation, self.launcher_results.generation,
+            &action, &snapshot.entries, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+        ) else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if self.root_window.is_none_or(|root| root.window_id() != window.window_handle().window_id()) { return; }
+        let allow_initial_absence = owner.allows_initial_create(&snapshot);
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let authority_epoch = self.snippets_search.request_epoch.clone();
+        let epoch = authority_epoch.load(Ordering::Acquire);
+        let lease = Arc::new(AtomicBool::new(true));
+        let receipt_lease = lease.clone();
+        let receipt_visibility = visibility.clone();
+        let receipt_admission = admission.clone();
+        let receipt_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            receipt_lease.load(Ordering::Acquire) && !receipt_admission.is_fenced()
+                && super::json_utility::native_host_current(&receipt_visibility, revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity)
+        });
+        let worker_lease = lease.clone();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker_epoch = authority_epoch.clone();
+        let worker_receipt = receipt_current.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_receipt() && worker_epoch.load(Ordering::Acquire) == epoch
+                && worker_owner.snapshot_is_current(&worker_snapshot)
+                && worker_owner.allows_initial_create(&worker_snapshot) == allow_initial_absence
+                && worker_lease.load(Ordering::Acquire)
+        });
+        self.start_run(action, RunCommand::SnippetUpsert {
+            alias, text, owner, snapshot, epoch, authority_epoch,
+            current, receipt_current, lease,
+        }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_clipboard_execute(
+        &mut self, action: Action, intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
+        catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, canonical: String,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_modify_startup.pending || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || window.has_active_dialog(cx) || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let Some(native) = self.native_window else { return; };
+        if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let shared = self.search_catalog.providers.clipboard_modify_catalog();
+        if !shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog)) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let expected = catalog.clone();
+        let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+            && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity)
+            && shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &expected)));
+        let hide = clipboard_modify_hide(&intent, self.external_launch_preferences.clipboard_modify_hide_after_apply);
+        self.start_run(action, RunCommand::ClipboardExecute { intent, catalog, canonical, hide, current, lease }, query, source, None, window, cx);
+    }
+    pub(super) fn start_clipboard_undo(&mut self, action: Action, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clipboard_modify_startup.pending {
+            self.launcher_search_error = Some(super::clipboard_modify_view::BLOCK_WAIT.into()); cx.notify(); return;
+        }
+        if self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || window.has_active_dialog(cx) || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let Some(native) = self.native_window else { return; };
+        if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id()) || current_foreground_identity() != Some(native.identity) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+            && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity));
+        self.start_run(action, RunCommand::ClipboardUndo(current, lease), query, source, None, window, cx);
+    }
+    pub(super) fn external_owner_is_current(
+        &self,
+        origin: Option<&FocusHandle>,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> bool {
+        let contexts = window.context_stack();
+        let blocked = self.root_menu_or_dialog_open(&contexts)
+            || super::context_stack_has_primary(&contexts, "PopupMenu");
+        let current = window.focused(cx);
+        presentation_owner_matches(origin, current.as_ref(), blocked)
+    }
+
+    pub(super) fn root_menu_or_dialog_open(&self, contexts: &[super::KeyContext]) -> bool {
+        self.action_sheet.is_some()
+            || self.context_favorite_popup.is_some()
+            || self.file_menu_open
+            || self.settings_menu_open
+            || self.help_menu_open
+            || super::context_stack_has_primary(contexts, "AlertDialog")
+            || super::context_stack_has_primary(contexts, "Dialog")
+    }
+
+    pub(super) fn start_external_launch(
+        &mut self,
+        action: Action,
+        command: ExternalCommand,
+        query: String,
+        source: ActivationSource,
+        association: Option<AssociationKind>,
+        history_label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::External { command, association }, query, source, history_label, window, cx);
+    }
+
+    pub(super) fn start_history_replay(
+        &mut self, action: Action, receipt: Arc<super::history_search::Receipt>,
+        epoch: Arc<AtomicU64>, guard: OmniGuard, query: String, source: ActivationSource,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: None },
+            query, source, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_history_replay(
+        &mut self,
+        receipt: Arc<super::history_search::Receipt>,
+        origin: super::dashboard::RecentCommandOrigin,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query.read(cx).value().to_string();
+        let epoch = self.search_catalog.canonical_epoch.clone();
+        self.start_run(
+            receipt.entry.action.clone(),
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: Some(origin) },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
+    }
+
+    pub(super) fn start_dashboard_document(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::DocumentOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::Document(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_frequent_saved(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::FrequentSavedOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::FrequentSaved(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_saved_pin(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::SavedPinOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::SavedPin(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_pinned_folder(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::PinnedFolder(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_weather(
+        &mut self,
+        origin: super::dashboard::WeatherOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = ExternalCommand {
+            target: origin.projected.action.action.clone(),
+            args: None,
+            namespace: None,
+        };
+        self.start_dashboard_association(command, DashboardAssociation::Weather(origin), window, cx);
+    }
+
+    fn start_dashboard_association(
+        &mut self,
+        command: ExternalCommand,
+        origin: DashboardAssociation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_prompt() { return; }
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: origin.revision(),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(
+            origin.action().clone(), RunCommand::DashboardDocument { command, origin, guard },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
+    }
+
+    pub(super) fn start_window_switch(
+        &mut self, action: Action, checked: multi_launcher::window_activation::CheckedWindowSwitch,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::WindowSwitch(checked), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_window_close(
+        &mut self, action: Action, checked: multi_launcher::window_close::CheckedWindowClose, invocation: window_search::CloseInvocation,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::WindowClose(checked, invocation), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_favorite_launch(&mut self, index: usize, action: Action, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, command)) = super::favorite_search::association(&action) {
+            if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
+                || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+            let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+            let guard = OmniGuard {
+                catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+                effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+                revision: self.root_visibility.request_revision.load(Ordering::Acquire), native, admission: self.restart_admission.clone(),
+            };
+            let origin = super::favorite_search::AssociationOrigin::capture(&self.launcher_results, index, self.search_command_epoch_signal.clone());
+            self.start_run(action, RunCommand::FavoriteAssociation { command, origin, guard }, query, source, None, window, cx);
+            return;
+        }
+        let Some(command) = super::external_launch::saved_external(&action) else { return; };
+        self.start_run(action, RunCommand::Favorite(command), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_indexed_launch(
+        &mut self, action: Action, command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority,
+        query: String, source: ActivationSource, history_label: Option<String>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::Indexed { command, authority }, query, source, history_label, window, cx);
+    }
+
+    pub(super) fn start_date_launch(
+        &mut self,
+        action: Action,
+        route: super::date_search::DateRoute,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = match route {
+            super::date_search::DateRoute::Copy(text) => RunCommand::Copy(text),
+            super::date_search::DateRoute::Diagnostic(message) => RunCommand::Diagnostic {
+                kind: DiagnosticKind::Date,
+                message,
+            },
+        };
+        self.start_run(action, command, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_calculator_launch(
+        &mut self,
+        action: Action,
+        scalar: super::calculator_search::ScalarResult,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::Calculator(scalar), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_calculator_history_launch(
+        &mut self,
+        action: Action,
+        history: super::calculator_search::HistoryResult,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::CalculatorHistory(history), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_unit_launch(
+        &mut self,
+        action: Action,
+        route: super::unit_convert_search::UnitRoute,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = match route {
+            super::unit_convert_search::UnitRoute::Copy(text) => RunCommand::Copy(text),
+            super::unit_convert_search::UnitRoute::Diagnostic(message) => RunCommand::Diagnostic {
+                kind: DiagnosticKind::Unit,
+                message,
+            },
+        };
+        self.start_run(action, command, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_copy_launch(
+        &mut self,
+        action: Action,
+        text: String,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::Copy(text), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_omni_launch(&mut self, action: Action, command: ExternalCommand, target: OmniTarget,
+        guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::Omni { command, target, guard }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_checked_history_clear(&mut self, action: Action, snapshot: Arc<std::collections::VecDeque<HistoryEntry>>, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::HistoryClear { snapshot, guard }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_tempfile_open(&mut self, action: Action, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::TempfileOpen { guard, dashboard: None }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_tempfile_open(
+        &mut self,
+        row: multi_launcher::actions::tempfiles::ListedTempFile,
+        origin: super::dashboard::TempfilesOrigin,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(
+            row.action.clone(),
+            RunCommand::TempfileOpen { guard, dashboard: Some((row, origin)) },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
+    }
+
+    pub(super) fn start_tempfile_create(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
+        guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::TempfileCreate { command, guard }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_tempfile_mutation(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
+        row: multi_launcher::actions::tempfiles::ListedTempFile, guard: OmniGuard, query: String, source: ActivationSource,
+        window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::TempfileMutation { command, row, guard, dashboard: None }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_tempfile_remove(
+        &mut self,
+        row: multi_launcher::actions::tempfiles::ListedTempFile,
+        card: super::dashboard::TempfilesOrigin,
+        guard: OmniGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use multi_launcher::commands::{Command, StorageCommand, parse_action};
+        let Ok(Command::Storage(command @ StorageCommand::TempfileRemove(_))) = parse_action(&row.action) else { return; };
+        if !self.dashboard_tempfile_origin_current(&card, window, cx) {
+            return;
+        }
+        let origin = self.dashboard_source.tempfile_mutation_origin(card);
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(row.action.clone(), RunCommand::TempfileMutation {
+            command, row, guard, dashboard: Some(origin),
+        }, query, ActivationSource::Dashboard, None, window, cx);
+    }
+    pub(super) fn start_checked_browser_switch(
+        &mut self, action: Action, delivery: super::browser_tabs::Delivery, guard: OmniGuard,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::BrowserSwitch { delivery, guard }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_checked_recycle_clean(
+        &mut self,
+        action: Action,
+        delivery: super::recycle_clean::Delivery,
+        guard: OmniGuard,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::RecycleClean { delivery, guard }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_checked_tempfile_clear(
+        &mut self,
+        action: Action,
+        receipt: multi_launcher::actions::tempfiles::CheckedTempClear,
+        guard: OmniGuard,
+        serial: u64,
+        origin: super::tempfile_clear::Origin,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(
+            action,
+            RunCommand::TempfileClear {
+                receipt: Arc::new(std::sync::Mutex::new(Some(receipt))),
+                guard,
+                serial,
+                origin,
+            },
+            query,
+            source,
+            None,
+            window,
+            cx,
+        );
+    }
+    pub(super) fn start_omni_todo(&mut self, action: Action, owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard }, query, source, None, window, cx);
+    }
+    pub(super) fn start_calendar_jump(&mut self, action: Action, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day }, query, source, None, window, cx);
+    }
+
+    fn start_run(
+        &mut self,
+        action: Action,
+        command: RunCommand,
+        query: String,
+        source: ActivationSource,
+        history_label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root_window else {
+            return;
+        };
+        let stamp = Stamp {
+            root: root.window_id(),
+            generation: self.launcher_results.generation,
+            visibility_revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+            query: query.clone(),
+            focus: window.focused(cx),
+        };
+        let request = Request {
+            action,
+            history_label,
+            command,
+            query,
+            source,
+            settings: self.external_launch_preferences.clone(),
+        };
+        let Some(ticket) = self
+            .external_launch
+            .begin(&self.restart_admission, stamp, &request)
+        else {
+            return;
+        };
+        let search_focus_lease = match &request.command {
+            RunCommand::GestureSaved { guard, .. } => Some(&guard.lease),
+            RunCommand::WindowClose(_, invocation) => invocation.focus_lease(),
+            _ => None,
+        };
+        if let Some(lease) = search_focus_lease {
+            let focus = self.query.focus_handle(cx);
+            let blur = lease.clone();
+            let inactive = lease.clone();
+            let blur_subscription = cx.on_blur(&focus, window, move |_, _, _| {
+                blur.store(false, Ordering::Release);
+            });
+            let activation_subscription = cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+            });
+            let query_lease = lease.clone();
+            let query_subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { query_lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.focus_guard = Some(gpui_kit::Subscription::join(blur_subscription, activation_subscription));
+                pending.query_guard = Some(query_subscription);
+            }
+        }
+        self.bind_dashboard_snippet_query(ticket, &request, window, cx);
+        if let RunCommand::TimerSearchMutation { guard, .. }
+        | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. }
+        | RunCommand::StopwatchSearch { guard, .. } = &request.command
+        {
+            let lease = guard.lease.clone();
+            let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.query_guard = Some(subscription);
+            }
+        }
+        if let RunCommand::SnippetRun { lease, .. } | RunCommand::SnippetUpsert { lease, .. } = &request.command {
+            if let Some(focus) = window.focused(cx) {
+                let lease = lease.clone();
+                let guard = cx.on_blur(&focus, window, move |_, _, _| {
+                    lease.store(false, Ordering::Release);
+                });
+                if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                    pending.focus_guard = Some(guard);
+                }
+            } else {
+                lease.store(false, Ordering::Release);
+            }
+        }
+        if let RunCommand::SnippetUpsert { lease, .. } = &request.command {
+            let lease = lease.clone();
+            let guard = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.query_guard = Some(guard);
+            }
+        }
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+            if let Some(focus) = window.focused(cx) {
+                let lease = guard.lease.clone();
+                let effect_gate = guard.effect_gate.clone();
+                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
+                let shell_focus = matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+                    || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
+                let native = guard.native;
+                let subscription = cx.on_blur(&focus, window, move |_, _, _| {
+                    if effect_gate.revoke_pending() || strict_focus
+                        || (shell_focus && current_foreground_identity() == Some(native.identity)) {
+                        lease.store(false, Ordering::Release);
+                    }
+                });
+                if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                    pending.focus_guard = Some(subscription);
+                }
+            } else { guard.effect_gate.revoke_pending(); guard.lease.store(false, Ordering::Release); }
+        }
+        if matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
+            if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, cx| { view.retire_read_for_effect(); cx.notify(); }); }
+        } else {
+            self.query_history.reset();
+        }
+        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+            let root = cx.entity().downgrade();
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let current = root.external_launch.pending.as_ref()
+                        .filter(|pending| pending.ticket == ticket)
+                        .is_some_and(|pending| {
+                            let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                            let guard_current = match &request.command {
+                                RunCommand::BrowserSwitch { delivery, guard } => guard.current()
+                                    && root.native_window == Some(guard.native)
+                                    && delivery.current(root, &request, window, cx),
+                                RunCommand::RecycleClean { delivery, guard } => guard.current()
+                                    && root.native_window == Some(guard.native)
+                                    && delivery.current(root, &request, window, cx),
+                                RunCommand::HistoryClear { guard, .. } => guard.current()
+                                    && super::history_clear::current_provider(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.current()
+                                    && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                                    && dashboard.as_ref().is_none_or(|origin| root.dashboard_recent_command_origin_current(origin, window, cx)),
+                                RunCommand::FavoriteAssociation { guard, origin, .. } => guard.current()
+                                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !root.dashboard_body_owned(cx)
+                                    && !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "favorites")
+                                    && root.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("favorites"))
+                                    && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "favorites")
+                                    && origin.matches(&root.launcher_results, &request.query, &request.action),
+                                RunCommand::DashboardDocument { guard, origin, .. } => guard.current()
+                                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && origin.current(root, window, cx),
+                                RunCommand::TempfileOpen { guard, dashboard } => guard.current()
+                                    && if let Some((_, origin)) = dashboard {
+                                        root.dashboard_tempfile_origin_current(origin, window, cx)
+                                    } else {
+                                        super::tempfile_search::current_open(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+                                    },
+                                RunCommand::TempfileCreate { guard, .. } => guard.current()
+                                    && super::tempfile_search::current_create(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                RunCommand::TempfileMutation { guard, dashboard: Some(origin), .. } => {
+                                    guard.current() && origin.current()
+                                        && root.dashboard_tempfile_origin_current(&origin.card, window, cx)
+                                }
+                                RunCommand::TempfileClear { guard, serial, origin, .. } => {
+                                    guard.current()
+                                        && root.tempfile_clear.current(*serial, &guard.lease)
+                                        && root.tempfile_clear.claimed(*serial, &guard.lease)
+                                        && origin.current(root, &request.query, &request.action, window, cx)
+                                }
+                                RunCommand::DashboardClipboardCopy { origin, guard } => guard.current()
+                                    && !window.has_active_dialog(cx) && origin.current()
+                                    && root.dashboard_clipboard_history_origin_current(origin, window, cx),
+                                RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, .. } => {
+                                    guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                                        && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                                        && !window.has_active_dialog(cx)
+                                        && root.timer_search_selection_current(entry, &request.query, *generation, *index, cx)
+                                }
+                                RunCommand::StopwatchSearch { entry, generation, index, input_epoch, input_epoch_signal, guard, .. } => {
+                                    guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                                        && !window.has_active_dialog(cx)
+                                        && root.stopwatch_search_selection_current(entry, &request.query, *generation, *index, cx)
+                                }
+                                RunCommand::DashboardTimer { session, origin, guard, .. } => guard.current()
+                                    && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                                    && !window.has_active_dialog(cx)
+                                    && root.dashboard_timer_origin_current(origin, window, cx),
+                                RunCommand::TimerCreate { guard, .. } => guard.current()
+                                    && super::timer_view::current_provider(&request.query, &request.action,
+                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                RunCommand::SnippetUpsert { owner, snapshot, epoch, authority_epoch, current, .. } => {
+                                    let exact_result = root.snippets_search.published.as_ref().is_some_and(|(published_query, effective, generation, published_snapshot)| {
+                                        published_query == &request.query
+                                            && *generation == root.launcher_results.generation
+                                            && published_snapshot.generation == snapshot.generation
+                                            && Arc::ptr_eq(&published_snapshot.entries, &snapshot.entries)
+                                            && super::snippets::typed_add_result_is_current(
+                                                &request.query, published_query, effective, *generation,
+                                                root.launcher_results.generation, &request.action, &snapshot.entries,
+                                                root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref(),
+                                            ).is_some()
+                                    });
+                                    root.plugin_membership_pending.is_none()
+                                        && authority_epoch.load(Ordering::Acquire) == *epoch
+                                        && exact_result
+                                        && super::snippets::search_snapshot_current(owner, snapshot)
+                                        && super::snippets::named_row_is_current(
+                                            &request.query, &request.action, snapshot, Some(owner.as_ref()),
+                                            root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref(),
+                                        )
+                                        && current()
+                                }
+                                _ => false,
+                            };
+                            guard_current
+                                && pending.stamp.presentation_is_current(
+                                    window.window_handle().window_id(),
+                                    root.launcher_results.generation,
+                                    revision,
+                                    root.query.read(cx).value().as_str(),
+                                    root.root_visibility.visible.load(Ordering::Acquire),
+                                )
+                                && root.external_owner_is_current(pending.stamp.focus.as_ref(), window, cx)
+                        });
+                    if current {
+                        root.spawn_run_worker(ticket, request, window.window_handle(), cx);
+                    } else if root.external_launch.pending.as_ref()
+                        .is_some_and(|pending| pending.ticket == ticket)
+                    {
+                        if let RunCommand::TempfileClear { serial, guard, .. } = &request.command {
+                            root.tempfile_clear.cancel(*serial, &guard.lease);
+                        }
+                        root.external_launch.pending.take();
+                        cx.notify();
+                    }
+                });
+            });
+            return;
+        }
+        self.spawn_run_worker(ticket, request, window.window_handle(), cx);
+    }
+
+    fn spawn_run_worker(
+        &mut self,
+        ticket: u64,
+        request: Request,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let tempfile_clear_owner = match &request.command {
+            RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
+            _ => None,
+        };
+        let task = cx.background_executor().spawn(async move {
+            let result = run(&request);
+            if let RunCommand::TimerCreate { lane, .. } = &request.command { lane.release(); }
+            (request, result)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (request, result) = task.await;
+            let delivered = window_handle.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let Some(receipt) = root.external_launch.finish(ticket, request, result) else {
+                        return;
+                    };
+                    root.apply_external_receipt(ticket, receipt, window, cx);
+                    if root.external_launch.take_deferred_notes_wake() {
+                        root.search_catalog.providers.notes_wake.notify();
+                        root.todo_wake.notify();
+                        root.calendar_wake.notify();
+                    }
+                    if root.window_search.take_deferred_update() {
+                        root.root_visibility.notify_window_search();
+                    }
+                });
+            });
+            if checked_delivery && delivered.is_err() {
+                let _ = root.update(cx, |root, cx| {
+                    if root.external_launch.pending.as_ref()
+                        .is_some_and(|pending| pending.ticket == ticket)
+                    {
+                        if let Some((serial, lease)) = &tempfile_clear_owner {
+                            root.tempfile_clear.cancel(*serial, lease);
+                        }
+                        root.external_launch.pending.take();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_external_receipt(
+        &mut self,
+        ticket: u64,
+        receipt: Receipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) && self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
+            self.launcher_search_error = None;
+        }
+        if matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
+            if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, cx| view.launcher_effect_settled(cx)); }
+        }
+        if self.restart_status.as_deref() == Some(CLOSE_STATUS) {
+            self.restart_status = None;
+        }
+        let frequent_usage = match &receipt.request.command {
+            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(origin), .. } =>
+                Some(origin.publish_usage(&mut self.search_catalog.usage)),
+            _ => None,
+        };
+        let frequent_audit_failed = frequent_usage == Some(true)
+            && matches!(&receipt.result.usage_result, Some(Err(_)));
+        if frequent_usage.is_none() && receipt.result.outcome.is_ok() && !matches!(&receipt.request.command, RunCommand::ClipboardUndo(..)) {
+            let count = self
+                .search_catalog
+                .usage
+                .entry(receipt.request.action.action.clone())
+                .or_default();
+            *count = match &receipt.result.usage_result {
+                Some(Ok(canonical)) => *canonical,
+                _ => count.saturating_add(1),
+            };
+        }
+        let Some(root) = self.root_window else {
+            cx.notify();
+            return;
+        };
+        let revision = self
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let mut visible = self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.active.load(Ordering::Acquire);
+        #[cfg(windows)]
+        {
+            visible &= self.native_window.is_some_and(|native| {
+                self.root_visibility
+                    .is_current_visible_revision(revision, native)
+            });
+        }
+        let switch_target = match &receipt.request.command {
+            RunCommand::BrowserSwitch { delivery, .. } => Some(delivery.target()),
+            RunCommand::WindowSwitch(checked) => Some(ForegroundIdentity {
+                hwnd: checked.selected.native.hwnd,
+                process_id: checked.selected.native.pid,
+                thread_id: checked.selected.native.tid,
+            }),
+            _ => None,
+        };
+        let close_target = match &receipt.request.command {
+            RunCommand::WindowClose(checked, _) => Some(ForegroundIdentity {
+                hwnd: checked.selected.native.hwnd,
+                process_id: checked.selected.native.pid,
+                thread_id: checked.selected.native.tid,
+            }),
+            _ => None,
+        };
+        let browser_handoff = matches!(&receipt.request.command,
+            RunCommand::BrowserSwitch { delivery, guard }
+                if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered() && delivery.live(guard)
+                    && current_foreground_identity() == Some(delivery.target()));
+        let favorite_shell_handoff = matches!(&receipt.request.command,
+            RunCommand::FavoriteAssociation { guard, .. }
+                if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered() && guard.receipt_current());
+        let dashboard_shell_handoff = matches!(&receipt.request.command,
+            RunCommand::DashboardDocument { guard, origin, .. }
+                if receipt.result.outcome.is_ok()
+                    && guard.effect_gate.is_entered()
+                    && guard.visible_lease_current()
+                    && frequent_usage != Some(false)
+                    && origin.handoff_current(self, window));
+        let switch_current = match &receipt.request.command {
+            RunCommand::GestureSaved { guard, receipt, .. } => receipt.current(guard)
+                && window.is_window_active(),
+            RunCommand::GestureExternal { guard, .. } => window.is_window_active()
+                && current_foreground_identity() == Some(guard.root.identity),
+            RunCommand::BrowserSwitch { delivery, guard } => {
+                switch_receipt_foreground_current(
+                    receipt.result.outcome.is_ok(), delivery.live(guard), current_foreground_identity(),
+                    guard.native.identity, delivery.target(), window.is_window_active(),
+                ) && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            }
+            RunCommand::WindowSwitch(checked) => {
+                let initiating = ForegroundIdentity {
+                    hwnd: checked.initiating.hwnd,
+                    process_id: checked.initiating.pid,
+                    thread_id: checked.initiating.tid,
+                };
+                let target = ForegroundIdentity {
+                    hwnd: checked.selected.native.hwnd,
+                    process_id: checked.selected.native.pid,
+                    thread_id: checked.selected.native.tid,
+                };
+                switch_receipt_foreground_current(
+                    receipt.result.outcome.is_ok(), (checked.is_current)(), current_foreground_identity(),
+                    initiating, target, window.is_window_active(),
+                )
+            }
+            RunCommand::WindowClose(checked, _) => {
+                let initiating = ForegroundIdentity {
+                    hwnd: checked.initiating.hwnd,
+                    process_id: checked.initiating.pid,
+                    thread_id: checked.initiating.tid,
+                };
+                (checked.is_current)() && window.is_window_active()
+                    && current_foreground_identity() == Some(initiating)
+            }
+            RunCommand::ClipboardUndo(current, _) => current() && window.is_window_active(),
+            RunCommand::ClipboardExecute { current, .. } => current() && window.is_window_active(),
+            RunCommand::SnippetRun { current, .. } => current() && window.is_window_active(),
+            RunCommand::SnippetUpsert { owner, receipt_current, .. } => {
+                let snapshot = owner.snapshot();
+                receipt_current()
+                    && self.plugin_membership_pending.is_none()
+                    && self.launcher_results.query == receipt.request.query
+                    && self.query.read(cx).value().as_str() == receipt.request.query
+                    && super::snippets::named_row_is_current(
+                        &receipt.request.query, &receipt.request.action, &snapshot, Some(owner.as_ref()),
+                        self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    )
+                    && window.is_window_active()
+            }
+            RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
+            RunCommand::DashboardClipboardCopy { guard, origin } => guard.current()
+                && !window.has_active_dialog(cx) && self.dashboard_clipboard_history_origin_current(origin, window, cx),
+            RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, .. } => guard.current()
+                && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
+                && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session)),
+            RunCommand::StopwatchSearch { input_epoch, input_epoch_signal, guard, .. } => guard.current()
+                && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx),
+            RunCommand::DashboardTimer { session, origin, guard, .. } => guard.current()
+                && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                && !window.has_active_dialog(cx)
+                && self.dashboard_timer_origin_current(origin, window, cx),
+            RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } => {
+                let dashboard_open = matches!(&receipt.request.command, RunCommand::TempfileOpen { dashboard: Some(_), .. });
+                receipt.result.outcome.is_ok()
+                    && guard.effect_gate.0.load(Ordering::Acquire) == EFFECT_ENTERED
+                    && (guard.receipt_current() || (dashboard_open && guard.visible_lease_current()))
+                    || guard.current() && window.is_window_active()
+            },
+            RunCommand::HistoryClear { guard, .. } => guard.current() && window.is_window_active(),
+            RunCommand::RecycleClean { delivery, guard } => guard.effect_gate.is_entered()
+                && guard.current()
+                && self.native_window == Some(guard.native)
+                && delivery.current(self, &receipt.request, window, cx),
+            RunCommand::TempfileClear { guard, serial, origin, .. } => {
+                guard.current()
+                    && self.tempfile_clear.current(*serial, &guard.lease)
+                    && self.tempfile_clear.claimed(*serial, &guard.lease)
+                    && origin.current(self, &receipt.request.query, &receipt.request.action, window, cx)
+                    && window.is_window_active()
+            },
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.receipt_current()
+                && epoch.load(Ordering::Acquire) == receipt.canonical_revision
+                && dashboard.as_ref().is_none_or(|origin| origin.layout_current()),
+            RunCommand::FavoriteAssociation { guard, origin, .. } => origin.presentation_current()
+                && (favorite_shell_handoff || guard.current()),
+            // A successful Frequent launch may move its own row. Only the exact
+            // transaction witness can admit success, even at a saturated count.
+            RunCommand::DashboardDocument { origin: DashboardAssociation::FrequentSaved(_), .. }
+                if receipt.result.outcome.is_ok() && !frequent_audit_failed => dashboard_shell_handoff,
+            RunCommand::DashboardDocument { origin, guard, .. } => dashboard_shell_handoff
+                || (guard.current() && origin.current(self, window, cx)),
+            RunCommand::TempfileMutation { guard, dashboard: Some(origin), .. } => {
+                guard.receipt_current() && origin.current()
+                    && self.dashboard_tempfile_origin_current(&origin.card, window, cx)
+            }
+            RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
+            RunCommand::Todo { guard, scope, revision, .. } | RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,
+            _ => true,
+        };
+        let local_focus_owned = self.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx);
+        let presentation_current = if let RunCommand::SnippetUpsert { .. } = &receipt.request.command {
+            receipt.stamp.root == root.window_id()
+                && receipt.stamp.visibility_revision == revision
+                && receipt.stamp.query == self.query.read(cx).value().as_str()
+                && self.launcher_results.query == receipt.request.query
+                && visible
+        } else {
+            receipt.stamp.presentation_is_current(
+                root.window_id(), self.launcher_results.generation, revision,
+                self.query.read(cx).value().as_str(), visible,
+            )
+        };
+        let current = presentation_current && window.window_handle().window_id() == root.window_id()
+            && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
+                if window.has_active_dialog(cx) || window.has_active_prompt())
+            && (local_focus_owned || ((favorite_shell_handoff || dashboard_shell_handoff || browser_handoff) && !window.is_window_active())) && switch_current;
+        if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
+            self.tempfile_clear.cancel(*serial, &guard.lease);
+        }
+        if !current {
+            if matches!(&receipt.request.command, RunCommand::StopwatchSearch { .. })
+                && receipt.result.outcome.as_ref().is_ok_and(|outcome| outcome.search)
+                && receipt.request.query == self.query.read(cx).value().as_str()
+                && visible
+                && !self.restart_admission.is_fenced()
+            {
+                self.refresh_launcher_results_with_viewport(receipt.request.query.clone(), false, cx);
+            }
+            if matches!(&receipt.request.command, RunCommand::HistoryClear { .. }) && receipt.result.outcome.is_ok()
+                && visible && !self.restart_admission.is_fenced() {
+                let query = self.query.read(cx).value().to_string();
+                if multi_launcher::common::strip_prefix_ci(&multi_launcher::common::query::split_action_filters(&query).0, "hi").is_some() {
+                    self.refresh_launcher_results_with_viewport(query, false, cx);
+                }
+            }
+            if matches!(&receipt.request.command, RunCommand::HistoryReplay { .. })
+                && receipt.result.outcome.is_ok() && receipt.result.history_error.is_none()
+                && receipt.stamp.generation == self.launcher_results.generation
+                && receipt.stamp.query == self.query.read(cx).value().as_str()
+                && receipt.stamp.visibility_revision == revision && visible
+                && !self.restart_admission.is_fenced()
+            {
+                self.refresh_launcher_results_with_viewport(receipt.stamp.query.clone(), false, cx);
+            }
+            if matches!(&receipt.request.command, RunCommand::TempfileMutation { .. })
+                && receipt.result.outcome.is_ok() && visible && !self.restart_admission.is_fenced() {
+                let query = self.query.read(cx).value().to_string();
+                if super::tempfile_search::supported_query(&query)
+                    && super::tempfile_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    && self.launcher_results.query == query {
+                    self.refresh_launcher_results_with_viewport(query, false, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let may_refocus = if matches!(&receipt.request.command, RunCommand::SnippetUpsert { .. }) {
+            receipt.stamp.root == root.window_id()
+                && receipt.stamp.visibility_revision == revision
+                && receipt.stamp.query == self.query.read(cx).value().as_str()
+                && window.is_window_active()
+        } else {
+            receipt.stamp.may_refocus(root.window_id(), window.is_window_active())
+        };
+        let focus_owned = may_refocus
+            && local_focus_owned
+            && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileOpen { .. })
+                || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)));
+        let settings = &receipt.request.settings;
+        let mut changed_query = None;
+        let mut deferred_inline = None;
+        let query_to_apply = match receipt.result.outcome.as_ref().ok().map(|outcome| &outcome.query) {
+            _ if frequent_audit_failed => None,
+            Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
+            _ if receipt.result.outcome.is_err()
+                && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. }) => None,
+            _ => receipt.request.dashboard_query_override(),
+        };
+        if let Some(query) = query_to_apply {
+            changed_query = Some(query.to_owned());
+            self.query_history.reset();
+            self.search_completion.clear_for_query_replacement();
+            self.query.update(cx, |state, cx| state.replace_all(query.to_owned(), window, cx));
+        }
+        match &receipt.result.outcome {
+            // Report the bookkeeping error below without claiming alias, hide
+            // or focus behavior for an unverified ranking.
+            Ok(_) if frequent_audit_failed => {}
+            Ok(outcome) => {
+                self.launcher_search_error = None;
+                let snippet = matches!(&receipt.request.command, RunCommand::SnippetRun { .. });
+                if snippet && outcome.focus && focus_owned && switch_target.is_none() {
+                    self.query.focus_handle(cx).focus(window, cx);
+                }
+                if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide {
+                    if let Some(target) = switch_target {
+                        self.root_visibility.request_window_switch_hide(
+                            revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query),
+                        );
+                    } else if let Some(target) = close_target {
+                        if let RunCommand::WindowClose(checked, _) = &receipt.request.command {
+                            let root = ForegroundIdentity {
+                                hwnd: checked.initiating.hwnd,
+                                process_id: checked.initiating.pid,
+                                thread_id: checked.initiating.tid,
+                            };
+                            self.root_visibility.request_window_close_hide(
+                                revision, root, target, changed_query.as_deref().unwrap_or(&receipt.request.query),
+                            );
+                        }
+                    } else if let RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } = &receipt.request.command {
+                        if let Some(native) = self.native_window {
+                            let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
+                                RunCommand::ClipboardExecute { catalog, .. } => {
+                                    let catalog = catalog.clone();
+                                    let shared = self.search_catalog.providers.clipboard_modify_catalog();
+                                    Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))))
+                                }
+                                RunCommand::SnippetRun { owner, snapshot, dashboard, .. } => {
+                                    let owner = owner.clone();
+                                    let snapshot = snapshot.clone();
+                                    let dashboard = dashboard.clone();
+                                    Some(Arc::new(move || super::snippets::search_snapshot_current(&owner, &snapshot)
+                                        && dashboard.as_ref().is_none_or(|origin| origin.layout_current())))
+                                }
+                                _ => None,
+                            };
+                            if matches!(&receipt.request.command, RunCommand::SnippetRun { .. }) && changed_query.is_some() {
+                                let expected_query = changed_query.clone().unwrap_or_default();
+                                let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
+                                let expected_focus = window.focused(cx);
+                                let lease = lease.clone();
+                                let root = cx.entity().downgrade();
+                                window.defer(cx, move |window, app| {
+                                    let _ = root.update(app, |root, cx| {
+                                        if root.launcher_results.generation == expected_generation
+                                            && root.query.read(cx).value().as_str() == expected_query
+                                            && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                            && root.native_window == Some(native) && window.is_window_active()
+                                            && !window.has_active_dialog(cx)
+                                            && root.external_owner_is_current(expected_focus.as_ref(), window, cx)
+                                            && !root.restart_admission.is_fenced()
+                                            && current_foreground_identity() == Some(native.identity)
+                                        {
+                                            root.root_visibility.request_clipboard_undo_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
+                                        }
+                                    });
+                                });
+                            } else {
+                                self.root_visibility.request_clipboard_undo_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
+                            }
+                        }
+                    } else if let RunCommand::SnippetUpsert { owner, lease, .. } = &receipt.request.command {
+                        if let Some(native) = self.native_window {
+                            if outcome.focus && focus_owned && switch_target.is_none() {
+                                self.query.focus_handle(cx).focus(window, cx);
+                            }
+                            let expected_query = self.query.read(cx).value().to_string();
+                            let expected_focus = window.focused(cx);
+                            if let Some(expected_focus) = expected_focus {
+                                let owner = owner.clone();
+                                let lease = lease.clone();
+                                let weak_root = cx.entity().downgrade();
+                                window.defer(cx, move |window, app| {
+                                    let _ = weak_root.update(app, |root, cx| {
+                                        if root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                            && root.native_window == Some(native)
+                                            && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                                            && root.root_visibility.visible.load(Ordering::Acquire)
+                                            && root.root_visibility.active.load(Ordering::Acquire)
+                                            && root.query.read(cx).value().as_str() == expected_query
+                                            && root.launcher_results.query == expected_query
+                                            && window.is_window_active()
+                                            && !window.has_active_dialog(cx)
+                                            && root.external_owner_is_current(Some(&expected_focus), window, cx)
+                                            && !root.restart_admission.is_fenced()
+                                            && current_foreground_identity() == Some(native.identity)
+                                        {
+                                            let snapshot = owner.snapshot();
+                                            if !owner.snapshot_is_current(&snapshot) { return; }
+                                            let current_owner = owner.clone();
+                                            let current_snapshot = snapshot.clone();
+                                            let snapshot_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                                                current_owner.snapshot_is_current(&current_snapshot)
+                                            });
+                                            root.root_visibility.request_clipboard_undo_hide(
+                                                revision,
+                                                native.identity,
+                                                root.launcher_results.generation,
+                                                &expected_query,
+                                                lease,
+                                                Some(expected_focus),
+                                                Some(snapshot_current),
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    } else {
+                        self.root_visibility.request_external_hide(revision);
+                    }
+                }
+                if !snippet && outcome.focus && focus_owned && switch_target.is_none() {
+                    self.query.focus_handle(cx).focus(window, cx);
+                    if outcome.move_cursor_end && matches!(&receipt.request.command, RunCommand::ClipboardExecute { .. }) {
+                        let len = self.query.read(cx).value().len();
+                        self.query.update(cx, |input, cx| input.set_selected_range(len..len, cx));
+                    }
+                }
+                if settings.enable_toasts {
+                    for (index, toast) in outcome.toasts.iter().enumerate() {
+                        let message = match toast {
+                            multi_launcher::commands::ToastPolicy::Launched(label) => {
+                                format!("Launched {label}")
+                            }
+                            multi_launcher::commands::ToastPolicy::Copied(label) => {
+                                format!("Copied {label}")
+                            }
+                            multi_launcher::commands::ToastPolicy::Info(message)
+                            | multi_launcher::commands::ToastPolicy::Success(message)
+                            | multi_launcher::commands::ToastPolicy::Error(message) => {
+                                message.clone()
+                            }
+                        };
+                        self.external_notification(
+                            ticket,
+                            index,
+                            message,
+                            false,
+                            settings.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                if let RunCommand::ClipboardExecute { canonical, .. } = &receipt.request.command {
+                    if self.query.read(cx).value().as_str() != canonical {
+                        changed_query = Some(canonical.clone());
+                        self.query_history.reset();
+                        self.search_completion.clear_for_query_replacement();
+                        self.query.update(cx, |state, cx| state.replace_all(canonical.clone(), window, cx));
+                    }
+                    if focus_owned {
+                        let len = self.query.read(cx).value().len();
+                        self.query.update(cx, |input, cx| input.set_selected_range(len..len, cx));
+                    }
+                }
+                if settings.show_inline_errors || matches!(&receipt.request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) {
+                    if changed_query.is_some() { deferred_inline = Some(error.message.clone()); }
+                    else { self.launcher_search_error = Some(error.message.clone()); }
+                }
+                if error.toast && settings.enable_toasts && settings.show_error_toasts {
+                    if matches!(&receipt.request.command, RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. }) {
+                        self.present_notification::<ExternalNotification>(
+                            ticket, 0, error.message.clone(), true, settings.toast_duration, window, cx,
+                        );
+                    } else {
+                        self.external_notification(
+                            ticket,
+                            0,
+                            error.message.clone(),
+                            true,
+                            settings.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                if error.refocus && focus_owned {
+                    self.query.focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+        for (index, error) in receipt
+            .result
+            .history_error
+            .iter()
+            .chain(
+                receipt
+                    .result
+                    .usage_result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err()),
+            )
+            .enumerate()
+        {
+            let message = if matches!(&receipt.request.command, RunCommand::TimerCreate { .. }) {
+                format!("Timer or alarm started, but bookkeeping failed: {error}")
+            } else if matches!(&receipt.request.command, RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. }) {
+                format!("Timer updated, but bookkeeping failed: {error}")
+            } else if matches!(&receipt.request.command, RunCommand::StopwatchSearch { .. }) {
+                format!("Stopwatch updated, but bookkeeping failed: {error}")
+            } else if matches!(&receipt.request.command, RunCommand::TempfileCreate { .. }) {
+                format!("Temporary file opened, but bookkeeping failed: {error}")
+            } else if matches!(&receipt.request.command, RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::SnippetRun { .. }) {
+                format!("Copied, but bookkeeping failed: {error}")
+            } else {
+                format!("Application launched, but bookkeeping failed: {error}")
+            };
+            if settings.show_inline_errors {
+                if changed_query.is_some() {
+                    deferred_inline = Some(message.clone());
+                } else {
+                    self.launcher_search_error = Some(message.clone());
+                }
+            }
+            if settings.enable_toasts && settings.show_error_toasts {
+                self.external_notification(
+                    ticket,
+                    index + 100,
+                    message,
+                    true,
+                    settings.toast_duration,
+                    window,
+                    cx,
+                );
+            }
+        }
+        if matches!(&receipt.request.command, RunCommand::HistoryClear { .. }) && receipt.result.outcome.is_ok() && changed_query.is_none() {
+            let query = self.query.read(cx).value().to_string();
+            if multi_launcher::common::strip_prefix_ci(&multi_launcher::common::query::split_action_filters(&query).0, "hi").is_some() {
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+            }
+        }
+        if matches!(&receipt.request.command, RunCommand::TempfileMutation { .. } | RunCommand::Todo { .. })
+            && receipt.result.outcome.as_ref().is_ok_and(|outcome| outcome.search)
+            && changed_query.is_none() {
+            let query = self.query.read(cx).value().to_string();
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        if matches!(&receipt.request.command, RunCommand::StopwatchSearch { .. })
+            && receipt.result.outcome.as_ref().is_ok_and(|outcome| outcome.search)
+            && changed_query.is_none()
+        {
+            let query = self.query.read(cx).value().to_string();
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        if matches!(&receipt.request.command, RunCommand::HistoryReplay { .. })
+            && receipt.result.outcome.is_ok() && receipt.result.history_error.is_none()
+            && changed_query.is_none() && receipt.stamp.generation == self.launcher_results.generation
+            && receipt.stamp.query == self.query.read(cx).value().as_str()
+        {
+            self.refresh_launcher_results_with_viewport(receipt.stamp.query.clone(), false, cx);
+        }
+        if let (Some(expected_query), Some(message)) = (changed_query, deferred_inline) {
+            let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
+            let origin_focus = if matches!(&receipt.request.command, RunCommand::ClipboardExecute { .. })
+                && receipt.result.outcome.is_err()
+            {
+                window.focused(cx)
+            } else {
+                receipt.stamp.focus.clone()
+            };
+            let root_id = root.window_id();
+            let weak_root = cx.entity().downgrade();
+            window.defer(cx, move |window, app| {
+                let _ = weak_root.update(app, |root, cx| {
+                    if root
+                        .root_window
+                        .is_some_and(|handle| handle.window_id() == root_id)
+                        && window.window_handle().window_id() == root_id
+                        && root
+                            .root_visibility
+                            .request_revision
+                            .load(Ordering::Acquire)
+                            == revision
+                        && root.root_visibility.visible.load(Ordering::Acquire)
+                        && deferred_inline_is_current(
+                            expected_generation,
+                            root.launcher_results.generation,
+                            &expected_query,
+                            &root.launcher_results.query,
+                            root.query.read(cx).value().as_str(),
+                            root.external_owner_is_current(origin_focus.as_ref(), window, cx),
+                        )
+                    {
+                        root.launcher_search_error = Some(message);
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn external_notification(
+        &self,
+        ticket: u64,
+        index: usize,
+        message: String,
+        error: bool,
+        duration: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        multi_launcher::toast_log::append_toast_log(&message);
+        self.present_notification::<ExternalNotification>(
+            ticket, index, message, error, duration, window, cx,
+        );
+    }
+
+    pub(super) fn note_removal_notification(
+        &self,
+        ticket: u64,
+        message: String,
+        duration: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.present_notification::<NoteRemovalNotification>(
+            ticket, 0, message, false, duration, window, cx,
+        );
+    }
+
+    pub(super) fn multi_manager_save_notification(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.external_launch_preferences.enable_toasts {
+            return;
+        }
+
+        let message = "Saved MultiManager workspaces";
+        multi_launcher::toast_log::append_toast_log(message);
+        let ticket = NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+        self.present_notification::<MultiManagerSaveNotification>(
+            ticket,
+            0,
+            message.to_owned(),
+            false,
+            self.external_launch_preferences.toast_duration,
+            window,
+            cx,
+        );
+    }
+
+    fn present_notification<Id: 'static>(
+        &self,
+        ticket: u64,
+        index: usize,
+        message: String,
+        error: bool,
+        duration: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{ticket}:{index}");
+        let notification = if error {
+            Notification::error(message)
+        } else {
+            Notification::success(message)
+        };
+        window.push_notification(
+            notification
+                .id1::<Id>(key.clone())
+                .delivery(NotificationDelivery::InApp)
+                .autohide(false),
+            cx,
+        );
+        let window_handle = window.window_handle();
+        let delay = std::time::Duration::try_from_secs_f32(duration)
+            .unwrap_or(std::time::Duration::from_secs(5));
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                window.remove_notification1::<Id>(key, app)
+            });
+        })
+        .detach();
+    }
+}
+
+fn bookkeep(
+    outcome: Result<CommandOutcome, CommandError>,
+    request: &Request,
+    history: impl FnOnce(HistoryEntry, usize) -> Result<(), String>,
+    usage: impl FnOnce(&str) -> Result<u32, String>,
+) -> WorkerResult {
+    let query = match &request.command {
+        RunCommand::ClipboardExecute { canonical, .. } => canonical.clone(),
+        RunCommand::SnippetRun { history_query, .. } => history_query.clone(),
+        _ => request.dashboard_query_override().unwrap_or(&request.query).to_owned(),
+    };
+    let mut action = request.action.clone();
+    if let Some(label) = &request.history_label { action.label = label.clone(); }
+    if matches!(&request.command, RunCommand::HistoryClear { .. }) {
+        return bookkeep_precommitted(outcome, &action, usage);
+    }
+    bookkeep_action(outcome, action, query, request.source, request.settings.history_limit, history, usage)
+}
+
+fn bookkeep_precommitted(outcome: Result<CommandOutcome, CommandError>, action: &Action,
+    usage: impl FnOnce(&str) -> Result<u32, String>) -> WorkerResult {
+    let usage_result = outcome.as_ref().is_ok_and(|outcome| outcome.history == HistoryPolicy::Record).then(|| usage(&action.action));
+    WorkerResult { outcome, history_error: None, usage_result }
+}
+
+fn bookkeep_action(
+    outcome: Result<CommandOutcome, CommandError>, action: Action, query: String, source: ActivationSource,
+    limit: usize, history: impl FnOnce(HistoryEntry, usize) -> Result<(), String>,
+    usage: impl FnOnce(&str) -> Result<u32, String>,
+) -> WorkerResult {
+    let mut history_error = None;
+    let mut usage_result = None;
+    if outcome.as_ref().is_ok_and(|outcome| outcome.history == HistoryPolicy::Record) {
+        let usage_key = action.action.clone();
+        history_error = history(HistoryEntry { query, query_lc: String::new(), action,
+            source: Some(source.label().to_owned()), timestamp: 0 }, limit).err();
+        usage_result = Some(usage(&usage_key));
+    }
+    WorkerResult { outcome, history_error, usage_result }
+}
+
+pub(super) fn bookkeep_folder(outcome: Result<CommandOutcome, CommandError>, action: Action,
+    query: String, source: ActivationSource, limit: usize) -> WorkerResult {
+    bookkeep_action(outcome, action, query, source, limit,
+        |entry, limit| multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string()),
+        |key| multi_launcher::usage::record_usage(multi_launcher::usage::USAGE_FILE, key).map_err(|error| error.to_string()))
+
+}
+
+pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, action: Action,
+    query: String, source: ActivationSource, limit: usize) -> WorkerResult {
+    bookkeep_action(outcome, action, query, source, limit,
+        |entry, limit| multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string()),
+        |key| multi_launcher::usage::record_usage(multi_launcher::usage::USAGE_FILE, key).map_err(|error| error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_sheet_close_focus_retirement_is_permanent_and_spares_direct_close() {
+        use multi_launcher::window_catalog::{
+            WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity,
+        };
+        use window_search::CloseInvocation;
+        let admission = Arc::new(RestartAdmission::default());
+        let descriptor = WindowDescriptor {
+            title: "Editor".into(), hwnd: 42, pid: 7,
+            executable: None, process_path: None, class_name: None,
+        };
+        for sheet in [true, false] {
+            let invocation = if sheet {
+                CloseInvocation::ActionSheet(Arc::new(AtomicBool::new(true)))
+            } else {
+                CloseInvocation::Search
+            };
+            let lease = invocation.focus_lease().cloned();
+            let checked = multi_launcher::window_close::CheckedWindowClose {
+                initiating: WindowNativeIdentity { hwnd: 1, pid: 2, tid: 3 },
+                selected: WindowSwitchIdentity {
+                    native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+                    descriptor: WindowTargetIdentity::from_descriptor(&descriptor),
+                },
+                published_title: descriptor.title.clone(),
+                is_current: Arc::new(move || lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire))),
+            };
+            let request = Request {
+                action: Action {
+                    label: "Close Editor".into(), desc: "Windows".into(),
+                    action: "window:close:42".into(), args: None,
+                },
+                history_label: None, query: "win Editor".into(), source: ActivationSource::Click,
+                command: RunCommand::WindowClose(checked.clone(), invocation),
+                settings: Settings {
+                    preserve_command: false, clear_query_after_run: false, hide_after_run: false,
+                    history_limit: 10, enable_toasts: true, show_error_toasts: true,
+                    show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: false,
+                },
+            };
+            let stamp = Stamp {
+                root: WindowId::from(1), generation: 1, visibility_revision: 1,
+                query: request.query.clone(), focus: None,
+            };
+            let mut owner = ExternalLaunch::default();
+            let ticket = owner.begin(&admission, stamp, &request).unwrap();
+            assert!((checked.is_current)());
+            assert!(!owner.defer_notes_wake_for_omni());
+            owner.retire_focus_bound_effects();
+            assert_eq!((checked.is_current)(), !sheet);
+            owner.finish(ticket, request, WorkerResult {
+                outcome: Ok(CommandOutcome::default()), history_error: None, usage_result: None,
+            }).unwrap();
+            assert_eq!((checked.is_current)(), !sheet);
+        }
+    }
+
+    #[test]
+    fn window_sheet_close_preserves_search_and_skips_primary_bookkeeping() {
+        use multi_launcher::commands::{LauncherRunPreferences, ToastPolicy, VisibilityPolicy};
+        use window_search::CloseInvocation;
+        let action = Action {
+            label: "Switch to Editor".into(), desc: "Windows".into(),
+            action: "window:switch:42".into(), args: None,
+        };
+        let ordinary = CommandBus.complete_checked_window_close(
+            42, &action, ActivationSource::Click, Ok(()),
+            LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true },
+        ).unwrap();
+        assert_eq!(ordinary.history, HistoryPolicy::Record);
+        assert_eq!(ordinary.visibility, VisibilityPolicy::Hide);
+        assert_eq!(window_close_outcome(&CloseInvocation::Search, ordinary.clone()), ordinary);
+        let sheet = CloseInvocation::ActionSheet(Arc::new(AtomicBool::new(true)));
+        let secondary = window_close_outcome(&sheet, ordinary);
+        assert_eq!(secondary, CommandOutcome::default());
+        let result = bookkeep_action(
+            Ok(secondary), action, "win Editor".into(), ActivationSource::Click, 10,
+            |_, _| panic!("secondary Close recorded History"),
+            |_| panic!("secondary Close recorded usage"),
+        );
+        assert!(result.outcome.is_ok());
+        assert!(result.usage_result.is_none());
+        let message = ToastPolicy::Info("Feedback".into());
+        let feedback = window_close_outcome(&sheet, CommandOutcome {
+            toasts: vec![ToastPolicy::Launched("Editor".into()), message.clone()],
+            ..CommandOutcome::default()
+        });
+        assert_eq!(feedback.toasts, [message]);
+    }
+
+    #[test]
+    fn gesture_saved_worker_rejects_changed_or_ambiguous_persisted_action() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("actions.json");
+        let action = Action {
+            label: "Saved test app".into(),
+            desc: "Original description".into(),
+            action: r"C:\Apps\sample.exe".into(),
+            args: Some(r#"--name "two words""#.into()),
+        };
+        let write = |rows: &[Action]| std::fs::write(&path, serde_json::to_vec(rows).unwrap()).unwrap();
+        let canonical = std::slice::from_ref(&action);
+        write(canonical);
+        assert!(saved_gesture_catalog_matches(&path, canonical, &action));
+        for changed in [
+            Action { args: Some("--name changed".into()), ..action.clone() },
+            Action { desc: "Changed description".into(), ..action.clone() },
+        ] {
+            write(&[changed]);
+            assert!(!saved_gesture_catalog_matches(&path, canonical, &action));
+        }
+        let duplicated = [action.clone(), action.clone()];
+        write(&duplicated);
+        assert!(!saved_gesture_catalog_matches(&path, &duplicated, &action));
+    }
+
+    #[test]
+    fn clipboard_visibility_keeps_inline_hide_and_captures_named_policy() {
+        use multi_launcher::clipboard_modify::parser::ClipboardModifyIntent;
+        assert!(super::clipboard_modify_hide(&ClipboardModifyIntent::Stages(vec![]), false));
+        let named = ClipboardModifyIntent::ApplyTemplate { name: "example".into() };
+        let captured = super::clipboard_modify_hide(&named, true);
+        assert!(captured);
+        assert!(!super::clipboard_modify_hide(&named, false));
+        assert!(!super::clipboard_modify_hide(&ClipboardModifyIntent::ApplySavedPipeline { name: "example".into() }, false));
+    }
+
+    #[test]
+    fn todo_replace_retries_keep_one_claim_but_recheck_authority() {
+        let checked = AtomicBool::new(false);
+        let entered = AtomicBool::new(false);
+        let current = AtomicBool::new(true);
+        let claims = std::cell::Cell::new(0);
+        let check = || todo_effect_current(&checked, &entered,
+            || current.load(Ordering::Acquire),
+            || { claims.set(claims.get() + 1); true });
+        assert!(check()); // initial source admission
+        assert!(check()); // first replace
+        assert!(check()); // retry after a sharing violation
+        assert_eq!(claims.get(), 1);
+        current.store(false, Ordering::Release);
+        assert!(!check());
+        assert_eq!(claims.get(), 1);
+    }
+
+    #[test]
+    fn notes_wake_waits_for_exact_omni_settlement_without_revoking_lease() {
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let mut owner = ExternalLaunch::default();
+        assert!(!owner.defer_notes_wake_for_omni());
+        owner.pending = Some(Pending {
+            ticket: 1,
+            stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
+            permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
+            omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
+        });
+        assert!(owner.defer_notes_wake_for_omni());
+        assert!(owner.defer_notes_wake_for_omni());
+        assert!(!owner.take_deferred_notes_wake());
+        assert!(lease.load(Ordering::Acquire));
+        owner.retire_omni();
+        assert!(!lease.load(Ordering::Acquire));
+        owner.pending.take();
+        assert!(owner.take_deferred_notes_wake());
+        assert!(!owner.take_deferred_notes_wake());
+    }
+
+    #[test]
+    fn timer_retirement_revokes_liveness_after_claim_without_deferring_notes() {
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(EffectGate::default());
+        let mut owner = ExternalLaunch::default();
+        owner.pending = Some(Pending {
+            ticket: 1,
+            stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
+            permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
+            omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
+        });
+        assert!(!owner.defer_notes_wake_for_omni());
+        owner.retire_omni_categories_before_effect();
+        assert!(lease.load(Ordering::Acquire));
+        owner.retire_timer_before_effect();
+        assert!(!lease.load(Ordering::Acquire));
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_REVOKED);
+        let entered = Arc::new(EffectGate::default());
+        assert!(claim_omni_effect(&entered, || true));
+        let lease = Arc::new(AtomicBool::new(true));
+        let pending = owner.pending.as_mut().unwrap();
+        pending.omni_gate = Some(entered.clone());
+        pending.omni_lease = Some(lease.clone());
+        owner.retire_timer_before_effect();
+        assert!(!lease.load(Ordering::Acquire));
+        assert_eq!(entered.0.load(Ordering::Acquire), EFFECT_ENTERED);
+    }
+
+    #[test]
+    fn os_deactivation_preserves_only_entered_shell_handoff() {
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(EffectGate::default());
+        let mut owner = ExternalLaunch::default();
+        owner.pending = Some(Pending {
+            ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
+            permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
+            omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
+            query_retire_lease: true, shell_handoff: true, history_effect: false,
+        });
+        owner.retire_on_os_deactivation();
+        assert!(!lease.load(Ordering::Acquire));
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_REVOKED);
+        let entered = Arc::new(EffectGate::default());
+        assert!(claim_omni_effect(&entered, || true));
+        let live = Arc::new(AtomicBool::new(true));
+        let pending = owner.pending.as_mut().unwrap();
+        pending.omni_gate = Some(entered.clone()); pending.omni_lease = Some(live.clone());
+        owner.retire_on_os_deactivation();
+        assert!(live.load(Ordering::Acquire));
+        owner.retire_timer_before_effect();
+        assert!(!live.load(Ordering::Acquire));
+        let timer_live = Arc::new(AtomicBool::new(true));
+        let pending = owner.pending.as_mut().unwrap();
+        pending.shell_handoff = false; pending.omni_lease = Some(timer_live.clone());
+        owner.retire_on_os_deactivation();
+        assert!(!timer_live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn history_publication_revokes_only_unentered_history_effect() {
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(EffectGate::default());
+        let mut owner = ExternalLaunch::default();
+        owner.pending = Some(Pending {
+            ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
+            permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
+            omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
+            query_retire_lease: false, shell_handoff: true, history_effect: true,
+        });
+        owner.retire_history_before_effect();
+        assert!(!lease.load(Ordering::Acquire));
+        let entered = Arc::new(EffectGate::default()); assert!(claim_omni_effect(&entered, || true));
+        let live = Arc::new(AtomicBool::new(true));
+        let pending = owner.pending.as_mut().unwrap(); pending.omni_gate = Some(entered); pending.omni_lease = Some(live.clone());
+        owner.retire_history_before_effect();
+        assert!(live.load(Ordering::Acquire));
+        let pending = owner.pending.as_mut().unwrap(); pending.history_effect = false;
+        let unrelated = Arc::new(EffectGate::default()); pending.omni_gate = Some(unrelated.clone());
+        owner.retire_history_before_effect();
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(unrelated.0.load(Ordering::Acquire), EFFECT_PENDING);
+    }
+
+    #[test]
+    fn saved_association_dispatch_forwards_exact_url_and_rejects_changed_action() {
+        let action = multi_launcher::actions::Action { label: "site".into(), desc: "saved".into(), action: "https://example.com/path".into(), args: None };
+        let command = super::saved_url(&action).unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        super::checked_saved_association_with(super::AssociationKind::SavedUrl, &action, &command,
+            |target| { calls.borrow_mut().push(target.to_owned()); Ok(()) }, |_| panic!("shortcut invoked")).unwrap();
+        assert_eq!(*calls.borrow(), vec![action.action.clone()]);
+        let mut changed = action.clone(); changed.action.push_str("/changed");
+        assert!(super::checked_saved_association_with(super::AssociationKind::SavedUrl, &changed, &command,
+            |_| panic!("stale association invoked"), |_| panic!("shortcut invoked")).is_err());
+    }
+
+    #[test]
+    fn category_retirement_preserves_direct_and_entered_effects() {
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(EffectGate::default());
+        let mut owner = ExternalLaunch::default();
+        owner.pending = Some(Pending {
+            ticket: 1,
+            stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
+            permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
+            omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
+        });
+        owner.retire_omni_categories_before_effect();
+        assert!(lease.load(Ordering::Acquire));
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_PENDING);
+        owner.pending.as_mut().unwrap().omni_category_effect = true;
+        owner.retire_omni_categories_before_effect();
+        assert!(!lease.load(Ordering::Acquire));
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_REVOKED);
+        let entered = Arc::new(EffectGate::default());
+        assert!(claim_omni_effect(&entered, || true));
+        let lease = Arc::new(AtomicBool::new(true));
+        let pending = owner.pending.as_mut().unwrap();
+        pending.omni_gate = Some(entered.clone()); pending.omni_lease = Some(lease.clone());
+        owner.retire_omni_categories_before_effect();
+        assert!(lease.load(Ordering::Acquire));
+        assert_eq!(entered.0.load(Ordering::Acquire), EFFECT_ENTERED);
+    }
+
+    #[test]
+    fn omni_final_effect_rechecks_current_and_marks_only_entered_calls() {
+        let gate = EffectGate::default();
+        let current = AtomicBool::new(true);
+        let calls = std::cell::Cell::new(0);
+        let run = |revoke: bool| {
+            if revoke { current.store(false, Ordering::Release); }
+            if claim_omni_effect(&gate, || current.load(Ordering::Acquire)) {
+                calls.set(calls.get() + 1);
+            }
+        };
+        run(true);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_PENDING);
+        current.store(true, Ordering::Release);
+        run(false);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_ENTERED);
+        assert!(!gate.revoke_pending());
+        assert!(!claim_omni_effect(&gate, || true));
+    }
+
+    #[test]
+    fn omni_effect_cannot_enter_after_completed_revocation() {
+        let gate = EffectGate::default();
+        assert!(!claim_omni_effect(&gate, || { assert!(gate.revoke_pending()); true }));
+        assert_eq!(gate.0.load(Ordering::Acquire), EFFECT_REVOKED);
+        assert!(!claim_omni_effect(&gate, || true));
+    }
+
+    #[test]
+    fn auxiliary_clipboard_reservation_is_exclusive_and_exactly_retired() {
+        let mut owner = ExternalLaunch::default();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let other = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(owner.begin_auxiliary_effect(first.clone(), true));
+        assert!(owner.clipboard_effect_pending());
+        assert!(!owner.begin_auxiliary_effect(other.clone(), true));
+        owner.finish_auxiliary_effect(&other);
+        assert!(owner.clipboard_effect_pending());
+        owner.retire_focus_bound_effects();
+        assert!(!first.load(Ordering::Acquire));
+        assert!(owner.clipboard_effect_pending());
+        owner.finish_auxiliary_effect(&first);
+        assert!(!owner.clipboard_effect_pending());
+    }
+
+    #[test]
+    fn usage_repair_gate_serializes_all_usage_writers_until_matching_receipt() {
+        let action = |key: &str| multi_launcher::actions::Action {
+            label: key.to_owned(),
+            desc: String::new(),
+            action: key.to_owned(),
+            args: None,
+        };
+        let request = |key: &str| Request {
+            action: action(key),
+            history_label: None,
+            command: RunCommand::Copy("value".into()),
+            query: "q".into(),
+            source: ActivationSource::Click,
+            settings: Settings {
+                preserve_command: false,
+                clear_query_after_run: false,
+                hide_after_run: false,
+                history_limit: 10,
+                enable_toasts: true,
+                show_error_toasts: true,
+                show_inline_errors: true,
+                toast_duration: 1.0,
+                clipboard_modify_hide_after_apply: false,
+            },
+        };
+        let stamp = |_key: &str| Stamp {
+            root: WindowId::from(1),
+            generation: 1,
+            visibility_revision: 1,
+            query: "q".into(),
+            focus: None,
+        };
+        let admission = Arc::new(RestartAdmission::default());
+        let mut owner = ExternalLaunch::default();
+
+        let pending = owner.begin(&admission, stamp("old"), &request("old")).unwrap();
+        assert!(owner.begin_usage_repair().is_none());
+        let _ = owner.finish(
+            pending,
+            request("old"),
+            WorkerResult {
+                outcome: Ok(CommandOutcome::default()),
+                history_error: None,
+                usage_result: None,
+            },
+        );
+
+        let repair = owner.begin_usage_repair().unwrap();
+        assert!(owner.usage_repair_pending());
+        for key in [
+            "C:/repaired.exe",
+            "folder:add:docs",
+            "bookmark:remove:https://example.test",
+        ] {
+            let request = request(key);
+            assert!(owner.begin(&admission, stamp(key), &request).is_none());
+        }
+
+        owner.finish_usage_repair(repair + 1);
+        assert!(owner.usage_repair_pending());
+        let blocked = request("folder:add:docs");
+        assert!(owner.begin(&admission, stamp("folder:add:docs"), &blocked).is_none());
+        owner.finish_usage_repair(repair);
+        assert!(!owner.usage_repair_pending());
+        let allowed = request("bookmark:add:https://example.test");
+        assert!(owner.begin(&admission, stamp("bookmark:add:https://example.test"), &allowed).is_some());
+    }
+
+    #[test]
+    fn precommitted_history_clear_records_usage_without_reappending() {
+        let action = multi_launcher::plugins::history::clear_action("hi clear").unwrap();
+        let preferences = multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: true, hide_after_run: false, refocus: true };
+        let outcome = CommandBus.complete_checked_history_clear(&action, ActivationSource::Enter, preferences, Ok(()));
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)), effect_gate: Arc::new(EffectGate::default()),
+            visibility: super::super::RootVisibility::new(), revision: 0,
+            native: super::super::NativeWindow { identity: super::super::ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } },
+            admission: Arc::new(super::super::RestartAdmission::default()),
+        };
+        let request = Request { action: action.clone(), history_label: None, command: RunCommand::HistoryClear { snapshot: Arc::new(Default::default()), guard },
+            query: "hi clear".into(), source: ActivationSource::Enter,
+            settings: Settings { preserve_command: false, clear_query_after_run: true, hide_after_run: false, history_limit: 10, enable_toasts: true, show_error_toasts: true, show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: true } };
+        let result = bookkeep(outcome, &request, |_, _| panic!("History was already committed"), |key| { assert_eq!(key, "history:clear"); Ok(1) });
+        assert!(result.outcome.is_ok()); assert!(result.history_error.is_none()); assert!(matches!(result.usage_result, Some(Ok(1))));
+    }
+
+    #[test]
+    fn clipboard_execute_success_uses_canonical_history_and_requested_visibility() {
+        use multi_launcher::commands::{QueryPolicy, VisibilityPolicy};
+        use multi_launcher::clipboard_modify::parser::ClipboardModifyIntent;
+        let catalog = Arc::new(multi_launcher::clipboard_modify::defaults::default_catalog());
+        let action = multi_launcher::plugins::clipboard_modify::search_with_catalog("cm uppercase", &catalog).remove(0);
+        let request = Request {
+            action: action.clone(), history_label: None,
+            command: RunCommand::ClipboardExecute {
+                intent: ClipboardModifyIntent::Stages(vec![]), catalog,
+                canonical: "cm uppercase".into(), hide: true,
+                current: Arc::new(|| true), lease: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+            query: "CM UPPERCASE -id:other".into(), source: ActivationSource::Click,
+            settings: Settings { preserve_command: false, clear_query_after_run: false, hide_after_run: false, history_limit: 10, enable_toasts: true, show_error_toasts: true, show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: true },
+        };
+        let hidden = clipboard_execute_outcome(Ok(true), &action.label, true).unwrap();
+        assert_eq!(hidden.query, QueryPolicy::Keep);
+        assert_eq!(hidden.visibility, VisibilityPolicy::Hide);
+        assert!(!hidden.focus);
+        let visible = clipboard_execute_outcome(Ok(true), &action.label, false).unwrap();
+        assert_eq!(visible.visibility, VisibilityPolicy::Keep);
+        assert!(visible.focus && visible.move_cursor_end);
+        let recorded = bookkeep(Ok(hidden), &request, |entry, _| {
+            assert_eq!(entry.query, "cm uppercase");
+            assert_eq!(entry.action, action);
+            assert_eq!(entry.source.as_deref(), Some(request.source.label()));
+            Ok(())
+        }, |key| { assert_eq!(key, "clipboard_modify:execute"); Ok(1) });
+        assert!(matches!(recorded.usage_result, Some(Ok(1))));
+        assert!(clipboard_execute_outcome(Ok(false), "ignored", true).is_err());
+    }
+
+    #[test]
+    fn clipboard_undo_outcome_preserves_search_and_skips_bookkeeping() {
+        use multi_launcher::commands::{QueryPolicy, ResultsPolicy, ToastPolicy, VisibilityPolicy};
+        let request = Request {
+            action: multi_launcher::plugins::clipboard_modify::bare_undo_action("cm undo").unwrap(),
+            history_label: None,
+            command: RunCommand::ClipboardUndo(Arc::new(|| true), Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            query: "cm undo".into(), source: ActivationSource::Enter,
+            settings: Settings { preserve_command: false, clear_query_after_run: true, hide_after_run: false, history_limit: 10, enable_toasts: true, show_error_toasts: true, show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: true },
+        };
+        let outcome = clipboard_undo_outcome(Ok(true)).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert_eq!(outcome.results, ResultsPolicy::Keep);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+        assert_eq!(outcome.toasts, vec![ToastPolicy::Success("Undid Clipboard Modify".into())]);
+        assert!(!outcome.move_cursor_end);
+        let receipt = bookkeep(Ok(outcome), &request, |_, _| panic!("history"), |_| panic!("usage"));
+        assert!(receipt.usage_result.is_none());
+        assert!(clipboard_undo_outcome(Ok(false)).is_err());
+        let admission = Arc::new(RestartAdmission::default());
+        let mut owner = ExternalLaunch::default();
+        let stamp = Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "cm undo".into(), focus: None };
+        let ticket = owner.begin(&admission, stamp, &request).unwrap();
+        assert!(owner.clipboard_effect_pending());
+        owner.retire_clipboard_effect();
+        let RunCommand::ClipboardUndo(_, lease) = &request.command else { unreachable!() };
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(owner.finish(ticket + 1, request.clone(), WorkerResult { outcome: clipboard_undo_outcome(Ok(false)), history_error: None, usage_result: None }).is_none());
+        assert!(owner.clipboard_effect_pending());
+        assert!(owner.finish(ticket, request, WorkerResult { outcome: clipboard_undo_outcome(Ok(false)), history_error: None, usage_result: None }).is_some());
+        assert!(!owner.clipboard_effect_pending());
+    }
+
+    #[test]
+    fn window_switch_receipt_separates_success_and_failure_foreground_ownership() {
+        let root = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let target = ForegroundIdentity { hwnd: 4, process_id: 5, thread_id: 6 };
+        let other = ForegroundIdentity { hwnd: 7, ..target };
+        assert!(switch_receipt_foreground_current(true, true, Some(target), root, target, false));
+        assert!(!switch_receipt_foreground_current(true, true, Some(root), root, target, true));
+        assert!(switch_receipt_foreground_current(false, true, Some(root), root, target, true));
+        assert!(!switch_receipt_foreground_current(false, true, Some(other), root, target, true));
+        assert!(!switch_receipt_foreground_current(true, false, Some(target), root, target, false));
+    }
+
+    #[test]
+    fn base_convert_copy_preserves_literal_spaces_and_unicode() {
+        use multi_launcher::plugin::Plugin;
+        let query = "CONVERT 20436166c3a920 hex to text";
+        let action = multi_launcher::plugins::base_convert::BaseConvertPlugin
+            .search(query)
+            .remove(0);
+        let text = super::super::base_convert_search::classify("base_convert", &action).unwrap();
+        let settings = Settings {
+            preserve_command: false,
+            clear_query_after_run: false,
+            hide_after_run: false,
+            history_limit: 10,
+            enable_toasts: true,
+            show_error_toasts: true,
+            show_inline_errors: true,
+            toast_duration: 1.0, clipboard_modify_hide_after_apply: true,
+        };
+        let request = Request {
+            history_label: None,
+            action: action.clone(),
+            command: RunCommand::Copy(text),
+            query: query.into(),
+            source: ActivationSource::Click,
+            settings: settings.clone(),
+        };
+        let mut host = Host {
+            settings,
+            association: None,
+            query: query.into(),
+        };
+        let mut copied = None;
+        let outcome = execute_request(&request, &mut host, |text| {
+            copied = Some(text.to_owned());
+            Ok(())
+        }).unwrap();
+        assert_eq!(copied.as_deref(), Some(" Café "));
+        assert!(matches!(
+            &outcome.toasts[0],
+            multi_launcher::commands::ToastPolicy::Copied(_)
+        ));
+        let mut history = None;
+        let result = bookkeep(Ok(outcome), &request, |entry, _| {
+            history = Some(entry);
+            Ok(())
+        }, |_| Ok(1));
+        assert!(result.outcome.is_ok());
+        assert_eq!(history.unwrap().action, action);
+    }
+
+    #[test]
+    fn date_copy_uses_exact_published_text_and_diagnostics_never_copy() {
+        use crate::gpui_frontend::date_search::{DateRoute, classify};
+        let settings = Settings {
+            preserve_command: false,
+            clear_query_after_run: false,
+            hide_after_run: false,
+            history_limit: 10,
+            enable_toasts: true,
+            show_error_toasts: true,
+            show_inline_errors: true,
+            toast_duration: 1.0, clipboard_modify_hide_after_apply: true,
+        };
+        let query = "date 1 month after 2026-01-31";
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let action = multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin
+            .search_with_reference(query, now)
+            .remove(0);
+        assert_eq!(action.action, "clipboard:2026-02-28");
+        assert_ne!(action.label, "2026-02-28");
+        let route = classify("date_arithmetic", &action).unwrap();
+        let mut request = Request {
+            history_label: None,
+            action: action.clone(),
+            command: match route {
+                DateRoute::Copy(text) => RunCommand::Copy(text),
+                DateRoute::Diagnostic(message) => RunCommand::Diagnostic { kind: DiagnosticKind::Date, message },
+            },
+            query: query.into(),
+            source: ActivationSource::Enter,
+            settings: settings.clone(),
+        };
+        let mut host = Host {
+            settings,
+            association: None,
+            query: request.query.clone(),
+        };
+        let mut copied = Vec::new();
+        let outcome = execute_request(&request, &mut host, |text| {
+            copied.push(text.to_owned());
+            Ok(())
+        }).unwrap();
+        assert_eq!(copied, ["2026-02-28"]);
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert!(matches!(&outcome.toasts[0], multi_launcher::commands::ToastPolicy::Copied(_)));
+        let mut recorded = None;
+        let mut usage_key = None;
+        let result = bookkeep(Ok(outcome), &request, |entry, limit| {
+            assert_eq!(limit, 10);
+            recorded = Some(entry);
+            Ok(())
+        }, |key| {
+            usage_key = Some(key.to_owned());
+            Ok(1)
+        });
+        assert!(result.outcome.is_ok());
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.action, action);
+        assert_eq!(recorded.query, query);
+        assert_eq!(recorded.source.as_deref(), Some("enter"));
+        assert_eq!(usage_key.as_deref(), Some("clipboard:2026-02-28"));
+
+        let error = execute_request(&request, &mut host, |_| anyhow::bail!("clipboard unavailable"))
+            .unwrap_err();
+        assert!(error.message.contains("clipboard unavailable"));
+        request.command = RunCommand::Diagnostic { kind: DiagnosticKind::Date, message: "bad date".into() };
+        let error = execute_request(&request, &mut host, |_| panic!("diagnostic copied")).unwrap_err();
+        assert_eq!(error.message, "bad date");
+        let result = bookkeep(
+            Err(error),
+            &request,
+            |_, _| panic!("diagnostic history"),
+            |_| panic!("diagnostic usage"),
+        );
+        assert!(result.outcome.is_err());
+        request.command = RunCommand::Diagnostic {
+            kind: DiagnosticKind::Unit,
+            message: "Cannot convert length to mass".into(),
+        };
+        let error = execute_request(&request, &mut host, |_| panic!("unit diagnostic copied"))
+            .unwrap_err();
+        assert_eq!(error.domain, "unit_convert");
+        assert_eq!(error.message, "Cannot convert length to mass");
+        let result = bookkeep(
+            Err(error), &request,
+            |_, _| panic!("unit diagnostic history"),
+            |_| panic!("unit diagnostic usage"),
+        );
+        assert!(result.outcome.is_err());
+    }
+
+    #[test]
+    fn provider_paths_allow_directory_roots_and_require_literal_url_authority() {
+        use super::{AssociationKind, association_command, ordinary_executable, ordinary_path};
+        assert!(ordinary_path(r"C:\", false));
+        assert!(ordinary_path(r"\", false));
+        assert!(ordinary_path("/", false));
+        assert!(!ordinary_path("C:", false));
+        assert!(!ordinary_path(r"\\server", false));
+        assert!(ordinary_path(r"\\server\share", false));
+        assert!(!ordinary_executable(r"C:\"));
+        assert!(!ordinary_executable(r"\\server\share"));
+        let mut action = Action {
+            label: "URL".into(),
+            desc: "Bookmark".into(),
+            action: "HTTPS://example.com/x".into(),
+            args: None,
+        };
+        assert!(association_command(AssociationKind::Bookmark, &action).is_some());
+        for invalid in [
+            "https:example.com",
+            "https:///example.com",
+            "https:////example.com",
+            "https://",
+        ] {
+            action.action = invalid.into();
+            assert!(
+                association_command(AssociationKind::Bookmark, &action).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_url_association_forwards_literal_and_rejects_invalid_shapes() {
+        use super::{checked_saved_url_with, saved_url};
+        let mut action = Action {
+            label: "URL".into(), desc: String::new(),
+            action: "HTTPS://Example.COM:443/a.exe?q=Mixed%2fValue#Part".into(),
+            args: Some(" \t".into()),
+        };
+        let command = saved_url(&action).expect("valid literal URL");
+        let mut calls = Vec::new();
+        checked_saved_url_with(&action, &command, |target| { calls.push(target.to_owned()); Ok(()) }).unwrap();
+        assert_eq!(calls, [action.action.clone()]);
+        action.args = Some("--extra".into());
+        assert!(saved_url(&action).is_none());
+        assert!(checked_saved_url_with(&action, &command, |_| panic!("invalid URL launched")).is_err());
+        action.args = None;
+        for invalid in ["https:example.com", "https:///example.com", "https://", "https://example.com/a b", "https://example.com/\\path", "https://example.com/%", "https://example.com/%2X", "https://example.com/a\"b", "https://user@@example.com/", "ftp://example.com", "https://example.com/\n"] {
+            action.action = invalid.into();
+            assert!(saved_url(&action).is_none(), "{invalid:?}");
+        }
+        action.action = "http://127.0.0.1:8123/a%2Fb".into();
+        assert!(saved_url(&action).is_some());
+    }
+
+    #[test]
+    fn document_extension_rule_preserves_final_leaf_and_leading_dot() {
+        for path in [r"C:\Docs\a.TXT", "C:/Docs/a.rtf", r"C:\Docs\a.pdf", r"C:\Docs\a.docx", r"C:\Docs\a.xlsx", r"C:\Docs\a.pptx", r"C:\Docs\.txt"] {
+            assert!(super::document_extension_supported(path), "{path}");
+        }
+        for path in [r"C:\Docs.txt\item", r"C:\Docs\a.txt.exe", r"C:\Docs\a", r"C:\Docs\a.", r"C:\Docs\a.lnk"] {
+            assert!(!super::document_extension_supported(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn dashboard_weather_association_preserves_history_and_checked_transport() {
+        use multi_launcher::dashboard::widgets::WeatherSiteConfig;
+        for (url, transport) in [
+            (None, "https://www.google.com/search?q=weather+S%C3%A3o%20Paulo"),
+            (Some("HTTPS://Example.COM:443/a?q=New%20York%2f"), "HTTPS://Example.COM:443/a?q=New%20York%2f"),
+        ] {
+            let projected = WeatherSiteConfig {
+                location: Some("São Paulo".into()), url: url.map(str::to_owned),
+            }.widget_action(None);
+            let action = &projected.action;
+            let command = ExternalCommand { target: action.action.clone(), args: None, namespace: None };
+            let gate = EffectGate::default();
+            let live = std::cell::Cell::new(true);
+            let mut calls = Vec::new();
+            let mut attempt = |retire: bool| dashboard_weather_with(action, action, &command,
+                || gate.claim(|| live.get()),
+                |target, verify| {
+                    live.set(!retire);
+                    anyhow::ensure!(verify(), "stale");
+                    calls.push(target.to_owned());
+                    Ok(())
+                });
+            assert!(attempt(true).is_err());
+            assert!(!gate.is_entered());
+            attempt(false).unwrap();
+            assert!(attempt(false).is_err());
+            assert_eq!(calls, [transport]);
+            assert_eq!(action.action, url.unwrap_or("https://www.google.com/search?q=weather+São Paulo"));
+            assert_eq!(projected.query_override.as_deref(), Some("weather São Paulo"));
+        }
+    }
+
+    #[test]
+    fn dashboard_weather_rejects_non_http_changed_and_malformed_actions_before_launch() {
+        let mut action = Action { label: "Weather: here".into(), desc: "Weather".into(), action: String::new(), args: None };
+        let reject = |action: &Action, expected: &Action, command: &ExternalCommand| {
+            assert!(dashboard_weather_with(action, expected, command, || panic!("invalid claim"),
+                |_, _| panic!("invalid shell target")).is_err());
+        };
+        for raw in ["", "queryexec:danger", "file:///a.txt", r"C:\a.exe", "https:///path", "https://example.invalid/%ZZ", "https://example.invalid/\n"] {
+            action.action = raw.into();
+            reject(&action, &action, &ExternalCommand { target: raw.into(), args: None, namespace: None });
+        }
+        action.action = "https://example.invalid/".into();
+        let mut command = ExternalCommand { target: action.action.clone(), args: None, namespace: None };
+        let mut changed = action.clone();
+        changed.label.push('x');
+        reject(&action, &changed, &command);
+        command.target.push('x');
+        reject(&action, &action, &command);
+        command.target = action.action.clone();
+        command.args = Some("--unexpected".into());
+        reject(&action, &action, &command);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_frequent_associations_require_current_rank_and_handoff_literal_once() {
+        use crate::gpui_frontend::dashboard::SavedActionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Café witness");
+        std::fs::create_dir(&folder).unwrap();
+        for (kind, raw) in [
+            (SavedActionKind::Url, "http://127.0.0.1:38123/fixture%20path?probe=Mixed%2fValue"),
+            (SavedActionKind::Folder, folder.to_str().unwrap()),
+        ] {
+            let action = Action {
+                label: "Frequent alias".into(), desc: "Original".into(),
+                action: raw.into(), args: Some("  ".into()),
+            };
+            let command = match kind {
+                SavedActionKind::Url => super::saved_url(&action),
+                SavedActionKind::Folder => crate::gpui_frontend::saved_folder::candidate(&action),
+                SavedActionKind::Application => unreachable!(),
+            }.unwrap();
+            let gate = EffectGate::default();
+            let mut launches = vec![];
+            let mut attempt = |command: &super::ExternalCommand, ranked: bool, retire: bool| {
+                let live = std::cell::Cell::new(true);
+                super::launch_dashboard_association_with(command, || {
+                    super::claim_dashboard_saved_action(kind, &action, &action, command, &gate,
+                        || live.get(), || {
+                            anyhow::ensure!(ranked, "rank changed");
+                            live.set(!retire);
+                            Ok(())
+                        })
+                }, |target, admit| {
+                    anyhow::ensure!(admit(), "denied");
+                    launches.push(target.to_owned());
+                    Ok(())
+                })
+            };
+            assert!(attempt(&command, false, false).is_err());
+            assert!(attempt(&command, true, true).is_err());
+            let mut wrong = command.clone();
+            wrong.target.push('x');
+            assert!(attempt(&wrong, true, false).is_err());
+            if kind == SavedActionKind::Folder {
+                std::fs::remove_dir(&folder).unwrap();
+                assert!(attempt(&command, true, false).is_err());
+                std::fs::create_dir(&folder).unwrap();
+            }
+            assert!(!gate.is_entered());
+            attempt(&command, true, false).unwrap();
+            assert!(attempt(&command, true, false).is_err());
+            assert_eq!(launches, [raw]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_frequent_application_launch_requires_exact_ranked_action_and_live_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Ranked fixture.exe");
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let first = Action {
+            label: "Ranked".into(), desc: "Original".into(), action: file.to_str().unwrap().into(),
+            args: Some(r#"--window "First witness" 70 100 440 180"#.into()),
+        };
+        let mut second = first.clone();
+        second.args = Some("--other".into());
+        let gate = EffectGate::default();
+        let launches = std::cell::Cell::new(0);
+        let attempt = |action: &Action, ranked: bool, revoke: bool| {
+            let command = super::saved_local_application(action).unwrap();
+            let live = std::cell::Cell::new(true);
+            super::launch_dashboard_application_with(&command, || {
+                super::claim_dashboard_saved_action(crate::gpui_frontend::dashboard::SavedActionKind::Application,
+                    action, &first, &command, &gate,
+                    || live.get(), || {
+                        anyhow::ensure!(ranked, "rank changed");
+                        live.set(!revoke);
+                        Ok(())
+                    })
+            }, |target, args, claim| {
+                anyhow::ensure!(claim(), "denied");
+                assert_eq!(target, first.action);
+                assert_eq!(args, first.args.as_deref());
+                launches.set(launches.get() + 1);
+                Ok(())
+            })
+        };
+        assert!(attempt(&second, true, false).is_err());
+        assert!(attempt(&first, false, false).is_err());
+        assert!(attempt(&first, true, true).is_err());
+        assert!(!gate.is_entered());
+        attempt(&first, true, false).unwrap();
+        assert!(attempt(&first, true, false).is_err());
+        assert_eq!(launches.get(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_requires_literal_drive_qualified_exe() {
+        let classify = |target: &str| super::saved_local_application(&Action {
+            label: "Alias".into(), desc: String::new(),
+            action: target.into(), args: Some(r#"--window "Title with spaces" 70 100 440 180"#.into()),
+        });
+        for invalid in [
+            "tool.exe", r"C:tool.exe", r"\tool.exe", r"\\server\share\tool.exe",
+            r"\\?\C:\tool.exe", r"\\.\C:\tool.exe", r"C:\bin\..\tool.exe",
+            r"C:\tool.exe:stream", r"C:\bin\app.cmd", r"C:\app.lnk", r"C:\bin\app.ps1",
+            "shell:tool.exe", "https://example.com/tool.exe",
+        ] {
+            assert!(classify(invalid).is_none(), "{invalid}");
+        }
+        let literal = r"C:\Fixture apps\Café.EXE";
+        let command = classify(literal).unwrap();
+        assert_eq!(command.target, literal);
+        assert_eq!(command.args.as_deref(), Some(r#"--window "Title with spaces" 70 100 440 180"#));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_checks_after_argv_and_forwards_spawn_failure() {
+        use crate::gpui_frontend::dashboard::SavedActionKind::Application;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Café fixture.exe");
+        let action = Action {
+            label: "Alias".into(), desc: "Application".into(),
+            action: file.to_str().unwrap().to_owned(),
+            args: Some(r#"  --window "Literal title" 70 100 440 180  "#.into()),
+        };
+        let command = super::saved_local_application(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let calls = std::cell::Cell::new(0);
+        let attempt = |command: &super::ExternalCommand, gate: &EffectGate, retire: bool, fail: bool| {
+            super::launch_dashboard_application_with(command, || {
+                super::claim_dashboard_saved_action(Application, &action, &action, command, gate,
+                    || live.get(), || { if retire { live.set(false); } Ok(()) })
+            }, |target, args, admit| {
+                anyhow::ensure!(admit(), "denied");
+                assert_eq!(target, action.action);
+                assert_eq!(args, action.args.as_deref());
+                calls.set(calls.get() + 1);
+                anyhow::ensure!(!fail, "fixture spawn refused");
+                Ok(())
+            })
+        };
+        assert!(attempt(&command, &gate, false, false).is_err());
+        std::fs::create_dir(&file).unwrap();
+        assert!(attempt(&command, &gate, false, false).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let mut wrong = command.clone();
+        wrong.args = Some("--changed".into());
+        assert!(attempt(&wrong, &gate, false, false).is_err());
+        assert!(attempt(&command, &gate, true, false).is_err());
+        live.set(true);
+        assert!(super::claim_dashboard_saved_action(Application, &action, &action, &command, &gate,
+            || true, || anyhow::bail!("catalog retired")).is_err());
+        assert!(!gate.is_entered());
+        assert_eq!(calls.get(), 0);
+        attempt(&command, &gate, false, false).unwrap();
+        assert!(gate.is_entered());
+        assert!(attempt(&command, &gate, false, false).is_err());
+        assert_eq!(calls.get(), 1);
+        let failed = EffectGate::default();
+        let error = attempt(&command, &failed, false, true).unwrap_err();
+        assert_eq!(error.to_string(), "fixture spawn refused");
+        assert!(failed.is_entered());
+        assert!(attempt(&command, &failed, false, false).is_err());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_application_refuses_reparse_leaf_and_ancestor_when_available() {
+        use crate::gpui_frontend::dashboard::SavedActionKind::Application;
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("real");
+        std::fs::create_dir(&parent).unwrap();
+        let file = parent.join("fixture.exe");
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let check = |path: &std::path::Path| {
+            let action = Action {
+                label: "Alias".into(), desc: String::new(), action: path.to_str().unwrap().into(), args: None,
+            };
+            let command = super::saved_local_application(&action).unwrap();
+            let gate = EffectGate::default();
+            assert!(super::claim_dashboard_saved_action(Application, &action, &action,
+                &command, &gate, || true, || Ok(())).is_err());
+            assert!(!gate.is_entered());
+        };
+        let leaf = temp.path().join("link.exe");
+        if symlink_file(&file, &leaf).is_ok() {
+            check(&leaf);
+        }
+        let linked = temp.path().join("linked");
+        if symlink_dir(&parent, &linked).is_ok() {
+            check(&linked.join("fixture.exe"));
+        }
+    }
+
+    #[test]
+    fn dashboard_pinned_saved_url_claim_preserves_literal_and_rejects_stale_or_changed_targets() {
+        use crate::gpui_frontend::dashboard::SavedActionKind;
+        let action = Action {
+            label: "Fixture alias".into(), desc: "URL".into(),
+            action: "http://127.0.0.1:38123/fixture%20path?probe=Mixed%2fValue#Part".into(),
+            args: Some("  ".into()),
+        };
+        let command = super::saved_url(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let claim = |kind, actual: &Action, command: &super::ExternalCommand| {
+            super::claim_dashboard_saved_action(kind, actual, &action, command, &gate, || live.get(), || Ok(()))
+        };
+        let mut changed = action.clone();
+        changed.label.push('x');
+        assert!(claim(SavedActionKind::Url, &changed, &command).is_err());
+        let mut wrong = command.clone();
+        wrong.target = wrong.target.replace("%2f", "%2F");
+        assert!(claim(SavedActionKind::Url, &action, &wrong).is_err());
+        assert!(claim(SavedActionKind::Folder, &action, &command).is_err());
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Url, &action, &action, &command, &gate,
+            || live.get(), || { live.set(false); Ok(()) }).is_err());
+        live.set(true);
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Url, &action, &action, &command, &gate,
+            || true, || anyhow::bail!("catalog changed")).is_err());
+        assert!(!gate.is_entered());
+        let mut launched = vec![];
+        for _ in 0..2 {
+            if claim(SavedActionKind::Url, &action, &command).is_ok() {
+                launched.push(command.target.clone());
+            }
+        }
+        assert_eq!(launched, [action.action]);
+        assert!(gate.is_entered());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dashboard_pinned_saved_folder_rechecks_literal_directory_and_enters_once() {
+        use crate::gpui_frontend::dashboard::SavedActionKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Café pinned folder");
+        std::fs::create_dir(&path).unwrap();
+        let action = Action {
+            label: "Alias".into(), desc: String::new(),
+            action: path.to_str().unwrap().to_owned(), args: Some("  ".into()),
+        };
+        let command = crate::gpui_frontend::saved_folder::candidate(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let claim = |target: &Action, command: &super::ExternalCommand| {
+            super::claim_dashboard_saved_action(SavedActionKind::Folder, target, &action, command, &gate, || live.get(), || Ok(()))
+        };
+        let mut changed = action.clone();
+        changed.label.push('x');
+        assert!(claim(&changed, &command).is_err());
+        let mut wrong = command.clone();
+        wrong.target = dir.path().to_str().unwrap().into();
+        assert!(claim(&action, &wrong).is_err());
+        wrong = command.clone();
+        wrong.args = Some("--unexpected".into());
+        assert!(claim(&action, &wrong).is_err());
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Folder, &action, &action, &command, &gate,
+            || live.get(), || { live.set(false); Ok(()) }).is_err());
+        live.set(true);
+        assert!(super::claim_dashboard_saved_action(SavedActionKind::Folder, &action, &action, &command, &gate,
+            || true, || anyhow::bail!("catalog changed")).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(claim(&action, &command).is_err());
+        std::fs::write(&path, b"file").unwrap();
+        assert!(claim(&action, &command).is_err());
+        assert!(!gate.is_entered());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        claim(&action, &command).unwrap();
+        assert!(gate.is_entered());
+        assert!(claim(&action, &command).is_err());
+    }
+
+    #[test]
+    fn dashboard_document_claim_rechecks_after_durable_read_and_enters_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ranked.txt");
+        std::fs::write(&file, b"ranked document").unwrap();
+        let action = Action {
+            label: "Ranked".into(), desc: String::new(),
+            action: file.to_str().unwrap().to_owned(), args: None,
+        };
+        let command = super::saved_document(&action).unwrap();
+        let gate = EffectGate::default();
+        let live = std::cell::Cell::new(true);
+        let claim = |retire: bool| super::claim_dashboard_document(&action, &command, &gate, || live.get(), || {
+            live.set(!retire);
+            Ok(())
+        });
+        assert!(claim(true).is_err());
+        assert!(!gate.is_entered());
+        live.set(true);
+        assert!(super::claim_dashboard_document(&action, &command, &gate, || true,
+            || anyhow::bail!("rank changed")).is_err());
+        assert!(!gate.is_entered());
+        claim(false).unwrap();
+        assert!(gate.is_entered());
+        assert!(claim(false).is_err());
+    }
+
+    #[test]
+    fn saved_document_association_checks_file_and_forwards_exact_target() {
+        use super::{checked_document_association_with, saved_document};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Mixed Case.PDF");
+        std::fs::write(&file, b"document").unwrap();
+        let action = Action {
+            label: "Document".into(),
+            desc: String::new(),
+            action: file.to_str().unwrap().to_owned(),
+            args: Some("  ".into()),
+        };
+        let command = saved_document(&action).expect("ordinary document");
+        let mut calls = Vec::new();
+        checked_document_association_with(&action, &command, |target| {
+            calls.push(target.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, [action.action.clone()]);
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            checked_document_association_with(&action, &command, |_| panic!(
+                "missing file launched"
+            ))
+            .is_err()
+        );
+        std::fs::create_dir(&file).unwrap();
+        assert!(
+            checked_document_association_with(&action, &command, |_| panic!("directory launched"))
+                .is_err()
+        );
+        let mut invalid = action.clone();
+        for extension in ["txt", "rtf", "pdf", "docx", "xlsx", "pptx"] {
+            invalid.action = format!(r"C:\Docs\document.{extension}");
+            invalid.args = None;
+            assert!(saved_document(&invalid).is_some());
+        }
+        invalid = action.clone();
+        invalid.args = Some("--argument".into());
+        assert!(saved_document(&invalid).is_none());
+        for path in [
+            "https://example.com/file.pdf",
+            r"C:\x\file.lnk",
+            r"C:\x\file.exe",
+            r"\\?\C:\x\file.txt",
+        ] {
+            invalid.action = path.into();
+            invalid.args = None;
+            assert!(saved_document(&invalid).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_document_rejects_symlink_components() {
+        use super::{checked_document_association_with, saved_document};
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("actual");
+        std::fs::create_dir(&actual).unwrap();
+        std::fs::write(actual.join("file.txt"), b"document").unwrap();
+        std::os::unix::fs::symlink(&actual, dir.path().join("link")).unwrap();
+        let action = Action {
+            label: "Document".into(),
+            desc: String::new(),
+            action: dir
+                .path()
+                .join("link/file.txt")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            args: None,
+        };
+        let command = saved_document(&action).unwrap();
+        assert!(
+            checked_document_association_with(&action, &command, |_| panic!("symlink launched"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn web_association_requires_exact_current_stock_row_and_forwards_raw_url() {
+        use super::{checked_web_association_with, provider_association, AssociationKind};
+        use crate::gpui_frontend::{LauncherResultOrigin, search_providers::WebProvider};
+        for (provider, name, query) in [
+            (WebProvider::Google, "web_search", "g Café+Tea"),
+            (WebProvider::Reddit, "reddit", "red snow & ice"),
+            (WebProvider::Runescape, "runescape_search", "rs dragon sword"),
+            (WebProvider::Runescape, "runescape_search", "osrs dragon sword"),
+            (WebProvider::Weather, "weather", "weather New York"),
+            (WebProvider::Wikipedia, "wikipedia", "wiki space & time"),
+            (WebProvider::Youtube, "youtube", "yt rust language"),
+        ] {
+            let action = provider.plugin().search(query).remove(0);
+            let origin = LauncherResultOrigin::Provider(name.into());
+            let (kind, command) = provider_association(&origin, &action).unwrap();
+            assert_eq!(kind, AssociationKind::Web(provider));
+            let mut forwarded = None;
+            checked_web_association_with(provider, &action, &command, query, |target| {
+                forwarded = Some(target.to_owned()); Ok(())
+            }).unwrap();
+            assert_eq!(forwarded.as_deref(), Some(action.action.as_str()));
+            assert!(checked_web_association_with(provider, &action, &command, "other query", |_| panic!("stale row launched")).is_err());
+            let mut modified = action.clone();
+            modified.desc.push('!');
+            assert!(checked_web_association_with(provider, &modified, &command, query, |_| panic!("modified row launched")).is_err());
+            modified = action.clone();
+            modified.args = Some(String::new());
+            assert!(provider_association(&origin, &modified).is_none());
+            assert!(provider_association(&LauncherResultOrigin::Saved, &action).is_none());
+        }
+    }
+
+    #[test]
+    fn guarded_folder_rechecks_lease_canonical_source_and_exact_row_at_effect() {
+        use super::{EffectGate, GuardedFolder, checked_folder_effect_with};
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("folders.json");
+        let target = directory.path().join("Owned Folder");
+        std::fs::create_dir(&target).unwrap();
+        let literal = target.to_str().unwrap();
+        let write = |label: &str| {
+            std::fs::write(&store, serde_json::json!([{ "label": label, "path": literal }]).to_string()).unwrap();
+        };
+        let row = Action { label: "Owned Folder".into(), desc: literal.into(), action: literal.into(), args: None };
+        write(&row.label);
+        let prepared = GuardedFolder::prepare(store.to_str().unwrap(), row).unwrap();
+        let attempts = Cell::new(0);
+
+        for revoke in ["lease", "macro", "folder", "none"] {
+            write(&prepared.row.label);
+            let live = Cell::new(true);
+            let canonical = Cell::new(true);
+            let gate = EffectGate::default();
+            let result = checked_folder_effect_with(
+                &prepared.row, &prepared.command, &prepared.store_path,
+                || live.get(), || canonical.get(), || gate.claim(|| live.get()),
+                |target, verify| {
+                    assert_eq!(target, literal);
+                    match revoke {
+                        "lease" => { live.set(false); gate.revoke_pending(); }
+                        "macro" => canonical.set(false),
+                        "folder" => write("Changed label"),
+                        _ => (),
+                    }
+                    anyhow::ensure!(verify(), "refused before shell effect");
+                    attempts.set(attempts.get() + 1);
+                    anyhow::bail!("fake ShellExecute failure")
+                },
+            );
+            let error = result.unwrap_err().to_string();
+            assert_eq!(gate.is_entered(), revoke == "none");
+            assert_eq!(error, if revoke == "none" { "fake ShellExecute failure" } else { "Saved Folder launch is no longer current" });
+        }
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn dashboard_folder_handoff_claims_once_and_rejects_missing_or_file_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("folders.json");
+        let target = dir.path().join("Café Alpha");
+        let literal = target.to_str().unwrap();
+        let row = Action { label: "mux-folder-alpha".into(), desc: literal.into(), action: literal.into(), args: None };
+        std::fs::write(&store, serde_json::json!([{
+            "label": "Folder Alpha", "path": literal, "alias": row.label,
+        }]).to_string()).unwrap();
+        let prepare = || GuardedFolder::prepare(store.to_str().unwrap(), row.clone());
+        assert!(prepare().is_err());
+        std::fs::write(&target, "not a directory").unwrap();
+        assert!(prepare().is_err());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let prepared = prepare().unwrap();
+        let gate = EffectGate::default();
+        let calls = std::cell::Cell::new(0);
+        let run = || checked_folder_effect_with(
+            &row, &prepared.command, &prepared.store_path, || true, || true, || gate.claim(|| true),
+            |path, verify| {
+                anyhow::ensure!(verify(), "stale folder receipt");
+                assert_eq!(path, literal);
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+        run().unwrap();
+        assert!(run().is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn provider_association_revalidates_before_forwarding_exact_targets() {
+        use super::{AssociationKind, checked_association_with, provider_association};
+        use crate::gpui_frontend::LauncherResultOrigin;
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let bookmarks = dir.path().join("bookmarks.json");
+        let folders = dir.path().join("folders.json");
+        let bookmark_path = bookmarks.to_str().unwrap();
+        let folder_path = folders.to_str().unwrap();
+        let raw = "https://example.com/a.exe?token=Raw%2FValue";
+        std::fs::write(
+            &bookmarks,
+            serde_json::json!([{ "url": raw, "alias": "Alias" }]).to_string(),
+        )
+        .unwrap();
+        let action = Action {
+            label: "Alias".into(),
+            desc: "Bookmark".into(),
+            action: raw.into(),
+            args: None,
+        };
+        let origin = LauncherResultOrigin::Provider("bookmarks".into());
+        let (kind, command) = provider_association(&origin, &action).unwrap();
+        assert_eq!(kind, AssociationKind::Bookmark);
+        let calls = RefCell::new(Vec::new());
+        let run = || {
+            checked_association_with(
+                kind,
+                &action,
+                &command,
+                folder_path,
+                bookmark_path,
+                |target| {
+                    calls.borrow_mut().push(target.to_owned());
+                    Ok(())
+                },
+            )
+        };
+        run().unwrap();
+        assert_eq!(&*calls.borrow(), &[raw.to_owned()]);
+        std::fs::write(&bookmarks, "[]").unwrap();
+        assert!(run().is_err());
+        std::fs::write(&bookmarks, "{broken").unwrap();
+        assert!(run().is_err());
+        assert_eq!(calls.borrow().len(), 1);
+        assert!(provider_association(&LauncherResultOrigin::Saved, &action).is_none());
+        let mut changed = action.clone();
+        changed.args = Some(String::new());
+        assert!(provider_association(&origin, &changed).is_none());
+
+        let folder = dir.path().join("folder.exe");
+        std::fs::create_dir(&folder).unwrap();
+        let target = folder.to_str().unwrap();
+        std::fs::write(
+            &folders,
+            serde_json::json!([{ "label": "Folder", "path": target }]).to_string(),
+        )
+        .unwrap();
+        let action = Action {
+            label: "Folder".into(),
+            desc: target.into(),
+            action: target.into(),
+            args: None,
+        };
+        let (kind, command) =
+            provider_association(&LauncherResultOrigin::Provider("folders".into()), &action)
+                .unwrap();
+        checked_association_with(
+            kind,
+            &action,
+            &command,
+            folder_path,
+            bookmark_path,
+            |target| {
+                calls.borrow_mut().push(target.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.borrow().last().unwrap(), target);
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(
+            checked_association_with(
+                kind,
+                &action,
+                &command,
+                folder_path,
+                bookmark_path,
+                |_| panic!("stale directory launched")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ordinary_executable_admission_rejects_protocols_and_invalid_windows_paths() {
+        for target in [
+            r"C:\Apps\Tool.EXE",
+            r"..\Tool.exe",
+            "tool.exe",
+            r"\\server\share\Tool.exe",
+        ] {
+            assert!(ordinary_executable(target), "{target}");
+        }
+        for target in [
+            "https://host/tool.exe",
+            "shell:tool.exe",
+            r"\\?\C:\tool.exe",
+            r"C:\NUL.exe",
+            "tool.exe:stream",
+            r"C:\bad?name.exe",
+            "tool.exe ",
+            "tool.bat",
+            ".exe",
+        ] {
+            assert!(!ordinary_executable(target), "{target}");
+        }
+        let action = Action {
+            label: "same".into(),
+            desc: String::new(),
+            action: r"C:\app.exe".into(),
+            args: Some("--exact value".into()),
+        };
+        assert_eq!(saved_external(&action).unwrap().args, action.args);
+    }
+
+    #[test]
+    fn queued_external_hide_requires_current_visible_revision_and_no_new_request() {
+        let hide = super::super::RootVisibilityRequest::HideAfterExternalLaunch(3);
+        assert!(hide.is_current(3, true, false));
+        assert!(!hide.is_current(4, true, false));
+        assert!(!hide.is_current(3, false, false));
+        assert!(!hide.is_current(3, true, true));
+    }
+
+    #[test]
+    fn presentation_requires_original_local_owner_without_native_foreground() {
+        assert!(presentation_owner_matches(Some(&1), Some(&1), false));
+        assert!(!presentation_owner_matches(Some(&1), Some(&2), false));
+        assert!(!presentation_owner_matches(Some(&1), Some(&1), true));
+        assert!(!presentation_owner_matches::<u8>(None, None, false));
+    }
+
+    #[test]
+    fn pending_hotkey_supersedes_conditional_hide_but_not_dock_reveal() {
+        use super::super::RootVisibilityRequest::{DockHash, HideAfterExternalLaunch};
+        use super::super::{ForegroundIdentity, HashWakeSignal, NativeWindow, hash_dock};
+        let hide = HideAfterExternalLaunch(2);
+        assert!(hide.superseded_by_hotkey(|| true));
+        assert!(!hide.superseded_by_hotkey(|| false));
+        let reveal = DockHash(hash_dock::Reveal {
+            gesture: hash_dock::Gesture {
+                source: NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } },
+                foreground_authorized: true,
+                visibility_revision: 2,
+            },
+            mount_generation: 5,
+            editor_focus: None,
+            acknowledgement: hash_dock::Acknowledgement {
+                signal: Arc::new(HashWakeSignal::default()),
+                accepted_revision: Arc::new(AtomicU64::new(0)),
+            },
+        });
+        assert!(reveal.is_current(2, false, false));
+        assert!(!reveal.is_current(3, false, false));
+        assert!(!reveal.is_current(2, false, true));
+        assert!(!reveal.superseded_by_hotkey(|| panic!("explicit reveal precedes the hotkey")));
+    }
+
+    #[test]
+    fn deferred_inline_error_requires_exact_internal_change_and_owner() {
+        assert!(deferred_inline_is_current(5, 5, "", "", "", true));
+        assert!(!deferred_inline_is_current(5, 4, "", "old", "", true));
+        assert!(!deferred_inline_is_current(5, 6, "", "", "", true));
+        assert!(!deferred_inline_is_current(5, 5, "", "", "new", true));
+        assert!(!deferred_inline_is_current(5, 5, "", "", "", false));
+    }
+
+    #[test]
+    fn external_ticket_retires_once_and_stale_presentation_cannot_apply() {
+        let admission = Arc::new(RestartAdmission::default());
+        let mut state = ExternalLaunch::default();
+        let request = Request {
+            history_label: None,
+            action: Action {
+                label: "Tool".into(),
+                desc: String::new(),
+                action: "tool.exe".into(),
+                args: None,
+            },
+            command: RunCommand::External { command: ExternalCommand {
+                target: "tool.exe".into(),
+                args: None,
+                namespace: None,
+            }, association: None },
+            query: "tool".into(),
+            source: ActivationSource::Enter,
+            settings: Settings {
+                preserve_command: false,
+            clear_query_after_run: false,
+                hide_after_run: false,
+                history_limit: 10,
+                enable_toasts: false,
+                show_error_toasts: false,
+                show_inline_errors: false,
+                toast_duration: 1.0, clipboard_modify_hide_after_apply: true,
+            },
+        };
+        let stamp = Stamp {
+            root: WindowId::from(1),
+            generation: 4,
+            visibility_revision: 8,
+            query: "tool".into(),
+            focus: None,
+        };
+        let ticket = state.begin(&admission, stamp, &request).unwrap();
+        let duplicate = Stamp {
+            root: WindowId::from(1),
+            generation: 4,
+            visibility_revision: 8,
+            query: "tool".into(),
+            focus: None,
+        };
+        assert!(state.begin(&admission, duplicate, &request).is_none());
+        assert_eq!(admission.pending_effects(), 1);
+        let stale_result = WorkerResult {
+            outcome: Ok(CommandOutcome::default()),
+            history_error: None,
+            usage_result: None,
+        };
+        assert!(
+            state
+                .finish(ticket + 1, request.clone(), stale_result)
+                .is_none()
+        );
+        assert!(state.is_pending());
+        let result = WorkerResult {
+            outcome: Ok(CommandOutcome::default()),
+            history_error: None,
+            usage_result: None,
+        };
+        let receipt = state.finish(ticket, request.clone(), result).unwrap();
+        assert!(!state.is_pending());
+        let repeated = WorkerResult {
+            outcome: Ok(CommandOutcome::default()),
+            history_error: None,
+            usage_result: None,
+        };
+        assert!(state.finish(ticket, request, repeated).is_none());
+        assert!(
+            !receipt
+                .stamp
+                .presentation_is_current(WindowId::from(1), 5, 8, "tool", true)
+        );
+        assert!(
+            !receipt
+                .stamp
+                .presentation_is_current(WindowId::from(1), 4, 9, "tool", true)
+        );
+        assert!(
+            !receipt
+                .stamp
+                .presentation_is_current(WindowId::from(1), 4, 8, "changed", true)
+        );
+        assert!(!receipt.stamp.may_refocus(WindowId::from(1), false));
+        assert_eq!(admission.pending_effects(), 1);
+        drop(receipt);
+        assert_eq!(admission.pending_effects(), 0);
+    }
+
+    #[test]
+    fn blank_saved_launch_history_uses_display_label_and_canonical_usage() {
+        let request = Request {
+            action: Action {
+                label: "Folder".into(), desc: "Saved".into(),
+                action: r"C:\Data\Project".into(), args: Some(" ".into()),
+            },
+            history_label: Some("app Folder".into()),
+            command: RunCommand::External {
+                command: ExternalCommand {
+                    target: r"C:\Data\Project".into(), args: Some(" ".into()), namespace: None,
+                },
+                association: Some(AssociationKind::SavedFolder),
+            },
+            query: " \t".into(),
+            source: ActivationSource::Click,
+            settings: Settings {
+                preserve_command: false,
+            clear_query_after_run: false, hide_after_run: false, history_limit: 10,
+                enable_toasts: true, show_error_toasts: true, show_inline_errors: true,
+                toast_duration: 2.0, clipboard_modify_hide_after_apply: true,
+            },
+        };
+        let outcome = CommandOutcome { history: HistoryPolicy::Record, ..CommandOutcome::default() };
+        let result = bookkeep(Ok(outcome), &request, |entry, _| {
+            assert_eq!(entry.query, " \t");
+            assert_eq!(entry.action.label, "app Folder");
+            assert_eq!(entry.action.action, request.action.action);
+            assert_eq!(entry.action.args, request.action.args);
+            Ok(())
+        }, |key| {
+            assert_eq!(key, request.action.action);
+            Ok(1)
+        });
+        assert!(result.outcome.is_ok());
+        assert_eq!(request.action.label, "Folder");
+    }
+
+    #[test]
+    fn bookkeeping_attempts_both_stores_after_success_without_relaunch() {
+        let request = Request {
+            history_label: None,
+            action: Action {
+                label: "Tool".into(),
+                desc: String::new(),
+                action: "tool.exe".into(),
+                args: Some("--arg".into()),
+            },
+            command: RunCommand::External { command: ExternalCommand {
+                target: "tool.exe".into(),
+                args: Some("--arg".into()),
+                namespace: None,
+            }, association: None },
+            query: "tool".into(),
+            source: ActivationSource::Click,
+            settings: Settings {
+                preserve_command: false,
+            clear_query_after_run: false,
+                hide_after_run: false,
+                history_limit: 10,
+                enable_toasts: true,
+                show_error_toasts: true,
+                show_inline_errors: true,
+                toast_duration: 2.0, clipboard_modify_hide_after_apply: true,
+            },
+        };
+        let outcome = CommandOutcome {
+            history: HistoryPolicy::Record,
+            ..CommandOutcome::default()
+        };
+        let result = bookkeep(
+            Ok(outcome),
+            &request,
+            |entry, limit| {
+                assert_eq!(entry.query, "tool");
+                assert_eq!(entry.action, request.action);
+                assert_eq!(entry.source.as_deref(), Some("click"));
+                assert_eq!(limit, 10);
+                Err("history failed".into())
+            },
+            |key| {
+                assert_eq!(key, "tool.exe");
+                Ok(4)
+            },
+        );
+        assert!(result.outcome.is_ok());
+        assert_eq!(result.history_error.as_deref(), Some("history failed"));
+        assert_eq!(result.usage_result, Some(Ok(4)));
+    }
+}

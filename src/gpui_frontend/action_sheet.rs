@@ -1,0 +1,1645 @@
+use super::*;
+use gpui_kit::base::Selectable;
+use multi_launcher::gui::action_sheet::ActionSheetChoices;
+use multi_launcher::history::{self, HistoryPin};
+use multi_launcher::universal_actions::{PinCapability, UniversalAction};
+
+pub(super) struct Sheet {
+    serial: u64,
+    generation: u64,
+    row: usize,
+    query: String,
+    result: LauncherSearchResult,
+    saved_row: Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    omni_child: Option<(multi_launcher::plugins::omni_search::OmniSource, Arc<omni_search::Projection>)>,
+    revision: u64,
+    return_focus: FocusHandle,
+    owner: FocusHandle,
+    filter_focus: FocusHandle,
+    shell: Option<FocusHandle>,
+    choices: ActionSheetChoices,
+    window_close: Option<window_search::SheetClose>,
+    close_review: Option<(UniversalAction, ActivationSource)>,
+    pin: Option<HistoryPin>,
+    _subscription: Subscription,
+    retirement_pending: bool,
+}
+
+enum SheetDecision {
+    Dismiss,
+    Choose(UniversalAction, ActivationSource),
+    ConfirmClose,
+}
+
+fn capture_pin(path: &str, action: &Action) -> anyhow::Result<Option<HistoryPin>> {
+    let mut matching = history::load_pins(path)?
+        .into_iter()
+        .filter(|pin| pin.matches_action(action));
+    let pin = matching.next();
+    anyhow::ensure!(matching.next().is_none(), "Multiple pins match this result");
+    Ok(pin)
+}
+
+fn catalog_action_for_pin<'a>(
+    pin: &HistoryPin,
+    saved: &'a [Action],
+    indexed: &'a [Action],
+) -> Option<&'a Action> {
+    saved.iter().chain(indexed).find(|action| pin.matches_action(action))
+}
+
+pub(super) fn resolve_pin_capability(
+    context: &mut ActionResolutionContext<'_>,
+    result: &LauncherSearchResult,
+) -> Option<HistoryPin> {
+    if !context.can_add_favorite || matches!(result.origin, LauncherResultOrigin::Missing { .. }) {
+        return None;
+    }
+    match capture_pin(history::HISTORY_PINS_FILE, &result.action) {
+        Ok(current) => {
+            context.pin = PinCapability::Writable { is_pinned: current.is_some() };
+            current
+        }
+        Err(error) => {
+            context.pin = PinCapability::ReadOnly {
+                is_pinned: false,
+                reason: format!("Pinned results are read-only: {error}"),
+            };
+            None
+        }
+    }
+}
+
+pub(super) fn pin_operation(
+    operation: &UniversalActionOperation,
+    action: &Action,
+    query: &str,
+) -> Option<bool> {
+    match operation {
+        UniversalActionOperation::UiIntent(
+            UniversalUiIntent::PinResult { action: candidate, query: issued }
+            | UniversalUiIntent::ReplacePin { action: candidate, query: issued },
+        ) if candidate == action && issued == query => Some(false),
+        UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action: candidate })
+            if candidate == action => Some(true),
+        _ => None,
+    }
+}
+
+fn commit_pin(
+    path: &str,
+    action: &Action,
+    expected: Option<&HistoryPin>,
+    replacement: Option<HistoryPin>,
+) -> anyhow::Result<()> {
+    history::update_pins(path, |pins| {
+        let mut matching = pins.iter().enumerate().filter(|(_, pin)| pin.matches_action(action));
+        let current = matching.next();
+        let same = match (current, expected) {
+            (Some((_, pin)), Some(expected)) => {
+                pin.label == expected.label && pin.desc == expected.desc
+                    && pin.query == expected.query && pin.timestamp == expected.timestamp
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        anyhow::ensure!(same && matching.next().is_none(), "The pin changed. Reopen the result actions and try again.");
+        match (current.map(|(index, _)| index), replacement) {
+            (Some(index), Some(pin)) => pins[index] = pin,
+            (Some(index), None) => { pins.remove(index); }
+            (None, Some(pin)) => pins.push(pin),
+            (None, None) => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn saved_row_receipt(
+    results: &LauncherSearchResults,
+    row: usize,
+    canonical: &[Action],
+    revision: u64,
+) -> Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)> {
+    let selected = results.actions.get(row)?;
+    if selected.origin != LauncherResultOrigin::Saved && !matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(_) }) {
+        return None;
+    }
+    let mut matches = canonical
+        .iter()
+        .enumerate()
+        .filter(|(_, action)| **action == selected.action);
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    if matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(issued) } if issued != index) { return None; }
+    Some((
+        revision,
+        index,
+        multi_launcher::actions::custom_action_row_target(canonical, index)?,
+    ))
+}
+
+fn saved_repair_matches(
+    result: &LauncherSearchResult,
+    saved: Option<&(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    index: usize,
+    action: &Action,
+) -> bool {
+    result.origin == LauncherResultOrigin::Saved
+        && &result.action == action
+        && saved.is_some_and(|(_, expected, _)| *expected == index)
+}
+
+fn alias_origin_matches(origin: &LauncherResultOrigin, source: multi_launcher::plugins::omni_search::OmniSource) -> bool {
+    use multi_launcher::plugins::omni_search::OmniSource;
+    match (origin, source) {
+        (LauncherResultOrigin::Provider(name), OmniSource::Folder) => name == "folders",
+        (LauncherResultOrigin::Provider(name), OmniSource::Bookmark) => name == "bookmarks",
+        (LauncherResultOrigin::Omni(OmniSource::Folder), OmniSource::Folder) | (LauncherResultOrigin::Omni(OmniSource::Bookmark), OmniSource::Bookmark) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn child_authoring_choice(operation: &UniversalActionOperation, action: &Action, folder: bool, bookmark: bool) -> bool {
+    match operation {
+        UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action: candidate }) =>
+            folder && candidate == action,
+        UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path })
+        | UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } => folder && *path == action.action,
+        UniversalActionOperation::UiIntent(UniversalUiIntent::OpenBookmarkAlias { url })
+        | UniversalActionOperation::Command { command: Command::Storage(StorageCommand::BookmarkRemove(url)), .. } => bookmark && *url == action.action,
+        _ => false,
+    }
+}
+
+const APP_EDIT_CONFLICT: &str =
+    "App catalog changed; open App Editor and refresh before trying again.";
+const APP_EDIT_READ_ERROR: &str = "Could not read app catalog: ";
+
+fn clear_sheet_edit_error(error: &mut Option<String>) {
+    if error.as_deref().is_some_and(|message| {
+        message == APP_EDIT_CONFLICT || message.starts_with(APP_EDIT_READ_ERROR)
+    }) {
+        *error = None;
+    }
+}
+
+fn sheet_native_current(
+    visibility: &RootVisibility,
+    revision: u64,
+    native: Option<NativeWindow>,
+) -> bool {
+    if !json_utility::native_host_current(visibility, revision, native, false) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        native.is_some_and(|window| current_foreground_identity() == Some(window.identity))
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+impl Sheet {
+    fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.owner.contains_focused(window, cx)
+            || self
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.contains_focused(window, cx))
+    }
+}
+
+fn snapshot_matches(
+    results: &LauncherSearchResults,
+    generation: u64,
+    row: usize,
+    query: &str,
+    result: &LauncherSearchResult,
+    revision: u64,
+    current_revision: u64,
+) -> bool {
+    revision == current_revision
+        && results.resolve_result(generation, row, query).as_ref() == Some(result)
+}
+
+fn primary_allowed(
+    result: &LauncherSearchResult,
+    candidate: &Action,
+    indexed_current: bool,
+    verified_folders: &[Action],
+) -> bool {
+    #[cfg(windows)]
+    let saved_shortcut = result.saved_shortcut().is_some();
+    #[cfg(not(windows))]
+    let saved_shortcut = false;
+    !matches!(result.origin, LauncherResultOrigin::Missing { .. })
+        && !matches!(parse_action(candidate), Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }) | Command::Calendar(_)))
+        && candidate == &result.action
+        && (parse_installed_search_invocation(candidate.clone(), ActivationSource::Enter).is_ok()
+            || matches!(&result.origin, LauncherResultOrigin::Omni(source) if super::omni_search::supported_child(source, candidate))
+            || (matches!(&result.origin, LauncherResultOrigin::OmniNote { .. })
+                && super::omni_search::supported_child(&multi_launcher::plugins::omni_search::OmniSource::Note, candidate))
+            || result.saved_external().is_some()
+            || saved_shortcut
+            || result.saved_document().is_some()
+            || result.saved_url().is_some()
+            || matches!(
+                super::external_launch::provider_association(&result.origin, candidate),
+                Some((super::external_launch::AssociationKind::Folder | super::external_launch::AssociationKind::Bookmark, _))
+            )
+            || (result.origin == LauncherResultOrigin::Saved
+                && verified_folders.contains(candidate)
+                && saved_folder::candidate(candidate).is_some())
+            || indexed_current)
+}
+
+fn sheet_key_owned(key: &str, modified: bool, nested_popup: bool, navigation_focus: bool) -> bool {
+    matches!(key, "escape" | "up" | "down" | "enter")
+        && !(key == "escape" && nested_popup)
+        && !(key == "enter" && !modified && !navigation_focus)
+}
+
+impl RootWindow {
+    fn sheet_receipt_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
+        if self.dashboard_body_owned(cx) { return false; }
+        #[cfg(windows)]
+        if !self.native_window.is_some_and(|native| {
+            self.root_visibility
+                .is_current_visible_revision(sheet.revision, native)
+        }) {
+            return false;
+        }
+        self.action_sheet_serial == sheet.serial
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.active.load(Ordering::Acquire)
+            && window.is_window_active()
+            && self
+                .root_window
+                .is_some_and(|root| root.window_id() == window.window_handle().window_id())
+            && !self.restart_admission.is_fenced()
+            && !self.file_menu_open
+            && !self.settings_menu_open
+            && !self.help_menu_open
+            && self.context_favorite_popup.is_none()
+            && self.query.read(cx).value().as_str() == sheet.query
+            && snapshot_matches(
+                &self.launcher_results,
+                sheet.generation,
+                sheet.row,
+                &sheet.query,
+                &sheet.result,
+                sheet.revision,
+                self.root_visibility
+                    .request_revision
+                    .load(Ordering::Acquire),
+            )
+    }
+
+    fn sheet_missing_scan_current(&self, sheet: &Sheet) -> bool {
+        match &sheet.result.origin {
+            LauncherResultOrigin::Missing { index: Some(index) } => self.missing_row_index(&sheet.query, &sheet.result.action) == Some(*index),
+            LauncherResultOrigin::Missing { index: None } => false,
+            _ => true,
+        }
+    }
+
+    pub(super) fn retire_action_sheet_now(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_unfocused: bool,
+    ) {
+        let Some(sheet) = self.action_sheet.as_ref() else {
+            return;
+        };
+        if self.action_sheet_serial == sheet.serial {
+            self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
+        }
+        // Search admits this dialog only when no Kit dialog exists, and the
+        // restart alert retires it before opening. Thus on hide it is the sole
+        // active Kit dialog, even while its input popup owns focus.
+        if (sheet.owns_focus(window, cx) || allow_unfocused)
+            && !context_stack_has_primary(&window.context_stack(), "AlertDialog")
+        {
+            self.action_sheet = None;
+            window.close_dialog(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn retire_stale_action_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.action_sheet.as_ref() else {
+            return;
+        };
+        if self.sheet_receipt_current(sheet, window, cx) {
+            return;
+        }
+        if self.action_sheet_serial == sheet.serial {
+            self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
+        }
+        if sheet.retirement_pending || !sheet.owns_focus(window, cx) {
+            return;
+        }
+        let serial = sheet.serial;
+        self.action_sheet.as_mut().unwrap().retirement_pending = true;
+        let root = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let Some(sheet) = root
+                    .action_sheet
+                    .as_mut()
+                    .filter(|sheet| sheet.serial == serial)
+                else {
+                    return;
+                };
+                sheet.retirement_pending = false;
+                if !sheet.owns_focus(window, cx)
+                    || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                {
+                    return;
+                }
+                root.action_sheet = None;
+                window.close_dialog(cx);
+                cx.notify();
+            });
+        });
+    }
+
+    pub(super) fn open_action_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dashboard_body_owned(cx) { return; }
+        self.folder_authoring.revoke(); self.bookmark_authoring.revoke(); self.external_drop.revoke();
+        if self.search_input_operation(window, cx).is_none()
+            || self.action_sheet.is_some()
+            || window.has_active_dialog(cx)
+            || self.context_favorite_popup.is_some()
+            || self.file_menu_open
+            || self.settings_menu_open
+            || self.help_menu_open
+        {
+            return;
+        }
+        let query = self.query.read(cx).value().to_string();
+        let Some((generation, row)) = self.launcher_results.enter_target(&query) else {
+            return;
+        };
+        let Some(action) = self
+            .launcher_results
+            .resolve_result(generation, row, &query)
+        else {
+            return;
+        };
+        if let LauncherResultOrigin::Missing { index } = &action.origin {
+            if index.is_none() { return; }
+            if self.missing_row_index(&query, &action.action) != *index {
+                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if matches!(&action.origin, LauncherResultOrigin::Provider(name) if name != "folders" && name != "bookmarks" && super::external_launch::AssociationKind::from_provider_name(name).is_some())
+        {
+            return;
+        }
+        if matches!(&action.origin, LauncherResultOrigin::Provider(name) if name == "tempfile")
+            && (!super::tempfile_alias::admitted(&action, &query, &action.action.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                || self.tempfile_search.receipt(generation, &query, &action.action).is_none()) { return; }
+        let indexed = matches!(&action.origin, LauncherResultOrigin::Indexed { .. });
+        let indexed_current = indexed_applications::admitted_result(
+            &action,
+            self.indexed_applications.snapshot.as_ref(),
+            &self.search_catalog.actions[self.search_catalog.saved_count..],
+        )
+        .is_some();
+        let result = action;
+        let action = &result.action;
+        let window_close = self.window_search.sheet_close(generation, row, &result);
+        let omni_child = match &result.origin {
+            LauncherResultOrigin::Omni(source @ (multi_launcher::plugins::omni_search::OmniSource::Folder | multi_launcher::plugins::omni_search::OmniSource::Bookmark)) => self.search_catalog.providers.omni.projection(&query).filter(|projection| self.search_catalog.providers.omni.child_is_current(&query, action, source.clone(), projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())).map(|projection| (source.clone(), projection)),
+            _ => None,
+        };
+        let folder_direct = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folders");
+        let bookmark_direct = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "bookmarks");
+        let folder_provider = alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Folder) && (folder_direct || omni_child.is_some());
+        let bookmark_provider = alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Bookmark) && (bookmark_direct || omni_child.is_some());
+        if folder_direct && !self.search_catalog.providers.folder_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || bookmark_direct && !self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            return;
+        }
+        // Provider rows resolve against their live owner, scoped to the exact selected target.
+        // A saved or foreign URL must not acquire an authoring target through this path.
+        let targets = HashSet::from([action.action.as_str()]);
+        let (live_folders, live_bookmarks) = self.search_catalog.providers.current_search_aliases(&targets);
+        let empty = HashMap::new();
+        let folder_aliases = if folder_direct { live_folders.as_ref().unwrap_or(&empty) }
+            else if bookmark_direct { &empty } else { &self.search_catalog.folder_aliases_lc };
+        let bookmark_aliases = if bookmark_direct { live_bookmarks.as_ref().unwrap_or(&empty) }
+            else if folder_direct { &empty } else { &self.search_catalog.bookmark_aliases_lc };
+        let resolver = ActionTargetResolverContext::new(
+            folder_aliases,
+            bookmark_aliases,
+            if indexed {
+                &[]
+            } else {
+                self.search_catalog.saved_actions()
+            },
+        );
+        let saved_row = saved_row_receipt(&self.launcher_results, row, &self.search_catalog.canonical_saved, self.search_catalog.canonical_revision);
+        let mut target = ActionTargetResolver.resolve(action, &resolver);
+        target.custom_action_index = saved_row.as_ref().map(|(_, index, _)| *index);
+        let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
+        context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
+        context.can_add_favorite = target.target.persistent_ref().is_some();
+        let pin = resolve_pin_capability(&mut context, &result);
+        let mut actions = UniversalActionRegistry.resolve(&target, &context);
+        if omni_child.is_some() {
+            let child_resolver = ActionTargetResolverContext::new(
+                if folder_provider { live_folders.as_ref().unwrap_or(&empty) } else { &empty },
+                if bookmark_provider { live_bookmarks.as_ref().unwrap_or(&empty) } else { &empty },
+                &[],
+            );
+            let child = ActionTargetResolver.resolve(action, &child_resolver);
+            for choice in UniversalActionRegistry.resolve(&child, &context) {
+                if child_authoring_choice(&choice.operation, action, folder_provider, bookmark_provider)
+                    && !actions.iter().any(|current| current.id == choice.id) { actions.push(choice); }
+            }
+        }
+        actions.retain(|choice| match &choice.operation {
+            _ if window_close.as_ref().is_some_and(|target| target.admits(choice)) => true,
+            operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
+                matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
+                    if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
+            UniversalActionOperation::InvokePrimary(candidate) => {
+                primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders)
+            }
+            UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite {
+                action: candidate,
+            }) => candidate == action && context.can_add_favorite,
+            operation if pin_operation(operation, action, &query).is_some() => true,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => true,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) }) => saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved),
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action: candidate }) =>
+                saved_repair_matches(&result, saved_row.as_ref(), *index, candidate),
+            UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) =>
+                super::tempfile_alias::admitted(&result, &query, path, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    && self.tempfile_search.receipt(generation, &query, action).is_some(),
+            UniversalActionOperation::UiIntent(UniversalUiIntent::OpenBookmarkAlias { url }) =>
+                bookmark_provider && *url == action.action,
+            UniversalActionOperation::Command { command: Command::Storage(StorageCommand::BookmarkRemove(url)), .. } =>
+                bookmark_provider && *url == action.action,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path }) =>
+                folder_provider && *path == action.action,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action: candidate }) =>
+                folder_provider && candidate == action,
+            UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } =>
+                folder_provider && *path == action.action,
+            _ => false,
+        });
+        let choices = ActionSheetChoices::new(actions, &self.search_catalog.matcher);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter actions"));
+        let owner = cx.focus_handle();
+        self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
+        let serial = self.action_sheet_serial;
+        let subscription = cx.subscribe_in(
+            &filter,
+            window,
+            move |root, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(sheet) = root
+                        .action_sheet
+                        .as_mut()
+                        .filter(|sheet| sheet.serial == serial && sheet.close_review.is_none())
+                    {
+                        sheet.choices.set_filter(
+                            input.read(cx).value().to_string(),
+                            &root.search_catalog.matcher,
+                        );
+                        window.refresh();
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self.revoke_focus_bound_utility_operations(cx);
+        let title = SharedString::from(format!("Actions for \"{}\"", result.label()));
+        self.action_sheet = Some(Sheet {
+            serial,
+            generation,
+            row,
+            query,
+            result,
+            saved_row,
+            omni_child,
+            revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+            return_focus: self.query.focus_handle(cx),
+            owner: owner.clone(),
+            filter_focus: filter.focus_handle(cx),
+            shell: None,
+            choices,
+            window_close,
+            close_review: None,
+            pin,
+            _subscription: subscription,
+            retirement_pending: false,
+        });
+        self.fresh_search_enter = None;
+        self.retire_search_jump_mode();
+        let root = cx.entity().downgrade();
+        let first = Cell::new(true);
+        let review_focus = cx.focus_handle();
+        let review_started = Cell::new(false);
+        self.external_launch.retire_focus_bound_effects();
+        self.external_launch.retire_omni();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                filter.focus_handle(cx).focus(window, cx);
+            }
+            let palette = appearance::current(cx).palette;
+            let mut rows = div().flex().flex_col().gap_1();
+            if let Some(root) = root.upgrade() {
+                let root_state = root.read(cx);
+                if let Some(sheet) = root_state
+                    .action_sheet
+                    .as_ref()
+                    .filter(|sheet| sheet.serial == serial)
+                {
+                    if let Some(source) = sheet.close_review.as_ref().map(|(_, source)| *source) {
+                        if !review_started.replace(true) {
+                            review_focus.focus(window, cx);
+                        }
+                        let confirm = root.downgrade();
+                        let cancel = confirm.clone();
+                        let dismiss = confirm.clone();
+                        return dialog
+                            .centered().width(px(340.)).overlay(false)
+                            .keyboard(false).close_button(false).overlay_closable(false)
+                            .title(div().flex().w_full().items_center().justify_between()
+                                .child("Confirm destructive action")
+                                .child(Button::new("window-close-dismiss").small().ghost()
+                                    .accessibility_label("Close confirmation").label("×")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = dismiss.update(cx, |root, cx| {
+                                            root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
+                                        });
+                                    })))
+                            .child(div().track_focus(&owner).key_context("ActionSheet")
+                                .flex().flex_col().gap_1()
+                                .capture_key_down(|event: &KeyDownEvent, window, cx| {
+                                    if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(Label::new("Close window"))
+                                .child(Label::new(format!("Triggered by {}", source.label()))
+                                    .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)))
+                                .child(Label::new("• This action cannot be undone.")
+                                    .text_color(appearance::to_hsla(palette.warning)))
+                                .child(div().h(px(1.)).bg(appearance::to_hsla(palette.control_border)))
+                                .child(div().flex().gap_2()
+                                    .child(Button::new("window-close-confirm").small().label("Confirm")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = confirm.update(cx, |root, cx| {
+                                                root.finish_action_sheet(serial, SheetDecision::ConfirmClose, window, cx)
+                                            });
+                                        }))
+                                    .child(Button::new("window-close-cancel").small().label("Cancel")
+                                        .track_focus(&review_focus)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = cancel.update(cx, |root, cx| {
+                                                root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
+                                            });
+                                        }))));
+                    }
+                    if sheet.choices.filtered_actions().next().is_none() {
+                        rows = rows.child(Label::new("No matching actions"));
+                    }
+                    let mut previous_group = None;
+                    for (position, choice) in sheet.choices.filtered_actions().cloned().enumerate()
+                    {
+                        let presentation =
+                            choice.effective_presentation(ActionSurface::ActionSheet);
+                        if previous_group.is_some_and(|group| group != presentation.group) {
+                            rows = rows.child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.))
+                                    .bg(appearance::to_hsla(palette.control_border)),
+                            );
+                        }
+                        previous_group = Some(presentation.group);
+                        let selected = sheet.choices.selected_position() == Some(position);
+                        let mut text = presentation.label;
+                        if let Some(short) = presentation.short_label {
+                            text.push_str(&format!(" ({short})"));
+                        }
+                        if let Some(description) = presentation.description {
+                            text.push_str(&format!(" — {description}"));
+                        }
+                        if let Some(reason) = choice.availability.disabled_reason() {
+                            text.push_str(&format!(" — {reason}"));
+                        }
+                        let weak = root.downgrade();
+                        rows = rows.child(
+                            Button::new(("sheet-choice", position))
+                                .accessibility_label(text.clone())
+                                .ghost()
+                                .child(div().w_full().min_w(px(0.)).text_ellipsis().child(text))
+                                .selected(selected)
+                                .disabled(!choice.is_available())
+                                .on_click(move |event, window, cx| {
+                                    let choice = choice.clone();
+                                    let source = result_click_source(event.is_keyboard());
+                                    let _ = weak.update(cx, |root, cx| {
+                                        root.finish_action_sheet(
+                                            serial,
+                                            SheetDecision::Choose(choice, source),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        );
+                    }
+                }
+            }
+            let close_root = root.clone();
+            let close =
+                Button::new("close-action-sheet")
+                    .label("Close")
+                    .on_click(move |_, window, cx| {
+                        let _ = close_root.update(cx, |root, cx| {
+                            root.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx)
+                        });
+                    });
+            dialog
+                .title(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title.clone()),
+                )
+                .centered()
+                .keyboard(false)
+                .close_button(false)
+                .overlay_closable(false)
+                .child(
+                    div()
+                        .track_focus(&owner)
+                        .key_context("ActionSheet")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Input::new(&filter).aria_label("Filter actions"))
+                        .child(
+                            div()
+                                .id("action-sheet-rows")
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .child(rows),
+                        )
+                        .child(div().flex().child(close)),
+                )
+        });
+        // Kit focuses a new, separate dialog shell synchronously before its
+        // first content render. Capture it so hide can retire even that interval.
+        if let Some(sheet) = self
+            .action_sheet
+            .as_mut()
+            .filter(|sheet| sheet.serial == serial)
+        {
+            sheet.shell = window.focused(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn action_sheet_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(sheet) = self.action_sheet.as_ref() else {
+            return false;
+        };
+        if !sheet.owns_focus(window, cx) {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if sheet.close_review.is_some() && key != "escape" {
+            return false;
+        }
+        // A nested popup owns Escape and must get the first opportunity to dismiss.
+        if !sheet_key_owned(
+            key,
+            event.keystroke.modifiers != Modifiers::default(),
+            context_stack_has_primary(&event.context_stack, "PopupMenu"),
+            sheet.filter_focus.is_focused(window)
+                || sheet.owner.is_focused(window)
+                || sheet
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.is_focused(window)),
+        ) {
+            return false;
+        }
+        if event.keystroke.modifiers != Modifiers::default() {
+            return true;
+        }
+        let serial = sheet.serial;
+        match key {
+            "escape" => self.finish_action_sheet(serial, SheetDecision::Dismiss, window, cx),
+            "enter" => {
+                let selected = sheet.choices.selected_invocation(ActivationSource::Enter);
+                if let Some((choice, source)) = selected {
+                    self.finish_action_sheet(serial, SheetDecision::Choose(choice, source), window, cx);
+                }
+            }
+            "up" | "down" => {
+                if let Some(sheet) = self.action_sheet.as_mut() {
+                    sheet
+                        .choices
+                        .move_selection(if key == "up" { -1 } else { 1 });
+                }
+                window.refresh();
+                cx.notify();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn finish_action_sheet(
+        &mut self,
+        serial: u64,
+        decision: SheetDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self
+            .action_sheet
+            .as_ref()
+            .filter(|sheet| sheet.serial == serial)
+        else {
+            return;
+        };
+        if !sheet.owns_focus(window, cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || context_stack_has_primary(&window.context_stack(), "AlertDialog")
+        {
+            return;
+        }
+        let confirming = matches!(decision, SheetDecision::ConfirmClose);
+        let selected = match decision {
+            SheetDecision::Dismiss => None,
+            SheetDecision::Choose(choice, source) if sheet.close_review.is_none() => Some((choice, source)),
+            SheetDecision::ConfirmClose if sheet.close_review.is_some() => sheet.close_review.clone(),
+            _ => return,
+        };
+        let current = self.sheet_receipt_current(sheet, window, cx);
+        if selected.is_some() && (!current || !self.sheet_missing_scan_current(sheet)) {
+            if current && matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                let query = sheet.query.clone();
+                self.action_sheet = None;
+                self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
+                window.close_dialog(cx);
+                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if selected.as_ref().is_some_and(|(choice, _)| {
+            !sheet
+                .choices
+                .filtered_actions()
+                .any(|current| current == choice && current.is_available())
+        }) {
+            return;
+        }
+        if !confirming && self.require_confirm_destructive
+            && selected.as_ref().is_some_and(|(choice, _)| {
+                sheet.window_close.as_ref().is_some_and(|target| target.admits(choice))
+            })
+        {
+            self.action_sheet.as_mut().unwrap().close_review = selected;
+            window.refresh();
+            cx.notify();
+            return;
+        }
+        let sheet = self.action_sheet.take().unwrap();
+        window.close_dialog(cx);
+        if current {
+            sheet.return_focus.focus(window, cx);
+        }
+        let Some((selected, source)) = selected else {
+            cx.notify();
+            return;
+        };
+        let root = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.action_sheet_serial != serial
+                    || root.action_sheet.is_some()
+                    || !root.sheet_receipt_current(&sheet, window, cx)
+                    || !sheet.return_focus.is_focused(window)
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                if !root.sheet_missing_scan_current(&sheet) {
+                    root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                    root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                    cx.notify();
+                    return;
+                }
+                root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
+                if let Some(target) = &sheet.window_close
+                    && target.admits(&selected)
+                {
+                    root.activate_window_sheet_close(target, sheet.row, sheet.query, source, window, cx);
+                    return;
+                }
+                if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
+                    && !matches!(&selected.operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
+                        if sheet.saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && target == saved && action == &sheet.result.action)) {
+                    return;
+                }
+                match selected.operation {
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => {
+                        root.recompute_result_pins(window, cx);
+                    }
+                    operation if let Some(remove) = pin_operation(&operation, &sheet.result.action, &sheet.query) => {
+                        root.write_result_pin(sheet.result.action, sheet.query, sheet.pin, remove, window, cx);
+                    }
+                    UniversalActionOperation::InvokePrimary(action)
+                        if action == sheet.result.action =>
+                    {
+                        root.activate_launcher_result(
+                            sheet.generation,
+                            sheet.row,
+                            source,
+                            LauncherResultActivationOrigin::DeferredSearchEnter,
+                            window,
+                            cx,
+                        )
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite {
+                        action,
+                    }) if action == sheet.result.action => {
+                        root.open_result_favorites(action, Some(sheet.return_focus), window, cx)
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
+                        if sheet.saved_row.as_ref().is_some_and(|(_, expected, expected_target)| *expected == index && *expected_target == target) && action == sheet.result.action => {
+                        root.start_sheet_app_action(sheet, index, action, target, false, window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action })
+                        if saved_repair_matches(&sheet.result, sheet.saved_row.as_ref(), index, &action) => {
+                        let Some((_, _, target)) = sheet.saved_row.clone() else { return; };
+                        root.start_sheet_app_action(sheet, index, action, target, true, window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) => {
+                        root.open_tempfile_alias(sheet.generation, sheet.row, sheet.query.clone(), sheet.result.action.clone(), path, window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::OpenBookmarkAlias { url })
+                        if url == sheet.result.action.action => {
+                        root.start_bookmark_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), false, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Bookmark).then(|| projection.clone())), window, cx);
+                    }
+                    UniversalActionOperation::Command { command: Command::Storage(StorageCommand::BookmarkRemove(url)), .. }
+                        if url == sheet.result.action.action => {
+                        root.start_bookmark_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), true, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Bookmark).then(|| projection.clone())), window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path })
+                        if path == sheet.result.action.action => {
+                        root.start_folder_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), false, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Folder).then(|| projection.clone())), window, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action })
+                        if action == sheet.result.action => {
+                        let folder = multi_launcher::plugins::omni_search::OmniSource::Folder;
+                        let current = match (&sheet.result.origin, sheet.omni_child.as_ref()) {
+                            (LauncherResultOrigin::Provider(name), _) if name == "folders" =>
+                                root.search_catalog.providers.folder_row_is_current(&sheet.query, &action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                            (LauncherResultOrigin::Omni(source), Some((projected, projection)))
+                                if *source == folder && *projected == folder =>
+                                    root.search_catalog.providers.omni.child_is_current(&sheet.query, &action, folder, projection, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                            _ => false,
+                        };
+                        if current {
+                            root.open_folder_repair(&action, sheet.return_focus, window, cx);
+                        }
+                    }
+                    UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. }
+                        if path == sheet.result.action.action => {
+                        root.start_folder_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), true, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Folder).then(|| projection.clone())), window, cx);
+                    }
+                    _ => {}
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    pub(super) fn write_result_pin(
+        &mut self,
+        action: Action,
+        query: String,
+        expected: Option<HistoryPin>,
+        remove: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let replacement = (!remove).then(|| HistoryPin {
+            action_id: action.action.clone(),
+            label: action.label.clone(),
+            desc: action.desc.clone(),
+            args: action.args.clone(),
+            query,
+            timestamp: chrono::Utc::now().timestamp(),
+        });
+        let label = action.label.clone();
+        let replacing = expected.is_some();
+        let task = cx.background_executor().spawn(async move {
+            let result = commit_pin(history::HISTORY_PINS_FILE, &action, expected.as_ref(), replacement);
+            drop(permit);
+            result
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            use gpui_kit::component::notification::{Notification, NotificationDelivery};
+            let notification = match task.await {
+                Ok(()) if remove => Notification::success(format!("Unpinned {label}")),
+                Ok(()) if replacing => Notification::success(format!("Updated pin for {label}")),
+                Ok(()) => Notification::success(format!("Pinned {label}")),
+                Err(error) => Notification::error(format!("Could not update pin: {error}")),
+            };
+            let _ = host.update(cx, |_, window, app| {
+                window.push_notification(notification.delivery(NotificationDelivery::InApp), app);
+            });
+        }).detach();
+    }
+
+    pub(super) fn recompute_result_pins(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let saved = self.search_catalog.canonical_saved.clone();
+        let projected = self.search_catalog.actions.clone();
+        let saved_count = self.search_catalog.saved_count;
+        let commands = self.search_catalog.commands.clone();
+        let task = cx.background_executor().spawn(async move {
+            let sources = multi_launcher::dashboard::data_cache::DashboardDataSnapshot::load_pin_sources()?;
+            let result = history::recompute_pins(history::HISTORY_PINS_FILE, |pin| {
+                sources.resolve_pin_action(
+                    pin,
+                    || catalog_action_for_pin(pin, &saved, &projected[saved_count..]).cloned(),
+                    || commands.iter().find(|action| pin.matches_action(action)).cloned(),
+                )
+            });
+            drop(permit);
+            result
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            use gpui_kit::component::notification::{Notification, NotificationDelivery};
+            let notification = match task.await {
+                Ok(report) if report.missing > 0 => Notification::warning(format!(
+                    "Updated {} pinned results. {} could not be resolved.",
+                    report.updated, report.missing
+                )),
+                Ok(report) if report.updated > 0 => Notification::success(format!(
+                    "Updated {} pinned results.", report.updated
+                )),
+                Ok(_) => Notification::success("Pinned results are up to date."),
+                Err(error) => Notification::error(format!("Could not recompute pins: {error}")),
+            };
+            let _ = host.update(cx, |_, window, app| {
+                window.push_notification(notification.delivery(NotificationDelivery::InApp), app);
+            });
+        }).detach();
+    }
+
+    fn start_sheet_app_action(
+        &mut self,
+        sheet: Sheet,
+        index: usize,
+        action: Action,
+        target: multi_launcher::actions::CustomActionRowTarget,
+        repair: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((canonical_revision, _, _)) = sheet.saved_row.as_ref() else {
+            return;
+        };
+        let canonical_revision = *canonical_revision;
+        if canonical_revision != self.search_catalog.canonical_revision
+            || !self.app_editor.accepts_external_drop()
+            || self.app_editor.sheet_lease.is_some()
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let canonical = self.search_catalog.canonical_saved.clone();
+        let native = self.native_window;
+        clear_sheet_edit_error(&mut self.launcher_search_error);
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let blur_guard = cx.on_blur(&sheet.return_focus, window, move |_, _, _| {
+            blur.store(false, Ordering::Release)
+        });
+        let inactive = lease.clone();
+        let active_guard = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                inactive.store(false, Ordering::Release);
+            }
+        });
+        self.app_editor.sheet_lease = Some(lease.clone());
+        let serial = self.action_sheet_serial;
+        let missing_target = matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }).then(|| action.action.clone());
+        let app_data_root = self.app_data_root.path().to_path_buf();
+        let task = cx.background_executor().spawn(async move {
+            if let Some(target) = &missing_target {
+                anyhow::ensure!(matches!(multi_launcher::target_repair::inspect_target(target), multi_launcher::target_repair::TargetInspection::Missing), "Missing target changed; check again");
+            }
+            add_action::load_canonical_app_catalog(&app_data_root)
+                .map(|(_, snapshot)| snapshot)
+                .map_err(anyhow::Error::msg)
+        });
+        let root = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let _guards = (blur_guard, active_guard);
+            let result = task.await;
+            let fallback = root.clone();
+            let fallback_lease = lease.clone();
+            let delivered = host.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root
+                        .app_editor
+                        .sheet_lease
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &lease))
+                    {
+                        return;
+                    }
+                    root.app_editor.sheet_lease = None;
+                    if root.restart_status.as_deref() == Some(add_action::APP_EDIT_READ_STATUS) {
+                        root.restart_status = None;
+                    }
+                    if root.launcher_search_error.as_deref()
+                        == Some(add_action::APP_EDIT_READ_STATUS)
+                    {
+                        root.launcher_search_error = None;
+                    }
+                    let valid = lease.load(Ordering::Acquire)
+                        && root.action_sheet_serial == serial
+                        && root.action_sheet.is_none()
+                        && root.search_catalog.canonical_revision == canonical_revision
+                        && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
+                        && match &sheet.result.origin {
+                            LauncherResultOrigin::Missing { index: Some(expected) } => root.missing_row_index(&sheet.query, &sheet.result.action) == Some(*expected),
+                            LauncherResultOrigin::Missing { .. } => false,
+                            _ => true,
+                        }
+                        && root.root_visibility.active.load(Ordering::Acquire)
+                        && root.root_visibility.visible.load(Ordering::Acquire)
+                        && root.root_window.is_some_and(|host| {
+                            host.window_id() == window.window_handle().window_id()
+                        })
+                        && root.native_window == native
+                        && root
+                            .root_visibility
+                            .request_revision
+                            .load(Ordering::Acquire)
+                            == sheet.revision
+                        && !root.restart_admission.is_fenced()
+                        && window.is_window_active()
+                        && !window.has_active_dialog(cx)
+                        && sheet.return_focus.is_focused(window)
+                        && root.external_owner_is_current(Some(&sheet.return_focus), window, cx)
+                        && sheet_native_current(&root.root_visibility, sheet.revision, native)
+                        && root.query.read(cx).value().as_ref() == sheet.query
+                        && snapshot_matches(
+                            &root.launcher_results,
+                            sheet.generation,
+                            sheet.row,
+                            &sheet.query,
+                            &sheet.result,
+                            sheet.revision,
+                            root.root_visibility
+                                .request_revision
+                                .load(Ordering::Acquire),
+                        )
+                        && root.app_editor.accepts_external_drop();
+                    if !valid {
+                        if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
+                            && lease.load(Ordering::Acquire)
+                            && root.action_sheet_serial == serial && root.action_sheet.is_none()
+                            && root.search_catalog.canonical_revision == canonical_revision
+                            && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
+                            && !root.restart_admission.is_fenced() && window.is_window_active()
+                            && !window.has_active_dialog(cx) && sheet.return_focus.is_focused(window)
+                            && root.external_owner_is_current(Some(&sheet.return_focus), window, cx)
+                            && sheet_native_current(&root.root_visibility, sheet.revision, native)
+                            && root.query.read(cx).value().as_str() == sheet.query
+                            && snapshot_matches(&root.launcher_results, sheet.generation, sheet.row, &sheet.query,
+                                &sheet.result, sheet.revision, root.root_visibility.request_revision.load(Ordering::Acquire)) {
+                            root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                            root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                            root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok(snapshot) if snapshot.rows.as_slice() == canonical.as_ref() => {
+                            clear_sheet_edit_error(&mut root.launcher_search_error);
+                            root.install_saved_app_action(
+                                snapshot,
+                                index,
+                                action,
+                                target,
+                                repair,
+                                sheet.return_focus,
+                                window,
+                                cx,
+                            )
+                        }
+                        Ok(_) => {
+                            root.launcher_search_error = Some(APP_EDIT_CONFLICT.into());
+                            if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                                root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                                root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                            }
+                        },
+                        Err(error) => {
+                            root.launcher_search_error =
+                                Some(format!("{APP_EDIT_READ_ERROR}{error:#}"));
+                            if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                                root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                                root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            if delivered.is_err() {
+                let _ = fallback.update(cx, |root, cx| {
+                    if root
+                        .app_editor
+                        .sheet_lease
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &fallback_lease))
+                    {
+                        root.app_editor.sheet_lease = None;
+                        if root.restart_status.as_deref() == Some(add_action::APP_EDIT_READ_STATUS)
+                        {
+                            root.restart_status = None;
+                        }
+                        if root.launcher_search_error.as_deref()
+                            == Some(add_action::APP_EDIT_READ_STATUS)
+                        {
+                            root.launcher_search_error = None;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        Action, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults,
+        ResolvedQueryResultsLayout,
+    };
+    use super::{APP_EDIT_CONFLICT, alias_origin_matches, clear_sheet_edit_error, primary_allowed, saved_repair_matches, saved_row_receipt, sheet_key_owned, snapshot_matches};
+
+    #[test]
+    fn omni_remove_choices_require_exact_kind_and_literal_target() {
+        use std::collections::HashMap;
+        use multi_launcher::commands::{Command, StorageCommand};
+        use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry};
+        for (literal, folder) in [(r"C:\fixture", true), ("https://example.test/Path", false)] {
+            let action = Action { label: "Fixture".into(), desc: "fixture".into(), action: literal.into(), args: None };
+            let mut folders = HashMap::new(); let mut bookmarks = HashMap::new();
+            if folder { folders.insert(literal.to_string(), None); } else { bookmarks.insert(literal.to_string(), None); }
+            let resolver = ActionTargetResolverContext::new(&folders, &bookmarks, &[]);
+            let resolved = ActionTargetResolver.resolve(&action, &resolver);
+            let context = ActionResolutionContext::new(ActionSurface::ActionSheet, "o fixture");
+            let choices = UniversalActionRegistry.resolve(&resolved, &context);
+            let choice = choices.iter().find(|choice| matches!(&choice.operation,
+                UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(_) | StorageCommand::BookmarkRemove(_)), .. })).unwrap();
+            assert!(super::child_authoring_choice(&choice.operation, &action, folder, !folder));
+            assert!(!super::child_authoring_choice(&choice.operation, &action, !folder, folder));
+            let mut changed = action.clone(); changed.action.push('x');
+            assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
+        }
+    }
+
+    #[test]
+    fn pin_recompute_prefers_exact_canonical_rows_even_when_hidden_from_search() {
+        use multi_launcher::history::HistoryPin;
+
+        let hidden = Action {
+            label: "Renamed saved command".into(),
+            desc: "Saved action".into(),
+            action: "todo:done:99".into(),
+            args: None,
+        };
+        let indexed = Action { label: "Indexed duplicate".into(), ..hidden.clone() };
+        let other_args = Action { args: Some("--other".into()), ..hidden.clone() };
+        let pin = HistoryPin {
+            action_id: hidden.action.clone(),
+            label: "Old saved command".into(),
+            desc: String::new(),
+            args: None,
+            query: "owned query".into(),
+            timestamp: 17,
+        };
+        let canonical = [other_args.clone(), hidden.clone()];
+        assert_eq!(super::catalog_action_for_pin(&pin, &canonical, std::slice::from_ref(&indexed)), Some(&hidden));
+        assert_eq!(super::catalog_action_for_pin(&pin, &[other_args], std::slice::from_ref(&indexed)), Some(&indexed));
+    }
+
+    #[test]
+    fn pin_commit_refuses_changed_metadata_and_preserves_argument_siblings() {
+        use multi_launcher::history::{HistoryPin, load_pins, save_pins};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pins.json");
+        let path = path.to_str().unwrap();
+        let action = Action {
+            label: "Current".into(),
+            desc: "Folder".into(),
+            action: r"C:\fixture".into(),
+            args: None,
+        };
+        let existing = HistoryPin {
+            action_id: action.action.clone(),
+            label: "Prior".into(),
+            desc: action.desc.clone(),
+            args: None,
+            query: "f prior".into(),
+            timestamp: 10,
+        };
+        let sibling = HistoryPin { args: Some("--other".into()), ..existing.clone() };
+        super::commit_pin(path, &action, None, Some(existing.clone())).unwrap();
+        let issued = super::capture_pin(path, &action).unwrap().unwrap();
+        let newer = HistoryPin { label: "Newer".into(), ..existing.clone() };
+        save_pins(path, &[newer.clone(), sibling]).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert!(super::commit_pin(path, &action, Some(&issued), None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let replacement = HistoryPin { label: action.label.clone(), ..existing };
+        super::commit_pin(path, &action, Some(&newer), Some(replacement)).unwrap();
+        assert_eq!(load_pins(path).unwrap()[0].label, action.label);
+        let current = super::capture_pin(path, &action).unwrap().unwrap();
+        super::commit_pin(path, &action, Some(&current), None).unwrap();
+        let surviving = load_pins(path).unwrap();
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].args.as_deref(), Some("--other"));
+    }
+
+    #[test]
+    fn direct_folder_and_bookmark_primary_actions_require_exact_provider_targets() {
+        for (provider, target) in [
+            ("folders", r"C:\fixture"),
+            ("bookmarks", "https://example.test/fixture"),
+        ] {
+            let action = Action {
+                label: "Fixture".into(),
+                desc: target.into(),
+                action: target.into(),
+                args: None,
+            };
+            let result = LauncherSearchResult {
+                action: action.clone(),
+                origin: LauncherResultOrigin::Provider(provider.into()),
+                display_label: None,
+                hide_description: false,
+            };
+            assert!(primary_allowed(&result, &action, false, &[]));
+            let mut changed = action.clone();
+            changed.label.push_str(" changed");
+            assert!(!primary_allowed(&result, &changed, false, &[]));
+            let mut invalid = result;
+            invalid.action.args = Some("--fixture".into());
+            assert!(!primary_allowed(&invalid, &invalid.action, false, &[]));
+        }
+    }
+
+    #[test]
+    fn folder_repair_choice_requires_the_exact_provider_row() {
+        use multi_launcher::universal_actions::{UniversalActionOperation, UniversalUiIntent};
+
+        let row = Action {
+            label: "Projects".into(),
+            desc: r"C:\missing".into(),
+            action: r"C:\missing".into(),
+            args: None,
+        };
+        let operation = UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult {
+            action: row.clone(),
+        });
+        assert!(super::child_authoring_choice(&operation, &row, true, false));
+        assert!(!super::child_authoring_choice(&operation, &row, false, true));
+        let mut replaced = row;
+        replaced.label = "Another saved folder".into();
+        assert!(!super::child_authoring_choice(&operation, &replaced, true, false));
+    }
+
+    #[test]
+    fn alias_origins_reject_saved_and_wrong_omni_child() {
+        use multi_launcher::plugins::omni_search::OmniSource;
+        assert!(alias_origin_matches(&LauncherResultOrigin::Omni(OmniSource::Folder), OmniSource::Folder));
+        assert!(alias_origin_matches(&LauncherResultOrigin::Omni(OmniSource::Bookmark), OmniSource::Bookmark));
+        assert!(!alias_origin_matches(&LauncherResultOrigin::Omni(OmniSource::Folder), OmniSource::Bookmark));
+        assert!(!alias_origin_matches(&LauncherResultOrigin::Saved, OmniSource::Folder));
+    }
+
+    #[test]
+    fn missing_app_sheet_requires_exact_unique_custom_ordinal_and_never_executes() {
+        let action = Action { label: "Missing".into(), desc: "App".into(), action: "C:\\fixture\\gone.exe".into(), args: Some("--kept exactly".into()) };
+        let mut results = LauncherSearchResults::default();
+        results.actions.push(LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0) }, display_label: None, hide_description: false });
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_some());
+        assert!(!primary_allowed(&results.actions[0], &action, false, &[]));
+        assert!(saved_row_receipt(&results, 0, &[action.clone(), action.clone()], 4).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: Some(1) };
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: None };
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
+    }
+
+    #[test]
+    fn edit_retry_clears_only_its_own_diagnostic() {
+        let mut owned = Some(APP_EDIT_CONFLICT.to_owned());
+        clear_sheet_edit_error(&mut owned);
+        assert_eq!(owned, None);
+        let mut unrelated = Some("Other Search error".to_owned());
+        clear_sheet_edit_error(&mut unrelated);
+        assert_eq!(unrelated.as_deref(), Some("Other Search error"));
+    }
+
+    #[test]
+    fn saved_edit_receipt_requires_unique_canonical_ordinal() {
+        let hidden = Action { label: "hidden".into(), desc: "fixture".into(), action: "unsupported:command".into(), args: None };
+        let selected = Action { label: "App".into(), desc: "fixture".into(), action: "C:\\App.exe".into(), args: None };
+        let canonical = vec![hidden, selected.clone()];
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("app".into(), vec![selected.clone(), selected.clone()], ResolvedQueryResultsLayout::new(false, 1), 1);
+        let first = saved_row_receipt(&results, 0, &canonical, 9).unwrap();
+        assert_eq!((first.0, first.1), (9, 1));
+        assert_eq!(first.2, multi_launcher::actions::custom_action_row_target(&canonical, 1).unwrap());
+        let duplicate = vec![canonical[0].clone(), selected.clone(), selected.clone()];
+        assert!(saved_row_receipt(&results, 0, &duplicate, 9).is_none());
+        assert!(saved_row_receipt(&results, 1, &duplicate, 9).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Provider("foreign".into());
+        assert!(saved_row_receipt(&results, 0, &canonical, 9).is_none());
+    }
+
+    #[test]
+    fn saved_repair_sheet_requires_exact_saved_row_and_never_admits_missing_or_provider_rows() {
+        let a = Action { label: "A".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--first".into()) };
+        let b = Action { label: "B".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--second".into()) };
+        let canonical = vec![a.clone(), b.clone()];
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("app".into(), vec![b.clone()], ResolvedQueryResultsLayout::new(false, 1), 1);
+        let saved = saved_row_receipt(&results, 0, &canonical, 9).unwrap();
+        let result = &mut results.actions[0];
+        assert!(saved_repair_matches(result, Some(&saved), 1, &b));
+        assert!(!saved_repair_matches(result, Some(&saved), 0, &a));
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &a));
+        assert!(!saved_repair_matches(result, None, 1, &b));
+        result.origin = LauncherResultOrigin::Missing { index: Some(1) };
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+        result.origin = LauncherResultOrigin::Provider("foreign".into());
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+    }
+
+    #[test]
+    fn todo_toggle_is_not_an_action_sheet_primary() {
+        let action = Action { label: "[ ] task".into(), desc: "Todo".into(), action: "todo:done:0".into(), args: None };
+        let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Todo), display_label: None, hide_description: false };
+        assert!(!primary_allowed(&result, &action, false, &[]));
+    }
+
+    #[test]
+    fn calendar_jump_is_not_an_action_sheet_primary() {
+        let action = Action { label: "Meeting".into(), desc: "Calendar".into(), action: "calendar:jump:2026-09-06".into(), args: None };
+        let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::CalendarJump { serial: 1, index: 0 }, display_label: None, hide_description: false };
+        assert!(!primary_allowed(&result, &action, false, &[]));
+    }
+
+    #[test]
+    fn receipt_rejects_changed_result_generation_payload_and_visibility() {
+        let action = Action {
+            label: "Hash".into(),
+            desc: "fixture".into(),
+            action: "hash".into(),
+            args: None,
+        };
+        let mut results = LauncherSearchResults::default();
+        let layout = ResolvedQueryResultsLayout::new(false, 1);
+        results.replace_test_actions("hash".into(), vec![action.clone()], layout, 1);
+        let generation = results.generation;
+        let result = results.actions[0].clone();
+        assert!(snapshot_matches(
+            &results, generation, 0, "hash", &result, 4, 4
+        ));
+        assert!(!snapshot_matches(
+            &results, generation, 0, "other", &result, 4, 4
+        ));
+        assert!(!snapshot_matches(
+            &results, generation, 0, "hash", &result, 4, 5
+        ));
+        results.actions[0].origin = LauncherResultOrigin::Provider("forged".into());
+        assert!(!snapshot_matches(
+            &results, generation, 0, "hash", &result, 4, 4
+        ));
+        results.actions[0].origin = LauncherResultOrigin::Saved;
+        results.actions[0].action.args = Some("changed".into());
+        assert!(!snapshot_matches(
+            &results, generation, 0, "hash", &result, 4, 4
+        ));
+        results.replace_test_actions("hash".into(), vec![action.clone()], layout, 1);
+        assert!(!snapshot_matches(
+            &results, generation, 0, "hash", &result, 4, 4
+        ));
+    }
+
+    #[test]
+    fn primary_execution_requires_saved_or_current_indexed_authority() {
+        let action = Action {
+            label: "App".into(),
+            desc: "fixture".into(),
+            action: r"C:\Apps\Tool.exe".into(),
+            args: None,
+        };
+        let mut result = LauncherSearchResult {
+            action: action.clone(),
+            origin: LauncherResultOrigin::Saved,
+            display_label: Some("app App".into()),
+            hide_description: false,
+        };
+        assert!(primary_allowed(&result, &action, false, &[]));
+        for target in [
+            r"C:\Apps\Notes.txt",
+            r"C:\Apps\Notes.rtf",
+            r"C:\Apps\Notes.pdf",
+            r"C:\Apps\Notes.docx",
+            r"C:\Apps\Notes.xlsx",
+            r"C:\Apps\Notes.pptx",
+            "https://example.com",
+            "http://example.com/path",
+        ] {
+            let admitted = Action {
+                action: target.into(),
+                ..action.clone()
+            };
+            result.action = admitted.clone();
+            assert!(primary_allowed(&result, &admitted, false, &[]), "saved target: {target}");
+            result.origin = LauncherResultOrigin::Provider("forged".into());
+            assert!(!primary_allowed(&result, &admitted, false, &[]));
+            result.origin = LauncherResultOrigin::Saved;
+        }
+        let shortcut = Action { action: r"C:\Apps\Link.lnk".into(), ..action.clone() };
+        result.action = shortcut.clone();
+        assert_eq!(primary_allowed(&result, &shortcut, false, &[]), cfg!(windows));
+        let folder = Action { action: r"C:\Apps\Folder".into(), ..action.clone() };
+        result.action = folder.clone();
+        assert!(!primary_allowed(&result, &folder, false, &[]));
+        assert_eq!(primary_allowed(&result, &folder, false, std::slice::from_ref(&folder)), cfg!(windows));
+        result.origin = LauncherResultOrigin::Provider("forged".into());
+        assert!(!primary_allowed(&result, &folder, false, std::slice::from_ref(&folder)));
+        result.origin = LauncherResultOrigin::Saved;
+        for target in [r"C:\Apps\Script.bat", "https://example.com/a b", "mailto:person@example.com"] {
+            let unsupported = Action { action: target.into(), ..action.clone() };
+            result.action = unsupported.clone();
+            assert!(!primary_allowed(&result, &unsupported, false, &[]), "unsupported target: {target}");
+        }
+        let mut args = shortcut.clone();
+        args.args = Some("--arg".into());
+        result.action = args.clone();
+        assert!(!primary_allowed(&result, &args, false, &[]));
+        result.action = action.clone();
+        result.origin = LauncherResultOrigin::Provider("forged".into());
+        assert!(!primary_allowed(&result, &action, false, &[]));
+        result.origin = LauncherResultOrigin::CachedCommand;
+        assert!(!primary_allowed(&result, &action, false, &[]));
+        let indexed_action = Action {
+            label: "Tool.exe".into(),
+            desc: r"\\?\C:\Apps\Tool.exe".into(),
+            action: r"\\?\C:\Apps\Tool.exe".into(),
+            args: None,
+        };
+        result.action = indexed_action.clone();
+        result.origin = LauncherResultOrigin::Indexed {
+            generation: 8,
+            index: 0,
+        };
+        let identity = super::super::indexed_applications::Identity {
+            generation: 8,
+            roots: vec![std::path::PathBuf::from(r"C:\Apps")],
+            raw_actions: std::sync::Arc::new(Vec::new()),
+            authority: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        #[cfg(windows)]
+        assert!(super::super::indexed_applications::row_matches(&indexed_action, &identity.roots));
+        let current = super::super::indexed_applications::admitted_result(
+            &result,
+            Some(&identity),
+            std::slice::from_ref(&indexed_action),
+        )
+        .is_some();
+        assert!(primary_allowed(&result, &indexed_action, current, &[]));
+        assert!(!primary_allowed(&result, &indexed_action, false, &[]));
+        result.origin = LauncherResultOrigin::Indexed {
+            generation: 9,
+            index: 0,
+        };
+        assert!(
+            super::super::indexed_applications::admitted_result(
+                &result,
+                Some(&identity),
+                std::slice::from_ref(&indexed_action),
+            )
+            .is_none()
+        );
+        let mut changed = indexed_action.clone();
+        changed.args = Some("changed".into());
+        assert!(!primary_allowed(&result, &changed, true, &[]));
+        let installed = Action {
+            label: "Hash".into(),
+            desc: "".into(),
+            action: "hash:open".into(),
+            args: None,
+        };
+        result.action = installed.clone();
+        result.origin = LauncherResultOrigin::CachedCommand;
+        assert!(primary_allowed(&result, &installed, false, &[]));
+    }
+
+    #[test]
+    fn saved_associations_resolve_stock_execute_in_action_sheet() {
+        use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry};
+        use std::collections::HashMap;
+
+        for target in [r"C:\Apps\Link.lnk", r"C:\Apps\Notes.txt", "https://example.com", r"C:\Apps\Folder"] {
+            let action = Action { label: "Saved".into(), desc: "fixture".into(), action: target.into(), args: None };
+            let saved = vec![action.clone()];
+            let folders = HashMap::new();
+            let bookmarks = HashMap::new();
+            let resolver = ActionTargetResolverContext::new(&folders, &bookmarks, &saved);
+            let resolved = ActionTargetResolver.resolve(&action, &resolver);
+            let context = ActionResolutionContext::new(ActionSurface::ActionSheet, "Saved");
+            let execute = UniversalActionRegistry.resolve(&resolved, &context).into_iter().find(|choice| {
+                matches!(&choice.operation, UniversalActionOperation::InvokePrimary(candidate) if candidate == &action)
+                    && choice.is_available()
+                    && choice.effective_presentation(ActionSurface::ActionSheet).visible
+            }).expect("stock registry must expose Execute");
+            let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Saved, display_label: None, hide_description: false };
+            let verified = if target.ends_with("Folder") { saved.as_slice() } else { &[] };
+            let admitted = match &execute.operation {
+                UniversalActionOperation::InvokePrimary(candidate) => primary_allowed(&result, candidate, false, verified),
+                _ => false,
+            };
+            let expected = !target.ends_with(".lnk") && !target.ends_with("Folder") || cfg!(windows);
+            assert_eq!(admitted, expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn action_sheet_keeps_navigation_and_yields_tab_and_nested_escape() {
+        for key in ["escape", "up", "down", "enter"] {
+            assert!(sheet_key_owned(key, false, false, true));
+        }
+        assert!(!sheet_key_owned("tab", false, false, true));
+        assert!(!sheet_key_owned("escape", false, true, true));
+        // After Tab reaches an action or Close, Enter belongs to that button.
+        assert!(!sheet_key_owned("enter", false, false, false));
+        assert!(sheet_key_owned("enter", true, false, false));
+        assert!(sheet_key_owned("enter", false, false, true));
+    }
+}

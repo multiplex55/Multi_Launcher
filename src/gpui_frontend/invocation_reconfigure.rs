@@ -1,0 +1,1367 @@
+//! Settled-turn GPUI adapter for the stock typed hotkey transaction.
+use super::*;
+use multi_launcher::hotkey::reconfiguration::{
+    AppliedHotkeyReconfiguration, HotkeyReconfigurationError as Error, HotkeyReconfigurationId,
+    HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
+};
+use multi_launcher::settings::{PlaybackChordSnapshot, Settings};
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcutInstallation, PlaybackShortcutReducer, PlaybackShortcutReplacementError, PlaybackShortcutRoute,
+};
+use multi_launcher::paste_sequence::{
+    HotkeyChord, SequenceDraft, SequenceHotkeyBinding, SequenceId, SequenceSnapshot, SequenceStore,
+    PASTE_SEQUENCES_FILE,
+};
+use multi_launcher::paste_sequence::admission::{ObservedPastePolicy, PhysicalPasteAvailability, PhysicalPastePolicy, physical_paste_bridge};
+
+fn exact_launcher_leaf(
+    prepared: &Option<String>,
+    requested: &Option<String>,
+    current: &Option<String>,
+) -> bool {
+    prepared == requested && prepared == current
+}
+
+fn launcher_only_candidate(current: &Settings, candidate: &Settings) -> bool {
+    current.quit_hotkey == candidate.quit_hotkey
+        && current.help_hotkey == candidate.help_hotkey
+        && current.recording_stop_hotkey == candidate.recording_stop_hotkey
+        && current.paste_sequence.next_hotkey == candidate.paste_sequence.next_hotkey
+        && current.paste_sequence.cancel_hotkey == candidate.paste_sequence.cancel_hotkey
+        && current
+            .enabled_plugins
+            .as_ref()
+            .is_none_or(|plugins| plugins.contains("paste_sequence"))
+            == candidate
+                .enabled_plugins
+                .as_ref()
+                .is_none_or(|plugins| plugins.contains("paste_sequence"))
+        && current.plugin_settings.get("screen_draw")
+            == candidate.plugin_settings.get("screen_draw")
+        && current.experimental_jump_mode_enabled == candidate.experimental_jump_mode_enabled
+        && current.jump_mode_activation_chord == candidate.jump_mode_activation_chord
+        && serde_json::to_value(&current.radial).ok()
+            == serde_json::to_value(&candidate.radial).ok()
+}
+
+struct Prepared {
+    id: HotkeyReconfigurationId,
+    generation: u64,
+    base_revision: u64,
+    fingerprint: RouteDependencies,
+    launcher: Hotkey,
+    hotkey_value: Option<String>,
+    candidate: Option<invocation::Installed>,
+    fallback: Option<invocation::Installed>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RouteDependencies {
+    stock: crate::HotkeyRouteDependencies,
+    jump_enabled: bool,
+    jump: JumpModeChord,
+}
+
+fn saved_bindings(root: &std::path::Path, settings: &Settings) -> Result<Vec<SequenceHotkeyBinding>, Error> {
+    if settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence")) {
+        return Ok(Vec::new());
+    }
+    SequenceStore::new(root.join(PASTE_SEQUENCES_FILE))
+        .load()
+        .map(|snapshot| snapshot.hotkey_bindings())
+        .map_err(|error| Error::Validation(error.to_string()))
+}
+
+fn read_route_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    let bindings = saved_bindings(root.path(), settings)?;
+    read_route_reservations_with_bindings(root, settings, &bindings)
+}
+
+fn read_route_reservations_with_bindings(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings, bindings: &[SequenceHotkeyBinding],
+) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    let radial = read_radial_reservations(root, settings)?;
+    let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
+        .map_err(|error| Error::Validation(error.to_string()))?;
+    crate::resolve_hotkey_route_reservations(settings, &radial, macros.as_ref(), Some(bindings))
+}
+
+fn read_radial_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings: &Settings,
+) -> Result<Arc<crate::RadialDocument>, Error> {
+    use multi_launcher::radial::store::{CandidateState, RadialStore, StoreError};
+    let store = RadialStore::new(root).map_err(|error| Error::Validation(error.to_string()))?;
+    let radial = if settings.radial.enabled {
+        match store.reload() {
+            Ok(document) => document,
+            Err(StoreError::Candidate(CandidateState::Missing | CandidateState::Empty)) => store.snapshot()
+                .map_err(|error| Error::Validation(error.to_string()))?,
+            Err(error) => return Err(Error::Validation(error.to_string())),
+        }
+    } else {
+        store.snapshot().map_err(|error| Error::Validation(error.to_string()))?
+    };
+    Ok(radial)
+}
+
+/// Run off the UI and polling threads. Recorder controls are reserved by the
+/// macro validator against macro triggers, but are not launcher registrations.
+pub(super) fn check_recorder_shortcut(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    path: &str,
+    document: &multi_launcher::mkmacro::MkMacroDocument,
+    action: multi_launcher::mkmacro::recorder_hotkeys::RecorderControlAction,
+) -> Result<(), String> {
+    Settings::with_current(path, |settings, _| {
+        let bindings = saved_bindings(root.path(), settings).map_err(|error| error.to_string())?;
+        let radial = read_radial_reservations(root, settings).map_err(|error| error.to_string())?;
+        let (_, routes, _) = crate::resolve_hotkey_route_reservations(
+            settings, &radial, Some(document), Some(&bindings),
+        ).map_err(|error| error.to_string())?;
+        let mut reserved = crate::reserved_launcher_hotkeys_with_sequences(settings, &routes);
+        if settings.radial.enabled {
+            reserved.extend(crate::radial_global_hotkey_reservations(settings, &radial));
+        }
+        use multi_launcher::mkmacro::recorder_hotkeys::RecorderControlAction::*;
+        let key = match action {
+            Toggle => Some(&document.settings.record_toggle_hotkey),
+            PauseResume => document.settings.recorder.pause_resume_hotkey.as_ref(),
+            Marker => document.settings.recorder.marker_hotkey.as_ref(),
+        }.ok_or_else(|| "The recorder binding was removed.".to_owned())?;
+        check_recorder_reservations(settings, key, &reserved)
+    })
+}
+
+fn check_recorder_reservations(
+    settings: &Settings,
+    key: &multi_launcher::mkmacro::MkHotkey,
+    reserved: &[(String, String)],
+) -> Result<(), String> {
+    let chord = multi_launcher::mkmacro::hotkeys::canonical_hotkey(key);
+    let Some(trigger) = parse_hotkey(&chord.replace("META+", "WIN+").replace(' ', "")) else {
+        // The recorder supports keys outside the launcher's trigger vocabulary.
+        return Ok(());
+    };
+    if let Some((owner, _)) = reserved.iter().find(|(_, other)| {
+        parse_hotkey(other).is_some_and(|other| crate::hotkeys_can_cofire(trigger, other))
+    }) {
+        return Err(format!("This shortcut can also activate {owner}."));
+    }
+    if settings.experimental_jump_mode_enabled
+        && let Some(conflict) = multi_launcher::hotkey::validation::jump_chord_conflict(
+            settings.jump_mode_activation_chord, [("MkMacro recorder", trigger)],
+        )
+    {
+        return Err(conflict);
+    }
+    Ok(())
+}
+
+pub(super) fn startup_playback_candidates(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+) -> Result<Vec<invocation::PlaybackShortcutRoute>, Error> {
+    if settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence"))
+    { return Ok(Vec::new()); }
+    let (_, routes, _) = read_route_reservations(root, settings)?;
+    Ok(supported_playback_routes(&routes, settings))
+}
+
+fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], settings: &Settings) -> Vec<invocation::PlaybackShortcutRoute> {
+    use crate::PasteSequenceHotkeyAction::{Cancel, Next, Start};
+    let physical_paste = parse_hotkey("Ctrl+V");
+    routes.iter().filter_map(|route| {
+        let shortcut = match route.action {
+            Next => invocation::PlaybackShortcut::Next,
+            Cancel => invocation::PlaybackShortcut::Cancel,
+            Start(id) => invocation::PlaybackShortcut::Start(id),
+        };
+        let hotkey = route.hotkey;
+        (multi_launcher::hotkey::launcher_invocation::vk_from_key(hotkey.key).is_some()
+            && physical_paste.is_some_and(|paste| !crate::hotkeys_can_cofire(hotkey, paste))
+            && !(settings.experimental_jump_mode_enabled && jump_chord_conflict(
+                settings.jump_mode_activation_chord, [("Paste Sequence shortcut", hotkey)],
+            ).is_some())
+            && !GPUI_BOUND_KEYS.iter().any(|binding| {
+                parse_gpui_bound_chord(binding.chord).is_some_and(|local| polling_hotkey_can_cofire_with_exact_binding(hotkey, local))
+            })).then_some((shortcut, hotkey))
+    }).collect()
+}
+
+type PlaybackChords = [Option<String>; 2];
+
+#[derive(Debug)]
+pub(super) struct PlaybackChordEditError {
+    pub(super) message: String,
+    pub(super) uncertain: bool,
+}
+
+impl PlaybackChordEditError {
+    fn refused(message: impl ToString) -> Self { Self { message: message.to_string(), uncertain: false } }
+    pub(super) fn uncertain(message: impl ToString) -> Self {
+        Self { message: format!("{} Restart to reconcile Playback Settings.", message.to_string()), uncertain: true }
+    }
+}
+
+enum PlaybackReplacement {
+    Applied(PlaybackShortcutInstallation),
+    NotApplied(String),
+    Unknown(String),
+}
+
+fn validated_playback_edit(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    active: (u64, Hotkey, Option<Hotkey>),
+    installed: &PlaybackShortcutInstallation,
+) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+    let (base, routes, _) = read_route_reservations(root, settings).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
+        settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
+    anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
+    let prepared = supported_playback_routes(&routes, settings).into_iter()
+        .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey })
+        .filter(|route| !matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+            || installed.routes.contains(route))
+        .collect::<Vec<_>>();
+    for (shortcut, configured) in [
+        (invocation::PlaybackShortcut::Next, &settings.paste_sequence.next_hotkey),
+        (invocation::PlaybackShortcut::Cancel, &settings.paste_sequence.cancel_hotkey),
+    ] {
+        if let Some(chord) = configured {
+            let expected = parse_hotkey(chord).ok_or_else(|| anyhow::anyhow!("Enter a valid {shortcut:?} shortcut."))?;
+            anyhow::ensure!(prepared.iter().any(|route| route.shortcut == shortcut && route.hotkey == expected),
+                "The {shortcut:?} shortcut conflicts with a reservation or cannot be installed.");
+        }
+    }
+    PlaybackShortcutReducer::new(prepared.clone(), |_| false).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(prepared)
+}
+
+fn replace_playback_installation(
+    owner: &invocation::Owner,
+    expected: &PlaybackShortcutInstallation,
+    routes: &[PlaybackShortcutRoute],
+) -> PlaybackReplacement {
+    let mut ticket = match owner.begin_playback_edit_replacement(expected, routes.to_vec()) {
+        Ok(ticket) => ticket,
+        Err(PlaybackShortcutReplacementError::Rejected { installed, reason }) if installed == *expected => {
+            return PlaybackReplacement::NotApplied(reason);
+        }
+        Err(error) => return PlaybackReplacement::Unknown(format!("Playback shortcut installation could not be confirmed: {error:?}")),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(result) = ticket.try_complete() {
+            return match result {
+                Ok(receipt) if receipt.request == ticket.request() && receipt.previous == *expected
+                    && receipt.installed.routes == routes
+                    && owner.playback_installation().is_some_and(|(_, installed)| installed == receipt.installed) =>
+                    PlaybackReplacement::Applied(receipt.installed),
+                _ => PlaybackReplacement::Unknown("Playback shortcut installation could not be confirmed.".into()),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    PlaybackReplacement::Unknown("The playback shortcut acknowledgement timed out.".into())
+}
+
+fn saved_start_routes(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    active: (u64, Hotkey, Option<Hotkey>), previous: &PlaybackShortcutInstallation,
+    snapshot: &SequenceSnapshot,
+    id: SequenceId,
+) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+    anyhow::ensure!(settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("paste_sequence")),
+        "Paste Sequences is disabled.");
+    let (base, routes, _) = read_route_reservations_with_bindings(root, settings, &snapshot.hotkey_bindings())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
+        settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
+    anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
+    let supported = supported_playback_routes(&routes, settings).into_iter()
+        .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey }).collect::<Vec<_>>();
+    let shortcut = invocation::PlaybackShortcut::Start(id);
+    let mut routes = previous.routes.iter().copied().filter(|route| route.shortcut != shortcut).collect::<Vec<_>>();
+    anyhow::ensure!(routes.iter().all(|route| supported.contains(route)), "Another acknowledged playback shortcut changed.");
+    if snapshot.sequence(id).and_then(|sequence| sequence.hotkey.as_ref()).is_some() {
+        let route = supported.iter().find(|route| route.shortcut == shortcut).copied()
+            .ok_or_else(|| anyhow::anyhow!("The start shortcut conflicts with a reservation or cannot be installed."))?;
+        routes.push(route);
+    }
+    PlaybackShortcutReducer::new(routes.clone(), |_| false).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(routes)
+}
+
+pub(super) enum SavedStartEdit {
+    Set(Option<HotkeyChord>),
+    Remove,
+}
+
+fn saved_start_binding_transaction(
+    store: &SequenceStore, content: SequenceSnapshot,
+    id: SequenceId, edit: SavedStartEdit,
+    previous: &PlaybackShortcutInstallation,
+    validate: impl Fn(&SequenceSnapshot) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
+    fence: impl FnOnce() -> anyhow::Result<()>,
+    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> (SequenceSnapshot, Result<(), PlaybackChordEditError>) {
+    let Some(sequence) = content.sequence(id) else { return (content, Err(PlaybackChordEditError::refused("Saved sequence disappeared before the binding edit."))); };
+    let mut candidate = content.clone();
+    let removing = matches!(&edit, SavedStartEdit::Remove);
+    match edit {
+        SavedStartEdit::Set(desired) => {
+            let mut draft = SequenceDraft::from_sequence(sequence);
+            draft.hotkey = desired;
+            if let Err(error) = candidate.upsert(draft) { return (content, Err(PlaybackChordEditError::refused(error))); }
+        }
+        SavedStartEdit::Remove => {
+            if sequence.hotkey.is_none() || !candidate.remove(id) {
+                return (content, Err(PlaybackChordEditError::refused("The saved start shortcut changed before removal.")));
+            }
+        }
+    }
+    let routes = match validate(&candidate) {
+        Ok(routes) => routes,
+        Err(error) => return (content, Err(PlaybackChordEditError::refused(error))),
+    };
+    if let Err(error) = fence() {
+        return (content, Err(PlaybackChordEditError::refused(error)));
+    }
+    if let Err(error) = store.commit(&mut candidate) {
+        return if store.load().is_ok_and(|fresh| fresh.hotkey_bindings() == content.hotkey_bindings()) {
+            (content, Err(PlaybackChordEditError::refused(error)))
+        } else {
+            (content, Err(PlaybackChordEditError::uncertain(error)))
+        };
+    }
+
+    let canonical_current = || store.load().ok().filter(|fresh| {
+        fresh.hotkey_bindings() == candidate.hotkey_bindings()
+            && (!removing || fresh.sequence(id).is_none())
+            && validate(&fresh).is_ok_and(|fresh_routes| fresh_routes == routes)
+    });
+    let mut restoration = None;
+    let failure = if canonical_current().is_none() {
+        PlaybackChordEditError::refused("The canonical shortcut reservations changed before installation.")
+    } else {
+        match replace(previous, &routes) {
+            PlaybackReplacement::Applied(installed) => {
+                if let Some(fresh) = canonical_current() {
+                    return (if removing { fresh } else { candidate }, Ok(()));
+                }
+                restoration = Some(installed);
+                PlaybackChordEditError::refused("The canonical shortcut reservations changed during installation.")
+            }
+            PlaybackReplacement::NotApplied(reason) => PlaybackChordEditError::refused(reason),
+            PlaybackReplacement::Unknown(reason) => return (candidate, Err(PlaybackChordEditError::uncertain(reason))),
+        }
+    };
+    if let Some(installed) = restoration
+        && !matches!(replace(&installed, &previous.routes), PlaybackReplacement::Applied(restored) if restored.routes == previous.routes)
+    {
+        return (candidate, Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")));
+    }
+    if let Err(error) = store.rollback_if_revision(candidate.revision(), &content) {
+        return (candidate, Err(PlaybackChordEditError::uncertain(format!("{} The saved binding could not be rolled back: {error}.", failure.message))));
+    }
+    match store.load() {
+        Ok(restored) if candidate.revision().checked_add(1) == Some(restored.revision())
+            && restored.hotkey_bindings() == content.hotkey_bindings() => (restored, Err(failure)),
+        _ => (content, Err(PlaybackChordEditError::uncertain("The restored sequence revision could not be confirmed."))),
+    }
+}
+
+pub(super) fn edit_saved_start_binding(
+    owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
+    store: &SequenceStore, content: SequenceSnapshot,
+    id: SequenceId, edit: SavedStartEdit,
+    admission: &RestartAdmission,
+) -> (SequenceSnapshot, Result<(), PlaybackChordEditError>) {
+    let Some((_, previous)) = owner.playback_installation() else {
+        return (content, Err(PlaybackChordEditError::refused("The playback shortcut observer is unavailable.")));
+    };
+    let Some(active) = owner.active_routes() else { return (content, Err(PlaybackChordEditError::refused("The launcher shortcut owner is unavailable."))); };
+    let fenced = std::cell::Cell::new(false);
+    let result = saved_start_binding_transaction(store, content, id, edit, &previous,
+        |snapshot| Settings::with_current(path, |settings, _| {
+            if admission.is_fenced() || owner.active_routes() != Some(active) {
+                return Err("The launcher shortcut owner changed.".into());
+            }
+            saved_start_routes(root, settings, active, &previous, snapshot, id).map_err(|error| error.to_string())
+        }).map_err(anyhow::Error::msg),
+        || {
+            anyhow::ensure!(!admission.is_fenced() && owner.active_routes() == Some(active)
+                && owner.playback_installation().is_some_and(|(_, installed)| installed == previous),
+                "The acknowledged playback shortcut owner changed.");
+            physical_paste_bridge().begin_source_publication();
+            fenced.set(true);
+            Ok(())
+        },
+        |expected, routes| replace_playback_installation(owner, expected, routes),
+    );
+    if fenced.get() && !result.1.as_ref().is_err_and(|error| error.uncertain) {
+        physical_paste_bridge().finish_source_publication();
+        let _ = settle_passive_policy(owner, root, path, admission);
+    }
+    result
+}
+
+pub(super) type PlaybackChordOutcome = (
+    Result<PlaybackChordSnapshot, PlaybackChordEditError>,
+    Option<PlaybackShortcutInstallation>,
+);
+
+fn playback_chord_transaction(
+    path: &str, prior: &PlaybackChordSnapshot, desired: PlaybackChords, previous: &PlaybackShortcutInstallation,
+    validate: impl Fn(&Settings) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
+    current: impl Fn() -> bool, fence: impl Fn(),
+    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> PlaybackChordOutcome {
+    let candidate = match prior.replacement(desired) {
+        Ok(candidate) => candidate,
+        Err(error) => return (Err(PlaybackChordEditError::refused(error)), Some(previous.clone())),
+    };
+    let mut routes = Vec::new();
+    let write_admitted = std::cell::Cell::new(false);
+    let persist = Settings::compare_exchange_playback_chords(path, prior, &candidate, |settings| {
+        routes = validate(settings)?;
+        Ok(())
+    }, || {
+        if !current() { return false; }
+        fence();
+        write_admitted.set(true);
+        true
+    });
+    let written = match persist {
+        Ok((written, _)) => written,
+        Err(error) => {
+            if !write_admitted.get() || Settings::playback_chord_snapshot(path).is_ok_and(|observed| observed == *prior) {
+                return (Err(PlaybackChordEditError::refused(error)), Some(previous.clone()));
+            }
+            return (Err(PlaybackChordEditError::uncertain(error)), None);
+        }
+    };
+    let inverse = |reason: String, confirmed: PlaybackShortcutInstallation| match Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current) {
+        Ok(_) => (Err(PlaybackChordEditError::refused(reason)), Some(confirmed)),
+        Err(error) => (Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))), None),
+    };
+    let canonical_current = || Settings::with_exact_playback_chords(path, &written, |settings| {
+        Ok(current() && validate(settings)? == routes)
+    }).unwrap_or(false);
+    if !canonical_current() {
+        return inverse("Shortcut reservations changed before installation.".into(), previous.clone());
+    }
+    match replace(previous, &routes) {
+        PlaybackReplacement::NotApplied(reason) => inverse(reason, previous.clone()),
+        PlaybackReplacement::Unknown(reason) => (Err(PlaybackChordEditError::uncertain(reason)), None),
+        PlaybackReplacement::Applied(installed) if canonical_current() => (Ok(written), Some(installed)),
+        PlaybackReplacement::Applied(installed) => match replace(&installed, &previous.routes) {
+            PlaybackReplacement::Applied(restored) if restored.routes == previous.routes =>
+                inverse("Shortcut reservations changed during installation. Prior shortcuts restored.".into(), restored),
+            _ => (Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")), None),
+        },
+    }
+}
+
+pub(super) fn save_playback_chords(
+    owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
+    baseline: PlaybackChordSnapshot, desired: PlaybackChords, admission: &RestartAdmission,
+    expected: Option<&PlaybackShortcutInstallation>,
+) -> PlaybackChordOutcome {
+    let Some((_, previous)) = owner.playback_installation() else {
+        return (Err(PlaybackChordEditError::refused("The playback shortcut observer is unavailable.")), None);
+    };
+    if expected.is_some_and(|expected| expected != &previous) {
+        return (Err(PlaybackChordEditError::uncertain("The playback shortcut installation changed before Save.")), None);
+    }
+    let Some(active) = owner.active_routes() else {
+        return (Err(PlaybackChordEditError::refused("The launcher shortcut owner is unavailable.")), None);
+    };
+    let fenced = std::cell::Cell::new(false);
+    let result = playback_chord_transaction(path, &baseline, desired, &previous,
+        |settings| validated_playback_edit(root, settings, active, &previous),
+        || !admission.is_fenced() && owner.active_routes() == Some(active),
+        || if !fenced.replace(true) { physical_paste_bridge().begin_source_publication(); },
+        |expected, routes| replace_playback_installation(owner, expected, routes),
+    );
+    if fenced.get() && result.1.is_some() {
+        physical_paste_bridge().finish_source_publication();
+        let _ = settle_passive_policy(owner, root, path, admission);
+    }
+    result
+}
+
+#[derive(PartialEq)]
+struct PassivePolicySources {
+    routes: crate::HotkeyRouteDependencies,
+    bindings: Vec<SequenceHotkeyBinding>,
+    availability: PhysicalPasteAvailability,
+    paste_enabled: bool,
+}
+
+fn passive_policy_sources(settings: &Settings, bindings: Vec<SequenceHotkeyBinding>) -> Result<PassivePolicySources, &'static str> {
+    if settings.radial.enabled
+        || settings.experimental_jump_mode_enabled
+        || settings.enabled_plugins.as_ref().is_none_or(|plugins| {
+            plugins.contains("mkmacro") || plugins.contains("MultiManager")
+        })
+    {
+        return Err("unfenced configured sources");
+    }
+    let radial = crate::RadialDocument::starter();
+    let (routes, sequences, _) = crate::resolve_hotkey_route_reservations(settings, &radial, None, Some(&bindings))
+        .map_err(|_| "canonical route validation failed")?;
+    Ok(PassivePolicySources {
+        routes: crate::HotkeyRouteDependencies::from_routes(settings, &routes, &sequences),
+        bindings,
+        availability: crate::physical_paste_availability(settings, &radial, None, &sequences),
+        paste_enabled: settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("paste_sequence")),
+    })
+}
+
+pub(super) fn settle_passive_policy(
+    owner: &invocation::Owner,
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings_path: &str,
+    admission: &RestartAdmission,
+) -> Option<ObservedPastePolicy> {
+    let bridge = physical_paste_bridge();
+    let revision = bridge.route_revision();
+    let Some(observer_epoch) = bridge.live_observer_epoch() else {
+        tracing::info!(availability = "unknown", cause = "observer unavailable", acknowledged = false, "GPUI physical paste policy settlement");
+        return None;
+    };
+    let active = owner.active_routes()?;
+    let result = Settings::with_current(settings_path, |settings, recheck| {
+        let read_sources = |settings: &Settings| {
+            let bindings = saved_bindings(root.path(), settings).map_err(|_| "saved bindings unreadable")?;
+            passive_policy_sources(settings, bindings)
+        };
+        let (availability, cause, paste_enabled) = match read_sources(settings) {
+            Ok(sources) => {
+                let latest = recheck().map_err(|_| "Settings recheck failed".to_owned())?;
+                match read_sources(&latest) {
+                    Ok(check) if check == sources && active.1 == sources.routes.launcher
+                        && active.2 == sources.routes.help => (sources.availability, "canonical sources matched", sources.paste_enabled),
+                    _ => (PhysicalPasteAvailability::Unknown, "canonical sources or polling routes changed", false),
+                }
+            }
+            Err(cause) => (PhysicalPasteAvailability::Unknown, cause, false),
+        };
+        let class = match availability {
+            PhysicalPasteAvailability::Unknown => "unknown",
+            PhysicalPasteAvailability::Available => "available",
+            PhysicalPasteAvailability::Conflict { .. } => "conflict",
+        };
+        let policy = PhysicalPastePolicy { revision, availability };
+        let acknowledged = owner.acknowledge_physical_paste_policy(active, observer_epoch, &policy, admission);
+        let proof = (acknowledged && paste_enabled).then(|| bridge.observed_paste_policy(revision, observer_epoch)).flatten();
+        Ok((class, cause, acknowledged, proof))
+    });
+    let (availability, cause, acknowledged, proof) = result.unwrap_or(("unknown", "Settings unreadable", false, None));
+    tracing::info!(availability, cause, acknowledged, "GPUI physical paste policy settlement");
+    proof
+}
+
+pub(super) struct Runtime {
+    owner: Arc<invocation::Owner>,
+    root: multi_launcher::platform::app_data::AppDataRoot,
+    settings_path: String,
+    visibility: RootVisibility,
+    native: NativeWindow,
+    admission: Arc<RestartAdmission>,
+    wake: Sender<()>,
+    prepared: Option<Prepared>,
+    applied: Option<HotkeyReconfigurationId>,
+    deferred: Option<HotkeyRuntimeMessage>,
+}
+
+/// Survives the GPUI task and owns the receiver until Settings workers settle.
+pub(super) struct Coordinator {
+    receiver: multi_launcher::hotkey::reconfiguration::HotkeyReconfigurationReceiver,
+    runtime: Runtime,
+    pending: Option<HotkeyRuntimeMessage>,
+    claimed: Option<HotkeyRuntimeMessage>,
+    queued: std::collections::VecDeque<HotkeyRuntimeMessage>,
+}
+
+impl Coordinator {
+    pub fn new(
+        receiver: multi_launcher::hotkey::reconfiguration::HotkeyReconfigurationReceiver,
+        runtime: Runtime,
+    ) -> Self {
+        Self {
+            receiver,
+            runtime,
+            pending: None,
+            claimed: None,
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+    pub fn next(&mut self) -> Option<HotkeyRuntimeMessage> {
+        if let Some(message) = self.claimed.take() {
+            if self.pending.is_none() {
+                self.pending = Some(message);
+            } else {
+                self.queued.push_front(message);
+            }
+        }
+        if let Some(HotkeyRuntimeMessage::Apply(application)) = self.pending.as_ref() {
+            let id = application.request_id();
+            if let Some(index) = self.queued.iter().position(|message| matches!(message, HotkeyRuntimeMessage::Cancel(cancellation) if cancellation.request_id() == id)) {
+                return self.queued.remove(index);
+            }
+            while let Ok(Some(message)) = self.receiver.try_recv() {
+                match message {
+                    HotkeyRuntimeMessage::Cancel(cancellation)
+                        if cancellation.request_id() == id =>
+                    {
+                        return Some(HotkeyRuntimeMessage::Cancel(cancellation));
+                    }
+                    other => self.queued.push_back(other),
+                }
+            }
+        }
+        self.pending
+            .take()
+            .or_else(|| self.queued.pop_front())
+            .or_else(|| self.receiver.try_recv().ok().flatten())
+    }
+    pub fn stage_next(&mut self) -> bool {
+        if self.claimed.is_none() {
+            self.claimed = self.next();
+        }
+        self.claimed.is_some()
+    }
+    pub fn unclaim(&mut self) {
+        if let Some(message) = self.claimed.take() {
+            self.defer(message);
+        }
+    }
+    pub fn handle_claimed(&mut self) {
+        if let Some(message) = self.claimed.take() {
+            self.handle(message);
+        }
+    }
+    pub fn defer(&mut self, message: HotkeyRuntimeMessage) {
+        if self.pending.is_some() {
+            self.queued.push_front(message);
+        } else {
+            self.pending = Some(message);
+        }
+    }
+    pub fn handle(&mut self, message: HotkeyRuntimeMessage) {
+        if let HotkeyRuntimeMessage::Cancel(mut cancellation) = message {
+            let id = cancellation.request_id();
+            if self.pending.as_ref().is_some_and(|message| matches!(message, HotkeyRuntimeMessage::Apply(application) if application.request_id() == id)) {
+                cancellation.defer_terminal();
+                if let Some(HotkeyRuntimeMessage::Apply(application)) = self.pending.take() {
+                    if self.runtime.prepared.as_ref().is_some_and(|prepared| prepared.id == id) { self.runtime.prepared = None; }
+                    let _ = application.complete_restored(Error::TransactionCancelled);
+                }
+                return;
+            }
+            self.runtime
+                .handle(HotkeyRuntimeMessage::Cancel(cancellation));
+            return;
+        }
+        self.runtime.handle(message);
+        if let Some(message) = self.runtime.take_deferred() {
+            self.pending = Some(message);
+        }
+    }
+    pub fn wait_and_drain(&mut self, timeout: Duration) {
+        let message = self
+            .next()
+            .or_else(|| self.receiver.recv_timeout(timeout).ok().flatten());
+        if let Some(message) = message {
+            self.handle(message);
+        }
+    }
+}
+
+impl Runtime {
+    pub fn new(
+        owner: Arc<invocation::Owner>,
+        root: multi_launcher::platform::app_data::AppDataRoot,
+        settings_path: String,
+        visibility: RootVisibility,
+        native: NativeWindow,
+        admission: Arc<RestartAdmission>,
+        wake: Sender<()>,
+    ) -> Self {
+        Self {
+            owner,
+            root,
+            settings_path,
+            visibility,
+            native,
+            admission,
+            wake,
+            prepared: None,
+            applied: None,
+            deferred: None,
+        }
+    }
+
+    pub fn take_deferred(&mut self) -> Option<HotkeyRuntimeMessage> {
+        self.deferred.take()
+    }
+
+    fn listener(
+        &self,
+        launcher: Hotkey,
+        help: Option<Hotkey>,
+    ) -> Result<invocation::Installed, Error> {
+        let launcher = Arc::new(HotkeyTrigger::new(launcher));
+        let visibility = self.visibility.clone();
+        let native = self.native;
+        let admission = self.admission.clone();
+        let quick_help = help.map(|hotkey| {
+            Arc::new(HotkeyTrigger::new_scoped(hotkey, move || {
+                if admission.is_fenced() {
+                    None
+                } else {
+                    visibility.current_visible_revision(native)
+                }
+            }))
+        });
+        let mut triggers = vec![launcher.clone()];
+        triggers.extend(quick_help.iter().cloned());
+        let listener =
+            HotkeyTrigger::prepare_listener(triggers, "gpui-prepared", self.wake.clone())
+                .map_err(Error::ListenerPreparation)?;
+        Ok(invocation::Installed {
+            revision: 0,
+            listener,
+            launcher,
+            quick_help,
+        })
+    }
+
+    fn reservations(&self, settings: &Settings) -> Result<(Hotkey, RouteDependencies), Error> {
+        let (routes, sequences, _) = read_route_reservations(&self.root, settings)?;
+        if legacy_virtual_key(routes.launcher.key).is_none() {
+            return Err(Error::Validation(
+                "launcher key is unsupported by the GPUI polling listener".into(),
+            ));
+        }
+        let fingerprint = RouteDependencies {
+            stock: crate::HotkeyRouteDependencies::from_routes(settings, &routes, &sequences),
+            jump_enabled: settings.experimental_jump_mode_enabled,
+            jump: settings.jump_mode_activation_chord,
+        };
+        Ok((routes.launcher, fingerprint))
+    }
+
+    pub fn handle(&mut self, message: HotkeyRuntimeMessage) {
+        match message {
+            HotkeyRuntimeMessage::Prepare(request) => {
+                let id = request.request_id();
+                let result = (|| {
+                    if self.admission.is_fenced() || self.prepared.is_some() {
+                        return Err(Error::InvalidPhase);
+                    }
+                    if request.sequence_hotkey_bindings().is_some() {
+                        return Err(Error::Validation(
+                            "only the launcher shortcut can be changed".into(),
+                        ));
+                    }
+                    let active = self
+                        .owner
+                        .active_routes()
+                        .ok_or(Error::RuntimeUnavailable)?;
+                    let current = Settings::read_current(&self.settings_path)
+                        .map_err(|error| Error::Validation(error.to_string()))?;
+                    let proposed = request.settings().clone();
+                    if !launcher_only_candidate(&current, &proposed) {
+                        return Err(Error::Validation(
+                            "only the launcher shortcut can be changed".into(),
+                        ));
+                    }
+                    if current.hotkey() != active.1 {
+                        return Err(Error::StaleGeneration);
+                    }
+                    let (launcher, fingerprint) = self.reservations(&proposed)?;
+                    if self.owner.playback_replacement_fenced() || self.owner.playback_edit_blocked() {
+                        return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
+                    }
+                    if self.owner.playback_route_conflicts(launcher) {
+                        return Err(Error::Validation(
+                            "launcher shortcut conflicts with an active Paste Sequence shortcut".into(),
+                        ));
+                    }
+                    let proposed_help = admit_quick_help_shortcut(
+                        proposed.help_hotkey.as_deref(),
+                        launcher,
+                        proposed.experimental_jump_mode_enabled,
+                        proposed.jump_mode_activation_chord,
+                    )
+                    .shortcut
+                    .map(|shortcut| shortcut.hotkey);
+                    if active.2.is_some() && proposed_help != active.2 {
+                        return Err(Error::Validation(
+                            "launcher shortcut conflicts with the current Quick Help route".into(),
+                        ));
+                    }
+                    let generation = active.0.checked_add(1).ok_or_else(|| {
+                        Error::RuntimeTransition("hotkey generation exhausted".into())
+                    })?;
+                    let candidate = self.listener(launcher, active.2)?;
+                    let fallback = self.listener(active.1, active.2)?;
+                    Ok(Prepared {
+                        id,
+                        generation,
+                        base_revision: active.0,
+                        fingerprint,
+                        launcher,
+                        hotkey_value: proposed.hotkey.clone(),
+                        candidate: Some(candidate),
+                        fallback: Some(fallback),
+                    })
+                })();
+                match result {
+                    Ok(prepared) => {
+                        let acknowledgement = PreparedHotkeyReconfiguration {
+                            request_id: id,
+                            generation: HotkeyRuntimeGeneration(prepared.generation),
+                            shared_invocation: false,
+                        };
+                        self.prepared = Some(prepared);
+                        if request.complete(Ok(acknowledgement)).is_err() {
+                            self.prepared = None;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = request.complete(Err(error));
+                    }
+                }
+            }
+            HotkeyRuntimeMessage::Apply(request) => {
+                let Some(mut prepared) = self.prepared.take() else {
+                    let _ = request.complete_restored(Error::StaleGeneration);
+                    return;
+                };
+                if request.request_id() != prepared.id
+                    || request.generation().0 != prepared.generation
+                {
+                    self.prepared = Some(prepared);
+                    let _ = request.complete_restored(Error::StaleGeneration);
+                    return;
+                }
+                let mut owner_error: Option<(bool, String)> = None;
+                let claim = Settings::with_current(&self.settings_path, |current, recheck| {
+                    if self.admission.is_fenced() || self.owner.playback_edit_blocked() {
+                        return Err("hotkey transaction cancelled".into());
+                    }
+                    if !exact_launcher_leaf(
+                        &prepared.hotkey_value,
+                        &request.settings().hotkey,
+                        &current.hotkey,
+                    ) || current.hotkey() != prepared.launcher
+                        || !launcher_only_candidate(current, request.settings())
+                    {
+                        return Err("hotkey settings changed before Apply".into());
+                    }
+                    let (launcher, fingerprint) = self
+                        .reservations(current)
+                        .map_err(|error| error.to_string())?;
+                    if launcher != prepared.launcher || fingerprint != prepared.fingerprint {
+                        return Err("hotkey reservations changed before Apply".into());
+                    }
+                    let latest = recheck()?;
+                    if !exact_launcher_leaf(
+                        &prepared.hotkey_value,
+                        &request.settings().hotkey,
+                        &latest.hotkey,
+                    ) || latest.hotkey() != prepared.launcher
+                        || !launcher_only_candidate(&latest, current)
+                    {
+                        return Err("hotkey settings changed before replacement".into());
+                    }
+                    match self.owner.replace(
+                        prepared.base_revision,
+                        &mut prepared.candidate,
+                        &mut prepared.fallback,
+                        |claim| {
+                            self.admission
+                                .claim_if_unfenced(|| {
+                                    self.visibility.claim_without_visibility_request(claim)
+                                })
+                                .flatten()
+                        },
+                    ) {
+                        Ok(result) => Ok(result),
+                        Err(error) => {
+                            owner_error = Some(error);
+                            Err("hotkey listener transition failed".into())
+                        }
+                    }
+                });
+                match claim {
+                    Ok(None) => {
+                        self.prepared = Some(prepared);
+                        self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
+                    }
+                    Ok(Some(generation)) if generation == prepared.generation => {
+                        self.applied = Some(prepared.id);
+                        let _ = request.complete_applied(AppliedHotkeyReconfiguration {
+                            request_id: prepared.id,
+                            generation: HotkeyRuntimeGeneration(generation),
+                        });
+                        let _ = settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
+                    }
+                    Ok(Some(_)) => {
+                        let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(
+                            "unexpected active generation".into(),
+                        ));
+                    }
+                    Err(error) => match owner_error {
+                        Some((false, detail)) => {
+                            let _ = request
+                                .complete_restoration_unavailable(Error::RuntimeTransition(detail));
+                        }
+                        Some((true, detail)) => {
+                            let _ = request.complete_restored(Error::RuntimeTransition(detail));
+                        }
+                        None => {
+                            let _ = request.complete_restored(Error::RuntimeTransition(error));
+                        }
+                    },
+                }
+            }
+            HotkeyRuntimeMessage::Cancel(mut request) => {
+                if self.applied == Some(request.request_id()) {
+                    request.defer_terminal();
+                } else {
+                    if self
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|prepared| prepared.id == request.request_id())
+                    {
+                        self.prepared = None;
+                    }
+                    let _ = request.complete_restored(Error::TransactionCancelled);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
+    use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
+    use multi_launcher::settings::Settings;
+
+    fn shortcut_transaction_fixture() -> (tempfile::TempDir, String, super::PlaybackShortcutInstallation) {
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutGeneration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json").to_string_lossy().into_owned();
+        std::fs::write(&path, br#"{"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":true,"opaque":123456789012345678901}}"#).unwrap();
+        let installation = super::PlaybackShortcutInstallation {
+            generation: PlaybackShortcutGeneration { observer: 1, routes: 1 }, routes: Vec::new(),
+        };
+        (directory, path, installation)
+    }
+
+    fn fake_playback_route_validation(settings: &Settings) -> anyhow::Result<Vec<super::PlaybackShortcutRoute>> {
+        use super::invocation::PlaybackShortcut::Next;
+        Ok(settings.paste_sequence.next_hotkey.as_deref().map(|chord| super::PlaybackShortcutRoute {
+            shortcut: Next, hotkey: super::parse_hotkey(chord).unwrap(),
+        }).into_iter().collect())
+    }
+
+    #[test]
+    fn saved_start_binding_set_and_clear_preserve_other_installed_routes() {
+        use super::invocation::PlaybackShortcut::{Next, Start};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        let (directory, path, mut previous) = shortcut_transaction_fixture();
+        let root = AppDataRoot::from_settings_path(&path).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.help_hotkey = None;
+        settings.paste_sequence.next_hotkey = Some("F15".into());
+        settings.paste_sequence.cancel_hotkey = None;
+        let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let mut draft = SequenceDraft::new("First", vec![Step::LiteralText { text: "fixture".into() }]);
+        draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+        let id = snapshot.upsert(draft.clone()).unwrap();
+        draft.hotkey = Some(HotkeyChord::new("F14").unwrap());
+        let sibling = snapshot.upsert(draft).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let route = |shortcut, chord| super::PlaybackShortcutRoute { shortcut, hotkey: super::parse_hotkey(chord).unwrap() };
+        let others = [route(Next, "F15"), route(Start(sibling), "F14")];
+        previous.routes = [others.as_slice(), &[route(Start(id), "F13")]].concat();
+        for desired in [Some("Ctrl+F10"), None] {
+            let mut expected = others.to_vec();
+            if let Some(chord) = desired { expected.push(route(Start(id), chord)); }
+            let (saved, result) = super::saved_start_binding_transaction(&store, snapshot, id,
+                super::SavedStartEdit::Set(desired.map(|chord| HotkeyChord::new(chord).unwrap())), &previous,
+                |candidate| super::saved_start_routes(&root, &settings, (1, settings.hotkey(), None), &previous, candidate, id),
+                || Ok(()), |prior, routes| {
+                    assert_eq!(*prior, previous);
+                    assert_eq!(routes, expected);
+                    let mut installed = prior.clone();
+                    installed.routes = routes.to_vec();
+                    super::PlaybackReplacement::Applied(installed)
+                });
+            result.unwrap();
+            assert_eq!(store.load().unwrap().sequence(id).unwrap().hotkey.as_ref().map(HotkeyChord::as_str), desired);
+            previous.routes = expected;
+            snapshot = saved;
+        }
+        let (saved, result) = super::saved_start_binding_transaction(&store, snapshot, sibling,
+            super::SavedStartEdit::Remove, &previous,
+            |candidate| super::saved_start_routes(&root, &settings, (1, settings.hotkey(), None), &previous, candidate, sibling),
+            || Ok(()), |prior, routes| {
+                assert_eq!(routes, &others[..1]);
+                assert!(store.load().unwrap().sequence(sibling).is_none());
+                let mut installed = prior.clone();
+                installed.routes = routes.to_vec();
+                super::PlaybackReplacement::Applied(installed)
+            });
+        result.unwrap();
+        assert!(saved.sequence(sibling).is_none());
+        assert!(saved.sequence(id).is_some());
+    }
+
+    #[test]
+    fn saved_start_binding_inverse_preserves_saved_content_and_requires_exact_revision() {
+        for (concurrent_edit, lost_receipt) in [(false, false), (true, false), (false, true)] {
+            let (directory, _, previous) = shortcut_transaction_fixture();
+            let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+            let mut content = store.load().unwrap();
+            let mut draft = SequenceDraft::new("Edited content", vec![Step::LiteralText { text: "fixture".into() }]);
+            draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+            let id = content.upsert(draft).unwrap();
+            store.commit(&mut content).unwrap();
+            let content_revision = content.revision();
+            let (settled, result) = super::saved_start_binding_transaction(&store, content, id,
+                super::SavedStartEdit::Set(Some(HotkeyChord::new("Ctrl+F10").unwrap())), &previous, |_| Ok(Vec::new()),
+                || {
+                    let prior = store.load().unwrap();
+                    assert_eq!(prior.sequence(id).unwrap().name, "Edited content");
+                    assert_eq!(prior.sequence(id).unwrap().hotkey.as_ref().unwrap().as_str(), "F13");
+                    Ok(())
+                }, |_, _| {
+                    if concurrent_edit {
+                        let mut sibling = store.load().unwrap();
+                        sibling.upsert(SequenceDraft::new("Concurrent sibling", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+                        store.commit(&mut sibling).unwrap();
+                    }
+                    if lost_receipt { super::PlaybackReplacement::Unknown("lost receipt".into()) }
+                    else { super::PlaybackReplacement::NotApplied("refused".into()) }
+                });
+            let uncertain = concurrent_edit || lost_receipt;
+            assert_eq!(result.unwrap_err().uncertain, uncertain);
+            let canonical = store.load().unwrap();
+            let sequence = canonical.sequence(id).unwrap();
+            assert_eq!(sequence.name, "Edited content");
+            assert_eq!(sequence.hotkey.as_ref().unwrap().as_str(), if uncertain { "Ctrl+F10" } else { "F13" });
+            assert_eq!(canonical.saved_sequence_catalog().sequences.len(), if concurrent_edit { 2 } else { 1 });
+            assert_eq!(settled.revision(), content_revision + if uncertain { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn bound_saved_remove_requires_revision_and_only_rolls_back_confirmed_no_apply() {
+        for (stale, lost_receipt) in [(true, false), (false, false), (false, true)] {
+            let (directory, _, previous) = shortcut_transaction_fixture();
+            let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+            let mut before = store.load().unwrap();
+            let mut draft = SequenceDraft::new("Bound", vec![Step::LiteralText { text: "fixture".into() }]);
+            draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+            let id = before.upsert(draft).unwrap();
+            store.commit(&mut before).unwrap();
+            if stale {
+                let mut newer = before.clone();
+                newer.upsert(SequenceDraft::new("Sibling", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+                store.commit(&mut newer).unwrap();
+            }
+            let (settled, result) = super::saved_start_binding_transaction(&store, before, id,
+                super::SavedStartEdit::Remove, &previous, |_| Ok(Vec::new()), || Ok(()), |_, _| {
+                    assert!(!stale);
+                    assert!(store.load().unwrap().sequence(id).is_none());
+                    if lost_receipt { super::PlaybackReplacement::Unknown("lost receipt".into()) }
+                    else { super::PlaybackReplacement::NotApplied("refused".into()) }
+                });
+            assert_eq!(result.unwrap_err().uncertain, lost_receipt);
+            assert_eq!(settled.sequence(id).is_none(), lost_receipt);
+            let canonical = store.load().unwrap();
+            assert_eq!(canonical.sequence(id).is_none(), lost_receipt);
+            assert_eq!(canonical.sequences().len(), if stale { 2 } else if lost_receipt { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn playback_shortcut_transaction_requires_current_baseline_and_exact_native_adoption() {
+        let (_directory, path, previous) = shortcut_transaction_fixture();
+        let desired = [Some("F13".into()), None];
+        let fenced = std::cell::Cell::new(false);
+        let (_, opened) = Settings::read_current_with_playback_chords(&path).unwrap();
+        let opened = opened.unwrap();
+        let (result, installation) = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || fenced.set(true), |prior, routes| {
+                assert!(fenced.get());
+                assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
+                let mut installed = prior.clone();
+                installed.generation.routes += 1;
+                installed.routes = routes.to_vec();
+                super::PlaybackReplacement::Applied(installed)
+            });
+        let result = result.unwrap();
+        assert_eq!(installation.unwrap().generation.routes, previous.generation.routes + 1);
+        assert_eq!(result.chords, desired);
+        let edited = std::fs::read_to_string(&path).unwrap().replace(r#""F13""#, r#""\u004613""#);
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, result.chords);
+        let stale = super::playback_chord_transaction(&path, &result, [None, None], &previous,
+            fake_playback_route_validation, || true, || panic!("stale raw edit cannot fence"), |_, _| panic!("stale raw edit cannot install"));
+        assert!(stale.0.is_err_and(|error| !error.uncertain));
+        assert_eq!(stale.1, Some(previous));
+    }
+
+    #[test]
+    fn playback_shortcut_inverse_preserves_new_sibling_and_lost_receipt_keeps_candidate() {
+        use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
+        let (_directory, path, previous) = shortcut_transaction_fixture();
+        let desired = [Some("F13".into()), None];
+        let opened = Settings::playback_chord_snapshot(&path).unwrap();
+        let refused = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || {}, |_, _| {
+                Settings::save_scoped_preferences_checked(&path, &[ScopedSettingChange {
+                    field: ScopedSetting::PasteSequencesEscapeCancelEnabled,
+                    baseline: ScopedSettingValue::Bool(true), desired: ScopedSettingValue::Bool(false),
+                }]).unwrap();
+                super::PlaybackReplacement::NotApplied("Confirmed refusal".into())
+            });
+        assert!(refused.0.is_err_and(|error| !error.uncertain));
+        assert_eq!(refused.1.as_ref(), Some(&previous));
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, [None, None]);
+        assert!(!Settings::read_current(&path).unwrap().paste_sequence.escape_cancel_enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let lost = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || {}, |_, _| super::PlaybackReplacement::Unknown("Lost receipt.".into()));
+        assert!(lost.0.is_err_and(|error| error.uncertain && error.message.contains("Restart")));
+        assert!(lost.1.is_none());
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
+    }
+
+    #[test]
+    fn playback_shortcut_restore_returns_only_the_confirmed_effective_generation() {
+        for restore_confirmed in [true, false] {
+            let (_directory, path, previous) = shortcut_transaction_fixture();
+            let opened = Settings::playback_chord_snapshot(&path).unwrap();
+            let desired = [Some("F13".into()), None];
+            let replaced = std::cell::Cell::new(false);
+            let (result, installation) = super::playback_chord_transaction(
+                &path, &opened, desired.clone(), &previous,
+                |settings| if replaced.get() { Ok(Vec::new()) } else { fake_playback_route_validation(settings) },
+                || true, || {},
+                |from, routes| {
+                    let restoring = replaced.replace(true);
+                    if restoring {
+                        assert_eq!(from.generation.routes, previous.generation.routes + 1);
+                        assert_eq!(routes, previous.routes.as_slice());
+                        if !restore_confirmed {
+                            return super::PlaybackReplacement::Unknown("Unacknowledged restore".into());
+                        }
+                    }
+                    let mut installed = from.clone();
+                    installed.generation.routes += 1;
+                    installed.routes = routes.to_vec();
+                    super::PlaybackReplacement::Applied(installed)
+                },
+            );
+            assert!(result.is_err_and(|error| error.uncertain != restore_confirmed));
+            let stored = Settings::playback_chord_snapshot(&path).unwrap().chords;
+            if restore_confirmed {
+                let installed = installation.unwrap();
+                assert_eq!(installed.generation.routes, previous.generation.routes + 2);
+                assert_eq!(installed.routes, previous.routes);
+                assert_eq!(stored, opened.chords);
+            } else {
+                assert!(installation.is_none());
+                assert_eq!(stored, desired);
+            }
+        }
+    }
+
+    #[test]
+    fn recorder_shortcut_respects_launcher_and_saved_sequence_reservations() {
+        use multi_launcher::mkmacro::{MkHotkey, MkKey};
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let reserved = [
+            ("launcher".to_owned(), "F2".to_owned()),
+            ("Paste Sequence 7".to_owned(), "Ctrl+K".to_owned()),
+        ];
+        let mut chord = MkHotkey { key: MkKey::Function(2), modifiers: vec![MkKey::Shift] };
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).unwrap_err().contains("launcher"));
+        chord.key = MkKey::Character("K".into());
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).unwrap_err().contains("Paste Sequence"));
+        chord.key = MkKey::Function(9);
+        assert!(super::check_recorder_reservations(&settings, &chord, &reserved).is_ok());
+    }
+
+    #[test]
+    fn stock_default_playback_controls_are_startup_observer_candidates() {
+        use super::invocation::PlaybackShortcut::{Cancel, Next};
+        use multi_launcher::platform::app_data::AppDataRoot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        let preferences = multi_launcher::settings::PasteSequencePreferences::default();
+        let next = super::parse_hotkey(preferences.next_hotkey.as_deref().unwrap()).unwrap();
+        let cancel = super::parse_hotkey(preferences.cancel_hotkey.as_deref().unwrap()).unwrap();
+        assert_eq!(super::startup_playback_candidates(&root, &settings).unwrap(), [(Next, next), (Cancel, cancel)]);
+    }
+
+    #[test]
+    fn startup_playback_candidates_reserve_saved_start_and_exclude_physical_paste_overlap() {
+        use super::invocation::PlaybackShortcut::{Cancel, Next, Start};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        settings.paste_sequence.next_hotkey = Some("Ctrl+Alt+F10".into());
+        settings.paste_sequence.cancel_hotkey = Some("Ctrl+Alt+F11".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        assert_eq!(routes, [(Next, super::parse_hotkey("Ctrl+Alt+F10").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+
+        let store = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let id = snapshot.upsert(SequenceDraft {
+            id: None, name: "Saved reservation".into(), hotkey: Some(HotkeyChord::new("Ctrl+Alt+F10").unwrap()),
+            mode: PlaybackMode::ManualAdvance, delay_ms: 0, steps: vec![Step::LiteralText { text: "fixture".into() }],
+        }).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        assert!(super::startup_playback_candidates(&root, &settings).is_err());
+        settings.paste_sequence.next_hotkey = Some("F13".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        let saved_start = (Start(id), super::parse_hotkey("Ctrl+Alt+F10").unwrap());
+        assert_eq!(routes, [saved_start, (Next, super::parse_hotkey("F13").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        settings.paste_sequence.next_hotkey = Some("Ctrl+V".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        assert_eq!(routes, [saved_start, (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        assert_eq!(super::startup_playback_candidates(&root, &settings).unwrap(), [saved_start]);
+        let mut changed = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        changed.hotkey = Some(HotkeyChord::new("Ctrl+V").unwrap());
+        snapshot.upsert(changed).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        assert!(super::startup_playback_candidates(&root, &settings).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playback_chord_edit_preserves_matching_installed_saved_start_routes() {
+        use super::invocation::PlaybackShortcut::{Next, Start};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+            PlaybackShortcutGeneration, PlaybackShortcutInstallation, PlaybackShortcutRoute,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.help_hotkey = None;
+        settings.paste_sequence.next_hotkey = Some("F15".into());
+        settings.paste_sequence.cancel_hotkey = None;
+        let store = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let mut draft = SequenceDraft::new("Saved binding", vec![Step::LiteralText { text: "fixture".into() }]);
+        draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+        let id = snapshot.upsert(draft.clone()).unwrap();
+        draft.name = "Another saved binding".into();
+        draft.hotkey = Some(HotkeyChord::new("F14").unwrap());
+        let other = snapshot.upsert(draft).unwrap();
+        store.commit(&mut snapshot).unwrap();
+
+        let matched = PlaybackShortcutRoute { shortcut: Start(id), hotkey: super::parse_hotkey("F13").unwrap() };
+        let stale = PlaybackShortcutRoute { shortcut: Start(other), hotkey: super::parse_hotkey("F16").unwrap() };
+        let previous = PlaybackShortcutInstallation {
+            generation: PlaybackShortcutGeneration { observer: 1, routes: 2 },
+            routes: vec![matched, stale],
+        };
+        let active = (1, settings.hotkey(), None);
+        assert_eq!(super::validated_playback_edit(&root, &settings, active, &previous).unwrap(),
+            [matched, PlaybackShortcutRoute { shortcut: Next, hotkey: super::parse_hotkey("F15").unwrap() }]);
+    }
+
+    #[test]
+    fn passive_policy_uses_stock_conflicts_and_requires_bounded_sources() {
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        assert_eq!(
+            passive_policy_sources(&settings, Vec::new()).unwrap().availability,
+            PhysicalPasteAvailability::Available,
+        );
+        settings.hotkey = Some("Ctrl+V".into());
+        assert_eq!(
+            passive_policy_sources(&settings, Vec::new()).unwrap().availability,
+            PhysicalPasteAvailability::Conflict { owner: "launcher toggle".into() },
+        );
+        settings.hotkey = Some("F2".into());
+        let directory = tempfile::tempdir().unwrap();
+        let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let id = snapshot.upsert(SequenceDraft {
+            id: None,
+            name: "Saved start fixture".into(),
+            hotkey: Some(HotkeyChord::new("Ctrl+V").unwrap()),
+            mode: PlaybackMode::Automatic,
+            delay_ms: 0,
+            steps: vec![Step::LiteralText { text: "fixture".into() }],
+        }).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let bindings = saved_bindings(directory.path(), &settings).unwrap();
+        assert_eq!(
+            passive_policy_sources(&settings, bindings).unwrap().availability,
+            PhysicalPasteAvailability::Conflict { owner: format!("Paste Sequence {}", id.get()) },
+        );
+        settings.enabled_plugins = None;
+        assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
+        settings.enabled_plugins = Some(["MultiManager".to_owned()].into_iter().collect());
+        assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
+    }
+
+    #[test]
+    fn launcher_candidate_rejects_other_route_changes() {
+        let mut baseline = Settings::default();
+        baseline.paste_sequence.next_hotkey = None;
+        baseline.paste_sequence.cancel_hotkey = None;
+        let mut candidate = baseline.clone();
+        candidate.hotkey = Some("Ctrl+F8".into());
+        assert!(launcher_only_candidate(&baseline, &candidate));
+        candidate.clear_query_after_run = !baseline.clear_query_after_run;
+        assert!(launcher_only_candidate(&baseline, &candidate));
+        candidate.help_hotkey = Some("F9".into());
+        assert!(!launcher_only_candidate(&baseline, &candidate));
+    }
+
+    #[test]
+    fn apply_requires_exact_prepared_launcher_scalar() {
+        let prepared = Some("F2".to_owned());
+        assert!(exact_launcher_leaf(&prepared, &prepared, &prepared));
+        assert!(!exact_launcher_leaf(
+            &prepared,
+            &Some("f2".into()),
+            &prepared
+        ));
+        assert!(!exact_launcher_leaf(&prepared, &prepared, &None));
+    }
+}

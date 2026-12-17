@@ -1,0 +1,1425 @@
+//! Read-only Search and Replace. The shared engine owns snapshots and proposed bytes.
+use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::{
+    batch_rename::ExplicitDirectoryRoot,
+    commands::SearchReplaceCommand,
+    plugin::Plugin,
+    plugins::search_replace::SearchReplacePlugin,
+    search_replace::{
+        MatchId, ReplacementCandidate, ReplacementMode, ReplacementRevision, ReplacementSpec,
+        SearchCoordinator, SearchFilterSpec, SearchGeneration, SearchLimits, SearchPattern,
+        SearchPatternMode, SearchRevision, SearchStatus, SearchTicket, TextSearchRequest,
+        TextSearchResult,
+    },
+};
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::SearchReplace;
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 560.,
+    height: 360.,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 2400.,
+    height: 1600.,
+};
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1120.,
+    height: 820.,
+};
+
+pub(super) fn provider_is_current(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    matches!(
+        parse_action(action),
+        Ok(Command::SearchReplace(SearchReplaceCommand::Open))
+    ) && search_providers::search_routed(
+        [&SearchReplacePlugin as &dyn Plugin],
+        query,
+        enabled,
+        capabilities,
+    )
+    .into_iter()
+    .any(|(name, current)| name == "search_replace" && current == *action)
+}
+
+const EXTENSIONS: &str = "rs, txt, md, toml, json";
+
+fn check_indicator(
+    checked: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> impl IntoElement {
+    CheckboxIndicator::new()
+        .checked(checked)
+        .size(px(18.))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(appearance::to_hsla(palette.control_border))
+        .bg(appearance::to_hsla(if checked {
+            palette.accent
+        } else {
+            palette.panel_surface
+        }))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .items_center()
+        .justify_center()
+        .child(if checked { "✓" } else { "" })
+}
+
+#[derive(Default)]
+struct Scope {
+    root: Option<ExplicitDirectoryRoot>,
+    recursive: bool,
+    generation: u64,
+}
+
+impl Scope {
+    fn request(&mut self, query: &str) -> Result<TextSearchRequest, String> {
+        let root = self
+            .root
+            .clone()
+            .ok_or("Choose an explicit folder before searching.")?;
+        let pattern = SearchPattern::compile(query, SearchPatternMode::Literal, false)
+            .map_err(|e| e.to_string())?;
+        let filters = SearchFilterSpec {
+            include_extensions: EXTENSIONS.split(", ").map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        self.generation = self.generation.saturating_add(1);
+        TextSearchRequest::new(
+            vec![root],
+            filters,
+            pattern,
+            SearchRevision(self.generation),
+            SearchGeneration(self.generation),
+            SearchLimits::default(),
+        )
+        .map(|r| r.with_recursive(self.recursive))
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SearchReceipt {
+    mount: MountIdentity,
+    generation: SearchGeneration,
+}
+impl SearchReceipt {
+    fn current(
+        self,
+        active: bool,
+        mount: MountIdentity,
+        pending: Option<SearchGeneration>,
+    ) -> bool {
+        active && self.mount == mount && pending == Some(self.generation)
+    }
+}
+
+struct Review {
+    result: Arc<TextSearchResult>,
+    approved: Arc<HashSet<MatchId>>,
+    file: usize,
+    inspected: Option<usize>,
+    candidate: Option<ReplacementCandidate>,
+    preview_error: Option<String>,
+}
+
+impl Review {
+    fn accept(result: TextSearchResult, generation: SearchGeneration) -> Result<Self, String> {
+        if result.status() == SearchStatus::Cancelled
+            || result.revision() != SearchRevision(generation.0)
+        {
+            return Err("Search canceled or replaced.".into());
+        }
+        let result = result
+            .accept(generation)
+            .map_err(|_| "Search was replaced.")?;
+        Ok(Self {
+            result: Arc::new(result),
+            approved: Default::default(),
+            file: 0,
+            inspected: None,
+            candidate: None,
+            preview_error: None,
+        })
+    }
+
+    fn approve(&mut self, file: usize, row: usize, id: &MatchId, checked: bool) -> bool {
+        if self.file != file
+            || self
+                .result
+                .matched_files()
+                .get(file)
+                .and_then(|f| f.matches().get(row))
+                .is_none_or(|s| s.id() != id)
+        {
+            return false;
+        }
+        let approved = Arc::make_mut(&mut self.approved);
+        let changed = if checked {
+            approved.insert(id.clone())
+        } else {
+            approved.remove(id)
+        };
+        if changed {
+            self.discard_preview();
+        }
+        changed
+    }
+
+    fn discard_preview(&mut self) {
+        self.candidate = None;
+        self.preview_error = None;
+    }
+}
+
+fn preview(
+    result: &TextSearchResult,
+    approved: &HashSet<MatchId>,
+    text: String,
+    revision: u64,
+) -> Result<ReplacementCandidate, String> {
+    let selected: Vec<_> = result
+        .matched_files()
+        .iter()
+        .flat_map(|f| f.matches())
+        .map(|s| s.id())
+        .filter(|id| approved.contains(*id))
+        .cloned()
+        .collect();
+    if selected.len() != approved.len() {
+        return Err("Approvals no longer match this search.".into());
+    }
+    let spec = ReplacementSpec::new(
+        text,
+        ReplacementMode::Literal,
+        ReplacementRevision(revision),
+    );
+    let compiled = spec.compile(result.pattern()).map_err(|e| e.to_string())?;
+    result
+        .preview_replacement(&compiled, &selected)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) struct SearchReplaceView {
+    pub(super) open: bool,
+    pub(super) mount: MountIdentity,
+    pub(super) resize_focus: FocusHandle,
+    focus: FocusHandle,
+    root: WeakEntity<RootWindow>,
+    admission: Arc<RestartAdmission>,
+    scope: Scope,
+    query: Entity<InputState>,
+    replacement: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+    picker: Option<Arc<AtomicBool>>,
+    worker: Option<SearchCoordinator>,
+    pending: Option<Rc<SearchTicket>>,
+    status: String,
+    error: Option<String>,
+    review: Option<Review>,
+    revision: u64,
+    preview_running: bool,
+    files_scroll: UniformListScrollHandle,
+    matches_scroll: UniformListScrollHandle,
+}
+
+impl SearchReplaceView {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx));
+        let replacement = cx.new(|cx| InputState::new(window, cx));
+        let subscriptions = [
+            cx.subscribe(&query, |view: &mut Self, _, event: &InputEvent, cx| {
+                if view.open && matches!(event, InputEvent::Change) {
+                    view.invalidate("Search pattern changed. Run Search to refresh.");
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(
+                &replacement,
+                |view: &mut Self, _, event: &InputEvent, cx| {
+                    if view.open && matches!(event, InputEvent::Change) {
+                        view.request_preview(cx);
+                    }
+                },
+            ),
+        ];
+        cx.on_release(|view, app| {
+            view.retire();
+            if let Some(worker) = view.worker.take() {
+                worker.request_shutdown();
+                app.background_executor()
+                    .spawn(async move {
+                        if let Err(error) = worker.shutdown() {
+                            tracing::warn!(%error,"Search and Replace worker shutdown failed");
+                        }
+                    })
+                    .detach();
+            }
+        })
+        .detach();
+        Self {
+            open: true,
+            mount,
+            root,
+            admission,
+            resize_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            scope: Default::default(),
+            query,
+            replacement,
+            _subscriptions: subscriptions,
+            picker: None,
+            worker: None,
+            pending: None,
+            status: "Choose an explicit folder before searching.".into(),
+            error: None,
+            review: None,
+            revision: 0,
+            preview_running: false,
+            files_scroll: Default::default(),
+            matches_scroll: Default::default(),
+        }
+    }
+
+    fn invalidate(&mut self, message: &str) {
+        if let Some(ticket) = self.pending.take() {
+            ticket.cancel();
+            if let Some(worker) = &self.worker {
+                worker.cancel_generation(ticket.generation());
+            }
+        }
+        self.review = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.status = message.into();
+        self.error = None;
+        self.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.matches_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn retire(&mut self) {
+        self.open = false;
+        if let Some(lease) = self.picker.take() {
+            lease.store(false, Ordering::Release);
+        }
+        self.invalidate("Run Search to capture a new snapshot.");
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && !self.owns_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+    }
+
+    fn current(&self, mount: MountIdentity) -> bool {
+        self.open && self.mount == mount && !self.admission.is_fenced()
+    }
+
+    fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || self.picker.is_some() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let host = window.window_handle();
+        if !root.floating_workspace.is_mounted(KEY, self.mount)
+            || root
+                .root_window
+                .is_none_or(|w| w.window_id() != host.window_id())
+        {
+            return;
+        }
+        let Some(native) = checked_active_dialog_owner(window)
+            .ok()
+            .flatten()
+            .filter(|n| Some(*n) == root.native_window)
+        else {
+            self.error = Some("Activate Search and Replace before choosing a folder.".into());
+            cx.notify();
+            return;
+        };
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let admission = self.admission.clone();
+        let mount = self.mount;
+        let active = Arc::new(AtomicBool::new(true));
+        self.picker = Some(active.clone());
+        let lease = active.clone();
+        let mut picker = rfd::FileDialog::new().set_parent(&*window);
+        if let Some(root) = &self.scope.root {
+            picker = picker.set_directory(root.as_path());
+        }
+        let worker_visibility = visibility.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !lease.load(Ordering::Acquire)
+                || admission.is_fenced()
+                || current_foreground_identity() != Some(native.identity)
+                || !json_utility::native_host_current(
+                    &worker_visibility,
+                    revision,
+                    Some(native),
+                    false,
+                )
+            {
+                return None;
+            }
+            picker.pick_folder()
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let path = task.await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if !view
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &active))
+                {
+                    return;
+                }
+                view.picker = None;
+                cx.notify();
+                if !view.current(mount)
+                    || window.window_handle().window_id() != host.window_id()
+                    || !json_utility::native_host_current(
+                        &visibility,
+                        revision,
+                        Some(native),
+                        false,
+                    )
+                    || !view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.native_window == Some(native)
+                            && root.floating_workspace.is_mounted(KEY, mount)
+                    })
+                {
+                    return;
+                }
+                if let Some(path) = path {
+                    match ExplicitDirectoryRoot::new(path) {
+                        Ok(root) => {
+                            view.scope.root = Some(root);
+                            view.invalidate("Root changed. Run Search to capture a new snapshot.");
+                        }
+                        Err(err) => {
+                            view.error = Some(format!("Choose an explicit folder ({err:?})."))
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        if self.picker.is_some() || !self.open {
+            return;
+        }
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        self.invalidate("Searching only the selected root…");
+        cx.notify();
+        let started = (|| -> Result<_, String> {
+            let request = self.scope.request(self.query.read(cx).value().as_str())?;
+            if self.worker.is_none() {
+                self.worker = Some(SearchCoordinator::new().map_err(|e| e.to_string())?);
+            }
+            self.worker
+                .as_ref()
+                .ok_or("Search worker unavailable.")?
+                .submit(request)
+                .map_err(|e| e.to_string())
+        })();
+        let ticket = match started {
+            Ok(ticket) => Rc::new(ticket),
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let issued = SearchReceipt {
+            mount: self.mount,
+            generation: ticket.generation(),
+        };
+        self.pending = Some(ticket.clone());
+        // Keep restart admission until the worker acknowledges cancellation.
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = loop {
+                match ticket.try_recv() {
+                    Ok(Some(result)) => break Ok(result),
+                    Err(e) => break Err(format!("Search worker disconnected. {e}")),
+                    Ok(None) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(75))
+                            .await;
+                        let _ = weak.update(cx, |view, cx| {
+                            if view
+                                .pending
+                                .as_ref()
+                                .is_some_and(|p| Rc::ptr_eq(p, &ticket))
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            };
+            let _ = weak.update(cx, |view, cx| {
+                let pending = view.pending.as_ref().map(|t| t.generation());
+                if !issued.current(view.open, view.mount, pending) || view.admission.is_fenced() {
+                    return;
+                }
+                view.pending = None;
+                match result.and_then(|r| Review::accept(r, issued.generation)) {
+                    Ok(review) => {
+                        let s = review.result.summary();
+                        view.status = format!(
+                            "{:?} · {} files searched · {} files with matches · {} matches · \
+                             {} skipped · {} unfinished · {} issues. {}",
+                            review.result.status(),
+                            s.files_searched(),
+                            s.files_matched(),
+                            s.matches_found(),
+                            s.files_skipped(),
+                            s.files_unfinished(),
+                            s.issue_count(),
+                            s.issues().first().map_or("", |i| i.message())
+                        );
+                        view.review = Some(review);
+                    }
+                    Err(e) => view.status = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_preview(&mut self, cx: &mut Context<Self>) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(review) = &mut self.review {
+            review.discard_preview();
+        }
+        self.launch_preview(cx);
+        cx.notify();
+    }
+
+    fn launch_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_running || !self.open {
+            return;
+        }
+        let Some(review) = &self.review else {
+            return;
+        };
+        if review.approved.is_empty() {
+            return;
+        }
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let result = review.result.clone();
+        let approved = review.approved.clone();
+        let mount = self.mount;
+        let revision = self.revision;
+        let replacement = self.replacement.read(cx).value().to_string();
+        self.preview_running = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { preview(&result, &approved, replacement, revision) });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let outcome = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.preview_running = false;
+                if view.current(mount) && view.revision == revision {
+                    if let Some(review) = &mut view.review {
+                        match outcome {
+                            Ok(candidate) => review.candidate = Some(candidate),
+                            Err(e) => review.preview_error = Some(e),
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    // Only the latest draft and approvals need another job.
+                    view.launch_preview(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[inline(never)]
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
+        let weak = cx.weak_entity();
+        let picking = self.picker.is_some();
+        let path = self
+            .scope
+            .root
+            .as_ref()
+            .map(|p| p.as_path().display().to_string())
+            .unwrap_or_else(|| "No root selected".into());
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("replace-root")
+                    .label("Choose root folder…")
+                    .disabled(picking)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.current(mount) {
+                            view.choose_root(window, cx)
+                        }
+                    })),
+            )
+            .child(
+                Button::new("replace-search")
+                    .label("Search / Refresh")
+                    .disabled(
+                        picking
+                            || self.scope.root.is_none()
+                            || self.query.read(cx).value().is_empty(),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.current(mount) {
+                            view.search(cx)
+                        }
+                    })),
+            )
+            .child(Label::new(path).id("replace-root-path").truncate())
+            .child(
+                Checkbox::new("replace-recursive")
+                    .checked(self.scope.recursive)
+                    .disabled(picking)
+                    .min_h(px(26.))
+                    .items_center()
+                    .accessibility_label("Include subfolders")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(check_indicator(
+                                self.scope.recursive,
+                                appearance::current(cx).palette,
+                            ))
+                            .child(Label::new("Include subfolders")),
+                    )
+                    .on_change(move |state, _, _, app| {
+                        let _ = weak.update(app, |view, cx| {
+                            if view.current(mount) && view.picker.is_none() {
+                                view.scope.recursive = state == CheckboxState::Checked;
+                                view.invalidate("Search scope changed. Run Search to refresh.");
+                                cx.notify();
+                            }
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn results(&self, review: &Review, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
+        let generation = review.result.generation();
+        let file_index = review.file;
+        let files = review.result.matched_files();
+        let Some(file) = files.get(file_index) else {
+            return Label::new("No files with matches.").into_any_element();
+        };
+        let owner = cx.weak_entity();
+        let result = review.result.clone();
+        let file_list = gpui_kit::uniform_list("replace-files", files.len(), move |range, _, _| {
+            range
+                .filter_map(|i| {
+                    let file = result.matched_files().get(i)?;
+                    let weak = owner.clone();
+                    Some(
+                        div()
+                            .id(SharedString::from(format!(
+                                "replace-file-row-{}-{i}",
+                                generation.0
+                            )))
+                            .flex()
+                            .items_center()
+                            .h(px(34.))
+                            .child(
+                                Button::new(("replace-file", i))
+                                    .label(format!(
+                                        "{}{} · {} matches",
+                                        if i == file_index { "› " } else { "" },
+                                        file.display_path(),
+                                        file.matches().len()
+                                    ))
+                                    .on_click(move |_, _, app| {
+                                        let _ = weak.update(app, |view, cx| {
+                                            if view.current(mount)
+                                                && let Some(review) = &mut view.review
+                                                && review.result.generation() == generation
+                                                && review.file != i
+                                            {
+                                                review.file = i;
+                                                review.inspected = None;
+                                                view.matches_scroll
+                                                    .scroll_to_item(0, ScrollStrategy::Top);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                            .into_any_element(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.files_scroll)
+        .h(px((files.len().min(4) * 34) as f32))
+        .w_full();
+        let owner = cx.weak_entity();
+        let result = review.result.clone();
+        let approved = review.approved.clone();
+        let inspected = review.inspected;
+        let palette = appearance::current(cx).palette;
+        let matches = gpui_kit::uniform_list(
+            "replace-matches",
+            file.matches().len(),
+            move |range, _, _| {
+                range
+                    .filter_map(|i| {
+                        let span = result.matched_files().get(file_index)?.matches().get(i)?;
+                        let id = span.id().clone();
+                        let checked = approved.contains(&id);
+                        let weak = owner.clone();
+                        let inspect = owner.clone();
+                        let text = format!(
+                            "{}line {} · match {} · byte range {:?}    {}⟦{}⟧{}",
+                            if inspected == Some(i) { "› " } else { "" },
+                            span.first_line(),
+                            id.ordinal() + 1,
+                            span.raw_byte_range(),
+                            span.before_context(),
+                            span.matched_preview(),
+                            span.after_context()
+                        )
+                        .replace(['\r', '\n'], " ");
+                        Some(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "replace-match-row-{}-{file_index}-{i}",
+                                    generation.0
+                                )))
+                                .flex()
+                                .items_center()
+                                .h(px(34.))
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(("replace-approve", i))
+                                        .checked(checked)
+                                        .size(px(26.))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .accessibility_label(format!(
+                                            "Approve match {}",
+                                            id.ordinal() + 1
+                                        ))
+                                        .child(check_indicator(checked, palette))
+                                        .on_change(move |state, _, _, app| {
+                                            let _ = weak.update(app, |view, cx| {
+                                                if view.current(mount)
+                                                    && view.review.as_mut().is_some_and(|r| {
+                                                        r.approve(
+                                                            file_index,
+                                                            i,
+                                                            &id,
+                                                            state == CheckboxState::Checked,
+                                                        )
+                                                    })
+                                                {
+                                                    view.request_preview(cx);
+                                                }
+                                            });
+                                        }),
+                                )
+                                .child(Button::new(("replace-inspect", i)).label(text).on_click(
+                                    move |_, _, app| {
+                                        let _ = inspect.update(app, |view, cx| {
+                                            if view.current(mount)
+                                                && let Some(review) = &mut view.review
+                                                && review.result.generation() == generation
+                                                && review.file == file_index
+                                            {
+                                                review.inspected = Some(i);
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                ))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&self.matches_scroll)
+        .h(px((file.matches().len().min(5) * 34) as f32))
+        .w_full();
+
+        let selected = file
+            .matches()
+            .iter()
+            .filter(|s| review.approved.contains(s.id()))
+            .count();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_0()
+            .min_w(px(0.))
+            .child(Label::new(format!(
+                "Files with Matches ({} files, {} approved matches)",
+                files.len(),
+                review.approved.len()
+            )))
+            .child(file_list)
+            .child(Label::new(format!(
+                "File Approvals ({selected} of {} approved)",
+                file.matches().len()
+            )))
+            .child(Label::new(file.display_path().to_owned()).id("replace-current-path"))
+            .child(matches)
+            .child(Label::new("Original vs. Proposed Preview"));
+        if let Some(error) = &review.preview_error {
+            return body.child(Label::new(error.clone())).into_any_element();
+        }
+        if let Some(candidate) = &review.candidate {
+            let output = candidate
+                .files()
+                .iter()
+                .find(|c| c.original_snapshot().path() == file.path());
+            if let Some(diff) = output.and_then(|c| c.diff_context()) {
+                body = body.child(preview_columns(
+                    "replace-original",
+                    "replace-proposed",
+                    diff.original_excerpt(),
+                    diff.candidate_excerpt(),
+                ));
+                if diff.truncated() {
+                    body = body.child(Label::new(
+                        "Showing a bounded excerpt around the first change.",
+                    ));
+                }
+            } else if let Some(diagnostic) = output.and_then(|c| c.diagnostic()) {
+                body = body.child(Label::new(diagnostic.to_string()));
+            } else if selected == 0 {
+                body = body.child(Label::new("No matches approved in this file."));
+            } else {
+                body = body.child(Label::new("The selected text is unchanged."));
+            }
+            body = body.child(Label::new(format!(
+                "{:?} · {} approved matches · {} changes",
+                candidate.readiness(),
+                candidate.summary().approved_matches(),
+                candidate.summary().changed_matches()
+            )));
+        } else {
+            body = body.child(Label::new(if review.approved.is_empty() {
+                "Select matches to preview their proposed text."
+            } else {
+                "Computing preview…"
+            }));
+        }
+        if let Some(span) = review.inspected.and_then(|i| file.matches().get(i)) {
+            let proposed = review
+                .candidate
+                .as_ref()
+                .and_then(|c| {
+                    c.files()
+                        .iter()
+                        .find(|f| f.original_snapshot().path() == file.path())
+                })
+                .and_then(|f| f.match_output(span.id()));
+            body = body.child(Label::new(format!(
+                "Inspect match {}",
+                span.id().ordinal() + 1
+            )));
+            if let Some(output) = proposed {
+                body = body.child(preview_columns(
+                    "inspect-original",
+                    "inspect-proposed",
+                    output.original_text(),
+                    output.proposed_text(),
+                ));
+            } else {
+                body = body.child(Label::new(format!(
+                    "Original: {} · No proposed output for this match.",
+                    span.matched_preview()
+                )));
+            }
+        }
+        body.into_any_element()
+    }
+}
+
+fn preview_columns(
+    left: &'static str,
+    right: &'static str,
+    original: &str,
+    proposed: &str,
+) -> AnyElement {
+    let pane = |id: &'static str, label: &'static str, text: &str| {
+        let mut bounded: String = text.chars().take(4096).collect();
+        if bounded.len() < text.len() {
+            bounded.push_str("… [truncated]");
+        }
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .child(Label::new(label).id("heading"))
+            .child(
+                div()
+                    .id("preview-scroll")
+                    .h(px(96.))
+                    .overflow_y_scroll()
+                    .child(Label::new(bounded).id("excerpt")),
+            )
+    };
+    div()
+        .flex()
+        .gap_2()
+        .child(pane(left, "Original", original))
+        .child(pane(right, "Proposed", proposed))
+        .into_any_element()
+}
+
+impl Render for SearchReplaceView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mount = self.mount;
+        let root = self.root.clone();
+        let status = self
+            .pending
+            .as_ref()
+            .and_then(|p| self.worker.as_ref()?.progress(p.generation()))
+            .map(|p| {
+                format!(
+                    "{:?} · {} files examined · {} matches",
+                    p.phase(),
+                    p.files_examined(),
+                    p.matches_found()
+                )
+            })
+            .unwrap_or_else(|| self.status.clone());
+        let intro = "Choose a folder explicitly. Opening this dialog does not search; \
+                     direct children are included by default.";
+        let mut body = div()
+            .id("replace-body")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(Label::new(intro))
+            .child(Label::new("Search and Replace settings (1 filters active)"))
+            .child(Label::new("Search for"))
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .flex_shrink_0()
+                    .child(Input::new(&self.query).aria_label("Search pattern")),
+            )
+            .child(Label::new("Literal · Case insensitive"))
+            .child(Label::new("Replace with"))
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .flex_shrink_0()
+                    .child(Input::new(&self.replacement).aria_label("Replacement text")),
+            )
+            .child(Label::new("Literal replacement"))
+            .child(Label::new(format!("Supported extensions: {EXTENSIONS}")))
+            .child(Label::new(status))
+            .when_some(self.error.clone(), |body, error| {
+                body.child(Label::new(error))
+            });
+        if let Some(ticket) = &self.pending {
+            let rendered = SearchReceipt {
+                mount,
+                generation: ticket.generation(),
+            };
+            body = body.child(
+                Button::new("replace-cancel")
+                    .label("Cancel Search")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let pending = view.pending.as_ref().map(|ticket| ticket.generation());
+                        let owned = view.current(mount)
+                            && view.root.upgrade().is_some_and(|root| {
+                                root.read(cx).floating_workspace.is_mounted(KEY, mount)
+                            });
+                        if rendered.current(owned, view.mount, pending) {
+                            view.invalidate("Search canceled. No files were changed.");
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if let Some(review) = &self.review {
+            body = body.child(self.results(review, cx));
+        }
+        div()
+            .id("replace-pane")
+            .role(Role::Group)
+            .aria_label("Search and Replace")
+            .key_context("SearchReplacePane")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .p_2()
+            .child(self.toolbar(cx))
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .pr_5()
+                    .child(Button::new("replace-close").label("Close").on_click(
+                        move |_, window, app| {
+                            let root = root.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = root.update(app, |root, cx| {
+                                    root.close_search_replace_view(mount, window, cx)
+                                });
+                            });
+                        },
+                    ))
+                    .child(Label::new("Search and preview never write files.")),
+            )
+    }
+}
+
+impl RootWindow {
+    #[inline(never)]
+    pub(super) fn open_search_replace_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || self
+                .root_window
+                .is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return;
+        }
+        let mount = if let Some(view) = &self.search_replace_view {
+            view.update(cx, |view, cx| {
+                if !view.open {
+                    let next = view.mount.generation.wrapping_add(1).max(1);
+                    view.mount = MountIdentity {
+                        generation: next,
+                        session_epoch: next,
+                    };
+                    view.open = true;
+                    cx.notify();
+                }
+                view.mount
+            })
+        } else {
+            let mount = MountIdentity {
+                generation: 1,
+                session_epoch: 1,
+            };
+            let root = cx.weak_entity();
+            let admission = self.restart_admission.clone();
+            self.search_replace_view =
+                Some(cx.new(|cx| SearchReplaceView::new(root, admission, mount, window, cx)));
+            mount
+        };
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+        }
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        cx.notify();
+    }
+
+    fn close_search_replace_view(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+            return;
+        }
+        if let Some(view) = &self.search_replace_view {
+            view.update(cx, |view, cx| {
+                view.retire();
+                cx.notify();
+            });
+        }
+        self.floating_workspace.unmount(KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_search_replace_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.search_replace_view.as_ref().map(|v| v.read(cx)) else {
+            return false;
+        };
+        let mount = view.mount;
+        if !view.owns_focus(window, cx)
+            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || window.has_active_dialog(cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
+        if !held {
+            self.pane_escape_latched = true;
+            self.close_search_replace_view(mount, window, cx);
+        }
+        true
+    }
+}
+
+pub(super) fn render_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.search_replace_view.as_ref()?.read(cx);
+    if !view.open {
+        return None;
+    }
+    let mount = view.mount;
+    Some(
+        AttachedFrame {
+            root: cx.weak_entity(),
+            mount,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    mount: MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                if root.floating_workspace_mount_is_current(KEY, self.mount, cx) {
+                    build_frame(root, self.mount, cx, self.metrics, self.palette)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn build_frame(
+    root: &mut RootWindow,
+    mount: MountIdentity,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.search_replace_view.clone()?;
+    let resize_focus = view.read(cx).resize_focus.clone();
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace = &mut root.floating_workspace;
+    let fitted = workspace.fitted_rect(KEY, DEFAULT_SIZE, available)?;
+    let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
+    let resize = workspace.reserve_capture(KEY, mount, PointerKind::Resize)?;
+    let title_drag = div()
+        .id("search-replace-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(Label::new("Search and Replace").text_size(px(metrics.heading_text_size)));
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(36.0))
+        .items_center()
+        .px_2()
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("search-replace-close")
+                .label("×")
+                .accessibility_label("Close Search and Replace")
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    root.close_search_replace_view(mount, window, cx)
+                })),
+        );
+    let grip = div()
+        .id("search-replace-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize Search and Replace")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("SearchReplacePane")
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    KEY,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .child(Label::new("↘"));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view)
+        .child(floating_workspace::pointer_region(grip, resize, fitted, cx));
+    Some(
+        floating_workspace::floating_frame(
+            "search-replace-floating-frame".into(),
+            "Search and Replace",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{provider_is_current, search_providers};
+    use std::collections::{HashMap, HashSet};
+    #[test]
+    fn search_replace_requires_the_exact_enabled_provider_result() {
+        let enabled = HashSet::from(["search_replace".to_owned()]);
+        let installed =
+            search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let rows =
+            search_providers::search_routed(installed.plugins(), " RePlAcE ", Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "search_replace");
+        let mut action = rows[0].1.clone();
+        assert!(provider_is_current(
+            " RePlAcE ",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "replace extra",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "replace",
+            &action,
+            Some(&HashSet::new()),
+            None
+        ));
+        let disabled = HashMap::from([("search_replace".to_owned(), Vec::new())]);
+        assert!(!provider_is_current(
+            "replace",
+            &action,
+            Some(&enabled),
+            Some(&disabled)
+        ));
+        action.args = Some("untrusted".into());
+        assert!(!provider_is_current(
+            "replace",
+            &action,
+            Some(&enabled),
+            None
+        ));
+    }
+
+    #[test]
+    fn explicit_scope_and_search_receipts_retire_on_cancel_close_and_reopen() {
+        use super::{MountIdentity, Scope, SearchGeneration, SearchReceipt};
+        let mut scope = Scope::default();
+        assert!(scope.root.is_none() && !scope.recursive);
+        assert!(scope.request("needle").is_err());
+        assert_eq!(scope.generation, 0);
+        let mount = MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let generation = SearchGeneration(1);
+        let receipt = SearchReceipt { mount, generation };
+        assert!(receipt.current(true, mount, Some(generation)));
+        assert!(!receipt.current(false, mount, Some(generation)));
+        assert!(!receipt.current(true, mount, None));
+        assert!(!receipt.current(true, mount, Some(SearchGeneration(2))));
+        assert!(!receipt.current(
+            true,
+            MountIdentity {
+                generation: 2,
+                session_epoch: 2
+            },
+            Some(generation)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn literal_preview_keeps_unapproved_crlf_bytes_and_never_retraverses_or_writes() {
+        use super::{ExplicitDirectoryRoot, Review, Scope, SearchCoordinator, preview};
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("direct.txt");
+        let bytes = b"start Needle end\r\nsecond needle here\r\n";
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(temp.path().join("ignored.log"), bytes).unwrap();
+        std::fs::create_dir(temp.path().join("Nested")).unwrap();
+        std::fs::write(temp.path().join("Nested/nested.txt"), bytes).unwrap();
+        let mut scope = Scope {
+            root: Some(ExplicitDirectoryRoot::new(temp.path().to_owned()).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(scope.generation, 0);
+        assert!(scope.request("").is_err());
+        let request = scope.request("needle").unwrap();
+        assert!(!request.recursive() && !request.pattern().case_sensitive());
+        let worker = SearchCoordinator::new().unwrap();
+        let ticket = worker.submit(request).unwrap();
+        let mount = super::MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let rendered_cancel = super::SearchReceipt {
+            mount,
+            generation: ticket.generation(),
+        };
+        assert!(rendered_cancel.current(true, mount, Some(ticket.generation())));
+        let ticket = worker.submit(scope.request("needle").unwrap()).unwrap();
+        assert!(!rendered_cancel.current(true, mount, Some(ticket.generation())));
+        let start = Instant::now();
+        let result = loop {
+            if let Some(result) = ticket.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "search did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        worker.shutdown().unwrap();
+        let mut review = Review::accept(result, ticket.generation()).unwrap();
+        assert!(!rendered_cancel.current(true, mount, None));
+        assert_eq!(review.result.matched_files().len(), 1);
+        let spans = review.result.matched_files()[0].matches();
+        assert_eq!(spans.len(), 2);
+        let second = spans[1].id().clone();
+        review.inspected = Some(0);
+        assert!(review.approved.is_empty());
+        assert!(!review.approve(0, 0, &second, true));
+        assert!(review.approve(0, 1, &second, true));
+        assert_eq!(review.inspected, Some(0));
+        let candidate = preview(&review.result, &review.approved, "$1".into(), 1).unwrap();
+        assert_eq!(
+            candidate.selected_match_ids(),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(
+            candidate.files()[0].output_bytes().as_ref(),
+            b"start Needle end\r\nsecond $1 here\r\n"
+        );
+        review.candidate = Some(candidate);
+        assert!(review.approve(0, 1, &second, false));
+        assert!(review.candidate.is_none() && review.approved.is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}

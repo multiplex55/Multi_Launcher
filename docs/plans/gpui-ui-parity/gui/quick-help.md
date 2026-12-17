@@ -1,0 +1,25 @@
+# Quick Help
+
+G05 owns `quick-help`. The configured help shortcut or Help → Quick Help Overlay opens the root utility while the launcher is visible. F1 is the usual default.
+
+| Criterion | Source-backed behavior |
+| --- | --- |
+| QUICK-HELP-01 | Preserve the visible-only toggle and retained filter, scrollable hotkeys and guides, plus actual installed plugin metadata and descriptions. Keep the same filter available to Command Help. |
+
+Select `bounded_help_scroll_keeps_controls_and_full_content_reachable`.
+
+`G05-EGUI-HELP-MENU-ROUTES` verifies the actual menu entry, representative Hotkeys and Jump Mode content, and Escape dismissal. `G05-EGUI-HELP-SHARED-FILTER-EXAMPLES` verifies that the other Help window's exact filter is retained with the matched plugin metadata. The shortcut, Quick Help body scrolling and GPUI remain pending. [Validation log](../VALIDATION_LOG.md#g05-native-help-filter-and-examples-baseline)
+
+## First native Quick Help checkpoint
+
+After the G06-D ordinary-close prerequisite, add **Quick Help Overlay** to the real GPUI Help menu between Linking Guide and the Toast Log actions. Quick Help is a separate nonmodal root companion and can coexist with Command Help. The menu opens or refocuses it. The configured shortcut toggles it. Its Filter and Close controls remain reachable while guides and provider metadata scroll. Close and a filter-scoped Escape retire only this panel and restore a valid origin. A popup, editor or restart alert keeps its own focus when it owns the interaction. Preserve retained panel state through root hide and decline Help-origin completion.
+
+Extract the existing Quick Help guide copy, order and text treatments from `src/help_window.rs` into renderer-neutral launcher data. Keep the dynamic Hotkeys and Paste Sequence positions and preserve egui display and geometry. The GPUI view describes actual bound shortcuts and uses real metadata from the installed launcher providers. Quick Help matches literal case-insensitive provider names and descriptions. Command Help retains its broader matcher and Show examples handling. Static guide text stays present during filtering. The two views and Linking Guide share a semantic filter, with separate retained edit widgets so both views can be mounted and preserve focus and caret. Mirror only a changed peer and update both on the Linking Guide seed.
+
+Admit the parsed committed Help shortcut through the existing GPUI process listener and wake channel. Check compatibility with the active launcher shortcut, legacy virtual key support and the enabled Search Jump shortcut. An unusable optional chord reports its specific diagnostic while leaving the menu and launcher available. Route a Help event only to the current visible root revision, consume hidden requests, and preserve external foreground and current popup or alert ownership. Reuse the existing listener shutdown and restart admission with the read-only companion open.
+
+Use the existing egui Help scroll and ordinary Command Help tests, plus focused cases for the Quick Help matcher, shared filter propagation, scoped focus, optional chord compatibility, and current visible revision. On the exact linked app, verify the real menu, filter transfer and Guide seed in both directions, fixed controls during body scroll, isolated dismissal and a visible configured shortcut toggle. Verify a hidden shortcut press does not reopen Quick Help when the launcher returns. The current desktop controller's short keypress did not establish polling-listener delivery in the egui baseline. Track actual shortcut delivery, full installed catalog, floating resize and utility geometry by their own evidence.
+
+The follow-up egui baseline reused `59B4A499EFC0F6F4B2782A1D1C8670CC83473218AAD5CEE0D40D002D76025F5D` with Quick Help configured as F8 on an owned profile, input SHA-256 `56E2A8731798B07F7BB1CE092193455C7A90958FEA014DF70C5892BC9003C7FC`. PID 18428 showed Quick Help as a distinct Help menu item, showed F8 in the populated guide, kept static guides with `haSH`, dismissed the overlay with Escape and opened Command Help with exactly `haSH` and the Hash provider. A short F8 did not open Quick Help. The process exited 0, the empty Actions catalog kept its hash, and the fixture is idle with its input archive intact.
+
+GPUI Quick Help passed scoped tests and Windows menu, filter, Guide, dismissal and compact scroll replay. The docked Hash resize grip stayed reachable with Quick Help open and Escape discarded its preview. The conflict profile reported the configured F2 conflict. The optional shortcut records native visibility and revision at the existing poll edge and requires the same live root on delivery. A short controller F8 press did not establish delivery. A held key and the hidden/foreground shortcut transitions require additional native evidence. The accessible focus report sometimes lagged the visible and keyboard owner. The full provider catalog and geometry criteria remain open. [Batch evidence](../VALIDATION_LOG.md#g05-c-and-g06-quick-help-and-favorites-batch)

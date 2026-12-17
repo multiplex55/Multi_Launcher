@@ -1,0 +1,1356 @@
+//! Scoped transient Settings search and navigation to mounted controls.
+use super::*;
+use settings_editor::MainSection;
+use gesture_settings::GestureTarget;
+use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, SettingsCatalog, ids};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum SearchTarget {
+    Main(Target),
+    Plugin(BuiltinPluginEditorControl),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Gesture(GestureTarget),
+    DashboardEditor,
+    LauncherHotkey,
+    PasteSequences,
+    OmniCategories,
+    Autocomplete,
+    Exact,
+    Fuzzy,
+    Usage,
+    Page,
+    Grid,
+    Columns,
+    Respect,
+    PreserveCommand,
+    RequireConfirmDestructive,
+    ClearQuery,
+    HideWindow,
+    ClipboardHideAfterApply,
+    Toasts,
+    Duration,
+    Inline,
+    ErrorToasts,
+    LauncherIcon,
+    LauncherTitle,
+    FollowMouse,
+    StaticPosition,
+    StaticX,
+    StaticY,
+    StaticWidth,
+    StaticHeight,
+    ScreenshotDirectory,
+    ScreenshotSaveFile,
+    ScreenshotUseEditor,
+    ScreenshotAutoSave,
+    ColorPickerColor,
+    CalculatorSaveOnEnter,
+    FileSearch(settings_file_search::Control),
+    NoteSaveOnClose,
+    NoteConfirmDiscard,
+    NoteAlwaysOverwrite,
+    NoteImagesAsLinks,
+    NoteRichMarkdown,
+    NoteSplitView,
+    NoteTaskLists,
+    NoteInteractiveCheckboxes,
+    NoteCollapsibleSections,
+    NoteRememberCollapsedSections,
+    NoteCallouts,
+    NoteDefaultViewMode,
+    NoteOutlineSidebar,
+    NoteOutlineDefaultOpen,
+    NoteMaxOutlineDepth,
+    NoteExternalOpen,
+}
+
+impl Target {
+    fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "mouse_gestures.enabled" => Self::Gesture(GestureTarget::Enabled),
+            "mouse_gestures.debug_logging" => Self::Gesture(GestureTarget::DebugLogging),
+            "mouse_gestures.show_trail" => Self::Gesture(GestureTarget::ShowTrail),
+            "mouse_gestures.trail_color" => Self::Gesture(GestureTarget::TrailColor),
+            "mouse_gestures.trail_width" => Self::Gesture(GestureTarget::TrailWidth),
+            "mouse_gestures.trail_interval" => Self::Gesture(GestureTarget::TrailInterval),
+            "mouse_gestures.recognition_interval" => Self::Gesture(GestureTarget::RecognitionInterval),
+            "mouse_gestures.show_hint" => Self::Gesture(GestureTarget::ShowHint),
+            "mouse_gestures.hint_offset_x" => Self::Gesture(GestureTarget::HintOffsetX),
+            "mouse_gestures.hint_offset_y" => Self::Gesture(GestureTarget::HintOffsetY),
+            "mouse_gestures.wheel_cycle_gate" => Self::Gesture(GestureTarget::WheelCycleGate),
+            "mouse_gestures.cancel_behavior" => Self::Gesture(GestureTarget::CancelBehavior),
+            "mouse_gestures.no_match_behavior" => Self::Gesture(GestureTarget::NoMatchBehavior),
+            "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
+            ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
+            ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
+            ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
+            "plugin.omni_search.included_categories" => Self::OmniCategories,
+            ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
+            ids::SEARCH_MATCH_EXACT => Self::Exact,
+            ids::SEARCH_FUZZY_WEIGHT | ids::SEARCH_FUZZY_WEIGHT_VALUE => Self::Fuzzy,
+            ids::SEARCH_USAGE_WEIGHT | ids::SEARCH_USAGE_WEIGHT_VALUE => Self::Usage,
+            "search.page_jump" => Self::Page,
+            ids::SEARCH_GRID_LAYOUT => Self::Grid,
+            "search.grid_columns" => Self::Columns,
+            ids::SEARCH_RESPECT_PLUGIN_CAPABILITY => Self::Respect,
+            ids::ACTIONS_PRESERVE_COMMAND => Self::PreserveCommand,
+            ids::ACTIONS_CONFIRM_DESTRUCTIVE => Self::RequireConfirmDestructive,
+            ids::ACTIONS_CLEAR_QUERY => Self::ClearQuery,
+            ids::ACTIONS_HIDE_AFTER_RUN => Self::HideWindow,
+            "plugin.clipboard_modify.hide_after_apply" => Self::ClipboardHideAfterApply,
+            ids::FEEDBACK_TOASTS => Self::Toasts,
+            ids::FEEDBACK_TOAST_DURATION | ids::FEEDBACK_TOAST_DURATION_VALUE => Self::Duration,
+            ids::FEEDBACK_INLINE_ERRORS => Self::Inline,
+            ids::FEEDBACK_ERROR_TOASTS => Self::ErrorToasts,
+            ids::LAUNCHER_SHOW_ICON => Self::LauncherIcon,
+            ids::LAUNCHER_SHOW_TITLE => Self::LauncherTitle,
+            ids::LAUNCHER_FOLLOW_MOUSE => Self::FollowMouse,
+            ids::LAUNCHER_STATIC_POSITION => Self::StaticPosition,
+            "launcher.static_x" => Self::StaticX,
+            "launcher.static_y" => Self::StaticY,
+            "launcher.static_width" => Self::StaticWidth,
+            "launcher.static_height" => Self::StaticHeight,
+            "plugin.screenshot.directory" => Self::ScreenshotDirectory,
+            "plugin.screenshot.save_file" => Self::ScreenshotSaveFile,
+            "plugin.screenshot.use_editor" => Self::ScreenshotUseEditor,
+            "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
+            "plugin.color_picker.color" => Self::ColorPickerColor,
+            "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            id if id.starts_with("plugin.file_search.") => Self::FileSearch(settings_file_search::Control::from_id(id)?),
+            "notes.save_on_close" => Self::NoteSaveOnClose,
+            "notes.confirm_discard" => Self::NoteConfirmDiscard,
+            "notes.always_overwrite" => Self::NoteAlwaysOverwrite,
+            "notes.images_as_links" => Self::NoteImagesAsLinks,
+            "notes.markdown" => Self::NoteRichMarkdown,
+            "notes.split_view" => Self::NoteSplitView,
+            "notes.task_lists" => Self::NoteTaskLists,
+            "notes.interactive_checkboxes" => Self::NoteInteractiveCheckboxes,
+            "notes.collapsible_sections" => Self::NoteCollapsibleSections,
+            "notes.collapsed_sections_persist" => Self::NoteRememberCollapsedSections,
+            "notes.callouts" => Self::NoteCallouts,
+            "notes.default_view_mode" => Self::NoteDefaultViewMode,
+            "notes.outline_sidebar" => Self::NoteOutlineSidebar,
+            "notes.outline_default_open" => Self::NoteOutlineDefaultOpen,
+            "notes.max_outline_depth" => Self::NoteMaxOutlineDepth,
+            "plugin.notes.external_open" => Self::NoteExternalOpen,
+            _ => return None,
+        })
+    }
+    fn search_section(self) -> bool {
+        matches!(
+            self,
+            Self::Autocomplete
+                | Self::Exact
+                | Self::Fuzzy
+                | Self::Usage
+                | Self::Page
+                | Self::Grid
+                | Self::Columns
+                | Self::Respect
+        )
+    }
+
+    pub(super) fn main_section(self) -> Option<MainSection> {
+        match self {
+            Self::DashboardEditor | Self::Gesture(_) => None,
+            Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
+            Self::ColorPickerColor => Some(MainSection::ColorPicker),
+            Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::FileSearch(_) => Some(MainSection::FileSearch),
+            Self::NoteSaveOnClose | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
+            | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
+            | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
+            | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
+            | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
+            Self::LauncherHotkey => Some(MainSection::Hotkeys),
+            Self::PasteSequences => Some(MainSection::PasteSequences),
+            Self::OmniCategories => Some(MainSection::Omni),
+            Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
+            target if target.search_section() => Some(MainSection::SearchResults),
+            _ => Some(MainSection::ActionsFeedback),
+        }
+    }
+}
+
+pub(super) fn current_provider(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<String> {
+    let Ok(Command::Dialog(DialogCommand::SettingsSearch { query: term })) = parse_action(action)
+    else {
+        return None;
+    };
+    let plugin = multi_launcher::plugins::settings::SettingsPlugin;
+    if !search_providers::search_routed(
+        [&plugin as &dyn multi_launcher::plugin::Plugin],
+        query,
+        enabled,
+        caps,
+    )
+    .into_iter()
+    .any(|(name, candidate)| name == "settings" && candidate == *action)
+    {
+        return None;
+    }
+    Some(term)
+}
+
+fn navigation_receipt_current(
+    issued: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt,
+    issued_epoch: u64,
+    current_epoch: u64,
+    issued_query: &str,
+    current_query: &str,
+) -> bool {
+    issued.is_current()
+        && issued.matches(current)
+        && issued_epoch == current_epoch
+        && issued_query == current_query
+}
+
+#[derive(Default)]
+struct DeliverySerial(u64);
+
+impl DeliverySerial {
+    fn issue(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1).max(1);
+        self.0
+    }
+
+    fn is_current(&self, serial: u64) -> bool {
+        serial != 0 && self.0 == serial
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchAvailability {
+    Enabled,
+    MalformedNoteOptions,
+    PluginRequiresEnabled,
+}
+
+impl SearchAvailability {
+    fn disabled_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Enabled => None,
+            Self::MalformedNoteOptions => Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."),
+            Self::PluginRequiresEnabled => None,
+        }
+    }
+}
+
+fn search_result_availability(target: Target, enabled: bool, note_options_malformed: bool) -> Option<SearchAvailability> {
+    if enabled { Some(SearchAvailability::Enabled) }
+    else if target == Target::NoteExternalOpen && note_options_malformed { Some(SearchAvailability::MalformedNoteOptions) }
+    else { None }
+}
+
+pub(super) struct SettingsNavigation {
+    root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
+    frame_mount: floating_workspace::MountIdentity,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    input: Entity<InputState>,
+    _sub: Subscription,
+    _watchers: Vec<Subscription>,
+    query_epoch: u64,
+    delivery_serial: DeliverySerial,
+    enter_latched: bool,
+    focus: FocusHandle,
+    results_focus: HashMap<SearchTarget, FocusHandle>,
+    catalog: SettingsCatalog,
+    plugin_catalog: std::cell::OnceCell<SettingsCatalog>,
+}
+impl SettingsNavigation {
+    pub(super) fn new(
+        root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
+        frame_mount: floating_workspace::MountIdentity,
+        search: Option<Entity<settings_search::SearchSettings>>,
+        actions: Option<Entity<settings_actions::ActionsSettings>>,
+        hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
+        omni: Option<Entity<settings_omni::SettingsOmni>>,
+        screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
+        color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
+        calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        file_search: Option<Entity<settings_file_search::FileSearchSection>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let sub = cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.query_epoch = view.query_epoch.wrapping_add(1);
+                cx.notify();
+            }
+        });
+        let mut watchers = Vec::new();
+        if let Some(search) = search {
+            watchers.push(cx.observe(&search, |_: &mut Self, _, cx| cx.notify()));
+        }
+        if let Some(actions) = actions {
+            watchers.push(cx.observe(&actions, |_: &mut Self, _, cx| cx.notify()));
+        }
+        if let Some(hotkey) = hotkey {
+            watchers.push(cx.observe(&hotkey, |_: &mut Self, _, cx| cx.notify()));
+        }
+        if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
+        Self {
+            root,
+            host,
+            frame_mount,
+            owner,
+            mount,
+            input,
+            _sub: sub,
+            _watchers: watchers,
+            query_epoch: 0,
+            delivery_serial: DeliverySerial::default(),
+            enter_latched: false,
+            focus: cx.focus_handle(),
+            results_focus: HashMap::new(),
+            catalog: SettingsCatalog::default(),
+            plugin_catalog: std::cell::OnceCell::new(),
+        }
+    }
+    pub(super) fn retire(&mut self) {
+        self.owner.retire();
+    }
+
+    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::Navigation,
+            input: self.input.clone(),
+            readonly: self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn stage_native_transfer_control(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> settings_host::InputControl {
+        let value = self.input.read(cx).value().to_string();
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Search settings");
+            input.set_value(value, window, cx);
+            input.set_readonly(true, cx);
+            input
+        });
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::Navigation,
+            input,
+            readonly: self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn install_native_transfer_control(
+        &mut self,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input = input;
+        self._sub = cx.subscribe(&self.input, |view: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.query_epoch = view.query_epoch.wrapping_add(1);
+                cx.notify();
+            }
+        });
+    }
+
+    pub(super) fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mount.is_current() {
+            return;
+        }
+        self.query_epoch = self.query_epoch.wrapping_add(1);
+        self.input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+    pub(super) fn query_snapshot(&self, cx: &App) -> (u64, String) {
+        (self.query_epoch, self.input.read(cx).value().to_string())
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.input.focus_handle(cx).is_focused(window)
+            || self.results_focus.values().any(|focus| focus.is_focused(window))
+    }
+    pub(super) fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+    pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
+    }
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus.contains_focused(window, cx) || self.input.read(cx).value().trim().is_empty()
+        {
+            return false;
+        }
+        let filter_focus = self.input.focus_handle(cx);
+        let result_owned_focus = !filter_focus.is_focused(window);
+        self.query_epoch = self.query_epoch.wrapping_add(1);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if result_owned_focus {
+            filter_focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_epoch = self.query_epoch.wrapping_add(1);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+    pub(super) fn release_enter(&mut self) {
+        self.enter_latched = false;
+    }
+    fn submit_first(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.input.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        if self.enter_latched {
+            return true;
+        }
+        self.enter_latched = true;
+        let _ = self
+            .root
+            .update(cx, |root, _| root.pane_enter_latched = true);
+        let Some((target, _, SearchAvailability::Enabled)) = self.matches(cx).into_iter().next() else {
+            return true;
+        };
+        let root = self.root.clone();
+        let Some(root_entity) = root.upgrade() else {
+            return true;
+        };
+        let Some(receipt) = root_entity.read(cx).capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            self.query_epoch,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return true;
+        };
+        if !receipt.host_current(
+            &self.host,
+            cx.entity_id(),
+            &self.mount,
+            self.query_epoch,
+            window.window_handle().window_id(),
+        ) {
+            return true;
+        }
+        let frame_mount = self.frame_mount;
+        let weak = cx.entity().downgrade();
+        let issued = self.mount.clone();
+        let epoch = self.query_epoch;
+        let query = self.input.read(cx).value().to_string();
+        let focus = self.input.focus_handle(cx);
+        let serial = self.delivery_serial.issue();
+        window.on_next_frame(move |window, app| {
+            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, query, target, focus, window, app)
+        });
+        true
+    }
+
+    fn matches(&self, cx: &App) -> Vec<(SearchTarget, String, SearchAvailability)> {
+        let Some(root) = self.root.upgrade() else {
+            return Vec::new();
+        };
+        let root = root.read(cx);
+        if !root.settings_editor.is_current(self.frame_mount)
+            || root.settings_editor.shell_receipt().is_none_or(|shell| {
+                !root.settings_shell_host_current(&shell, shell.window, cx)
+            })
+        {
+            return Vec::new();
+        }
+        let query = self.input.read(cx).value();
+        let note_options_malformed = root.settings_actions.as_ref().is_some_and(|view| {
+            view.read(cx).note_external_open_is_malformed()
+        });
+        let mut seen = HashSet::new();
+        let mut matches: Vec<_> = self.catalog
+            .search(query.as_str())
+            .into_iter()
+            .filter_map(|entry| {
+                let target = Target::from_id(entry.id.as_str())?;
+                let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)?;
+                seen.insert(target).then(|| (SearchTarget::Main(target), entry.label.clone(), availability))
+            })
+            .collect();
+        let catalog = self.plugin_catalog.get_or_init(|| {
+            SettingsCatalog::for_installed_builtins(root.search_catalog.providers.plugins())
+        });
+        matches.extend(catalog.search(query.as_str()).into_iter().filter_map(|entry| {
+            let target = SettingsCatalog::plugin_editor_control(entry)?;
+            plugin_editor::exact_target_installed(root, &target).then(|| {
+                let availability = if plugin_editor::exact_target_available(root, &target) {
+                    SearchAvailability::Enabled
+                } else {
+                    SearchAvailability::PluginRequiresEnabled
+                };
+                (SearchTarget::Plugin(target), entry.label.clone(), availability)
+            })
+        }));
+        matches
+    }
+}
+
+fn navigate(
+    root: WeakEntity<RootWindow>,
+    weak: WeakEntity<SettingsNavigation>,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+    target: SearchTarget,
+    focus: FocusHandle,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let Some(nav) = weak.upgrade() else {
+        return;
+    };
+    if window.has_active_dialog(app) || !window.is_window_active() {
+        return;
+    }
+    let Some(root_entity) = root.upgrade() else {
+        return;
+    };
+    let nav_state = nav.read(app);
+    if !nav_state.delivery_serial.is_current(serial) || !navigation_receipt_current(
+        &issued,
+        &nav_state.mount,
+        epoch,
+        nav_state.query_epoch,
+        &expected_query,
+        nav_state.input.read(app).value().as_str(),
+    ) || !nav_state.matches(app).iter().any(|(current, _, availability)| {
+        current == &target && *availability == SearchAvailability::Enabled
+    })
+    {
+        return;
+    }
+    if !receipt.session_current(nav.entity_id(), &nav_state.mount, epoch) {
+        return;
+    }
+    let state = root_entity.read(app);
+    if !state.settings_operation_visible_current(
+            &receipt,
+            nav.entity_id(),
+            &nav_state.mount,
+            epoch,
+            window.window_handle().window_id(),
+            app,
+        )
+        || !issued.is_current()
+        || !state.settings_editor.is_current(frame_mount)
+        || state.settings_editor.shell_receipt().is_none_or(|shell| {
+            !state.settings_shell_host_current(&shell, window.window_handle().window_id(), app)
+        })
+        || state.restart_admission.is_fenced()
+        || !state.root_visibility.active.load(Ordering::Acquire)
+        || state
+            .settings_navigation
+            .as_ref()
+            .is_none_or(|current| current.entity_id() != nav.entity_id())
+        || !state.settings_interaction_current(window, app)
+    {
+        return;
+    }
+    let target = match target {
+        SearchTarget::Main(Target::Gesture(target)) => {
+            let request = GestureRequest {
+                target, receipt, frame_mount, issued, epoch, serial, expected_query,
+            };
+            GestureOpenRequest::Search(request).dispatch(&root_entity, window, app);
+            return;
+        }
+        SearchTarget::Main(target) => target,
+        SearchTarget::Plugin(target) => {
+            let origin = window.window_handle().window_id();
+            let plugin_root = root_entity.clone();
+            let Some(launcher) = state.root_window else { return; };
+            if launcher.window_id() == origin {
+                root_entity.update(app, |root, cx| root.open_plugin_editor_exact(target, window, cx));
+            } else {
+                // Validate the initiating Settings host above before crossing into
+                // the launcher host that owns Plugin Settings.
+                let _ = update_kit_window_content(launcher, &plugin_root, app, |root, launcher, cx| {
+                    if root.settings_editor.is_current(frame_mount)
+                        && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                            root.settings_shell_host_current(&shell, origin, cx)
+                        })
+                        && let Some(native) = root.native_window
+                        && checked_native_window(launcher).ok().flatten() == Some(native)
+                        && activate_native_window(native).is_ok()
+                    {
+                        root.open_plugin_editor_exact(target, launcher, cx);
+                    }
+                });
+            }
+            return;
+        }
+    };
+    focus.focus(window, app);
+    let section = target.main_section();
+    let revision = root_entity.update(app, |root, cx| {
+        if let Some(section) = section && root.settings_editor.reveal_section(section) {
+            window.refresh();
+            cx.notify();
+        }
+        root.settings_editor.disclosure_revision()
+    });
+    let delivery = NavigationDelivery { root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, section, revision };
+    window.on_next_frame(move |window, app| delivery.deliver(2, window, app));
+}
+
+/// After handoff the destination owns the foreground. The initiating host must
+/// still be mounted and visible, with the same query and most recent request.
+pub(super) struct GestureRequest {
+    pub(super) target: GestureTarget,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+}
+
+impl GestureRequest {
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        let Some(nav) = root.settings_navigation.as_ref() else { return false; };
+        let state = nav.read(cx);
+        let shell = self.receipt.shell_receipt();
+        !root.restart_admission.is_fenced()
+            && root.gesture_owner.is_some()
+            && !root.settings_host.transition_pending()
+            && root.settings_editor.is_current(self.frame_mount)
+            && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(shell))
+            && root.settings_operation_session_current(&self.receipt, nav.entity_id(), &state.mount, self.epoch)
+            && root.root_visibility.is_current(self.receipt.visibility_revision(), true)
+            && state.delivery_serial.is_current(self.serial)
+            && navigation_receipt_current(
+                &self.issued, &state.mount, self.epoch, state.query_epoch,
+                &self.expected_query, state.input.read(cx).value().as_str(),
+            )
+            && match shell.presentation {
+                settings_editor::SettingsPresentation::Attached =>
+                    root.settings_shell_host_current(shell, shell.window, cx),
+                settings_editor::SettingsPresentation::Popout =>
+                    root.settings_host.native_host_current(shell, shell.window)
+                        && checked_hash_popup_visible(shell.native),
+            }
+    }
+
+}
+
+pub(super) enum GestureOpenRequest {
+    Search(GestureRequest),
+    Section(settings_editor::GestureSectionOrigin),
+}
+
+impl GestureOpenRequest {
+    pub(super) fn into_navigation(self) -> Option<GestureRequest> {
+        match self {
+            Self::Search(request) => Some(request),
+            Self::Section(_) => None,
+        }
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        match self {
+            Self::Search(request) => request.current(root, cx),
+            Self::Section(origin) => origin.current(root),
+        }
+    }
+
+    pub(super) fn section_current(&self, root: &RootWindow) -> bool {
+        match self {
+            Self::Search(_) => true,
+            Self::Section(origin) => origin.current(root),
+        }
+    }
+
+    fn shell(&self) -> &settings_editor::SettingsShellReceipt {
+        match self {
+            Self::Search(request) => request.receipt.shell_receipt(),
+            Self::Section(origin) => &origin.shell,
+        }
+    }
+
+    pub(super) fn dispatch(self, entity: &Entity<RootWindow>, window: &mut Window, app: &mut App) {
+        if !window.is_window_active() || window.has_active_dialog(app) {
+            return;
+        }
+        let state = entity.read(app);
+        let Some(launcher) = state.root_window else { return; };
+        let origin = window.window_handle().window_id();
+        let shell = self.shell();
+        if !self.current(state, app)
+            || !state.settings_interaction_current(window, app)
+            || !state.settings_shell_host_current(shell, origin, app)
+            || checked_native_window(window).ok().flatten() != Some(shell.native)
+            || current_foreground_identity() != Some(shell.native.identity)
+        {
+            return;
+        }
+        if launcher.window_id() == origin {
+            entity.update(app, |root, cx| root.open_gesture_settings_from_settings(self, window, cx));
+        } else {
+            let _ = update_kit_window_content(launcher, entity, app, |root, window, cx| {
+                let Some(native) = root.native_window else { return; };
+                if self.current(root, cx)
+                    && root.settings_shell_host_current(self.shell(), origin, cx)
+                    && current_foreground_identity() == Some(self.shell().native.identity)
+                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && !window.has_active_dialog(cx)
+                    && activate_native_window(native).is_ok()
+                {
+                    self.after_activation(root, native, window, cx, 2);
+                }
+            });
+        }
+    }
+
+    fn after_activation(
+        self, root: &mut RootWindow, native: NativeWindow, window: &mut Window,
+        cx: &mut Context<RootWindow>, retries: u8,
+    ) {
+        if !self.current(root, cx)
+            || root.native_window != Some(native)
+            || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        if window.is_window_active() {
+            root.open_gesture_settings_from_settings(self, window, cx);
+        } else if retries > 0 {
+            let root = cx.weak_entity();
+            window.on_next_frame(move |window, app| {
+                let _ = root.update(app, |root, cx| self.after_activation(root, native, window, cx, retries - 1));
+            });
+            window.refresh();
+        }
+    }
+}
+
+struct NavigationDelivery {
+    root: WeakEntity<RootWindow>,
+    weak: WeakEntity<SettingsNavigation>,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+    target: Target,
+    focus: FocusHandle,
+    section: Option<MainSection>,
+    revision: u64,
+}
+
+impl NavigationDelivery {
+    fn deliver(self, retries: u8, window: &mut Window, app: &mut App) {
+        let Some(nav) = self.weak.upgrade() else { return; };
+        let wait_for_render = self.root.update(app, |root, cx| {
+            let modal_open = window.has_active_dialog(cx);
+            let state = nav.read(cx);
+            let window_id = window.window_handle().window_id();
+            if !root.settings_editor.is_current(self.frame_mount)
+                || root.settings_navigation.as_ref().is_none_or(|current| current.entity_id() != nav.entity_id())
+                || root.restart_admission.is_fenced()
+                || modal_open
+                || !window.is_window_active()
+                || !self.focus.is_focused(window)
+                || !state.delivery_serial.is_current(self.serial)
+                || !root.settings_interaction_current(window, cx)
+                || !root.settings_operation_visible_current(&self.receipt, nav.entity_id(), &state.mount, self.epoch, window_id, cx)
+                || !navigation_receipt_current(
+                    &self.issued, &state.mount, self.epoch, state.query_epoch,
+                    &self.expected_query, state.input.read(cx).value().as_str(),
+                )
+                || !state.catalog.search(&self.expected_query).iter()
+                    .any(|entry| Target::from_id(entry.id.as_str()) == Some(self.target))
+                || !target_available(root, self.target, cx)
+            {
+                return false;
+            }
+            let Some(section) = self.section else {
+                if root.settings_editor.disclosure_revision() != self.revision {
+                    return false;
+                }
+                let Some(item) = root.settings_editor.dashboard_scroll_item(window_id, self.revision) else {
+                    return true;
+                };
+                root.settings_panel_scroll.scroll_to_item(item);
+                root.settings_dashboard_focus_handle.focus(window, cx);
+                window.refresh();
+                cx.notify();
+                return false;
+            };
+            if root.settings_editor.disclosure_revision() != self.revision || !root.settings_editor.section_expanded(section) {
+                return false;
+            }
+            if !root.settings_editor.disclosure_rendered(window_id, self.revision) {
+                return true;
+            }
+            let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) else { return false; };
+            let focused = match section {
+                MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
+                MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes => root.settings_actions.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
+                MainSection::Screenshot => root.settings_screenshot.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::ColorPicker => root.settings_color_picker.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                // The dedicated gesture editor receives navigation before inline delivery.
+                MainSection::MouseGestures => false,
+                MainSection::FileSearch => root.settings_file_search.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
+            };
+            if focused {
+                root.settings_panel_scroll.scroll_to_top_of_item(item);
+                cx.notify();
+            }
+            false
+        }).unwrap_or(false);
+        if wait_for_render && retries > 0 {
+            window.on_next_frame(move |window, app| self.deliver(retries - 1, window, app));
+        }
+    }
+}
+
+impl RootWindow {
+    pub(super) fn open_settings_playback_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Target::PasteSequences;
+        let Some(section) = target.main_section() else { return; };
+        let Some(shell) = self.settings_editor.shell_receipt() else { return; };
+        if !self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            || self.restart_admission.is_fenced() || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.settings_editor.reveal_section(section);
+        let Some(item) = section.scroll_item(|section| self.settings_section_present(section)) else { return; };
+        self.settings_editor.queue_playback_reveal(self.settings_entry_epoch.receipt(), item);
+        window.refresh();
+        cx.notify();
+    }
+}
+
+fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
+    if matches!(target, Target::Gesture(_)) {
+        return root.gesture_owner.is_some();
+    }
+    match target.main_section() {
+        None => root.settings_dashboard_action_available(cx),
+        Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
+        Some(MainSection::MouseGestures) => false,
+    }
+}
+
+impl Render for SettingsNavigation {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let matches = self.matches(cx);
+        for (target, _, _) in &matches {
+            self.results_focus
+                .entry(target.clone())
+                .or_insert_with(|| cx.focus_handle());
+        }
+        let epoch = self.query_epoch;
+        let query = self.input.read(cx).value().to_string();
+        let mut panel = div()
+            .id("settings-navigation")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .capture_action(cx.listener(
+                |view, action: &gpui_kit::base::input::Enter, window, cx| {
+                    if !action.secondary && !action.shift && view.submit_first(window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "enter"
+                    || event.keystroke.modifiers != Modifiers::default()
+                    || !view.input.focus_handle(cx).is_focused(window)
+                {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                if !event.is_held {
+                    view.submit_first(window, cx);
+                }
+            }))
+            .child(Input::new(&self.input).aria_label("Search settings"));
+        if !query.trim().is_empty() && matches.is_empty() {
+            panel = panel.child(Label::new("No available settings match."));
+        }
+        for (target, label, availability) in matches.into_iter().take(16) {
+            let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
+            if availability != SearchAvailability::Enabled {
+                let reason = match (&target, availability) {
+                    (SearchTarget::Plugin(plugin), SearchAvailability::PluginRequiresEnabled) => {
+                        format!("Enable {} in Plugin Settings first", plugin.name)
+                    }
+                    _ => availability.disabled_reason().unwrap_or("").to_owned(),
+                };
+                panel = panel.child(div().id(row_id).flex().flex_col().gap_1()
+                    .child(Button::new(SharedString::from(format!("settings-result-{target:?}")))
+                        .label(label).disabled(true).tab_stop(false))
+                    .child(Label::new(reason).id("prerequisite")));
+                continue;
+            }
+            let Some(focus) = self.results_focus.get(&target).cloned() else {
+                continue;
+            };
+            let issued = self.mount.clone();
+            let expected_query = query.clone();
+            let weak = cx.entity().downgrade();
+            let root = self.root.clone();
+            let host = self.host.clone();
+            let frame_mount = self.frame_mount;
+            let plugin_description = match &target {
+                SearchTarget::Main(_) => None,
+                SearchTarget::Plugin(target) => self.plugin_catalog.get()
+                    .and_then(|catalog| catalog.entry(target.id.as_str()))
+                    .map(|entry| (target.name.clone(), entry.help.clone(), entry.synonyms.join(", "))),
+            };
+            let button = Button::new(SharedString::from(format!("settings-result-{target:?}")))
+                    .label(label)
+                    .tab_stop(true)
+                    .track_focus(&focus)
+                    .on_click(move |_, window, app| {
+                        if window.has_active_dialog(app) || !window.is_window_active() { return; }
+                        let Some(nav) = weak.upgrade() else { return; };
+                        let section = nav.entity_id();
+                        let Some(root_entity) = root.upgrade() else { return; };
+                        let Some(receipt) = root_entity.read(app).capture_settings_operation(
+                            section,
+                            issued.clone(),
+                            epoch,
+                            window.window_handle().window_id(),
+                            app,
+                        ) else { return; };
+                        if !receipt.host_current(
+                            &host,
+                            section,
+                            &issued,
+                            epoch,
+                            window.window_handle().window_id(),
+                        ) {
+                            return;
+                        }
+                        let current = nav.read(app);
+                        if !navigation_receipt_current(
+                            &issued, &current.mount, epoch, current.query_epoch, &expected_query,
+                            current.input.read(app).value().as_str(),
+                        ) || !current.matches(app).iter().any(|(candidate, _, availability)| {
+                            candidate == &target && *availability == SearchAvailability::Enabled
+                        }) {
+                            return;
+                        }
+                        let serial = nav.update(app, |view, _| view.delivery_serial.issue());
+                        let root = root.clone();
+                        let weak = weak.clone();
+                        let issued = issued.clone();
+                        let expected_query = expected_query.clone();
+                        let focus = focus.clone();
+                        let target = target.clone();
+                        window.on_next_frame(move |window, app| {
+                            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, window, app);
+                        });
+                    });
+            panel = if let Some((name, help, synonyms)) = plugin_description {
+                panel.child(div().id(row_id).flex().items_start().gap_1()
+                    .child(button.small())
+                    .child(div().flex().flex_col().min_w_0()
+                        .child(Label::new(format!("{name} · Plugin Settings")).id("breadcrumb").text_size(px(12.0)))
+                        .child(Label::new(help).id("help").text_size(px(12.0)).whitespace_normal())
+                        .child(Label::new(format!("Also: {synonyms}")).id("synonyms").text_size(px(12.0)).whitespace_normal())))
+            } else {
+                panel.child(button)
+            };
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeliverySerial, MainSection, SearchAvailability, Target, current_provider,
+        navigation_receipt_current, search_result_availability};
+    use super::{InstalledLauncherProviders, SettingsCatalog};
+    use multi_launcher::settings_editor::catalog::PluginEditorControlKind;
+    use multi_launcher::settings::PluginCapabilityLeaf;
+
+    #[test]
+    fn plugin_editor_search_resolves_distinct_stock_hash_controls() {
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let target_for = |query| {
+            catalog.search(query).into_iter()
+                .filter_map(SettingsCatalog::plugin_editor_control)
+                .find(|target| target.name == "hash_generator")
+                .expect("Hash Generator editor target")
+        };
+        let enabled = target_for("hash enabled");
+        let search = target_for("hash search");
+        assert_eq!(enabled.kind, PluginEditorControlKind::Enabled);
+        assert_eq!(search.kind, PluginEditorControlKind::Capability(PluginCapabilityLeaf::Search));
+        assert_ne!(enabled.id, search.id);
+        assert!(enabled.id.as_str().ends_with(".enabled"));
+        assert!(search.id.as_str().ends_with(".capability.search"));
+        assert!(SettingsCatalog::for_installed_builtins(std::iter::empty())
+            .search("hash enabled").into_iter().all(|entry| {
+                SettingsCatalog::plugin_editor_control(entry).is_none()
+            }));
+    }
+
+    #[test]
+    fn settings_search_resolves_exact_timer_completion_dialog_control() {
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let capability = catalog.search("timer completion dialog").into_iter()
+            .filter_map(SettingsCatalog::plugin_editor_control)
+            .find(|target| target.name == "timer")
+            .expect("Timer completion dialog control");
+        assert_eq!(capability.kind, PluginEditorControlKind::Capability(PluginCapabilityLeaf::TimerCompletionDialog));
+        assert!(capability.id.as_str().ends_with(".capability.completion_dialog"));
+    }
+
+    #[test]
+    fn settings_search_keeps_malformed_external_open_as_a_disabled_result() {
+        let target = Target::NoteExternalOpen;
+        assert_eq!(search_result_availability(target, true, false), Some(SearchAvailability::Enabled));
+        assert_eq!(search_result_availability(target, false, false), None);
+        let malformed = search_result_availability(target, false, true).unwrap();
+        assert_eq!(malformed, SearchAvailability::MalformedNoteOptions);
+        assert_eq!(malformed.disabled_reason(), Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."));
+        assert_eq!(search_result_availability(Target::NoteDefaultViewMode, false, true), None);
+    }
+
+    #[test]
+    fn notes_preview_preferences_route_to_notes_settings() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        for (query, id, expected) in [
+            ("save note on close", "notes.save_on_close", Target::NoteSaveOnClose),
+            ("confirm before discarding note changes", "notes.confirm_discard", Target::NoteConfirmDiscard),
+            ("always overwrite existing notes", "notes.always_overwrite", Target::NoteAlwaysOverwrite),
+            ("display images as links", "notes.images_as_links", Target::NoteImagesAsLinks),
+            ("rich markdown", "notes.markdown", Target::NoteRichMarkdown),
+            ("split view", "notes.split_view", Target::NoteSplitView),
+            ("task lists", "notes.task_lists", Target::NoteTaskLists),
+            ("interactive checkboxes", "notes.interactive_checkboxes", Target::NoteInteractiveCheckboxes),
+            ("collapsible sections", "notes.collapsible_sections", Target::NoteCollapsibleSections),
+            ("callouts", "notes.callouts", Target::NoteCallouts),
+            ("default view mode", "notes.default_view_mode", Target::NoteDefaultViewMode),
+            ("note outline sidebar", "notes.outline_sidebar", Target::NoteOutlineSidebar),
+            ("open note outline by default", "notes.outline_default_open", Target::NoteOutlineDefaultOpen),
+            ("maximum note outline depth", "notes.max_outline_depth", Target::NoteMaxOutlineDepth),
+            ("open externally", "plugin.notes.external_open", Target::NoteExternalOpen),
+            ("remember collapsed sections", "notes.collapsed_sections_persist", Target::NoteRememberCollapsedSections),
+        ] {
+            let entry = catalog.search(query).into_iter()
+                .find(|entry| entry.id.as_str() == id)
+                .unwrap_or_else(|| panic!("stock Notes Settings query {query:?} did not find {id:?}"));
+            let target = Target::from_id(entry.id.as_str());
+            assert_eq!(target, Some(expected));
+            assert_eq!(target.and_then(Target::main_section), Some(MainSection::Notes));
+        }
+    }
+    use multi_launcher::plugin::Plugin;
+    use multi_launcher::settings_editor::catalog::ids;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn settings_navigation_new_intent_supersedes_same_query_delivery() {
+        let mut serial = DeliverySerial::default();
+        assert!(!serial.is_current(0));
+        let first = serial.issue();
+        assert!(serial.is_current(first));
+        let newest = serial.issue();
+        assert!(!serial.is_current(first));
+        assert!(serial.is_current(newest));
+    }
+
+    #[test]
+    fn preserve_command_catalog_maps_to_actions_control() {
+        assert_eq!(Target::from_id(multi_launcher::settings_editor::catalog::ids::ACTIONS_PRESERVE_COMMAND), Some(Target::PreserveCommand));
+        assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("preserve command").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::PreserveCommand)));
+    }
+
+    #[test]
+    fn destructive_confirmation_catalog_maps_to_actions_feedback_control() {
+        assert_eq!(
+            Target::from_id(multi_launcher::settings_editor::catalog::ids::ACTIONS_CONFIRM_DESTRUCTIVE),
+            Some(Target::RequireConfirmDestructive)
+        );
+        assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default()
+            .search("Require confirm for destructive actions")
+            .iter()
+            .any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::RequireConfirmDestructive)));
+    }
+
+    #[test]
+    fn clipboard_modify_catalog_maps_to_visibility_control() {
+        assert_eq!(Target::from_id("plugin.clipboard_modify.hide_after_apply"), Some(Target::ClipboardHideAfterApply));
+        assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("clipboard modify").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::ClipboardHideAfterApply)));
+    }
+
+    #[test]
+    fn omni_category_catalog_maps_to_search_apps_target() {
+        assert_eq!(super::Target::from_id("plugin.omni_search.included_categories"), Some(super::Target::OmniCategories));
+        assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("omni search").iter().any(|entry| super::Target::from_id(entry.id.as_str()) == Some(super::Target::OmniCategories)));
+    }
+
+    #[test]
+    fn typed_settings_admission_requires_exact_installed_provider_row() {
+        let query = "settings   toast duration";
+        let plugin = multi_launcher::plugins::settings::SettingsPlugin;
+        let action = super::super::search_providers::search_routed(
+            [&plugin as &dyn Plugin],
+            query,
+            None,
+            None,
+        )
+        .remove(0)
+        .1;
+        assert_eq!(
+            current_provider(query, &action, None, None).as_deref(),
+            action.args.as_deref()
+        );
+        assert!(current_provider("settings toast", &action, None, None).is_none());
+        let mut forged = action.clone();
+        forged.label.push('!');
+        assert!(current_provider(query, &forged, None, None).is_none());
+        assert!(current_provider(query, &action, Some(&HashSet::new()), None).is_none());
+        let no_search = HashMap::from([("settings".to_owned(), Vec::new())]);
+        assert!(current_provider(query, &action, None, Some(&no_search)).is_none());
+    }
+    #[test]
+    fn navigation_rejects_stale_query_and_retired_mount() {
+        let owner = super::super::utility_mount::MountOwner::default();
+        let first = owner.attach();
+        assert!(navigation_receipt_current(
+            &first, &first, 1, 1, "toast", "toast"
+        ));
+        assert!(!navigation_receipt_current(
+            &first, &first, 1, 2, "toast", "toast"
+        ));
+        assert!(!navigation_receipt_current(
+            &first, &first, 1, 1, "toast", "other"
+        ));
+        let next = owner.attach();
+        assert!(!navigation_receipt_current(
+            &first, &next, 1, 1, "toast", "toast"
+        ));
+    }
+    #[test]
+    fn catalog_mapping_only_exposes_implemented_controls() {
+        assert_eq!(
+            Target::from_id("search.autocomplete"),
+            Some(Target::Autocomplete)
+        );
+        assert_eq!(
+            Target::from_id("feedback.toast_duration/value"),
+            Some(Target::Duration)
+        );
+        assert_eq!(Target::from_id("search.grid_rows"), None);
+        assert_eq!(Target::from_id("plugins.toggle_sections"), None);
+    }
+
+    #[test]
+    fn real_catalog_routes_only_exact_gesture_controls() {
+        use super::GestureTarget::*;
+        let catalog = SettingsCatalog::default();
+        let rows = catalog.search("mouse gesture");
+        for (id, target) in [
+            ("mouse_gestures.enabled", Enabled),
+            ("mouse_gestures.debug_logging", DebugLogging),
+            ("mouse_gestures.show_trail", ShowTrail),
+            ("mouse_gestures.trail_color", TrailColor),
+            ("mouse_gestures.trail_width", TrailWidth),
+            ("mouse_gestures.trail_interval", TrailInterval),
+            ("mouse_gestures.recognition_interval", RecognitionInterval),
+            ("mouse_gestures.show_hint", ShowHint),
+            ("mouse_gestures.hint_offset_x", HintOffsetX),
+            ("mouse_gestures.hint_offset_y", HintOffsetY),
+            ("mouse_gestures.wheel_cycle_gate", WheelCycleGate),
+            ("mouse_gestures.cancel_behavior", CancelBehavior),
+            ("mouse_gestures.no_match_behavior", NoMatchBehavior),
+            ("mouse_gestures.ignore_window_titles", IgnoreWindowTitles),
+        ] {
+            assert!(rows.iter().any(|entry| entry.id.as_str() == id), "{id}");
+            assert_eq!(Target::from_id(id), Some(Target::Gesture(target)));
+            assert_eq!(Target::Gesture(target).main_section(), None);
+        }
+        for id in ["mouse_gestures", "mouse_gestures.practice_mode", "mouse_gestures.trail_width.value",
+            "mouse_gestures.ignore_window_titles.secret", "plugin.mouse_gestures.enabled"] {
+            assert_eq!(Target::from_id(id), None);
+        }
+    }
+
+    #[test]
+    fn real_catalog_routes_launcher_placement_controls() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        for (query, expected) in [("follow mouse", Target::FollowMouse), ("use static position", Target::StaticPosition), ("static position x", Target::StaticX), ("static window height", Target::StaticHeight)] {
+            assert!(catalog.search(query).iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(expected)));
+        }
+    }
+
+    #[test]
+    fn real_catalog_routes_launcher_branding_controls() {
+        use super::ids;
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        for (query, id, target) in [
+            ("show launcher icon", ids::LAUNCHER_SHOW_ICON, Target::LauncherIcon),
+            ("show launcher title", ids::LAUNCHER_SHOW_TITLE, Target::LauncherTitle),
+        ] {
+            assert!(catalog.search(query).iter().any(|entry| entry.id.as_str() == id));
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::LauncherWindow));
+        }
+    }
+
+    #[test]
+    fn dashboard_search_routes_to_customize_action() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        assert!(catalog.search("dashboard").into_iter()
+            .any(|entry| super::Target::from_id(entry.id.as_str()) == Some(super::Target::DashboardEditor)));
+    }
+
+    #[test]
+    fn real_catalog_routes_launcher_hotkey_control() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        assert!(catalog.search("launcher hotkey").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::LauncherHotkey)));
+    }
+
+    #[test]
+    fn screenshot_settings_fields_route_to_the_screenshot_panel() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let targets = [
+            ("plugin.screenshot.directory", Target::ScreenshotDirectory),
+            ("plugin.screenshot.save_file", Target::ScreenshotSaveFile),
+            ("plugin.screenshot.use_editor", Target::ScreenshotUseEditor),
+            ("plugin.screenshot.auto_save", Target::ScreenshotAutoSave),
+        ];
+        for (id, target) in targets {
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Screenshot));
+            assert!(catalog
+                .search("screenshot")
+                .iter()
+                .any(|entry| entry.id.as_str() == id));
+        }
+    }
+
+    #[test]
+    fn color_picker_default_search_routes_to_its_plugin_settings_section() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog
+            .search("color picker")
+            .into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.color_picker.color")
+            .expect("the stock Color Picker Settings search entry is registered");
+        assert_eq!(entry.label, "Color picker selected color");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::ColorPickerColor));
+        assert_eq!(Target::ColorPickerColor.main_section(), Some(MainSection::ColorPicker));
+    }
+
+    #[test]
+    fn file_search_settings_routes_stock_collection_and_ripgrep_targets() {
+        use super::settings_file_search::Control;
+        let catalog = SettingsCatalog::default();
+        for (query, id, field) in [
+            ("global file search roots", "plugin.file_search.global_roots", Control::Roots),
+            ("ripgrep", "plugin.file_search.ripgrep", Control::Ripgrep),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id).unwrap();
+            let target = Target::from_id(entry.id.as_str()).unwrap();
+            assert_eq!(target, Target::FileSearch(field));
+            assert_eq!(target.main_section(), Some(MainSection::FileSearch));
+        }
+    }
+
+    #[test]
+    fn calculator_save_on_enter_routes_stock_settings_search_to_its_mounted_control() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog.search("calculator save on enter").into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.calculator.save_on_enter")
+            .expect("the stock Calculator Settings search entry is registered");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
+        assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[test]
+    fn paste_playback_settings_uses_the_stock_typed_section() {
+        assert_eq!(Target::from_id(ids::SECTION_PASTE_SEQUENCES), Some(Target::PasteSequences));
+        assert_eq!(Target::PasteSequences.main_section(), Some(MainSection::PasteSequences));
+    }
+
+    #[test]
+    fn typed_target_scroll_indexes_match_floating_settings_body_children() {
+        let target_scroll_item = |target: Target| target.main_section().and_then(|section| section.scroll_item(|_| true));
+        assert_eq!(target_scroll_item(Target::LauncherHotkey), Some(2));
+        assert_eq!(target_scroll_item(Target::Autocomplete), Some(5));
+        assert_eq!(target_scroll_item(Target::StaticY), Some(4));
+        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
+        assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
+        assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
+        assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(10));
+        assert_eq!(target_scroll_item(Target::DashboardEditor), None);
+        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
+    }
+}
