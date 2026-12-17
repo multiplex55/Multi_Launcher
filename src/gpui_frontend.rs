@@ -2876,6 +2876,8 @@ struct RootWindow {
     search_jump_geometry_frame: Rc<RefCell<Option<JumpGeometryFrame>>>,
     search_completion: SearchCompletion,
     search_completion_focus_revision: Option<u64>,
+    #[cfg(windows)]
+    pending_search_activation: Option<(u64, invocation::Turn)>,
     settings_editor: SettingsEditorState,
     settings_host: settings_host::State,
     settings_dashboard_handoff: Option<settings_editor::DashboardHandoff>,
@@ -12860,6 +12862,31 @@ impl RootWindow {
 
     fn revoke_search_completion_focus(&mut self) {
         self.search_completion_focus_revision = None;
+        #[cfg(windows)]
+        { self.pending_search_activation = None; }
+    }
+
+    #[cfg(windows)]
+    fn settle_search_activation(&mut self, edge: SearchActivationEdge, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&edge, SearchActivationEdge::Activated) && self.pending_search_activation.is_none() {
+            return;
+        }
+        let Some(native) = self.native_window else { return; };
+        let query = self.query.focus_handle(cx);
+        // Inspect the destination before touching focus. In particular, an
+        // activation callback must never displace a plugin selected since show.
+        let available = !self.restart_admission.is_fenced()
+            && self.root_visibility.current_visible_revision(native).is_some()
+            && !self.root_visibility.has_current_visibility_request()
+            && self.gesture_query_destination_available(window, cx)
+            && window.focused(cx).is_none_or(|focus| focus == query || focus == self.focus_handle);
+        if let Some(revision) = handoff_search_activation(
+            &mut self.pending_search_activation, edge, &self.root_visibility, available,
+            window.is_window_active(), root_owns_keyboard(native),
+            || query.focus(window, cx),
+        ) {
+            self.grant_search_completion_focus_after_show(revision, window, cx);
+        }
     }
 
     fn grant_search_completion_focus_after_show(
@@ -21529,7 +21556,8 @@ impl RootVisibility {
             }
             RootVisibilityRequest::GestureToggle(request) => {
                 if !request.current(request.root, current_foreground_identity(), self.request_revision.load(Ordering::Acquire), false) { return None; }
-                gesture_query::toggle_destination(self.visible.load(Ordering::Acquire))
+                gesture_query::toggle_destination(self.visible.load(Ordering::Acquire)
+                    && gesture_query::prior_window_state(request.root) != Some(gesture_query::PriorWindowState::Minimized))
             }
             RootVisibilityRequest::DockHash(_) => true,
             RootVisibilityRequest::DockUtility(_, _) => true,
@@ -21574,9 +21602,11 @@ impl RootVisibility {
         (revision, visible)
     }
 
-    fn next_toggle(&self) -> (u64, bool) {
-        let visible = !self.visible.load(Ordering::Acquire);
-        self.set_visible(visible)
+    fn next_toggle(&self, minimized: bool, unpresented: Option<u64>) -> (u64, bool) {
+        // An accepted reveal may yield to a queued press before ShowWindow.
+        // In that case the second edge toggles the logical bit, not the HWND.
+        let restore = minimized && unpresented != Some(self.request_revision.load(Ordering::Acquire));
+        self.set_visible(restore || !self.visible.load(Ordering::Acquire))
     }
 
     fn is_current(&self, revision: u64, visible: bool) -> bool {
@@ -21634,6 +21664,114 @@ fn reveal_edge_is_current(revision_current: bool, newer_hotkey_pending: bool) ->
     revision_current && !newer_hotkey_pending
 }
 
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundRequest {
+    Denied,
+    Accepted,
+    Foreground,
+}
+
+#[cfg(any(test, windows))]
+enum SearchActivationEdge {
+    Show { revision: u64, turn: invocation::Turn, selected: bool, request: ForegroundRequest },
+    Activated,
+}
+
+#[cfg(any(test, windows))]
+fn handoff_search_activation(
+    pending: &mut Option<(u64, invocation::Turn)>,
+    edge: SearchActivationEdge,
+    visibility: &RootVisibility,
+    available: bool,
+    active: bool,
+    owns_keyboard: bool,
+    focus: impl FnOnce(),
+) -> Option<u64> {
+    let prior = pending.take();
+    let (revision, turn, showing) = match edge {
+        SearchActivationEdge::Show { revision, turn, selected, request } => {
+            if !selected || request == ForegroundRequest::Denied { return None; }
+            (revision, turn, true)
+        }
+        SearchActivationEdge::Activated => {
+            let (revision, turn) = prior?;
+            (revision, turn, false)
+        }
+    };
+    if !available || !turn.current() || turn.pending() || !visibility.is_current(revision, true) {
+        return None;
+    }
+    if !active || !owns_keyboard {
+        // WM_ACTIVATE is delivered asynchronously. Wait for that event once,
+        // never for an unrelated subsequent activation after a failed check.
+        if showing { *pending = Some((revision, turn)); }
+        return None;
+    }
+    focus();
+    Some(revision)
+}
+
+#[cfg(any(test, windows))]
+fn checked_foreground_request(
+    target: ForegroundIdentity,
+    expected: Option<ForegroundIdentity>,
+    current: impl Fn() -> bool,
+    foreground: impl Fn() -> Option<ForegroundIdentity>,
+    activate: impl FnOnce() -> bool,
+) -> ForegroundRequest {
+    if !current() { return ForegroundRequest::Denied; }
+    let before = foreground();
+    if before != Some(target)
+        && (expected.is_none() || before != expected || !current() || foreground() != expected || !activate())
+    {
+        return ForegroundRequest::Denied;
+    }
+    let after = foreground();
+    if !current() { return ForegroundRequest::Denied; }
+    if after == Some(target) {
+        ForegroundRequest::Foreground
+    } else if before != Some(target) && (after == expected || after.is_none()) {
+        ForegroundRequest::Accepted
+    } else {
+        ForegroundRequest::Denied
+    }
+}
+
+#[cfg(windows)]
+fn root_owns_keyboard(root: NativeWindow) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    current_foreground_identity() == Some(root.identity)
+        && unsafe { GetFocus() }.0 as usize == root.identity.hwnd
+}
+
+// Run on the root's own input queue, outside a GPUI view update. A worker's
+// SetForegroundWindow can return before WM_ACTIVATE reaches the root, and
+// GPUI's Windows activate() schedules unguarded synthetic keyboard input.
+#[cfg(windows)]
+fn activate_displayed_root(
+    root: NativeWindow,
+    expected: Option<ForegroundIdentity>,
+    current: impl Fn() -> bool,
+) -> ForegroundRequest {
+    use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetFocus};
+    let request = checked_foreground_request(root.identity, expected, &current, current_foreground_identity,
+        || activate_native_window(root).is_ok());
+    if request != ForegroundRequest::Foreground { return request; }
+    if !root_owns_keyboard(root) && current() && current_foreground_identity() == Some(root.identity) {
+        // SAFETY: the current, displayed GPUI root belongs to this UI thread.
+        // SetFocus returns the previous HWND, so verify the resulting owner.
+        unsafe { let _ = SetFocus(HWND(root.identity.hwnd as *mut c_void)); }
+    }
+    if !current() || current_foreground_identity() != Some(root.identity) {
+        ForegroundRequest::Denied
+    } else if root_owns_keyboard(root) {
+        ForegroundRequest::Foreground
+    } else {
+        ForegroundRequest::Accepted
+    }
+}
+
 #[cfg(windows)]
 fn reconcile_aborted_gesture_show(visibility: &RootVisibility, revision: u64, native: NativeWindow, fallback: bool) -> bool {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
@@ -21660,39 +21798,20 @@ fn settle_failed_gesture_show(visibility: &RootVisibility, revision: u64, native
 }
 
 #[cfg(windows)]
-fn submit_root_activation_request(
+fn submit_return_activation_request(
     visibility: &RootVisibility,
     revision: u64,
-    desired_visible: bool,
     target: NativeWindow,
     expected_foreground: Option<ForegroundIdentity>,
     turn: &invocation::Turn,
     guard_pending: bool,
     request_current: impl Fn() -> bool,
 ) -> bool {
-    let current = || turn.current() && reveal_edge_is_current(visibility.is_current(revision, desired_visible),
+    let current = || turn.current() && reveal_edge_is_current(visibility.is_current(revision, false),
         guard_pending && turn.pending()) && request_current();
-    if !current() || !native_window_is_valid(target) {
-        return false;
-    }
-    let foreground = current_foreground_identity();
-    if foreground == Some(target.identity) {
-        return false;
-    }
-    let Some(expected_foreground) = expected_foreground else {
-        return false;
-    };
-    if foreground != Some(expected_foreground) {
-        return false;
-    }
-    if !current() {
-        return false;
-    }
-    if let Err(error) = activate_native_window(target) {
-        tracing::debug!(%error, "GPUI foreground activation was refused");
-        return false;
-    }
-    current()
+    checked_foreground_request(target.identity, expected_foreground,
+        || current() && native_window_is_valid(target), current_foreground_identity,
+        || activate_native_window(target).is_ok()) == ForegroundRequest::Foreground
 }
 
 #[cfg(windows)]
@@ -22280,7 +22399,6 @@ pub(crate) fn run_foundation_window(
                     .push(appearance_subscription);
             }
             let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
-            query.focus_handle(cx).focus(window, cx);
             let pinboard_for_root =
                 cx.new(|_| multi_launcher::pinboard::Pinboard::default());
             let focus_handle = cx.focus_handle();
@@ -22350,6 +22468,8 @@ pub(crate) fn run_foundation_window(
                 search_jump_geometry_frame: Rc::clone(&search_jump_geometry_frame_for_root),
                 search_completion: SearchCompletion::default(),
                 search_completion_focus_revision: None,
+                #[cfg(windows)]
+                pending_search_activation: None,
                 settings_editor: settings_editor_for_root,
                 settings_host: settings_host::State::default(),
                 settings_dashboard_handoff: None,
@@ -22991,6 +23111,8 @@ pub(crate) fn run_foundation_window(
             let activation_subscription = root.update(cx, |_, cx| {
                 cx.observe_window_activation(window, |root, window, cx| {
                     if window.is_window_active() {
+                        #[cfg(windows)]
+                        root.settle_search_activation(SearchActivationEdge::Activated, window, cx);
                         root.cpu_list.resume();
                         root.resume_network(cx);
                         root.resume_layout_preview(cx);
@@ -23505,6 +23627,19 @@ pub(crate) fn run_foundation_window(
                 }) {
                     tracing::warn!(%error, "could not apply saved launcher placement");
                 }
+                if let Some(turn) = startup_turn {
+                    let request = activate_displayed_root(native_window, initial_return_target, || {
+                        turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                            && visibility.is_current_visible_revision(startup_revision, native_window)
+                            && !visibility.has_current_visibility_request()
+                    });
+                    let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                        root.settle_search_activation(SearchActivationEdge::Show {
+                            revision: startup_revision, turn, selected: true, request,
+                        }, window, cx);
+                    });
+                }
+                let mut unpresented_reveal = None;
                 loop {
                     let (receiver, event) = cx
                         .background_executor()
@@ -23814,11 +23949,15 @@ pub(crate) fn run_foundation_window(
                             let hash_focus_generation = dock_reveal.as_ref().and_then(|(_, generation, _)| *generation);
                             (revision, visible, hash_focus_generation, false)
                         } else if hotkey_for_conditional || turn.take() {
-                            let (revision, visible) = visibility.next_toggle();
+                            let minimized = gesture_query::prior_window_state(native_window)
+                                == Some(gesture_query::PriorWindowState::Minimized);
+                            let (revision, visible) = visibility.next_toggle(minimized, unpresented_reveal);
+                            unpresented_reveal = visible.then_some(revision);
                             (revision, visible, None, true)
                         } else {
                             continue;
                         };
+                    let was_visible = if hotkey_toggle { !desired_visible } else { was_visible };
                     // An accepted visibility revision supersedes the temporary
                     // capture parking, even if the native canvas is idle.
                     root_view.update(&mut *cx, |root, _| {
@@ -24448,7 +24587,7 @@ pub(crate) fn run_foundation_window(
                                     utility_focus_delivered = root.focus_calculation_pad_dock_candidate(reveal, window, cx);
                                 } else if let Some(reveal) = focus_note_reveal {
                                     utility_focus_delivered = root.focus_note_target(reveal, window, cx);
-                                } else {
+                                } else if !hotkey_toggle {
                                     root.query.focus_handle(cx).focus(window, cx);
                                 }
                             } else if !desired_visible && !guarded_hide {
@@ -24575,7 +24714,12 @@ pub(crate) fn run_foundation_window(
                         rollback_quick_notes_template();
                         continue;
                     }
-                    if let Err(error) = set_native_window_visible(native_window, desired_visible) {
+                    let presentation = set_native_window_visible(native_window, desired_visible).and_then(|()| {
+                        if checked_hotkey_reveal && !visibility.is_current_visible_revision(revision, native_window) {
+                            Err("Windows did not restore the GPUI root".to_owned())
+                        } else { Ok(()) }
+                    });
+                    if let Err(error) = presentation {
                         if checked_gesture_reveal {
                             settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible);
                         } else if checked_quick_notes_template_reveal {
@@ -24588,6 +24732,7 @@ pub(crate) fn run_foundation_window(
                         tracing::error!(%error, "could not change GPUI root window visibility");
                         continue;
                     }
+                    unpresented_reveal = None;
                     if let Some(request) = &paste_hide {
                         let current = turn.current() && !turn.pending() && visibility.is_current(revision, false)
                             && root_view.update(&mut *cx, |root, cx| root.paste_hide_current(request, cx));
@@ -24669,7 +24814,8 @@ pub(crate) fn run_foundation_window(
                     if checked_hotkey_reveal && turn.pending() { continue; }
                     let foreground_after_transition = current_foreground_identity();
                     let show_request_is_current = show_request_is_current
-                        && foreground_after_transition == foreground_before_transition;
+                        && (foreground_after_transition == foreground_before_transition
+                            || checked_hotkey_reveal && foreground_after_transition == Some(native_window.identity));
 
                     let target = if desired_visible {
                         show_request_is_current.then_some(native_window)
@@ -24690,14 +24836,16 @@ pub(crate) fn run_foundation_window(
                         let mut committed = false;
                         let destination_available = gesture_toggle || update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false);
                         if destination_available && gesture_still_current() && visibility.is_current(revision, true) {
-                            root_activation_accepted = if request.source() == native_window.identity {
-                                current_foreground_identity() == Some(native_window.identity)
-                            } else {
-                                // USER32 can accept an activation before foreground readback changes.
-                                // A query still needs exact foreground before editing Search.
-                                activate_native_window(native_window).is_ok()
-                                    && (gesture_toggle || current_foreground_identity() == Some(native_window.identity))
-                            };
+                            let activation = activate_displayed_root(native_window, Some(request.source()), || {
+                                turn.current() && !turn.pending() && request.owner.is_current(&request.release)
+                                    && !restart_admission_for_hotkey.is_fenced()
+                                    && !visibility.has_current_established_request()
+                                    && visibility.is_current_visible_revision(revision, native_window)
+                            });
+                            // Toggle only changes presentation and retains the current
+                            // editor. Set Query must own foreground before editing.
+                            root_activation_accepted = activation == ForegroundRequest::Foreground
+                                || (gesture_toggle && activation == ForegroundRequest::Accepted);
                         }
                         if root_activation_accepted && visibility.is_current(revision, true) && request.owner.is_current(&request.release)
                             && !turn.pending() && !restart_admission_for_hotkey.is_fenced() {
@@ -24959,22 +25107,36 @@ pub(crate) fn run_foundation_window(
                             }
                             drop(request.acknowledgement);
                         }
+                    } else if desired_visible && target.is_some() {
+                        let request = activate_displayed_root(native_window, foreground_after_transition, || {
+                            turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                                && visibility.is_current_visible_revision(revision, native_window)
+                                && !visibility.has_current_visibility_request()
+                                && quick_notes_template_reveal.as_ref().is_none_or(|reveal| reveal.source_is_current())
+                        });
+                        root_activation_accepted = request == ForegroundRequest::Foreground
+                            || (hotkey_toggle && request == ForegroundRequest::Accepted);
+                        if hotkey_toggle {
+                            let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                                if root.native_window == Some(native_window) {
+                                    root.settle_search_activation(SearchActivationEdge::Show {
+                                        revision, turn: turn.clone(), selected: search_focus_selected, request,
+                                    }, window, cx);
+                                }
+                            });
+                        }
                     } else if let Some(target) = target {
                         let expected_foreground = foreground_after_transition;
                         let visibility = visibility.clone();
                         let activation_turn = turn.clone();
-                        let guard_activation_pending = checked_hotkey_reveal
-                            || (gesture_toggle && gesture_request.is_some())
-                            || quick_notes_template_reveal.is_some();
+                        let guard_activation_pending = gesture_toggle && gesture_request.is_some();
                         let gesture_return = gesture_request.as_ref().filter(|_| gesture_toggle && !desired_visible).cloned();
-                        let quick_notes_template_reveal = quick_notes_template_reveal.clone();
                         let restart_admission = restart_admission_for_hotkey.clone();
                         root_activation_accepted = cx.background_executor()
                             .spawn(async move {
-                                submit_root_activation_request(
+                                submit_return_activation_request(
                                     &visibility,
                                     revision,
-                                    desired_visible,
                                     target,
                                     expected_foreground,
                                     &activation_turn,
@@ -24985,10 +25147,7 @@ pub(crate) fn run_foundation_window(
                                             && !visibility.has_current_established_request()
                                             && native_window_is_valid(request.root)
                                             && native_window_is_valid(NativeWindow { identity: request.source() })
-                                    })
-                                        && quick_notes_template_reveal.as_ref().is_none_or(|reveal| {
-                                            reveal.source_is_current()
-                                        }),
+                                    }),
                                 )
                             })
                             .await;
@@ -25056,53 +25215,13 @@ pub(crate) fn run_foundation_window(
                             if was_visible {
                                 if let Some((issued, _)) = saved.as_mut() { *issued = revision; }
                             } else if root_activation_accepted {
-                                // USER32 can accept activation before the target actually owns foreground.
-                                // Snippet admission checks its native host and the same visibility revision.
+                                // Snippet admission also checks its native host and visibility revision.
                                 *saved = snippet_origin
                                     .filter(|_| foreground == foreground_before_transition && return_target == foreground && show_request_is_current)
                                     .map(|origin| (revision, origin));
                             } else {
                                 *saved = None;
                             }
-                        }
-                    }
-                    if hotkey_toggle
-                        && desired_visible
-                        && search_focus_selected
-                        && show_request_is_current
-                        && turn.current()
-                        && !turn.pending()
-                        && visibility.is_current(revision, true)
-                    {
-                        let foreground = cx
-                            .background_executor()
-                            .spawn(async { current_foreground_identity() })
-                            .await;
-                        if foreground == Some(native_window.identity)
-                            && turn.current()
-                            && !turn.pending()
-                            && visibility.is_current(revision, true)
-                        {
-                            let _ = cx.update(|app| {
-                                let _ = update_kit_window_content(
-                                    root_window,
-                                    &root_view,
-                                    app,
-                                    |root, window, cx| {
-                                        if root.native_window == Some(native_window)
-                                            && turn.current()
-                                            && !turn.pending()
-                                            && visibility.is_current(revision, true)
-                                            && current_foreground_identity()
-                                                == Some(native_window.identity)
-                                        {
-                                            root.grant_search_completion_focus_after_show(
-                                                revision, window, cx,
-                                            );
-                                        }
-                                    },
-                                );
-                            });
                         }
                     }
                 }
@@ -31145,7 +31264,7 @@ mod tests {
         let visibility = super::RootVisibility::new();
         visibility.active.store(true, std::sync::atomic::Ordering::Release);
         visibility.visible.store(false, std::sync::atomic::Ordering::Release);
-        let (first, visible) = visibility.next_toggle();
+        let (first, visible) = visibility.next_toggle(false, None);
         assert!(visible);
         assert!(super::reveal_edge_is_current(visibility.is_current(first, true), false));
         assert!(!super::reveal_edge_is_current(visibility.is_current(first, true), true));
@@ -31155,13 +31274,121 @@ mod tests {
         assert!(!turn.rollback(&visibility, first));
         assert!(turn.pending());
         assert!(turn.take());
-        let (_, visible) = visibility.next_toggle();
+        let (_, visible) = visibility.next_toggle(false, Some(first));
         assert!(!visible);
         assert!(!super::reveal_edge_is_current(visibility.is_current(first, true), false));
-        let (fresh, _) = visibility.next_toggle();
+        let (fresh, _) = visibility.next_toggle(false, None);
         assert!(turn.rollback(&visibility, fresh));
-        let (_, visible) = visibility.next_toggle();
+        let (_, visible) = visibility.next_toggle(false, None);
         assert!(visible);
+    }
+
+    #[test]
+    fn root_activation_minimized_restore_preserves_queued_toggle_parity() {
+        let visibility = super::RootVisibility::new();
+        let (restore, visible) = visibility.next_toggle(true, None);
+        assert!(visible);
+        assert!(!visibility.next_toggle(true, Some(restore)).1);
+        assert!(visibility.next_toggle(false, None).1);
+        // A fresh minimization after presentation is a restore, not a hide.
+        assert!(visibility.next_toggle(true, None).1);
+        assert!(!visibility.next_toggle(false, None).1);
+    }
+
+    #[test]
+    fn root_activation_search_waits_once_and_yields_to_plugin_or_newer_request() {
+        use super::{ForegroundRequest, SearchActivationEdge::{Activated, Show}, handoff_search_activation};
+        let visibility = super::RootVisibility::new();
+        visibility.active.store(true, std::sync::atomic::Ordering::Release);
+        let (turn, trigger) = super::invocation::test_turn();
+        let mut pending = None;
+        let focused = std::cell::Cell::new(0);
+        let mut deliver = |edge, available, active, owns_keyboard| {
+            handoff_search_activation(&mut pending, edge, &visibility, available, active, owns_keyboard,
+                || focused.set(focused.get() + 1))
+        };
+        let show = |revision| Show { revision, turn: turn.clone(), selected: true, request: ForegroundRequest::Accepted };
+        // Even an already-active GPUI window cannot grant focus on acceptance alone.
+        assert_eq!(deliver(show(0), true, true, false), None);
+        assert_eq!(focused.get(), 0);
+        assert_eq!(deliver(Activated, true, true, true), Some(0));
+        assert_eq!(deliver(Activated, true, true, true), None);
+        assert_eq!(focused.get(), 1);
+        for (available, owns_keyboard) in [(false, true), (true, false)] {
+            assert_eq!(deliver(show(0), true, false, false), None);
+            assert_eq!(deliver(Activated, available, true, owns_keyboard), None);
+            assert_eq!(deliver(Activated, true, true, true), None);
+        }
+        assert_eq!(deliver(show(0), true, false, false), None);
+        visibility.set_visible(false);
+        assert_eq!(deliver(Activated, true, true, true), None);
+        let (old, _) = visibility.set_visible(true);
+        assert_eq!(deliver(show(old), true, false, false), None);
+        let (revision, _) = visibility.set_visible(true);
+        assert_eq!(deliver(Activated, true, true, true), None);
+        assert_eq!(deliver(show(revision), true, false, false), None);
+        *trigger.open.lock().unwrap() = true;
+        assert_eq!(deliver(Activated, true, true, true), None);
+        assert_eq!(focused.get(), 1);
+    }
+
+    #[test]
+    fn root_activation_handoff_checks_destination_before_any_focus_effect() {
+        use super::{ForegroundRequest::{Denied, Foreground}, SearchActivationEdge::{Activated, Show}, handoff_search_activation};
+        let visibility = super::RootVisibility::new();
+        visibility.active.store(true, std::sync::atomic::Ordering::Release);
+        let (turn, _) = super::invocation::test_turn();
+        let mut pending = None;
+        // Visibility-only toggle, displaced editor, and denied native request.
+        for (selected, available, request) in [(false, true, Foreground), (true, false, Foreground), (true, true, Denied)] {
+            let edge = Show { revision: 0, turn: turn.clone(), selected, request };
+            assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, available, true, true,
+                || panic!("must not prime Search")), None);
+            assert_eq!(handoff_search_activation(&mut pending, Activated, &visibility, true, true, true,
+                || panic!("must not defer Search either")), None);
+        }
+        let edge = Show { revision: 0, turn, selected: true, request: Foreground };
+        let mut focused = false;
+        assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, true, true, true,
+            || focused = true), Some(0));
+        assert!(focused && pending.is_none());
+    }
+
+    #[test]
+    fn root_activation_requires_current_authority_and_exact_foreground_readback() {
+        use super::{ForegroundIdentity, ForegroundRequest::{Accepted, Denied, Foreground}, checked_foreground_request};
+        use std::cell::Cell;
+        let root = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let source = ForegroundIdentity { hwnd: 4, ..root };
+        let other = ForegroundIdentity { thread_id: 5, ..source };
+        let foreground = Cell::new(Some(source));
+        let current = Cell::new(true);
+        let request = |activate: fn() -> bool| checked_foreground_request(
+            root, Some(source), || current.get(), || foreground.get(), activate,
+        );
+        assert_eq!(request(|| false), Denied);
+        assert_eq!(request(|| true), Accepted);
+        foreground.set(Some(other));
+        assert_eq!(request(|| panic!("must not overtake another owner")), Denied);
+        foreground.set(Some(source));
+        assert_eq!(checked_foreground_request(root, Some(source), || current.get(), || foreground.get(), || {
+            foreground.set(Some(other));
+            true
+        }), Denied);
+        foreground.set(Some(source));
+        assert_eq!(checked_foreground_request(root, Some(source), || current.get(), || foreground.get(), || {
+            foreground.set(Some(root));
+            current.set(false);
+            true
+        }), Denied);
+        assert_eq!(request(|| panic!("stale revision")), Denied);
+        current.set(true);
+        assert_eq!(request(|| panic!("already foreground")), Foreground);
+        foreground.set(Some(source));
+        assert_eq!(checked_foreground_request(root, Some(source), || current.get(), || foreground.get(), || {
+            foreground.set(Some(root));
+            true
+        }), Foreground);
     }
 
     #[cfg(windows)]
