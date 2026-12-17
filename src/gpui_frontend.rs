@@ -3074,6 +3074,10 @@ struct RootWindow {
     search_replace_view: Option<Entity<search_replace::SearchReplaceView>>,
     #[cfg(windows)]
     file_operations_center_view: Option<Entity<file_operations_center::FileOperationsCenterView>>,
+    #[cfg(windows)]
+    file_operations_popup: Option<utility_mount::UtilityPopup>,
+    #[cfg(windows)]
+    file_operations_retiring: Vec<RetiringHashWindow>,
     explorer_tabs_view: Option<Entity<explorer_tabs::ExplorerTabsView>>,
     todo_list_view: Option<Entity<todo_list::TodoListView>>,
     hotfolder_view: Option<Entity<hotfolder::HotFolderView>>,
@@ -4396,6 +4400,14 @@ fn intercept_root_pane_escape(
         if handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
         return handled;
     }
+    #[cfg(windows)]
+    if file_operations_center && state.file_operations_popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        return root.update(cx, |root, cx| root.handle_file_operations_center_escape(window, cx, receipt.held));
+    }
     if file_lock && state.file_lock_popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
             && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
@@ -4833,6 +4845,8 @@ enum RootCloseBlocker {
     MarkdownStudio,
     DiagramStudio,
     FileLock,
+    #[cfg(windows)]
+    FileOperationsCenter,
     TodoView,
     DuplicateFinder,
     #[cfg(windows)]
@@ -6805,7 +6819,7 @@ impl RootWindow {
                 #[cfg(windows)]
                 file_operations_center::KEY => self.file_operations_center_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
-                    view.open && view.mount == mount
+                    view.attached() && view.mount == mount
                 }),
                 explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
@@ -7960,7 +7974,7 @@ impl RootWindow {
             }
             #[cfg(windows)]
             file_operations_center::KEY => {
-                if let Some(view) = &self.file_operations_center_view {
+                if let Some(view) = &self.file_operations_center_view && view.read(cx).attached() {
                     view.update(cx, |view, cx| match payload.capture.kind {
                         floating_workspace::PointerKind::Move => view.focus(window, cx),
                         floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
@@ -8646,7 +8660,7 @@ impl RootWindow {
             batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             search_replace::KEY => self.search_replace_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             #[cfg(windows)]
-            file_operations_center::KEY => self.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            file_operations_center::KEY => self.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).attached() && view.read(cx).resize_focus.is_focused(window)),
             explorer_tabs::KEY => self.explorer_tabs_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             ocr_results::KEY => self.ocr_results.resize_focused(window),
             todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
@@ -9615,7 +9629,7 @@ impl RootWindow {
     }
 
     fn poll_utility_size_writer(&mut self, cx: &mut Context<Self>) -> bool {
-        let (pending, poll_error, write_failure, acknowledged, json_failure, json_acknowledged, xml_failure, xml_acknowledged, regex_failure, regex_acknowledged, clipboard_failure, clipboard_acknowledged, modify_failure, modify_acknowledged, snippets_failure, snippets_acknowledged, search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged, zip_failure, zip_acknowledged) = {
+        let (pending, poll_error, write_failure, acknowledged, json_failure, json_acknowledged, xml_failure, xml_acknowledged, regex_failure, regex_acknowledged, clipboard_failure, clipboard_acknowledged, modify_failure, modify_acknowledged, snippets_failure, snippets_acknowledged, search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged, zip_failure, zip_acknowledged, operations_failure, operations_acknowledged) = {
             let mut store = self
                 .utility_size_store
                 .lock()
@@ -9638,6 +9652,8 @@ impl RootWindow {
             let preview_key = UtilityToolKey::parse("file-preview").ok();
             let preview_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == preview_key));
             let lock_key = UtilityToolKey::parse("file-lock").ok();
+            let operations_key = UtilityToolKey::parse("file-operations-center").ok();
+            let operations_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == operations_key));
             let lock_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == lock_key));
             let duplicate_key = UtilityToolKey::parse("duplicate-finder").ok();
             let zip_key = UtilityToolKey::parse("zip-extractor").ok();
@@ -9655,6 +9671,7 @@ impl RootWindow {
             }
             let preview_failure = failures.iter().find(|failure| Some(failure.key) == preview_key).map(|failure| failure.message.clone());
             let lock_failure = failures.iter().find(|failure| Some(failure.key) == lock_key).map(|failure| failure.message.clone());
+            let operations_failure = failures.iter().find(|failure| Some(failure.key) == operations_key).map(|failure| failure.message.clone());
             let zip_failure = failures.iter().find(|failure| Some(failure.key) == zip_key).map(|failure| failure.message.clone());
             let duplicate_failure = failures.iter().find(|failure| Some(failure.key) == duplicate_key).map(|failure| failure.message.clone());
             let folder_failure = failures.iter().find(|failure| Some(failure.key) == folder_key).map(|failure| failure.message.clone());
@@ -9684,6 +9701,7 @@ impl RootWindow {
                 snippets_failure,
                 snippets_acknowledged,
                 search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged, zip_failure, zip_acknowledged,
+                operations_failure, operations_acknowledged,
             )
         };
         if let Some(error) = poll_error {
@@ -9722,7 +9740,13 @@ impl RootWindow {
             if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, cx| { view.geometry_error = lock_failure; cx.notify(); }); }
         }
         #[cfg(not(windows))]
-        let _ = (zip_failure, zip_acknowledged);
+        let _ = (zip_failure, zip_acknowledged, operations_failure, operations_acknowledged);
+        #[cfg(windows)]
+        if (operations_failure.is_some() || operations_acknowledged)
+            && let Some(view) = &self.file_operations_center_view
+        {
+            view.update(cx, |view, cx| { view.geometry_error = operations_failure; cx.notify(); });
+        }
         #[cfg(windows)]
         if zip_failure.is_some() || zip_acknowledged {
             if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, cx| { view.geometry_error = zip_failure; cx.notify(); }); }
@@ -10034,6 +10058,8 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
+        #[cfg(windows)]
+        self.drain_operations_geometry(cx, false);
         self.drain_todo_geometry(cx, false);
         self.drain_duplicate_finder_geometry(cx, false);
         #[cfg(windows)]
@@ -10352,6 +10378,19 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The View Todos window has no checked native handle.".to_owned()); }
+        }
+        #[cfg(windows)]
+        {
+            if self.file_operations_center_view.as_ref().is_some_and(|v| v.read(cx).close_blocked()) {
+                return Err(file_operations_center::WAIT.into());
+            }
+            self.file_operations_retiring.retain(|w| w.native_window.is_none_or(native_window_is_valid));
+            if !self.file_operations_retiring.is_empty() { return Err(file_operations_center::WAIT.into()); }
+            if let Some(popup) = &self.file_operations_popup {
+                child_windows.push(popup.window);
+                native_windows.push(popup.native.filter(|n| native_window_is_valid(*n))
+                    .ok_or_else(|| "File Operations has no checked native handle.".to_owned())?);
+            }
         }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
         self.file_lock_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
@@ -10903,6 +10942,8 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        #[cfg(windows)]
+        self.drain_operations_geometry(cx, true);
         self.drain_todo_geometry(cx, true);
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
@@ -10920,6 +10961,8 @@ impl RootWindow {
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        #[cfg(windows)]
+        if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.todo_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.duplicate_finder_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         #[cfg(windows)]
@@ -17496,6 +17539,8 @@ impl RootWindow {
             Some(RootCloseBlocker::MarkdownStudio) => { self.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::DiagramStudio) => { self.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
+            #[cfg(windows)]
+            Some(RootCloseBlocker::FileOperationsCenter) => { self.restart_status = Some(file_operations_center::WAIT.to_owned()); }
             Some(RootCloseBlocker::TodoView) => { self.restart_status = Some(todo_view::WAIT.to_owned()); }
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
             #[cfg(windows)]
@@ -17559,6 +17604,13 @@ impl RootWindow {
         }
     }
 
+    fn operations_has_native_windows(&self) -> bool {
+        #[cfg(windows)]
+        { self.file_operations_popup.is_some() || !self.file_operations_retiring.is_empty() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn zip_extractor_has_native_windows(&self) -> bool {
         #[cfg(windows)]
         { self.zip_extractor_popup.is_some() || !self.zip_extractor_retiring.is_empty() }
@@ -17602,6 +17654,7 @@ impl RootWindow {
             || !self.markdown_studio_retiring.is_empty()
             || !self.diagram_studio_retiring.is_empty()
             || self.file_lock_popup.is_some()
+            || self.operations_has_native_windows()
             || self.todo_popup.is_some()
             || self.unused_assets_popup.is_some()
             || self.duplicate_finder_popup.is_some()
@@ -17737,6 +17790,8 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        #[cfg(windows)]
+        self.drain_operations_geometry(cx, true);
         self.drain_todo_geometry(cx, true);
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
@@ -17826,6 +17881,8 @@ impl RootWindow {
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.folder_size_view { view.update(cx, |view, _| view.shutdown()); }
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
+        #[cfg(windows)]
+        retiring_search.append(&mut self.file_operations_retiring);
         retiring_search.extend(std::mem::take(&mut self.todo_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
@@ -17855,12 +17912,16 @@ impl RootWindow {
         self.shutdown_markdown_studio(cx);
         self.shutdown_diagram_studio(cx);
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        #[cfg(windows)]
+        if let Some(popup) = self.file_operations_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.todo_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         #[cfg(windows)]
         if let Some(popup) = self.zip_extractor_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.file_lock_view { view.update(cx, |view, _| view.shutdown()); }
+        #[cfg(windows)]
+        if let Some(view) = &self.file_operations_center_view { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = &self.todo_view { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = &self.duplicate_finder_view { view.update(cx, |view, _| view.shutdown()); }
         #[cfg(windows)]
@@ -17964,6 +18025,10 @@ impl RootWindow {
         if self.markdown_studio_blocks_close(cx) { return Some(RootCloseBlocker::MarkdownStudio); }
         if self.diagram_studio_blocks_close(cx) { return Some(RootCloseBlocker::DiagramStudio); }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
+        #[cfg(windows)]
+        if self.file_operations_retiring.iter().any(|w| w.native_window.is_none())
+            || self.file_operations_center_view.as_ref().is_some_and(|view| view.read(cx).close_blocked())
+        { return Some(RootCloseBlocker::FileOperationsCenter); }
         if self.todo_retiring.iter().any(|window| window.native_window.is_none())
             || self.todo_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked())
             || self
@@ -21124,6 +21189,11 @@ impl RootWindow {
             utility_mount::UtilityKind::TodoView => self.todo_view.as_ref().is_some_and(|view| {
                 view.read(cx).note_destination_current(window, receipt, cx)
             }),
+            #[cfg(windows)]
+            utility_mount::UtilityKind::FileOperationsCenter => self.file_operations_center_view.as_ref().is_some_and(|entity| {
+                let view = entity.read(cx);
+                view.attached() && view.mounted(window, false) && receipt.matches(&view.receipt)
+            }),
             utility_mount::UtilityKind::FileLock => self.file_lock_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -22274,6 +22344,8 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
+                    #[cfg(windows)]
+                    root.drain_operations_geometry(cx, true);
                     root.drain_todo_geometry(cx, true);
                     root.drain_duplicate_finder_geometry(cx, true);
                     #[cfg(windows)]
@@ -22285,6 +22357,8 @@ pub(crate) fn run_foundation_window(
                     if let Some(view) = root.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
                     if let Some(view) = root.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+                    #[cfg(windows)]
+                    if let Some(view) = &root.file_operations_center_view { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.todo_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.duplicate_finder_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     #[cfg(windows)]
@@ -22660,6 +22734,10 @@ pub(crate) fn run_foundation_window(
                 search_replace_view: None,
                 #[cfg(windows)]
                 file_operations_center_view: None,
+                #[cfg(windows)]
+                file_operations_popup: None,
+                #[cfg(windows)]
+                file_operations_retiring: Vec::new(),
                 explorer_tabs_view: None,
                 todo_list_view: None,
                 hotfolder_view: None,
@@ -23341,6 +23419,8 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::MarkdownStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DiagramStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
+                    #[cfg(windows)]
+                    Some(RootCloseBlocker::FileOperationsCenter) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_operations_center::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TodoView) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(todo_view::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
                     #[cfg(windows)]
@@ -23504,6 +23584,8 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
+                        #[cfg(windows)]
+                        root.drain_operations_geometry(cx, false);
                         root.drain_todo_geometry(cx, false);
                         root.drain_duplicate_finder_geometry(cx, false);
                         #[cfg(windows)]

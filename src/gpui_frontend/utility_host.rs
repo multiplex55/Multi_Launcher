@@ -1539,6 +1539,63 @@ impl HostedUtility for DiagramStudio {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+#[cfg(windows)]
+impl HostedUtility for file_operations_center::FileOperationsCenterView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileOperationsCenter;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "file-operations-center";
+    const TITLE: &'static str = "File Operations Center";
+    const INITIAL: (f32, f32) = (800., 650.);
+    const MINIMUM: (f32, f32) = (420., 320.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.file_operations_center_view.clone() }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        Some((root.file_search_popup.as_ref()?.window, true))
+    }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.file_operations_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.file_operations_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.file_operations_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_operations_geometry(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(entity) = &root.file_operations_center_view {
+            entity.update(cx, |view, cx| { view.host_error = message; cx.notify(); });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout {
+            root.floating_workspace.unmount(file_operations_center::KEY);
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(entity) = &root.file_operations_center_view { entity.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(file_operations_center::KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open() }
+    fn rehosting(&self) -> bool { self.rehosting() }
+    fn close_blocked(&self, _: &App) -> bool { self.close_blocked() }
+    fn popout(&self) -> bool { self.popout() }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.receipt.clone() }
+    fn mounted(&self, id: WindowId, popup: bool) -> bool { self.mounted(id, popup) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+        self.replace_host(host, native, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.set_popout(value); }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.set_rehosting(value); }
+    fn set_error(&mut self, value: Option<String>) { self.host_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        file_operations_center::FileOperationsCenterView::focus(self, window, cx);
+    }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::file_lock::FileLockView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileLock;
     const PANEL: Option<Panel> = Some(Panel::FileLockDialog);
@@ -2594,6 +2651,8 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
+    #[cfg(windows)]
+    if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
@@ -2946,6 +3005,8 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MarkdownStudio => &mut root.markdown_studio_retiring,
         utility_mount::UtilityKind::DiagramStudio => &mut root.diagram_studio_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
+        #[cfg(windows)]
+        utility_mount::UtilityKind::FileOperationsCenter => &mut root.file_operations_retiring,
         utility_mount::UtilityKind::TodoView => &mut root.todo_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         #[cfg(windows)]
@@ -3190,6 +3251,9 @@ impl RootWindow {
                 }
             } else if UtilityToolKey::parse("file-preview").ok() == Some(key) {
                 if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.report_preview_presentation_error(error, cx)); }
+            } else if UtilityToolKey::parse("file-operations-center").ok() == Some(key) {
+                #[cfg(windows)]
+                file_operations_center::FileOperationsCenterView::size_error(self, Some(error), cx);
             } else if UtilityToolKey::parse("file-lock").ok() == Some(key) {
                 if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("duplicate-finder").ok() == Some(key) {
@@ -3289,6 +3353,22 @@ impl RootWindow {
             + 'static,
     ) -> bool {
         self.reveal_hosted_popup_if::<todo_view::TodoView>(window, cx, origin_current, apply)
+    }
+    #[cfg(windows)]
+    pub(super) fn drain_operations_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<file_operations_center::FileOperationsCenterView>(cx, detach);
+    }
+    #[cfg(windows)]
+    pub(super) fn reveal_operations_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<file_operations_center::FileOperationsCenterView>(window, cx);
+    }
+    #[cfg(windows)]
+    pub(super) fn start_operations_popup(&mut self, source: utility_mount::MountReceipt, origin: file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<file_operations_center::FileOperationsCenterView>(true, None, source, Some((InheritedOrigin::FileSearch(origin), permit)), None, cx);
+    }
+    #[cfg(windows)]
+    pub(super) fn activate_operations_popup(&mut self, origin: file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
+        self.activate_inherited_popup::<file_operations_center::FileOperationsCenterView>(InheritedOrigin::FileSearch(origin), permit, cx);
     }
     pub(super) fn drain_file_lock_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_lock::FileLockView>(cx, detach); }
     pub(super) fn start_file_lock_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::file_lock::FileLockView>(popout, gesture, source, None, None, cx); }
@@ -4893,6 +4973,14 @@ mod tests {
     fn file_lock_popup_uses_stock_client_size_unless_bounds_are_saved() {
         use super::super::file_lock::FileLockView;
         assert_file_popup_geometry::<FileLockView>((762.0, 552.0), (572.0, 250.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_operations_center_popup_requires_checked_native_host_and_stock_geometry() {
+        use super::super::file_operations_center::FileOperationsCenterView;
+        assert!(super::requires_checked_native_host(utility_mount::UtilityKind::FileOperationsCenter));
+        assert_file_popup_geometry::<FileOperationsCenterView>((802., 682.), (552., 185.));
     }
 
     #[test]

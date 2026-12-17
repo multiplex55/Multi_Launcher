@@ -1,4 +1,4 @@
-//! Attached File Operations Center. Only the shared read-only Duplicate planner is available.
+//! Retained File Operations Center. Only the shared read-only Duplicate planner is available.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
@@ -11,7 +11,9 @@ use multi_launcher::{
     plugins::file_operations::FileOperationsPlugin,
 };
 use std::path::PathBuf;
+use utility_mount::{MountOwner, MountReceipt};
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::FileOperationsCenter;
+pub(super) const WAIT: &str = "Wait for File Operations to finish changing windows or choosing a file.";
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 420.,
     height: 320.,
@@ -108,6 +110,13 @@ impl Draft {
         self.invalidate();
         self.source = Some(source);
     }
+    fn commit_native(&mut self, presentation: Presentation, foreground: bool, path: &PathBuf) -> bool {
+        if presentation != Presentation::Activating || !foreground || self.picker.is_some() || self.pending.is_some() {
+            return false;
+        }
+        self.select(path.clone());
+        true
+    }
     fn finish_picker(&mut self, lease: &Arc<AtomicBool>, current: bool, selected: Option<PathBuf>) {
         if !self
             .picker
@@ -154,41 +163,123 @@ impl Draft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presentation {
+    Closed,
+    Attached,
+    Opening,
+    Activating,
+    Native,
+}
+
+impl Presentation {
+    fn rehost(self, active: bool) -> Self {
+        match (self, active) {
+            (Self::Attached, true) => Self::Opening,
+            (Self::Native, true) => Self::Activating,
+            (Self::Opening, false) => Self::Attached,
+            (Self::Activating, false) => Self::Native,
+            (state, _) => state,
+        }
+    }
+    fn transitioning(self) -> bool {
+        matches!(self, Self::Opening | Self::Activating)
+    }
+    fn native(self) -> bool {
+        matches!(self, Self::Activating | Self::Native)
+    }
+    fn may_close(self, picker: bool, current_mount: bool) -> bool {
+        current_mount && !picker && matches!(self, Self::Attached | Self::Native)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Destination(EntityId, Presentation, Ticket);
+
 pub(super) struct FileOperationsCenterView {
-    pub(super) open: bool,
+    presentation: Presentation,
+    owner: MountOwner,
+    pub(super) receipt: MountReceipt,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
     focus: FocusHandle,
-    root: WeakEntity<RootWindow>,
-    admission: Arc<RestartAdmission>,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) admission: Arc<RestartAdmission>,
+    pub(super) host_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
     draft: Draft,
 }
 
 impl FileOperationsCenterView {
+    pub(super) fn open(&self) -> bool { self.presentation != Presentation::Closed }
+    pub(super) fn attached(&self) -> bool {
+        self.presentation == Presentation::Attached && self.receipt.is_current()
+    }
+    pub(super) fn popout(&self) -> bool { self.presentation.native() }
+    pub(super) fn rehosting(&self) -> bool { self.presentation.transitioning() }
+    pub(super) fn close_blocked(&self) -> bool { self.rehosting() || self.draft.picker.is_some() }
+    pub(super) fn mounted(&self, id: WindowId, popup: bool) -> bool {
+        self.open() && self.receipt.is_current() && self.host.window_id() == id && self.popout() == popup
+    }
+    pub(super) fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.host = host;
+        self.native = native;
+        self.receipt = self.owner.attach();
+        self.mount = MountIdentity { generation: self.receipt.generation(), session_epoch: self.receipt.owner_identity() };
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        cx.notify();
+    }
+    pub(super) fn set_popout(&mut self, popup: bool) {
+        self.presentation = if popup { Presentation::Activating } else { Presentation::Opening };
+    }
+    pub(super) fn set_rehosting(&mut self, active: bool) {
+        self.presentation = self.presentation.rehost(active);
+    }
+    pub(super) fn shutdown(&mut self) {
+        if self.open() {
+            self.owner.retire();
+            self.presentation = Presentation::Closed;
+            self.draft.invalidate();
+        }
+    }
+
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && !self.owns_focus(window, cx) {
+        if !self.rehosting() && self.mounted(window.window_handle().window_id(), self.popout()) && !self.owns_focus(window, cx) {
             self.focus.focus(window, cx);
         }
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.open
+        !self.rehosting() && self.mounted(window.window_handle().window_id(), self.popout())
             && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
     }
 
     fn current(&self, ticket: Ticket, cx: &App) -> bool {
-        self.open
+        self.open() && !self.rehosting() && self.receipt.is_current()
             && !self.admission.is_fenced()
             && ticket == self.draft.ticket(self.mount)
             && self.root.upgrade().is_some_and(|root| {
-                root.read(cx)
-                    .floating_workspace
-                    .is_mounted(KEY, ticket.mount)
+                self.installed(root.read(cx))
             })
+    }
+
+    fn installed(&self, root: &RootWindow) -> bool {
+        if self.presentation == Presentation::Native {
+            root.file_operations_popup.as_ref().is_some_and(|popup|
+                popup.window.window_id() == self.host.window_id() && popup.native == self.native
+                    && self.native.is_some_and(native_window_is_valid))
+        } else {
+            self.attached() && root.root_window.is_some_and(|w| w.window_id() == self.host.window_id())
+                && self.native == root.native_window && root.floating_workspace.is_mounted(KEY, self.mount)
+        }
     }
 
     fn choose(&mut self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(ticket, cx) || self.draft.picker.is_some() || self.draft.pending.is_some()
+            || window.has_active_dialog(cx)
         {
             return;
         }
@@ -197,19 +288,17 @@ impl FileOperationsCenterView {
         };
         let root = root.read(cx);
         let host = window.window_handle();
-        if !root.floating_workspace.is_mounted(KEY, self.mount)
-            || root
-                .root_window
-                .is_none_or(|w| w.window_id() != host.window_id())
+        let popout = self.popout();
+        if !self.mounted(host.window_id(), popout) || window.has_active_prompt()
         {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window)
             .ok()
             .flatten()
-            .filter(|n| Some(*n) == root.native_window)
+            .filter(|n| Some(*n) == self.native)
         else {
-            self.draft.notice = Some("Activate the launcher before choosing a file.".into());
+            self.draft.notice = Some("Activate File Operations before choosing a file.".into());
             cx.notify();
             return;
         };
@@ -232,7 +321,7 @@ impl FileOperationsCenterView {
                     &worker_visibility,
                     revision,
                     Some(native),
-                    false,
+                    popout,
                 )
             {
                 return None;
@@ -245,22 +334,28 @@ impl FileOperationsCenterView {
             let Some(view) = weak.upgrade() else {
                 return;
             };
-            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+            let result = update_kit_window_content(host, &view, cx, |view, window, cx| {
                 let current = view.current(ticket, cx)
-                    && window.window_handle().window_id() == host.window_id()
+                    && active.load(Ordering::Acquire)
+                    && view.mounted(window.window_handle().window_id(), popout)
+                    && view.native == Some(native)
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(
                         &visibility,
                         revision,
                         Some(native),
-                        false,
-                    )
-                    && view
-                        .root
-                        .upgrade()
-                        .is_some_and(|root| root.read(cx).native_window == Some(native));
+                        popout,
+                    );
                 view.draft.finish_picker(&active, current, path);
                 cx.notify();
             });
+            if result.is_err() {
+                let _ = view.update(cx, |view, cx| {
+                    view.draft.finish_picker(&active, false, None);
+                    cx.notify();
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -298,7 +393,7 @@ impl FileOperationsCenterView {
 impl Render for FileOperationsCenterView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ticket = self.draft.ticket(self.mount);
-        let busy = self.draft.pending.is_some() || self.draft.picker.is_some();
+        let busy = self.draft.pending.is_some() || self.close_blocked();
         let root = self.root.clone();
         let mut body = div()
             .id("file-operations-body")
@@ -349,6 +444,12 @@ impl Render for FileOperationsCenterView {
             );
         }
         body = body.child(controls);
+        if let Some(message) = &self.host_error {
+            body = body.child(Label::new(message.clone()));
+        }
+        if let Some(message) = &self.geometry_error {
+            body = body.child(Label::new(message.clone()));
+        }
         if self.draft.pending.is_some() {
             body = body.child(Label::new("Reviewing…"));
         }
@@ -391,11 +492,12 @@ impl Render for FileOperationsCenterView {
                 div().flex().flex_shrink_0().child(
                     Button::new("file-operations-close")
                         .label("Close")
+                        .disabled(self.close_blocked())
                         .on_click(move |_, window, app| {
                             let root = root.clone();
                             window.defer(app, move |window, app| {
                                 let _ = root.update(app, |root, cx| {
-                                    root.close_file_operations_center_view(ticket.mount, window, cx)
+                                    root.close_file_operations_center_view(ticket, window, cx)
                                 });
                             });
                         }),
@@ -406,6 +508,119 @@ impl Render for FileOperationsCenterView {
 }
 
 impl RootWindow {
+    pub(super) fn operations_destination(&self, cx: &App) -> Option<Destination> {
+        self.file_operations_center_view.as_ref().map(|entity| {
+            let view = entity.read(cx);
+            Destination(entity.entity_id(), view.presentation, view.draft.ticket(view.mount))
+        })
+    }
+
+    fn retained_operations(&mut self, host: AnyWindowHandle, cx: &mut Context<Self>) -> Entity<FileOperationsCenterView> {
+        let native = self.native_window;
+        if let Some(view) = &self.file_operations_center_view {
+            if !view.read(cx).open() {
+                view.update(cx, |view, cx| {
+                    view.replace_host(host, native, cx);
+                    view.presentation = Presentation::Attached;
+                    view.host_error = None;
+                });
+            }
+            return view.clone();
+        }
+        let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+        let view = cx.new(|cx| FileOperationsCenterView {
+            presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
+            draft: Draft::default(), host_error: None, geometry_error: None,
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
+        });
+        self.file_operations_center_view = Some(view.clone());
+        view
+    }
+
+    pub(super) fn open_operations_from_search(&mut self, origin: file_search_handoff::FileSearchOrigin, cx: &mut Context<Self>) {
+        let Some(root_host) = self.root_window else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let reuse = self.file_operations_popup.is_some();
+        let blocked = self.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
+            || self.file_operations_center_view.as_ref().is_some_and(|view| {
+                let state = view.read(cx);
+                state.close_blocked() || state.draft.pending.is_some()
+                    || (state.open() && (!state.installed(self) || state.popout() != reuse))
+            })
+            || (reuse && origin.fresh)
+            || self.file_operations_popup.as_ref().is_some_and(|p| p.native.is_none_or(|n| !checked_hash_popup_visible(n)));
+        if blocked {
+            if let Some(source) = &self.file_search {
+                source.update(cx, |view, cx| view.report_operations_error("The center is busy or unavailable.", cx));
+            }
+            return;
+        }
+        if !reuse && !origin.popout { return; }
+        let view = self.retained_operations(root_host, cx);
+        if reuse {
+            self.activate_operations_popup(origin, permit, cx);
+        } else {
+            let receipt = view.update(cx, |view, cx| {
+                view.set_rehosting(true);
+                cx.notify();
+                view.receipt.clone()
+            });
+            self.start_operations_popup(receipt, origin, permit, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn abort_operations_handoff(&mut self, owner: EntityId, expected: &MountReceipt, fresh: bool, cx: &mut Context<Self>) {
+        let Some(entity) = self.file_operations_center_view.clone().filter(|v| v.entity_id() == owner) else { return; };
+        if !expected.is_current() || !entity.read(cx).receipt.matches(expected) { return; }
+        let host = self.root_window;
+        let native = self.native_window;
+        let restored = entity.update(cx, |view, cx| {
+            cx.notify();
+            if fresh {
+                // No prefill was admitted. Retire just the provisional mount;
+                // a previously closed center still owns its original draft.
+                view.owner.retire();
+                view.presentation = Presentation::Closed;
+                return None;
+            }
+            if host.is_none() {
+                view.shutdown();
+                return None;
+            }
+            // A failed candidate may have lost its window before the host could roll back.
+            if view.popout() {
+                view.replace_host(host?, native, cx);
+                view.set_popout(false);
+            }
+            view.set_rehosting(false);
+            Some(view.mount)
+        });
+        if let Some(mount) = restored {
+            if !self.floating_workspace.is_mounted(KEY, mount) { self.floating_workspace.mount(KEY, mount); }
+        } else {
+            self.floating_workspace.unmount(KEY);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn commit_operations_handoff(&mut self, owner: EntityId, host: WindowId, path: &PathBuf, cx: &mut Context<Self>) -> bool {
+        let Some(entity) = self.file_operations_center_view.clone().filter(|v| v.entity_id() == owner) else { return false; };
+        let Some(native) = self.file_operations_popup.as_ref().filter(|p| p.window.window_id() == host).and_then(|p| p.native) else { return false; };
+        entity.update(cx, |view, cx| {
+            if !view.mounted(host, true) || view.native != Some(native) || view.admission.is_fenced()
+                || !checked_hash_popup_visible(native)
+                || !view.draft.commit_native(view.presentation, current_foreground_identity() == Some(native.identity), path)
+            { return false; }
+            cx.notify();
+            true
+        })
+    }
+
     #[inline(never)]
     pub(super) fn open_file_operations_center_view(
         &mut self,
@@ -422,40 +637,16 @@ impl RootWindow {
         {
             return;
         }
-        let mount = if let Some(view) = &self.file_operations_center_view {
-            view.update(cx, |view, cx| {
-                if !view.open {
-                    let next = view.mount.generation.wrapping_add(1).max(1);
-                    view.mount = MountIdentity {
-                        generation: next,
-                        session_epoch: next,
-                    };
-                    view.open = true;
-                    cx.notify();
-                }
-                view.mount
-            })
-        } else {
-            let mount = MountIdentity {
-                generation: 1,
-                session_epoch: 1,
-            };
-            let root = cx.weak_entity();
-            let admission = self.restart_admission.clone();
-            self.file_operations_center_view = Some(cx.new(|cx| FileOperationsCenterView {
-                open: true,
-                mount,
-                root,
-                admission,
-                draft: Draft::default(),
-                focus: cx.focus_handle(),
-                resize_focus: cx.focus_handle(),
-            }));
-            mount
-        };
-        if let Some(source) = source
-            && let Some(view) = &self.file_operations_center_view
-        {
+        if self.file_operations_center_view.as_ref().is_some_and(|v| v.read(cx).close_blocked())
+            || self.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return; }
+        if self.file_operations_popup.is_some() {
+            if source.is_none() { self.reveal_operations_popup(window, cx); }
+            return;
+        }
+        let view = self.retained_operations(window.window_handle(), cx);
+        if !view.read(cx).attached() { return; }
+        let mount = view.read(cx).mount;
+        if let Some(source) = source {
             view.update(cx, |view, cx| {
                 view.draft.select(source);
                 cx.notify();
@@ -470,20 +661,23 @@ impl RootWindow {
 
     fn close_file_operations_center_view(
         &mut self,
-        mount: MountIdentity,
+        ticket: Ticket,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
-            return;
+        if window.has_active_prompt() || window.has_active_dialog(cx) || self.restart_admission.is_fenced() { return; }
+        let Some(entity) = self.file_operations_center_view.clone() else { return; };
+        let view = entity.read(cx);
+        if !view.presentation.may_close(view.draft.picker.is_some(), view.draft.ticket(view.mount) == ticket)
+            || !view.mounted(window.window_handle().window_id(), view.popout()) || !view.installed(self)
+        { return; }
+        let popup = view.popout();
+        if popup {
+            if checked_native_window(window).ok().flatten() != view.native { return; }
+            self.drain_operations_geometry(cx, true);
         }
-        if let Some(view) = &self.file_operations_center_view {
-            view.update(cx, |view, cx| {
-                view.open = false;
-                view.draft.invalidate();
-                cx.notify();
-            });
-        }
+        entity.update(cx, |view, cx| { view.shutdown(); cx.notify(); });
+        if popup { window.remove_window(); return; }
         self.floating_workspace.unmount(KEY);
         self.focus_focused_floating_window(window, cx);
         cx.notify();
@@ -495,6 +689,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
+        if window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
         let Some(view) = self
             .file_operations_center_view
             .as_ref()
@@ -502,17 +697,16 @@ impl RootWindow {
         else {
             return false;
         };
-        let mount = view.mount;
+        let ticket = view.draft.ticket(view.mount);
         if !view.owns_focus(window, cx)
-            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
-            || window.has_active_dialog(cx)
+            || !view.installed(self)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
             return false;
         }
         if !held {
-            self.pane_escape_latched = true;
-            self.close_file_operations_center_view(mount, window, cx);
+            if !view.popout() { self.pane_escape_latched = true; }
+            self.close_file_operations_center_view(ticket, window, cx);
         }
         true
     }
@@ -525,7 +719,7 @@ pub(super) fn render_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.file_operations_center_view.as_ref()?.read(cx);
-    if !view.open {
+    if !view.attached() {
         return None;
     }
     let mount = view.mount;
@@ -573,6 +767,7 @@ fn build_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.file_operations_center_view.clone()?;
+    let ticket = view.read(cx).draft.ticket(mount);
     let resize_focus = view.read(cx).resize_focus.clone();
     let available = root
         .root_body_viewport
@@ -604,7 +799,7 @@ fn build_frame(
                 .accessibility_label("Close File Operations Center")
                 .tab_stop(false)
                 .on_click(cx.listener(move |root, _, window, cx| {
-                    root.close_file_operations_center_view(mount, window, cx)
+                    root.close_file_operations_center_view(ticket, window, cx)
                 })),
         );
     let grip = div()
@@ -676,7 +871,7 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{Draft, MountIdentity, provider_is_current, review_duplicate, search_providers};
+    use super::{Draft, MountIdentity, Presentation, provider_is_current, review_duplicate, search_providers};
     use multi_launcher::file_transfer::{ReviewState, TransferAction};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -724,6 +919,59 @@ mod tests {
             action.args = Some("untrusted".into());
             assert!(!provider_is_current(query, &action, Some(&enabled), None));
         }
+    }
+
+    #[test]
+    fn native_prefill_requires_activated_destination_and_reuses_only_the_current_draft() {
+        let mut draft = Draft::default();
+        let first = PathBuf::from("fixtures/other.txt");
+        let exact = PathBuf::from(r"C:\fixtures\Café & 雪\report.txt");
+        draft.select(first.clone());
+        let previous = draft.ticket(mount(1));
+        for phase in [Presentation::Closed, Presentation::Attached, Presentation::Opening, Presentation::Native] {
+            assert!(!draft.commit_native(phase, true, &exact));
+        }
+        let reuse = Presentation::Native.rehost(true);
+        assert_eq!(reuse, Presentation::Activating);
+        assert!(!draft.commit_native(reuse, false, &exact));
+        assert_eq!(reuse.rehost(false), Presentation::Native);
+        assert_eq!(Presentation::Attached.rehost(true).rehost(false), Presentation::Attached);
+        assert_eq!(Presentation::Closed.rehost(false), Presentation::Closed);
+        assert_eq!(draft.ticket(mount(1)), previous);
+        assert_eq!(draft.source.as_ref(), Some(&first));
+        assert!(draft.commit_native(reuse, true, &exact));
+        assert_eq!(draft.source.as_deref().unwrap().as_os_str(), exact.as_os_str());
+        assert_ne!(draft.ticket(mount(1)), previous);
+        assert!(!Presentation::Native.may_close(false, draft.ticket(mount(1)) == previous));
+        assert!(!draft.commit_native(Presentation::Native, true, &first));
+        assert!(draft.pending.is_none() && draft.review.is_none());
+    }
+
+    #[test]
+    fn native_picker_blocks_replacement_and_close_until_matching_lease_finishes() {
+        let mut draft = Draft::default();
+        let old = PathBuf::from("fixtures/old");
+        draft.select(old.clone());
+        let lease = Arc::new(AtomicBool::new(true));
+        draft.picker = Some(lease.clone());
+        assert!(!draft.commit_native(Presentation::Activating, true, &"wrong".into()));
+        for phase in [Presentation::Attached, Presentation::Native] {
+            assert!(!phase.may_close(draft.picker.is_some(), true));
+            assert!(!phase.may_close(false, false));
+        }
+        draft.finish_picker(&Arc::new(AtomicBool::new(true)), true, Some("wrong".into()));
+        assert!(draft.picker.is_some());
+        draft.finish_picker(&lease, false, Some("late".into()));
+        assert_eq!(draft.source.as_ref(), Some(&old));
+        assert!(Presentation::Native.may_close(draft.picker.is_some(), true));
+        for phase in [Presentation::Opening, Presentation::Activating, Presentation::Closed] {
+            assert!(!phase.may_close(false, true));
+        }
+        let (issued, path, cancel) = draft.begin_review(mount(2)).unwrap();
+        draft.invalidate();
+        assert!(cancel.is_cancelled());
+        draft.finish_review(mount(3), issued, &path, Err("closed".into()));
+        assert!(draft.notice.is_none());
     }
 
     #[test]

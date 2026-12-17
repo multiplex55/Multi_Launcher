@@ -26,6 +26,22 @@ mod request_filters;
 static NEXT_FILE_SEARCH_INSTANCE: AtomicU64 = AtomicU64::new(1);
 mod row_menu;
 mod result_sort;
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct OperationsGesture(row_menu::OperationsOrigin);
+
+#[cfg(windows)]
+impl OperationsGesture {
+    pub(super) fn feedback_current(&self, view: &FileSearchView, receipt: &SelectionReceipt) -> bool {
+        self.0.retained_source(view, receipt.owner) == Some(receipt)
+    }
+
+    pub(super) fn current(&self, view: &FileSearchView, receipt: &SelectionReceipt, window: &Window) -> bool {
+        !view.form.picker_pending && !view.rehosting && view.pending_launch.is_none()
+            && self.0.current_source(view, receipt.owner, window) == Some(receipt)
+    }
+}
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
     MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
@@ -1889,6 +1905,12 @@ impl FileSearchView {
     }
 
     #[cfg(windows)]
+    pub(super) fn report_operations_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.status = format!("Could not open File Operations: {message}");
+        cx.notify();
+    }
+
+    #[cfg(windows)]
     fn stage_file_operations(&mut self, origin: row_menu::OperationsOrigin,
         window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity_id();
@@ -1896,12 +1918,16 @@ impl FileSearchView {
             || origin.current_source(self, owner, window).is_none() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let destination = root.read(cx).operations_destination(cx);
+        let Some(native) = self.native else { return; };
+        let popout = self.popout;
         let root = root.downgrade();
         if matches!(&origin, row_menu::OperationsOrigin::Toolbar(..)) {
             self.file_operations_focus.focus(window, cx);
         }
         window.defer(cx, move |window, app| {
             let _ = root.update(app, |root, cx| {
+                if window.has_active_prompt() || window.has_active_dialog(cx) { return; }
                 let Some(source) = root.file_search.as_ref().filter(|view| view.entity_id() == owner)
                     else { return; };
                 let view = source.read(cx);
@@ -1910,15 +1936,28 @@ impl FileSearchView {
                     row_menu::OperationsOrigin::Toolbar(..) => &view.file_operations_focus,
                     row_menu::OperationsOrigin::Menu(_, focus) => focus,
                 };
-                if !view.is_mounted_in(window.window_handle().window_id(), false)
+                let host = window.window_handle();
+                if !view.is_mounted_in(host.window_id(), popout)
                     || view.rehosting || view.form.picker_pending || !window.is_window_active()
-                    || window.has_active_prompt()
+                    || view.pending_launch.is_some()
+                    || root.restart_admission.is_fenced() || root.operations_destination(cx) != destination
                     || !root.external_owner_is_current(Some(focus), window, cx)
-                    || !view.native.is_some_and(|native| root.native_window == Some(native)
-                        && current_foreground_identity() == Some(native.identity)
-                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
+                    || view.native != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                    || current_foreground_identity() != Some(native.identity)
+                    || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), popout)
+                    || !root.file_search_host_current(view, host.window_id())
                 { return; }
-                root.open_file_operations_center_view(Some(receipt.path.clone()), window, cx);
+                if popout || root.file_operations_popup.is_some() {
+                    let handoff = file_search_handoff::FileSearchOrigin {
+                        receipt: receipt.clone(), mount: origin.mount().clone(), host, native,
+                        focus: focus.clone(), popout, root_revision: revision,
+                        fresh: root.file_operations_center_view.as_ref().is_none_or(|v| !v.read(cx).open()),
+                        target: file_search_handoff::HandoffTarget::Operations(OperationsGesture(origin)),
+                    };
+                    root.open_operations_from_search(handoff, cx);
+                } else {
+                    root.open_file_operations_center_view(Some(receipt.path.clone()), window, cx);
+                }
             });
         });
     }
@@ -3197,7 +3236,7 @@ impl RootWindow {
         true
     }
 
-    fn file_search_host_current(&self, source: &FileSearchView, host: WindowId) -> bool {
+    pub(super) fn file_search_host_current(&self, source: &FileSearchView, host: WindowId) -> bool {
         if !self.file_search.as_ref().is_some_and(|mounted| mounted.entity_id() == source.owner) {
             return false;
         }

@@ -28,6 +28,8 @@ pub(super) enum UtilityKind {
     FileSearch,
     FolderSize,
     FileLock,
+    #[cfg(windows)]
+    FileOperationsCenter,
     TodoView,
     UnusedNoteAssets,
     NoteImageViewer,
