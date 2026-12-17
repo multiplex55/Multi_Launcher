@@ -5189,3 +5189,9 @@ Choose Launcher Action transfers a saved Program selection and an explicitly cho
 **Focused verification and review.** The supplied handoff reports independent review completed and targeted fast-dev Nextest passing 14/14 in run `19d958e6-42d9-4e28-9954-8dfef9ec9471` (23.57 s build; 0.746 s test execution). The hosted test exercised actual editor fields and shared transfer receipts. No Program was executed. The exact filter, source/candidate identity and review-record link were not included in the supplied receipt.
 
 **Native and visual gates pending.** Native Apply/Cancel, rehosted argument input, stale-callback replay and matched visual comparison have not been evidenced. This receipt is focused hosted-test and review evidence only; it does not establish native acceptance or full G19 acceptance.
+
+## P0.09/G12 QUICK-NOTES-03 compact Browse Todo wrap
+
+The compact Browse Todo menu wrapping correction is implemented. The worker reported a default-profile Nextest selection across `--lib` and `--bin multi_launcher`, with `--build-jobs 1` and filters `compact_browse_todo_menu_`, `browse_menu_optional_actions_`, `existing_context_action_routes_`, `quick_notes_popup_owner_`, `note_open_receipt_`, and `quick_notes_browsing_virtualizes_`; 8/8 passed. No run ID or exact command string was supplied. The coordinator's initial fast-dev attempt failed during compilation before the fix; no test result is claimed for that attempt.
+
+This is focused functional evidence only. No native Windows acceptance, paired visual comparison, or accessibility replay is claimed. Compact readability/accessibility, Escape and focus-return behavior, checked dispatch replay, and long-label clipping remain pending.

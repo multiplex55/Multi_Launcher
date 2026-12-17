@@ -98,6 +98,47 @@ pub(super) fn context_menu_item(label: impl Into<SharedString>) -> PopupMenuItem
     })
 }
 
+/// Keep the stock row minimum while allowing long labels to wrap to their menu width.
+pub(super) fn context_menu_item_wrapping(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    PopupMenuItem::element(move |window, _| {
+        let menu_width = context_menu_width_limit(window);
+        // PopupMenu's list and item horizontal padding consume 24px.
+        let label_width = (menu_width - px(24.0)).max(px(40.0));
+        let content = div()
+            .id("note-menu-action-label")
+            .role(Role::Label)
+            .aria_value(label.clone())
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .max_w(label_width)
+            .items_center()
+            .min_h(gpui::rems(1.875))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(label_width)
+                    .min_w(px(0.0))
+                    .line_height(gpui::relative(1.25))
+                    .whitespace_normal()
+                    .child(label.clone()),
+            );
+        #[cfg(test)]
+        let content = content.debug_selector({
+            let accessible_name = label.to_string();
+            move || accessible_name.clone()
+        });
+        content
+    })
+}
+
+pub(super) fn context_menu_width_limit(window: &Window) -> Pixels {
+    (window.viewport_size().width - px(16.0))
+        .max(px(40.0))
+        .min(gpui::rems(31.25).to_pixels(window.rem_size()))
+}
+
 pub(super) fn context_menu_rows(menu: Entity<PopupMenu>) -> Div {
     // Submenu triggers retain Kit's own arrow, anchor and keyboard behavior.
     // Their height follows the inherited text line above Kit's minimum.

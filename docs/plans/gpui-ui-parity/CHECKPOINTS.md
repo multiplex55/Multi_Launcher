@@ -4287,3 +4287,7 @@ Eighteen shared and eleven launcher cases passed. Paired Windows verified exact 
 ## P0.14 shared checked Recovery staging receipt
 
 Twenty-two locked Windows cases passed. Confirm remains revocable until the exact checked consumer acknowledges it. An unverified retirement retains a typed error and exact retry token. Continue GPUI one-shot confirmation, cancellation/quit fencing, and paired disposable staging and manual next-launch apply. [Validation](VALIDATION_LOG.md#p014-shared-checked-recovery-staging-receipt) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09/G12 QUICK-NOTES-03 compact Browse Todo wrap
+
+The compact Browse Todo menu wrapping correction is implemented; the worker reported 8/8 focused default-profile Nextest cases, without a run ID. The coordinator's initial fast-dev attempt failed during compilation before the fix. No native acceptance is claimed. Compact readability/accessibility, Escape and focus-return, checked dispatch replay, and long-label clipping remain open. Preserve the P0 and G07/G11 native queue; no successor source slice is approved. [Validation](VALIDATION_LOG.md#p009g12-quick-notes-03-compact-browse-todo-wrap) · [Current continuation](STATUS.md)

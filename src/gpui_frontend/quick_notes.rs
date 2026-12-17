@@ -267,6 +267,27 @@ fn browse_menu_optional_actions(
     actions
 }
 
+fn browse_todo_menu_label(todo: &TodoEntry) -> String {
+    format!("@todo:{} {}", todo.note_reference_id(), todo.text)
+}
+
+fn browse_todo_menu_item(
+    todo: TodoEntry,
+    selected: Rc<RefCell<Option<BrowseNoteAction>>>,
+) -> PopupMenuItem {
+    let label = browse_todo_menu_label(&todo);
+    let action = BrowseNoteAction::LinkTodo(todo);
+    super::note_editor::context_menu_item_wrapping(label).on_click(move |_, _, _| {
+        *selected.borrow_mut() = Some(action.clone());
+    })
+}
+
+fn fit_browse_context_menu(menu: PopupMenu, window: &Window) -> PopupMenu {
+    // Match Kit's stock width cap while leaving its snap margin on compact hosts.
+    super::note_editor::fit_context_menu(menu, window)
+        .max_w(super::note_editor::context_menu_width_limit(window))
+}
+
 struct QuickNotesMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
@@ -2489,6 +2510,7 @@ impl QuickNotesView {
             .unwrap_or_else(|| self.filter.focus_handle(cx));
         let selected = Rc::new(RefCell::new(None));
         let clicked = selected.clone();
+        let todo_clicked = clicked.clone();
         let menu_focus_context = return_focus.clone();
         let todos = load_todos_or_last_good(TODO_FILE).into_iter().take(8);
         let aliases_enabled = self.note_settings.aliases_enabled;
@@ -2500,9 +2522,8 @@ impl QuickNotesView {
                     *clicked.borrow_mut() = Some(action.clone());
                 })
             };
-            let todo_item = item.clone();
             let remove = item("Remove Note".into(), BrowseNoteAction::Remove);
-            let mut menu = super::note_editor::fit_context_menu(menu, window)
+            let mut menu = fit_browse_context_menu(menu, window)
                 .action_context(menu_focus_context)
                 .item(item("Open".into(), BrowseNoteAction::Open))
                 .item(item("Edit".into(), BrowseNoteAction::Edit))
@@ -2519,8 +2540,7 @@ impl QuickNotesView {
                 .separator()
                 .label("Link to todo");
             todos.fold(menu, |menu, todo| {
-                let label = format!("@todo:{} {}", todo.note_reference_id(), todo.text);
-                menu.item(todo_item(label.into(), BrowseNoteAction::LinkTodo(todo)))
+                menu.item(browse_todo_menu_item(todo, todo_clicked.clone()))
             })
         });
         let owner = cx.weak_entity();
@@ -3692,11 +3712,64 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::super::note_editor;
     use super::{
-        browse_menu_optional_actions, current_provider, draft_blocks, notes_owner_needed,
+        browse_menu_optional_actions, browse_todo_menu_item, browse_todo_menu_label,
+        current_provider, draft_blocks, fit_browse_context_menu, notes_owner_needed,
         notes_wake_reprojects, row_receipt_current, stage_list_scroll,
     };
+    use gpui_kit::{
+        Entity, Focusable as _, Modifiers, Window, component::menu::PopupMenu, div, prelude::*, px,
+        size,
+    };
     use std::collections::{HashMap, HashSet};
+
+    struct BrowseTodoMenuHost {
+        menu: Option<Entity<PopupMenu>>,
+        todos: Vec<super::TodoEntry>,
+        selected: std::rc::Rc<std::cell::RefCell<Option<super::BrowseNoteAction>>>,
+    }
+
+    impl BrowseTodoMenuHost {
+        fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let todos = std::mem::take(&mut self.todos);
+            let selected = self.selected.clone();
+            let menu = PopupMenu::build(window, cx, move |menu, window, _| {
+                let mut menu = fit_browse_context_menu(menu, window)
+                    .item(note_editor::context_menu_item("Open").on_click(|_, _, _| {}))
+                    .separator()
+                    .label("Link to todo");
+                for todo in todos {
+                    menu = menu.item(browse_todo_menu_item(todo, selected.clone()));
+                }
+                menu
+            });
+            menu.focus_handle(cx).focus(window, cx);
+            self.menu = Some(menu);
+            cx.notify();
+        }
+    }
+
+    impl Render for BrowseTodoMenuHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut root = div().size_full();
+            if let Some(menu) = &self.menu {
+                root = root.child(note_editor::context_menu_rows(menu.clone()));
+            }
+            root
+        }
+    }
+
+    fn browse_test_todo(id: &str, text: &str) -> multi_launcher::plugins::todo::TodoEntry {
+        multi_launcher::plugins::todo::TodoEntry {
+            id: id.into(),
+            text: text.into(),
+            done: false,
+            priority: 0,
+            tags: Vec::new(),
+            entity_refs: Vec::new(),
+        }
+    }
 
     #[test]
     fn browse_menu_optional_actions_follow_stock_enablement_and_order() {
@@ -3713,6 +3786,111 @@ mod tests {
         assert_eq!(
             labels(true, true),
             ["Manage aliases", "Create note from template"]
+        );
+    }
+
+    #[test]
+    fn compact_browse_todo_menu_wraps_unicode_and_keeps_last_exact_action_reachable() {
+        const LONG_LABEL: &str = concat!(
+            "@todo:last-π ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+            "λλλλλλλλλλ",
+        );
+        const FIRST_LABEL: &str = "@todo:1 Task";
+        const SECOND_LABEL: &str = "@todo:2 Next";
+
+        let first = browse_test_todo("1", "Task");
+        let second = browse_test_todo("2", "Next");
+        let long_text = LONG_LABEL.strip_prefix("@todo:last-π ").unwrap();
+        let last = browse_test_todo("last-π", long_text);
+        assert_eq!(browse_todo_menu_label(&last), LONG_LABEL);
+
+        let todos = vec![
+            first,
+            second,
+            browse_test_todo("third", "Third todo"),
+            browse_test_todo("fourth", "Fourth todo"),
+            browse_test_todo("fifth", "Fifth todo"),
+            browse_test_todo("sixth", "Sixth todo"),
+            browse_test_todo("seventh", "Seventh todo"),
+            last.clone(),
+        ];
+        let selected = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let selected_for_host = selected.clone();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+
+        let handle = app.open_window(size(px(200.0), px(150.0)), move |_, _| {
+            BrowseTodoMenuHost {
+                menu: None,
+                todos,
+                selected: selected_for_host,
+            }
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle
+            .update(&mut app, |view, window, cx| view.open_menu(window, cx))
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let short_first = visual
+            .debug_bounds(FIRST_LABEL)
+            .expect("the first Todo label should be laid out");
+        let short_second = visual
+            .debug_bounds(SECOND_LABEL)
+            .expect("the second Todo label should be laid out");
+        let rem_size = visual.update(|window, _| window.rem_size());
+        let short_row_height = gpui_kit::rems(1.875).to_pixels(rem_size);
+        let row_gap = gpui_kit::rems(0.125).to_pixels(rem_size);
+        assert_eq!(short_first.size.height, short_row_height);
+        assert_eq!(short_second.size.height, short_row_height);
+        assert_eq!(
+            short_second.origin.y - short_first.origin.y,
+            short_row_height + row_gap,
+            "short Todo rows keep the existing compact menu pitch",
+        );
+
+        let long_before_scroll = visual
+            .debug_bounds(LONG_LABEL)
+            .expect("the final long Todo label should be laid out");
+        let viewport = visual.update(|window, _| window.viewport_size());
+        assert!(
+            long_before_scroll.size.height > short_row_height,
+            "a long unbroken Unicode label must wrap instead of clipping horizontally: \
+             label={long_before_scroll:?}, short_row_height={short_row_height:?}, viewport={viewport:?}",
+        );
+        assert!(
+            long_before_scroll.origin.x + long_before_scroll.size.width <= viewport.width - px(8.0),
+            "the label must fit inside the compact host's menu viewport: \
+             label={long_before_scroll:?}, viewport={viewport:?}",
+        );
+
+        visual.simulate_keystrokes("down down down down down down down down down");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let last_bounds = visual
+            .debug_bounds(LONG_LABEL)
+            .expect("the final Todo label should remain addressable after scrolling");
+        let viewport = visual.update(|window, _| window.viewport_size());
+        assert!(
+            last_bounds.origin.y >= px(0.0)
+                && last_bounds.origin.y + last_bounds.size.height <= viewport.height - px(8.0),
+            "keyboard navigation must scroll the final Todo row into view",
+        );
+        visual.simulate_click(last_bounds.center(), Modifiers::default());
+
+        assert!(
+            matches!(
+                selected.borrow().as_ref(),
+                Some(super::BrowseNoteAction::LinkTodo(todo)) if todo == &last
+            ),
+            "pointer activation must retain the exact final Todo identity",
         );
     }
 
