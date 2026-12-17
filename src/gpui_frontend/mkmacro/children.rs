@@ -652,6 +652,14 @@ impl Pane {
                     .whitespace_normal(),
                 )
             })
+            .child(
+                Button::new("mkmacro-choose-launcher-command")
+                    .label("Choose Launcher Command…")
+                    .disabled(!enabled || self.review.is_some())
+                    .on_click(cx.listener(|pane, _, window, cx| {
+                        pane.open_launcher_picker(window, cx);
+                    })),
+            )
             .into_any_element()
     }
 

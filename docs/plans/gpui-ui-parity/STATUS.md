@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Launcher Command picker:** Saved-action selection updates only the checked query draft and uses stock resolver eligibility. Corrected Nextest passed 7/7 (`64e0161c-8c06-486c-9475-661abb68db33`). Native picker delivery/rehost remains pending; Program transfer and conversion require Run Program authoring.
+
 - **P1.08/G19 Launcher Command:** GPUI supports checked text authoring and preserves legacy compatibility only for untouched migrated queries. Focused Nextest passed 10/10 (`245714b4-6e28-4d8f-abb1-9041aa09fd86`). Native rehosting and the target picker remain open; execution is unchanged.
 
 - **P1.08/G19 Apply and Open Target:** Checked Apply precedes exact target navigation; failed Apply leaves staged playback untouched, and successful navigation retires the caller catalog. Re-review cleared both findings; focused Nextest passed 7/7 (`1ce882ac-b53a-4ddd-8be4-ad9ef4819839`). Paired Windows detached-editor foreground handoff remains pending.

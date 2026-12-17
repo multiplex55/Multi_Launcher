@@ -3,6 +3,7 @@ use multi_launcher::mkmacro::{
     MkWindowMatcher, validation::validate_window_matcher, windows::WindowCandidate,
 };
 
+mod launcher;
 mod screen;
 pub(super) use screen::{pointed_identity, selected_candidate};
 
@@ -38,10 +39,16 @@ enum Phase {
 enum Slot {
     Position(position_picker::PositionSlot),
     Condition(condition::WindowTarget),
+    Launcher(launcher::Source),
+}
+
+enum Selection {
+    Window(MkWindowMatcher),
+    Query(usize),
 }
 
 impl Slot {
-    fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>; 4]> {
+    fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>]> {
         match self {
             Self::Position(slot) => {
                 let editor = pane.editor.as_ref()?;
@@ -49,9 +56,18 @@ impl Slot {
                     return None;
                 }
                 let start = slot.fields_start() + action_draft::CLICK_PROCESS;
-                editor.fields.get(start..start + 4)?.try_into().ok()
+                editor.fields.get(start..start + 4)
             }
-            Self::Condition(target) => target.fields(pane, app),
+            Self::Condition(target) => Some(target.fields(pane, app)?.as_slice()),
+            Self::Launcher(_) => {
+                let editor = pane.editor.as_ref()?;
+                if !matches!(editor.payload, action_draft::Payload::LauncherCommand(_))
+                    || editor.fields.first()?.read(app).has_active_composition()
+                {
+                    return None;
+                }
+                editor.fields.get(..1)
+            }
         }
     }
 }
@@ -64,8 +80,8 @@ struct Destination {
     receipt: Receipt,
     draft: EntityId,
     slot: Slot,
-    fields: [Entity<InputState>; 4],
-    before: [SharedString; 4],
+    fields: Vec<Entity<InputState>>,
+    before: Vec<SharedString>,
 }
 
 impl Destination {
@@ -90,7 +106,7 @@ impl Destination {
             && pane.editor.as_ref().is_some_and(|editor| {
                 editor.comment.entity_id() == self.draft
                     && self.slot.fields(pane, app).is_some_and(|fields| {
-                        fields.iter().enumerate().all(|(index, field)| {
+                        fields.len() == self.fields.len() && fields.iter().enumerate().all(|(index, field)| {
                             field.entity_id() == self.fields[index].entity_id()
                                 && field.read(app).value() == self.before[index]
                         })
@@ -177,10 +193,10 @@ impl Pane {
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let Some(fields) = slot.fields(self, cx).cloned() else {
+        let Some(fields) = slot.fields(self, cx) else {
             return;
         };
-        let before = std::array::from_fn(|index| fields[index].read(cx).value());
+        let before = fields.iter().map(|field| field.read(cx).value()).collect();
         let destination = Destination {
             pane: cx.weak_entity(),
             pane_id: cx.entity_id(),
@@ -190,7 +206,7 @@ impl Pane {
             draft: editor.comment.entity_id(),
             slot,
             before,
-            fields,
+            fields: fields.to_vec(),
         };
         let initial_host = self.host;
         let root = self.root.clone();
@@ -233,7 +249,9 @@ impl Pane {
         picker.update(cx, |view, cx| {
             view.observe_parent(&parent_entity, &self.manager, cx);
             view.observe_inputs(cx);
-            view.refresh(cx);
+            if !matches!(view.destination.slot, Slot::Launcher(_)) {
+                view.refresh(cx);
+            }
         });
         window.defer(cx, move |window, app| {
             if native_parent {
@@ -246,6 +264,13 @@ impl Pane {
 }
 
 impl Picker {
+    fn title(&self) -> &'static str {
+        match self.destination.slot {
+            Slot::Launcher(_) => "Choose Launcher Action",
+            _ => "Window Picker",
+        }
+    }
+
     fn inputs(
         values: [SharedString; 5],
         window: &mut Window,
@@ -268,7 +293,7 @@ impl Picker {
                 }
             }),
         ];
-        if matches!(self.destination.slot, Slot::Condition(_))
+        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_))
             && let Some(manager) = manager.upgrade()
         {
             self.parent_observers.push(cx.observe(&manager, |view, _, cx| {
@@ -436,7 +461,7 @@ impl Picker {
 
     fn finish(
         &mut self,
-        matcher: Option<MkWindowMatcher>,
+        selection: Option<Selection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -475,9 +500,23 @@ impl Picker {
                     let current = view.read(cx).destination.current(id, pane, cx);
                     let fields = view.read(cx).destination.fields.clone();
                     pane.window_picker = None;
+                    if let Some(Selection::Query(index)) = selection
+                        && let Slot::Launcher(source) = &view.read(cx).destination.slot
+                        && let Some(editor) = pane.editor.as_mut()
+                    {
+                        // Recheck the saved-action revision at delivery in the parent host.
+                        if let Some(query) = source.deliver(current, index, &mut editor.payload) {
+                            editor.error = None;
+                            fields[0].update(cx, |input, cx| input.set_value(query, window, cx));
+                        } else if current {
+                            editor.error = Some(launcher::STALE.into());
+                        }
+                    }
                     if current {
                         let return_field = fields[0].clone();
-                        if let Some(matcher) = matcher {
+                        if let Some(Selection::Window(matcher)) = selection
+                            && !matches!(view.read(cx).destination.slot, Slot::Launcher(_))
+                        {
                             if let Slot::Condition(target) = &view.read(cx).destination.slot
                                 && let Some(editor) = pane.editor.as_mut()
                             {
@@ -529,7 +568,7 @@ impl Picker {
                 .read(cx)
                 .preflight_transfer_to(target.read(cx))
                 .map_err(|_| {
-                    "Could not prepare the Window Picker input for transfer.".to_owned()
+                    format!("Could not prepare the {} input for transfer.", self.title())
                 })?;
             receipts.push(receipt);
         }
@@ -542,7 +581,7 @@ impl Picker {
                 source
                     .read(cx)
                     .validate_transfer_to(target.read(cx), receipt)
-                    .map_err(|_| "The Window Picker input changed during transfer.".to_owned())
+                    .map_err(|_| format!("The {} input changed during transfer.", self.title()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         for ((source, target), receipt) in self.input.iter().zip(&targets).zip(checked) {
@@ -552,7 +591,7 @@ impl Picker {
                         target.apply_prevalidated_transfer_from(source, receipt, cx)
                     })
                 })
-                .map_err(|_| "Could not transfer the Window Picker input.".to_owned())?;
+                .map_err(|_| format!("Could not transfer the {} input.", self.title()))?;
         }
         self.input = targets;
         self.observe_inputs(cx);
@@ -578,6 +617,7 @@ impl Picker {
         let attached_host = self.attached_host;
         let root = self.root.clone();
         let popout = self.popout;
+        let caption = self.title();
         self.transition = true;
         window.defer(cx, move |_, app| {
             if !picker.read(app).parent_current(id, app) {
@@ -602,7 +642,7 @@ impl Picker {
                 } else {
                     picker.update(app, |picker, cx| {
                         picker.transition = false;
-                        picker.error = Some("Could not dock the Window Picker.".into());
+                        picker.error = Some(format!("Could not dock the {caption}."));
                         cx.notify();
                     });
                 }
@@ -611,7 +651,7 @@ impl Picker {
                     window_bounds: Some(WindowBounds::centered(size(px(WIDTH), px(HEIGHT)), app)),
                     window_min_size: Some(size(px(320.), px(240.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Window Picker — 1".into()),
+                        title: Some(format!("{caption} — 1").into()),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -644,10 +684,10 @@ impl Picker {
                                 .read(app)
                                 .error
                                 .clone()
-                                .unwrap_or_else(|| "Could not move the Window Picker.".into()),
+                                .unwrap_or_else(|| format!("Could not move the {caption}")),
                         )
                     }
-                    Err(error) => Some(format!("Could not open the Window Picker: {error}")),
+                    Err(error) => Some(format!("Could not open the {caption}: {error}")),
                     Ok(_) => None,
                 };
                 if let Some(message) = failure {
@@ -951,7 +991,7 @@ impl Picker {
                         cx,
                         |view, window, cx| {
                             if let Ok(matcher) = view.matcher(cx) {
-                                view.finish(Some(matcher), window, cx);
+                                view.finish(Some(Selection::Window(matcher)), window, cx);
                             }
                         },
                     )),
@@ -987,6 +1027,7 @@ impl Render for Picker {
             self.focus_index = Some(index);
         }
         let body = match &self.phase {
+            Phase::List if matches!(self.destination.slot, Slot::Launcher(_)) => self.launcher_list(cx),
             Phase::List => self.list(cx),
             Phase::ScreenPick(_) => self.screen_pick_view(cx),
             Phase::Preview => self.preview(cx),
@@ -994,7 +1035,7 @@ impl Render for Picker {
         div()
             .id("mkmacro-window-picker")
             .role(Role::Group)
-            .aria_label("Window Picker")
+            .aria_label(self.title())
             .track_focus(&self.focus)
             .flex()
             .flex_col()
@@ -1013,6 +1054,9 @@ impl Render for Picker {
                 }),
             )
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.launcher_key(event, window, cx) {
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held
@@ -1153,6 +1197,7 @@ impl RootWindow {
             workspace.mount(KEY, mount);
         }
         let collapsed = picker.read(cx).collapsed;
+        let caption = picker.read(cx).title();
         let preferred = workspace.preferred_size(KEY, DEFAULT_SIZE);
         let fitted = workspace.fit_client_window_with_compact_title(
             KEY,
@@ -1178,7 +1223,7 @@ impl RootWindow {
             .h_full()
             .items_center()
             .justify_center()
-            .child(Label::new("Window Picker").text_size(px(metrics.heading_text_size)));
+            .child(Label::new(caption).text_size(px(metrics.heading_text_size)));
         let title = floating_workspace::pointer_region(
             title,
             movement,
@@ -1201,11 +1246,7 @@ impl RootWindow {
             .child(
                 Button::new("mkmacro-picker-collapse")
                     .label(if collapsed { "▶" } else { "▼" })
-                    .accessibility_label(if collapsed {
-                        "Expand Window Picker"
-                    } else {
-                        "Collapse Window Picker"
-                    })
+                    .accessibility_label(format!("{} {caption}", if collapsed { "Expand" } else { "Collapse" }))
                     .small()
                     .ghost()
                     .w(px(28.))
@@ -1233,7 +1274,7 @@ impl RootWindow {
                     .small()
                     .ghost()
                     .w(px(28.))
-                    .accessibility_label("Close Window Picker")
+                    .accessibility_label(format!("Close {caption}"))
                     .on_click(cx.listener(move |root, _, window, cx| {
                         if root.mkmacro_picker_mount_current(mount, cx) {
                             let _ = close_view.update(cx, |view, cx| {
@@ -1251,7 +1292,7 @@ impl RootWindow {
                 .size(px(20.))
                 .cursor(CursorStyle::ResizeUpLeftDownRight)
                 .role(Role::Button)
-                .aria_label("Resize Window Picker")
+                .aria_label(format!("Resize {caption}"))
                 .track_focus(&resize_focus)
                 .tab_index(0)
                 .child(Label::new("↘"))
@@ -1281,7 +1322,7 @@ impl RootWindow {
         };
         let frame = floating_workspace::floating_frame(
             "mkmacro-window-picker-attached".into(),
-            "Window Picker",
+            caption,
             fitted.relative_to(workspace_origin),
             appearance::to_hsla(palette.window_surface),
             appearance::to_hsla(palette.control_border),
