@@ -1,0 +1,8 @@
+# Codex workflow port (OpenCode V2)
+Extract into repository root. Back up existing .opencode and merge the supplied root opencode.json if one already exists. Restart OpenCode and start a new session; select orchestrator and Sol 6.2 Low explicitly (existing sessions retain their model). Check /models for all model IDs and variants before use. Run /kickstart with the goal and kickstart paths. Existing commands are retained.
+
+All seven Codex specialist instruction bodies are preserved, with OpenCode-specific coordination and permissions appended. The primary agent includes the Codex root instructions. The built-in plan agent requests High and general requests Low; the orchestrator only launches named specialists. Model availability and billing depend on your connected provider. No credentials included.
+
+Differences: six-child limit, Git push policy, shared Cargo/native slots and escalation are prompt policies, not enforced runtime locks or hooks. OpenCode permissions are not Codex sandbox isolation; shell access can bypass edit restrictions, so read-only agents have shell denied except routine Git inspection. Workers have Git mutation denied by policy and coordinator handles integration. No exact service-tier or allowance-meter mapping is asserted. Root model does not set a variant; explicitly select Low for primary sessions. Verify permissions and model resolution locally before unattended runs. No OpenCode runtime test was performed.
+
+Sources: supplied Codex TOML and OpenCode Markdown archives; https://opencode.ai/docs/agents/ ; https://opencode.ai/docs/config/ ; https://opencode.ai/docs/models/ ; https://opencode.ai/docs/permissions/ .

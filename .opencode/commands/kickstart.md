@@ -8,4 +8,4 @@ Read the goal and kickstart document(s) named below from the current repository.
 
 $ARGUMENTS
 
-Follow the orchestrator's milestone pipeline. Delegate each milestone to the configured specialists, await each completion report, verify gates, and continue through the approved milestones unless the goal defines a stop or approval gate. Do not re-plan an already approved implementation pipeline unnecessarily.
+Follow the orchestrator's milestone pipeline. Route each milestone to the appropriate named implementation tier, parallelize disjoint work within the six-child cap, await actual completion, batch verification and review, and push each commit to GitLab. Continue unless the goal defines a stop or approval gate. Do not re-plan an already approved implementation pipeline unnecessarily.
