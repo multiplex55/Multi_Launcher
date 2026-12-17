@@ -248,6 +248,8 @@ enum Choice {
     ContainingDirectory,
     FileUsers,
     FolderSize,
+    #[cfg(windows)]
+    FileOperations,
     Copy(CopyField),
     Hash,
     Terminal,
@@ -354,6 +356,13 @@ impl FileSearchView {
             ),
             ("Open containing directory", Choice::ContainingDirectory, true),
             ("Analyze folder size…", Choice::FolderSize, directory),
+            #[cfg(windows)]
+            (
+                "File Operations…",
+                Choice::FileOperations,
+                !self.popout
+                    && self.eligible_single_file_receipt(&receipt.row, cx.entity_id()),
+            ),
             ("Copy full path", Choice::Copy(CopyField::FullPath), true),
             (
                 "Copy filename",
@@ -584,6 +593,10 @@ impl FileSearchView {
             Choice::Explorer => self.open_selected_in_explorer(receipt.row, window, cx),
             Choice::FileUsers => self.inspect_file_users(receipt.row, window, cx),
             Choice::FolderSize => self.analyze_selected(receipt.row, window, cx),
+            #[cfg(windows)]
+            Choice::FileOperations => {
+                self.stage_file_operations(receipt.mount.clone(), receipt.row, window, cx);
+            }
             Choice::Hash => self.calculate_selected(receipt.row, window, cx),
             Choice::Copy(field) => self.copy_row_field(field, receipt, row_focus, window, cx),
         }
@@ -804,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn file_search_row_menu_requires_latest_exact_row_projection_and_mount() {
+    fn file_search_file_operations_context_action_requires_latest_exact_row_projection_and_mount() {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let row = SelectionReceipt {
@@ -840,6 +853,11 @@ mod tests {
             ..row.clone()
         };
         assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&adjacent)));
+        let substituted_path = SelectionReceipt {
+            path: "fixtures/Other.txt".into(),
+            ..row.clone()
+        };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&substituted_path)));
         let remount = owner.attach();
         assert!(!menu.is_current(8, &remount, (3, 2, 0), Some(&row)));
     }

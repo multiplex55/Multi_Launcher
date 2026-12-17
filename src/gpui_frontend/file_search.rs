@@ -3321,7 +3321,7 @@ mod typed_tests {
     use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
 
     #[test]
-    fn file_lock_handoff_rejects_stale_directory_content_and_wrong_file() {
+    fn file_operations_and_file_lock_handoffs_reject_stale_directory_content_and_wrong_file() {
         use super::eligible_single_file_candidate;
         use multi_launcher::file_search::model::{FileKind, FilenameRank, FilenameResult};
         let path = PathBuf::from("owned-file");
