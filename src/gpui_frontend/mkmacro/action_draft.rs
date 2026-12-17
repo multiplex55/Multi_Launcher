@@ -2,7 +2,7 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
     MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
-    MkNotifyPayload, MkPlaySoundPayload, MkWindowMatcher,
+    MkCondition, MkNotifyPayload, MkPlaySoundPayload, MkWaitOptions, MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
 };
@@ -77,14 +77,16 @@ pub(super) enum Kind {
     While,
     Notify,
     PlaySound,
+    WaitUntil,
 }
 
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
 pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
+pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
 
 impl Kind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -100,6 +102,7 @@ impl Kind {
         Self::MouseScroll,
         Self::Notify,
         Self::PlaySound,
+        Self::WaitUntil,
         Self::If,
         Self::Repeat,
         Self::While,
@@ -124,6 +127,7 @@ impl Kind {
             Self::While => 15,
             Self::Notify => 16,
             Self::PlaySound => 17,
+            Self::WaitUntil => 18,
         }
     }
     pub fn name(self) -> &'static str {
@@ -146,6 +150,7 @@ impl Kind {
             Self::While => "While",
             Self::Notify => "Notify",
             Self::PlaySound => "Play Sound",
+            Self::WaitUntil => "Wait Until",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -168,12 +173,17 @@ impl Kind {
             MkAction::WhileStart { .. } => Some(Self::While),
             MkAction::Notify(_) => Some(Self::Notify),
             MkAction::PlaySound(_) => Some(Self::PlaySound),
+            MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
             _ => None,
         }
     }
     pub fn default_action(self) -> MkAction {
         match self {
             Self::Delay => MkAction::Delay(MkDelayPayload::default()),
+            Self::WaitUntil => MkAction::WaitUntil {
+                condition: MkCondition::All { conditions: vec![] },
+                wait: MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 },
+            },
             Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
             Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
             Self::Press => MkAction::KeyPress(MkKey::Enter),
@@ -224,7 +234,7 @@ impl Kind {
     }
     pub fn category(self) -> &'static str {
         match self {
-            Self::Delay => "Timing",
+            Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Repeat | Self::If | Self::While => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
@@ -234,6 +244,7 @@ impl Kind {
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
+            || (self == Self::WaitUntil && WAIT_UNTIL_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::MouseDrag && "drag while holding a mouse button".contains(query))
             || (self == Self::Notify
                 && (NOTIFY_DESCRIPTION.to_ascii_lowercase().contains(query)
@@ -652,6 +663,7 @@ pub(super) enum Payload {
     Repeat(u32),
     If(multi_launcher::mkmacro::MkCondition),
     While(multi_launcher::mkmacro::MkCondition),
+    WaitUntil { condition: MkCondition, wait: MkWaitOptions },
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -696,6 +708,7 @@ impl Payload {
             MkAction::RepeatStart { count } => Self::Repeat(count),
             MkAction::If(condition) => Self::If(condition),
             MkAction::WhileStart { condition } => Self::While(condition),
+            MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             _ => return None,
@@ -730,6 +743,10 @@ impl Payload {
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
             Self::If(_) | Self::While(_) => Vec::new(),
+            Self::WaitUntil { wait, .. } => vec![
+                wait.timeout_ms.to_string(),
+                wait.poll_interval_ms.to_string(),
+            ],
             Self::ClickWithinRegion(payload) => [
                 payload.rect.x.to_string(),
                 payload.rect.y.to_string(),
@@ -739,6 +756,31 @@ impl Payload {
                 payload.edge_padding_px.to_string(),
             ].into(),
             Self::MouseButton { .. } => Vec::new(),
+        }
+    }
+
+    pub fn compose_condition(
+        &self,
+        condition: MkCondition,
+        fields: &[&str],
+    ) -> Result<MkAction, &'static str> {
+        match (self, fields) {
+            (Self::If(_), []) => Ok(MkAction::If(condition)),
+            (Self::While(_), []) => Ok(MkAction::WhileStart { condition }),
+            (Self::WaitUntil { .. }, [timeout, poll]) => Ok(MkAction::WaitUntil {
+                condition,
+                wait: MkWaitOptions {
+                    timeout_ms: region_number(
+                        timeout, 0..=86_400_000,
+                        "Timeout must be a whole number from 0 to 86,400,000 ms.",
+                    )?,
+                    poll_interval_ms: region_number(
+                        poll, 1..=86_400_000,
+                        "Poll must be a whole number from 1 to 86,400,000 ms.",
+                    )?,
+                },
+            }),
+            _ => Err("The condition editor fields changed."),
         }
     }
 
@@ -772,6 +814,7 @@ impl Payload {
                     | Kind::Repeat
                     | Kind::If
                     | Kind::While
+                    | Kind::WaitUntil
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -822,7 +865,7 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
-            Self::If(_) | Self::While(_) => Err("The condition editor is unavailable."),
+            Self::If(_) | Self::While(_) | Self::WaitUntil { .. } => Err("The condition editor is unavailable."),
             Self::Repeat(_) => {
                 let [count] = fields else {
                     return Err("Repeat count field changed.");
@@ -1017,7 +1060,84 @@ mod tests {
         MkStepMetadata, MkTextMode, MkTextPayload, Payload, StepSettings, append_hotkey_key,
         matching_keys, raw_key, toggle_hotkey_key,
     };
-    use multi_launcher::mkmacro::MkStepAccent;
+    use super::super::action_edit_matches;
+    use multi_launcher::mkmacro::{MkCondition, MkStepAccent, MkWaitOptions};
+
+    #[test]
+    fn mkmacro_wait_until_catalog_uses_stock_timing_defaults() {
+        let kind = Kind::WaitUntil;
+        assert_eq!(kind.name(), "Wait Until");
+        assert_eq!(kind.category(), "Timing");
+        assert_eq!(
+            Kind::ALL.into_iter().filter(|kind| kind.category() == "Timing").collect::<Vec<_>>(),
+            [Kind::Delay, kind],
+        );
+        for term in ["wait until", "timing", "wait for a condition", "condition"] {
+            assert!(kind.matches_query(term));
+        }
+        let action = kind.default_action();
+        assert_eq!(Kind::of(&action), Some(kind));
+        assert_eq!(action, MkAction::WaitUntil {
+            condition: MkCondition::All { conditions: vec![] },
+            wait: MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 },
+        });
+        assert_eq!(Payload::from_action(action).unwrap().values(), ["5000", "100"]);
+    }
+
+    #[test]
+    fn mkmacro_wait_until_composes_edited_condition_and_preserves_infinite_wait() {
+        let original = Kind::WaitUntil.default_action();
+        let draft = Payload::from_action(original.clone()).unwrap();
+        let condition = MkCondition::Not {
+            condition: Box::new(MkCondition::WindowExists { matcher: Default::default() }),
+        };
+        let edited = draft.compose_condition(condition.clone(), &["0", "1"]).unwrap();
+        assert!(action_edit_matches(&original, &edited));
+        assert!(!action_edit_matches(&MkAction::If(condition.clone()), &edited));
+        let reopened = Payload::from_action(edited.clone()).unwrap();
+        let Payload::WaitUntil { condition: saved, wait } = &reopened else {
+            panic!("expected a Wait Until draft");
+        };
+        assert_eq!(saved, &condition);
+        assert_eq!(wait.timeout_duration(), None);
+        assert_eq!(reopened.values(), ["0", "1"]);
+        assert_eq!(reopened.compose_condition(saved.clone(), &["0", "1"]), Ok(edited));
+        assert_eq!(draft.values(), ["5000", "100"]);
+    }
+
+    #[test]
+    fn mkmacro_condition_composition_keeps_if_and_while_openers_distinct() {
+        let condition = MkCondition::Any { conditions: vec![] };
+        for (kind, expected) in [
+            (Kind::If, MkAction::If(condition.clone())),
+            (Kind::While, MkAction::WhileStart { condition: condition.clone() }),
+        ] {
+            let draft = Payload::from_action(kind.default_action()).unwrap();
+            assert_eq!(draft.compose_condition(condition.clone(), &[]), Ok(expected));
+            assert!(draft.compose_condition(condition.clone(), &["0", "100"]).is_err());
+        }
+    }
+
+    #[test]
+    fn mkmacro_wait_until_checks_both_ranges_and_requires_condition_editor() {
+        let draft = Payload::from_action(Kind::WaitUntil.default_action()).unwrap();
+        let condition = MkCondition::All { conditions: vec![] };
+        assert!(draft.compose(["0", "1"]).is_err());
+        assert!(draft.compose_condition(condition.clone(), &["0"]).is_err());
+        for fields in [
+            ["-1", "1"], ["86400001", "1"], ["", "1"],
+            ["0", "0"], ["0", "86400001"], ["0", "1.5"],
+        ] {
+            assert!(draft.compose_condition(condition.clone(), &fields).is_err());
+        }
+        assert_eq!(
+            draft.compose_condition(condition.clone(), &["86400000", "86400000"]),
+            Ok(MkAction::WaitUntil {
+                condition,
+                wait: MkWaitOptions { timeout_ms: 86_400_000, poll_interval_ms: 86_400_000 },
+            }),
+        );
+    }
 
     #[test]
     fn mkmacro_mouse_button_edges_round_trip_exact_variants_and_stock_choices() {
@@ -1488,6 +1608,7 @@ mod tests {
                     | Kind::Repeat
                     | Kind::If
                     | Kind::While
+                    | Kind::WaitUntil
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()

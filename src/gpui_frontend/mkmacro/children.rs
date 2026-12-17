@@ -380,7 +380,9 @@ impl Pane {
                 .default_value(value.clone())
         }));
         let condition = match &payload {
-            action_draft::Payload::If(condition) | action_draft::Payload::While(condition) => {
+            action_draft::Payload::If(condition)
+            | action_draft::Payload::While(condition)
+            | action_draft::Payload::WaitUntil { condition, .. } => {
                 Some(condition::Tree::new(condition.clone(), window, cx))
             }
             _ => None,
@@ -971,10 +973,10 @@ impl Pane {
             .collect::<Vec<_>>();
         let label_index = editor.payload_field_count;
         let repeat_index = label_index + 1;
+        let payload_values = || values[..label_index].iter().map(|value| value.as_str()).collect::<Vec<_>>();
         let action = if let Some(condition) = &editor.condition {
-            condition.compose(cx).map(|condition| match &editor.payload {
-                action_draft::Payload::While(_) => MkAction::WhileStart { condition },
-                _ => MkAction::If(condition),
+            condition.compose(cx).and_then(|condition| {
+                editor.payload.compose_condition(condition, &payload_values()).map_err(str::to_owned)
             })
         } else if let (action_draft::Payload::Notify(_), Some(description)) = (&editor.payload, &editor.text) {
             editor.payload.compose([values[0].as_str(), description.read(cx).value().as_str()])
@@ -982,11 +984,7 @@ impl Pane {
         } else if let Some(text) = &editor.text {
             editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
-            let payload_values = values[..editor.payload_field_count]
-                .iter()
-                .map(|value| value.as_str())
-                .collect::<Vec<_>>();
-            editor.payload.compose(payload_values).map_err(str::to_owned)
+            editor.payload.compose(payload_values()).map_err(str::to_owned)
         };
         let result = action.and_then(|payload| {
             step_fields::Common::parse(
@@ -1090,6 +1088,9 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::PlaySound, |button| {
                                     button.tooltip(action_draft::PLAY_SOUND_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::WaitUntil, |button| {
+                                    button.tooltip(action_draft::WAIT_UNTIL_DESCRIPTION)
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
@@ -1962,7 +1963,14 @@ impl Pane {
                 .gap_2()
                 .p_2()
                 .when(compact, |form| form.pt(px(0.)))
-                .child(if delay.condition.is_some() {
+                .child(if matches!(delay.payload, action_draft::Payload::WaitUntil { .. }) {
+                    div().id("mkmacro-wait-until").flex().flex_col().gap_1()
+                        .child(self.condition_fields(cx))
+                        .child(field(0, "Timeout (ms)", cx))
+                        .child(Label::new("0 = wait forever").text_sm())
+                        .child(field(1, "Poll (ms)", cx))
+                        .into_any_element()
+                } else if delay.condition.is_some() {
                     self.condition_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Legacy(_)) {
                     div()

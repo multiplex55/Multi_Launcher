@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Play Sound and Wait Until:** Checked authoring only; no preview or execution changes. Focused Nextest passed 7/7 for Play Sound (`74028be7-09f2-44cd-b078-105e3dcfc50d`) and 7/7 for Wait Until (`c7f377e5-a630-4e25-bec5-b81ea498836e`). Wait Until reuses the existing condition editor: window, image, OCR, previous-image and pixel predicates are retained, not editable. Broader predicate authoring and paired Windows authoring verification remain open.
+
 - **P1.08/G19 Notify authoring:** GPUI supports the five canonical fields and checked child Apply/Cancel without changing runtime execution. Focused Nextest passed 6/6 (`26acb66c-2f27-492a-9005-d5ab94df913c`); review found no production defect. Paired Windows authoring replay must edit all five fields, rehost, verify exact Apply/save/readback and unchanged saved action after Cancel. Do not preview or execute Notify during replay.
 
 - **File Search Plugin Settings:** GPUI uses checked canonical settings, exact path spelling, background validation and scoped tool diagnostics. Focused Nextest passed 10/10 (`138fc2f8-fa31-43fa-b493-cc1c13e0eea0`). All four collections now render simultaneous rows with stable transfer IDs. Focused row tests passed 9/9 and the additional retired-source regression passed 1/1 (`803a10ae-0ad5-4049-ac6a-19129e41a842`). Paired Windows picker, surviving-row focus and selection after removal and Pop Out/Dock, Discard and live Apply remain pending.
