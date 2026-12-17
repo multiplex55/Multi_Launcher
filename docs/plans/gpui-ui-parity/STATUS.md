@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **G23-B Recent Clipboard Items runtime:** GPUI projects the standalone widget and reuses the checked watcher and copy path. Scoped Nextest passed 8/8, then 1/1 for the strengthened real file replacement test (`99b66b1a-2f35-420d-85c8-d8f5d5fea17f`). Count Properties and paired Windows scroll, tooltip and clipboard publication remain open.
+
 - **G23-B History checkbox handoff:** The checkbox accepts its own Count blur revision without accepting unrelated stale callbacks. Recent and Frequent Commands retain their own Properties panels. Scoped Nextest passed 3/3 (`d0ea89e1-450a-459a-b042-9a660f95b3db`); scoped review found no production defect. Paired Windows first-click replay remains pending for both checkboxes.
 
 - **G23-B Command History Properties:** Count, pinned-only and filter visibility use the checked draft, with reviewed Reset and Jump targets. After review corrections, focused fast-dev Nextest passed 3/3 (`f0140552-b07e-4297-a004-166621b300be`), including duplicate validation and Reset recovery after reopening. Paired Windows acceptance remains pending for Save, Reset and Pop Out/Dock, including whether Count blur can cause the first checkbox click to be rejected.

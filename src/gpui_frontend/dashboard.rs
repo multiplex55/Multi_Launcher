@@ -82,6 +82,7 @@ pub(super) enum SlotIdentity {
 #[derive(Clone, Debug)]
 pub(super) enum Widget {
     Timers(ActiveTimersConfig),
+    ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
     RecentNotes(RecentNotesConfig),
     RecentCommands(RecentCommandsConfig),
@@ -279,10 +280,10 @@ fn runtime_key(slot: &SlotIdentity) -> (&str, Option<&str>, usize, usize) {
 }
 
 fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(SlotIdentity, SlotIdentity)> {
-    // These stock widgets use the default config-update hook, retaining their
-    // constructor settings while the persisted layout moves forward.
+    // Timers and Clipboard + Snippets retain constructor settings. Recent
+    // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Timers(_) | Widget::ClipboardSnippets(_)))
+        .filter(|slot| matches!(&slot.widget, Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -290,6 +291,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
         let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
         match (&mut slot.widget, &previous.widget) {
             (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
+            (Widget::ClipboardRecent { count, valid: false }, Widget::ClipboardRecent { count: old, .. }) => *count = *old,
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
                 retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
@@ -313,6 +315,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "clipboard_snippets" => Widget::ClipboardSnippets(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
                 "recent_notes" => Widget::RecentNotes(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -532,7 +535,7 @@ impl Source {
                     }
                     system_worker.refresh(&slots, generation, dashboard_enabled, &system_snapshot, &active, &wake);
                     clipboard_watch.refresh(dashboard_enabled
-                        && slots.iter().any(|slot| matches!(&slot.widget, Widget::ClipboardSnippets(_))), &sender, &active);
+                        && slots.iter().any(|slot| slot.widget.clipboard_count().is_some()), &sender, &active);
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
                     });
@@ -1165,7 +1168,7 @@ impl RootWindow {
             let framed_card = matches!(
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
-                    | Widget::ClipboardSnippets(_) | Widget::QuickTools { .. } | Widget::Weather(_)
+                    | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
                     | Widget::PinnedResults(_) | Widget::QueryList(_)
             );
             let card_heading = framed_card.then(|| match &slot.identity {
@@ -1214,7 +1217,7 @@ impl RootWindow {
                 )
             });
             match &slot.widget {
-                Widget::ClipboardSnippets(config) => {
+                Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     let drag_in_progress = self.dashboard_ui.clipboard_scrollbar_dragging
@@ -1225,11 +1228,18 @@ impl RootWindow {
                     live_clipboard_history.insert(slot.identity.clone());
                     let history_scroll = self.dashboard_ui.clipboard_history_scroll.entry(slot.identity.clone()).or_default().clone();
                     let foreground = appearance::to_hsla(appearance::current(cx).palette.primary_text);
-                    card = card.child(clipboard_history::card_viewport(slot.overflow, &scroll, &drag_in_progress, slot_index, foreground, [
-                        self.dashboard_clipboard_history_tile(slot, config, generation, epoch, revision, &history_scroll, cx),
-                        self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
-                        system_snapshot::tile(config, system_snapshot.as_deref(), cx),
-                    ]));
+                    let history = self.dashboard_clipboard_history_tile(slot, generation, epoch, revision, &history_scroll, cx);
+                    let extra = match &slot.widget {
+                        Widget::ClipboardSnippets(config) => Some([
+                            self.dashboard_clipboard_snippets_tile(slot, config, generation, epoch, revision, cx),
+                            system_snapshot::tile(config, system_snapshot.as_deref(), cx),
+                        ]),
+                        _ => None,
+                    };
+                    card = card.child(clipboard_history::card_viewport(
+                        slot.overflow, &scroll, &drag_in_progress, slot_index, foreground,
+                        std::iter::once(history).chain(extra.into_iter().flatten()),
+                    ));
                 }
                 Widget::Todo(_) => {
                     live_slots.insert(slot.identity.clone());

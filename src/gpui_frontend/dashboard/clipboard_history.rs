@@ -12,6 +12,32 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+pub(super) fn recent_widget(settings: &serde_json::Value) -> Widget {
+    use multi_launcher::dashboard::widgets::ClipboardRecentWidget;
+    // The registry exports the widget constructor, but not its config type.
+    // Infer that type so serde and the default count stay owned by stock.
+    fn decode<C: serde::de::DeserializeOwned + Default>(
+        _: fn(C) -> ClipboardRecentWidget, settings: &serde_json::Value,
+    ) -> (C, bool) {
+        match serde_json::from_value(settings.clone()) {
+            Ok(config) => (config, true),
+            Err(_) => (C::default(), false),
+        }
+    }
+    let (config, valid) = decode(ClipboardRecentWidget::new, settings);
+    Widget::ClipboardRecent { count: config.count, valid }
+}
+
+impl Widget {
+    pub(super) fn clipboard_count(&self) -> Option<usize> {
+        match self {
+            Self::ClipboardRecent { count, .. } => Some(*count),
+            Self::ClipboardSnippets(config) => Some(config.clipboard_count),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Snapshot {
     rows: Arc<Vec<String>>,
@@ -104,7 +130,7 @@ impl CopyOrigin {
         self.source.claim(|snapshot| {
             snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
                 slot.identity == self.slot
-                    && matches!(&slot.widget, Widget::ClipboardSnippets(config) if self.index() < config.clipboard_count)
+                    && slot.widget.clipboard_count().is_some_and(|count| self.index() < count)
             })
         })
     }
@@ -187,7 +213,7 @@ fn clipboard_scrollbar<H: ScrollbarHandle + Clone>(scroll: &H, foreground: Hsla)
 
 pub(super) fn card_viewport(
     overflow: OverflowMode, scroll: &ScrollHandle, drag_in_progress: &Rc<Cell<bool>>, slot_index: usize, foreground: Hsla,
-    content: [AnyElement; 3],
+    content: impl IntoIterator<Item = AnyElement>,
 ) -> Stateful<Div> {
     let panel = div().id(("dashboard-clipboard-body", slot_index)).relative()
         .flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden();
@@ -247,14 +273,22 @@ fn inner_wheel_consumed(before: Point<Pixels>, after: Point<Pixels>, limit: Poin
 
 impl RootWindow {
     pub(super) fn dashboard_clipboard_history_tile(
-        &self, slot: &Slot, config: &ClipboardSnippetsConfig, generation: u64,
+        &self, slot: &Slot, generation: u64,
         epoch: u64, revision: u64, scroll: &ScrollHandle, cx: &Context<Self>,
     ) -> AnyElement {
-        let Some(painted) = self.dashboard_source.current_clipboard_history().filter(|snapshot| !snapshot.rows.is_empty()) else {
+        let Some(count) = slot.widget.clipboard_count() else {
             return gpui::Empty.into_any_element();
         };
+        let standalone = matches!(&slot.widget, Widget::ClipboardRecent { .. });
         let theme = appearance::current(cx);
         let metrics = theme.metrics;
+        let Some(painted) = self.dashboard_source.current_clipboard_history().filter(|snapshot| !snapshot.rows.is_empty()) else {
+            return if standalone {
+                Label::new("No clipboard history.").text_size(px(metrics.body_text_size)).into_any_element()
+            } else {
+                gpui::Empty.into_any_element()
+            };
+        };
         let foreground = appearance::to_hsla(theme.palette.primary_text);
         let inner_scroll = scroll.clone();
         let before_wheel = Rc::new(Cell::new(None));
@@ -285,7 +319,7 @@ impl RootWindow {
                     app.stop_propagation();
                 }
             })
-            .children(painted.rows.iter().take(config.clipboard_count).enumerate().map(|(index, text)| {
+            .children(painted.rows.iter().take(count).enumerate().map(|(index, text)| {
                 let origin = CopyOrigin { source: self.dashboard_source.clone(), selection: Selection { painted: painted.clone(), index }, slot: slot.identity.clone(), generation, epoch, revision };
                 Button::new(("dashboard-clipboard-history-row", index)).label(preview(text))
                     .tooltip(SharedString::from(text.clone())).small().flex_shrink_0()
@@ -298,7 +332,7 @@ impl RootWindow {
         // consumes one body viewport before the following Snippets section.
         div().id("dashboard-clipboard-history").h_full().flex_shrink_0()
             .flex().flex_col().gap(px(metrics.item_spacing_y))
-            .child(Label::new("Clipboard").text_size(px(metrics.body_text_size)))
+            .when(!standalone, |group| group.child(Label::new("Clipboard").text_size(px(metrics.body_text_size))))
             .child(div().id("dashboard-clipboard-history-list").relative()
                 .flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                 .child(history)
@@ -317,6 +351,8 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::{CopyOrigin, HashWakeSignal, Source, Widget};
+    use multi_launcher::common::atomic_file::save_atomic_replaceable;
     use super::{GuardedHistoryOutcome, Selection, Snapshot, inner_wheel_consumed, point, preview, px};
     use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
     use std::sync::{Arc, Mutex};
@@ -335,6 +371,113 @@ mod tests {
         let prefix = format!("{}猫", "x".repeat(59));
         let rows = vec![format!("{prefix} first"), format!("{prefix} second")];
         Selection { painted: Snapshot { rows: Arc::new(rows), stamp: (1, 1) }, index: 1 }
+    }
+
+    #[test]
+    fn dashboard_clipboard_recent_projects_stock_defaults_and_live_count_changes() {
+        use super::super::{DashboardLayout, WidgetRegistry, project, retain_widget_runtime_config};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"id":"recent","widget":"clipboard_recent","row":0,"col":0,"settings":{}},
+            {"widget":"clipboard_snippets","row":1,"col":0,"settings":{"clipboard_count":3}}
+        ]}"#).unwrap();
+        let mut layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let mut slots = project(&layout);
+        assert_eq!(slots.len(), 2);
+        assert!(matches!(slots[0].widget, Widget::ClipboardRecent { count: 6, .. }));
+        for (setting, expected) in [(serde_json::json!(2), 2), (serde_json::json!("bad"), 2), (serde_json::json!(0), 0)] {
+            layout.slots[0].settings = serde_json::json!({"count": setting});
+            layout.slots[1].settings = serde_json::json!({"clipboard_count": 1});
+            let mut next = project(&layout);
+            let retained = retain_widget_runtime_config(&slots, &mut next);
+            assert_eq!(retained, vec![(slots[1].identity.clone(), next[1].identity.clone())]);
+            assert_eq!(next[0].widget.clipboard_count(), Some(expected));
+            assert_eq!(next[1].widget.clipboard_count(), Some(3));
+            slots = next;
+        }
+    }
+
+    #[test]
+    fn dashboard_clipboard_recent_watches_alone_and_revokes_stale_copy_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let history = dir.path().join("clipboard_history.json");
+        std::fs::write(&path, br#"{"slots":[{"id":"same","widget":"clipboard_recent","row":0,"col":0,"settings":{"count":1}}]}"#).unwrap();
+        std::fs::write(&history, br#"["full text","out of range"]"#).unwrap();
+        let mut settings = multi_launcher::settings::DashboardSettings::default();
+        settings.enabled = true;
+        settings.show_when_query_empty = true;
+        settings.config_path = Some(path.to_string_lossy().into_owned());
+        let source = Arc::new(Source::start(settings, true, history, Arc::new(HashWakeSignal::default())));
+        let wait = |predicate: &dyn Fn(&super::super::Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot().filter(|snapshot| predicate(snapshot)) {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline, "Dashboard worker did not publish");
+                std::thread::yield_now();
+            }
+        };
+        let first = wait(&|snapshot| snapshot.slots.len() == 1);
+        let painted = source.current_clipboard_history().unwrap();
+        let origin = CopyOrigin {
+            source: source.clone(), selection: Selection { painted, index: 0 },
+            slot: first.slots[0].identity.clone(), generation: first.generation, epoch: 1, revision: 1,
+        };
+        let backend = Fake::default();
+        assert_eq!(origin.copy(&backend, &|| origin.current()), GuardedHistoryOutcome::Updated);
+        let mut hidden = origin.clone();
+        hidden.selection.index = 1;
+        assert!(!hidden.layout_current());
+        assert_eq!(hidden.copy(&backend, &|| hidden.current()), GuardedHistoryOutcome::Stale);
+
+        let replacement = format!("  {}猫 exact replacement\n", "x".repeat(59));
+        let rows = vec![replacement.clone(), "out of range".to_owned()];
+        save_atomic_replaceable(&source.clipboard_path, &serde_json::to_vec(&rows).unwrap()).unwrap();
+        // Only the real file watcher can advance this epoch. Wait for the
+        // matching publication, not merely a notification or an old snapshot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let refreshed = loop {
+            if let Some(painted) = source.current_clipboard_history().filter(|snapshot| {
+                snapshot.stamp.0 != origin.selection.painted.stamp.0 && *snapshot.rows == rows
+            }) {
+                let candidate = CopyOrigin {
+                    selection: Selection { painted, index: 0 },
+                    ..origin.clone()
+                };
+                // A replacement may produce multiple notifications. A revoked
+                // receipt cannot write; only retry with a fresh publication.
+                match candidate.copy(&backend, &|| candidate.current()) {
+                    GuardedHistoryOutcome::Updated => break candidate,
+                    GuardedHistoryOutcome::Stale => {}
+                    other => panic!("unexpected refreshed copy result: {other:?}"),
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "history replacement was not published");
+            std::thread::yield_now();
+        };
+        assert!(!origin.current());
+        assert_eq!(origin.copy(&backend, &|| origin.current()), GuardedHistoryOutcome::Stale);
+        assert_ne!(preview(&replacement), replacement);
+        save_atomic_replaceable(&path, br#"{"slots":[{"id":"same","widget":"clipboard_snippets","row":0,"col":0,"settings":{"show_system":false}}]}"#).unwrap();
+        let combined = wait(&|snapshot| matches!(snapshot.slots.first().map(|slot| &slot.widget), Some(Widget::ClipboardSnippets(_))));
+        assert!(!refreshed.layout_current());
+        let rebound = CopyOrigin { generation: combined.generation, ..refreshed };
+        assert!(!rebound.layout_current());
+        let combined_origin = CopyOrigin {
+            slot: combined.slots[0].identity.clone(),
+            selection: Selection { painted: source.current_clipboard_history().unwrap(), index: 0 },
+            ..rebound
+        };
+        assert!(combined_origin.current());
+        save_atomic_replaceable(&path, br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#).unwrap();
+        wait(&|snapshot| matches!(snapshot.slots.first().map(|slot| &slot.widget), Some(Widget::Timers(_))));
+        assert!(source.current_clipboard_history().is_none());
+        assert!(!combined_origin.current());
+        assert_eq!(backend.0.lock().unwrap().as_slice(), &["full text", replacement.as_str()]);
+        source.shutdown();
     }
 
     #[test]
