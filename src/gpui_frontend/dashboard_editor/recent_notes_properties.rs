@@ -71,6 +71,7 @@ enum PropertyKind {
     QueryList,
     Calendar,
     Todo,
+    CommandHistory,
     RecentCommands,
     FrequentCommands,
     Timers,
@@ -760,6 +761,7 @@ impl Editor {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.recent_notes_focused_field, PropertyKind::RecentNotes, None, None)
         } else if let Some(fields) = recent_commands {
             let kind = match fields.kind {
+                recent_commands_properties::CountWidget::CommandHistory => PropertyKind::CommandHistory,
                 recent_commands_properties::CountWidget::RecentCommands => PropertyKind::RecentCommands,
                 recent_commands_properties::CountWidget::FrequentCommands => PropertyKind::FrequentCommands,
             };
@@ -900,6 +902,11 @@ impl Editor {
                             .is_some_and(|fields| fields.kind == recent_commands_properties::CountWidget::FrequentCommands
                                 && fields.mount.matches(source) && transfer.inputs.len() == 1
                                 && transfer.inputs.first() == Some(&fields.input)),
+                        PropertyKind::CommandHistory => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.recent_commands_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.kind == recent_commands_properties::CountWidget::CommandHistory
+                                && fields.mount.matches(source) && transfer.inputs.len() == 1
+                                && transfer.inputs.first() == Some(&fields.input)),
                         _ => self.selected == transfer.token,
                     }
             })
@@ -982,6 +989,9 @@ impl Editor {
                 .map(|fields| vec![fields.input.clone()]),
             PropertyKind::FrequentCommands => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .filter(|fields| fields.kind == recent_commands_properties::CountWidget::FrequentCommands)
+                .map(|fields| vec![fields.input.clone()]),
+            PropertyKind::CommandHistory => self.recent_commands_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .filter(|fields| fields.kind == recent_commands_properties::CountWidget::CommandHistory)
                 .map(|fields| vec![fields.input.clone()]),
             PropertyKind::ClipboardSnippets => self.clipboard_snippets_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
@@ -1111,6 +1121,14 @@ impl Editor {
                 let input = fields.into_iter().next()
                     .ok_or_else(|| "The prepared Frequent Commands count changed.".to_owned())?;
                 self.install_count_fields(token, recent_commands_properties::CountWidget::FrequentCommands, input, window, cx);
+            }
+            PropertyKind::CommandHistory => {
+                let token = slot()?;
+                self.command_history_config(token).and_then(Result::ok)
+                    .ok_or_else(|| "The selected Command History slot changed.".to_owned())?;
+                let input = fields.into_iter().next()
+                    .ok_or_else(|| "The prepared Command History count changed.".to_owned())?;
+                self.install_count_fields(token, recent_commands_properties::CountWidget::CommandHistory, input, window, cx);
             }
             PropertyKind::ClipboardSnippets => {
                 let token = slot()?;

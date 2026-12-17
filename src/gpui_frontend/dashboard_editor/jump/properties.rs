@@ -3,7 +3,7 @@
 use super::*;
 use calendar_properties::CalendarControl;
 use clipboard_snippets_properties::Count as ClipboardCount;
-use recent_commands_properties::CountWidget;
+use recent_commands_properties::{CountWidget, HistoryToggle};
 mod pinned;
 mod quick_tools;
 mod recent_notes;
@@ -25,15 +25,19 @@ enum Property {
     Count,
     Recent,
     Command(CountWidget),
+    HistoryToggle(HistoryToggle),
     Clipboard(ClipboardCount),
     ShowSystem,
     Reset,
 }
 
 impl Property {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::Count,
         Self::Recent,
+        Self::Command(CountWidget::CommandHistory),
+        Self::HistoryToggle(HistoryToggle::PinnedOnly),
+        Self::HistoryToggle(HistoryToggle::ShowFilter),
         Self::Command(CountWidget::RecentCommands),
         Self::Command(CountWidget::FrequentCommands),
         Self::Clipboard(ClipboardCount::Clipboard),
@@ -78,7 +82,7 @@ impl Owner {
             "timers" if editor.timers_config(token)?.is_ok() => {
                 Some(Counts::Timers(&editor.current_timers_fields()?.input))
             }
-            "recent_commands" | "frequent_commands" => {
+            "command_history" | "recent_commands" | "frequent_commands" => {
                 let fields = editor.current_count_fields()?;
                 (fields.kind.widget_name() == widget)
                     .then_some(Counts::Commands(fields.kind, &fields.input))
@@ -133,6 +137,10 @@ impl Owner {
                 (Property::Command(kind), Some(Counts::Commands(current, _))) => {
                     kind == *current && self.widget == kind.widget_name()
                 }
+                (
+                    Property::HistoryToggle(_),
+                    Some(Counts::Commands(CountWidget::CommandHistory, _)),
+                ) => self.widget == "command_history",
                 (Property::Clipboard(_) | Property::ShowSystem, Some(Counts::Clipboard(_))) => {
                     self.widget == "clipboard_snippets"
                 }
@@ -157,6 +165,7 @@ impl Owner {
             ),
             Property::Command(kind) => {
                 let (path, label) = match kind {
+                    CountWidget::CommandHistory => ("count", "History item count"),
                     CountWidget::RecentCommands => {
                         ("recent-commands/count", "Recent command count")
                     }
@@ -167,6 +176,18 @@ impl Owner {
                     label,
                     TargetKind::Slider,
                     1,
+                )
+            }
+            Property::HistoryToggle(toggle) => {
+                let (path, label) = match toggle {
+                    HistoryToggle::PinnedOnly => ("show-pinned-only", "Show pinned only"),
+                    HistoryToggle::ShowFilter => ("show-filter", "Show filter"),
+                };
+                (
+                    format!("slot/{token:?}/widget/command_history/{path}"),
+                    label,
+                    TargetKind::Checkbox,
+                    toggle.index() as u64 + 2,
                 )
             }
             Property::Clipboard(count) => {
@@ -334,6 +355,7 @@ pub(super) struct PropertyTargets {
     owner: Owner,
     count: Option<Counts<FocusHandle>>,
     toggle: FocusHandle,
+    history_toggles: Option<[FocusHandle; 2]>,
     quick: Option<RowTargets<QuickControl>>,
     pinned: Option<pinned::Targets>,
     todo: Option<todo::Targets>,
@@ -364,6 +386,14 @@ impl PropertyTargets {
         let pinned_results = pinned_results::Targets::new(editor, &owner, cx);
         let query_list = query_list::Targets::new(editor, &owner, cx);
         let weather = weather::Targets::new(editor, &owner, cx);
+        let history_toggles = match owner.count.as_ref() {
+            Some(Counts::Commands(CountWidget::CommandHistory, _))
+                if owner.widget == "command_history" =>
+            {
+                Some([cx.focus_handle(), cx.focus_handle()])
+            }
+            _ => None,
+        };
         let retained = editor.jump.properties.as_ref().filter(|previous| {
             previous.owner.token == owner.token && previous.owner.widget == owner.widget
         });
@@ -371,6 +401,7 @@ impl PropertyTargets {
             owner,
             count,
             quick,
+            history_toggles,
             pinned,
             todo,
             calendar,
@@ -460,6 +491,10 @@ impl PropertyTargets {
             (Property::Clipboard(count), Some(Counts::Clipboard(inputs))) => {
                 Some(inputs[count as usize].clone())
             }
+            (Property::HistoryToggle(toggle), _) => self
+                .history_toggles
+                .as_ref()
+                .map(|targets| targets[toggle.index()].clone()),
             (Property::Recent | Property::ShowSystem, _) => Some(self.toggle.clone()),
             (Property::Reset, _) => Some(self.reset.clone()),
             _ => None,
@@ -469,6 +504,10 @@ impl PropertyTargets {
     pub(super) fn action_focused(&self, window: &Window) -> bool {
         self.reset.is_focused(window)
             || self.toggle.is_focused(window)
+            || self
+                .history_toggles
+                .as_ref()
+                .is_some_and(|targets| targets.iter().any(|target| target.is_focused(window)))
             || self.calendar.as_ref().is_some_and(|(_, rows)| rows.action_focused(window))
             || self
                 .weather
@@ -693,6 +732,36 @@ impl Editor {
         )
     }
 
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_command_history_toggle(
+        &self,
+        token: SlotToken,
+        toggle: HistoryToggle,
+        disabled: bool,
+        checkbox: Checkbox,
+        cx: &App,
+    ) -> AnyElement {
+        let property = Property::HistoryToggle(toggle);
+        let Some(targets) = self.property_target(token, "command_history", property, disabled)
+        else {
+            return checkbox.into_any_element();
+        };
+        let Some(focus) = targets
+            .history_toggles
+            .as_ref()
+            .map(|targets| &targets[toggle.index()])
+        else {
+            return checkbox.into_any_element();
+        };
+        let checkbox = checkbox
+            .track_focus(focus)
+            .tab_stop(true)
+            .min_h(px(26.));
+        div()
+            .flex()
+            .child(self.jump.wrap_property(targets, property, checkbox, cx))
+            .into_any_element()
+    }
+
     fn jump_property_toggle(
         &self,
         token: SlotToken,
@@ -795,7 +864,10 @@ mod tests {
         slots::tests::{collapsed_counts, selected_pair},
         tests::mounted,
     };
-    use super::{CalendarControl, ClipboardCount, CountWidget, Counts, Orders, Owner, Property};
+    use super::{
+        CalendarControl, ClipboardCount, CountWidget, Counts, HistoryToggle, Orders, Owner,
+        Property,
+    };
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, clipped_jump_geometry, scoped_jump::ScopedJump,
     };
@@ -998,6 +1070,109 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_command_history_settings_follow_stock_order_and_current_slot_inputs() {
+        let mut core = mounted();
+        let (scope, slots) = collapsed_counts(&core, 0);
+        let token = scope.selected.unwrap();
+        let owner = Owner {
+            token,
+            widget: "command_history".into(),
+            count: Some(Counts::Commands(
+                CountWidget::CommandHistory,
+                EntityId::from(71),
+            )),
+            quick: None,
+        };
+        let frame = with_properties(&core, scope, &owner, slots.clone(), 160.);
+        assert!(core.controller.start(&frame));
+
+        for (property, path, hint) in [
+            (Property::Command(CountWidget::CommandHistory), "count", "B"),
+            (
+                Property::HistoryToggle(HistoryToggle::PinnedOnly),
+                "show-pinned-only",
+                "C",
+            ),
+            (
+                Property::HistoryToggle(HistoryToggle::ShowFilter),
+                "show-filter",
+                "D",
+            ),
+        ] {
+            let name = format!("slot/{token:?}/widget/command_history/{path}");
+            let id = core.id(name.clone());
+            assert_eq!(core.controller.hint_for(&id).unwrap().as_str(), hint);
+            assert_eq!(owner.spec(property).0, name);
+            assert_eq!(owner.selected(&core, scope, &frame, &id), Some(property));
+            assert_eq!(owner.selected(&mounted(), scope, &frame, &id), None);
+            assert!(!owner.allows(
+                Scope {
+                    selected: None,
+                    ..scope
+                },
+                property
+            ));
+            assert!(!owner.allows(
+                Scope {
+                    unverified: true,
+                    ..scope
+                },
+                property
+            ));
+        }
+        for (name, hint) in [
+            ("host/presentation".to_owned(), "A"),
+            ("grid/rows".to_owned(), "E"),
+            ("grid/columns".to_owned(), "F"),
+        ] {
+            assert_eq!(
+                core.controller.hint_for(&core.id(name)).unwrap().as_str(),
+                hint
+            );
+        }
+
+        let reset_only = Owner {
+            count: None,
+            ..owner.clone()
+        };
+        assert!(!reset_only.allows(
+            scope,
+            Property::Command(CountWidget::CommandHistory)
+        ));
+        for toggle in [HistoryToggle::PinnedOnly, HistoryToggle::ShowFilter] {
+            assert!(!reset_only.allows(scope, Property::HistoryToggle(toggle)));
+        }
+        let invalid_settings_frame =
+            with_properties(&core, scope, &reset_only, slots.clone(), 160.);
+        assert!(
+            invalid_settings_frame
+                .has_target(&core.id(reset_only.spec(Property::Reset).0))
+        );
+        for property in [
+            Property::Command(CountWidget::CommandHistory),
+            Property::HistoryToggle(HistoryToggle::PinnedOnly),
+            Property::HistoryToggle(HistoryToggle::ShowFilter),
+        ] {
+            assert!(
+                !invalid_settings_frame
+                    .has_target(&core.id(reset_only.spec(property).0))
+            );
+        }
+        let wrong_widget = Owner {
+            widget: "recent_commands".into(),
+            ..owner
+        };
+        assert!(!wrong_widget.allows(
+            scope,
+            Property::Command(CountWidget::CommandHistory)
+        ));
+        assert!(!wrong_widget.allows(
+            scope,
+            Property::HistoryToggle(HistoryToggle::PinnedOnly)
+        ));
+    }
+
+    #[test]
     fn dashboard_clipboard_counts_precede_grid_and_show_system_follows_columns() {
         let mut core = mounted();
         let (scope, slots) = collapsed_counts(&core, 2);
@@ -1094,6 +1269,7 @@ mod tests {
             "quick_tools",
             "recent_commands",
             "frequent_commands",
+            "command_history",
             "clipboard_snippets",
             "pinned_commands",
         ] {

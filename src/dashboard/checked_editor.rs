@@ -5,8 +5,9 @@ use super::placement::{
     clamp_placement, compact_plan, nearest_fit, normalization_rejection, split_plan,
 };
 use super::widgets::{
-    FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig,
-    QuickToolEntry, QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig, WidgetRegistry,
+    CommandHistoryConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, PinnedLayout,
+    RecentCommandsConfig, RecentNotesConfig, QuickToolEntry, QuickToolsConfig, TodoSort,
+    TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig, WidgetRegistry,
 };
 use serde::de::{Deserializer, Error, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -225,6 +226,26 @@ impl DraftSlot {
     }
 }
 
+fn command_history_settings(
+    slot: &DraftSlot,
+) -> anyhow::Result<(CommandHistoryConfig, RawObject)> {
+    anyhow::ensure!(
+        slot.slot.widget == "command_history",
+        "Command History slot changed"
+    );
+    let config = if slot.slot.settings.is_null() {
+        CommandHistoryConfig::default()
+    } else {
+        serde_json::from_value::<CommandHistoryConfig>(slot.slot.settings.clone())?
+    };
+    let settings = match slot.raw.get("settings", 6) {
+        None => RawObject::new(),
+        Some(value) if value.get().trim() == "null" => RawObject::new(),
+        Some(value) => unique_object(value.get().as_bytes())?,
+    };
+    Ok((config, settings))
+}
+
 /// Immutable receipt for the canonical file underlying a Dashboard draft.
 /// Presentation workers can carry it without retaining the draft mutex.
 #[derive(Clone, Debug)]
@@ -376,6 +397,14 @@ pub enum RecentCommandsProperty {
     Reset,
 }
 
+#[derive(Clone, Copy)]
+pub enum CommandHistoryProperty {
+    Count(usize),
+    ShowPinnedOnly(bool),
+    ShowFilter(bool),
+    Reset,
+}
+
 pub enum FrequentCommandsProperty {
     Count(usize),
     Reset,
@@ -512,6 +541,18 @@ impl DashboardDraft {
     }
     pub fn slots(&self) -> &[DraftSlot] {
         &self.slots
+    }
+
+    pub fn command_history_config(
+        &self,
+        token: SlotToken,
+    ) -> anyhow::Result<CommandHistoryConfig> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        command_history_settings(slot).map(|(config, _)| config)
     }
 
     pub fn durable_baseline(&self) -> DashboardBaselineReceipt {
@@ -960,6 +1001,69 @@ impl DashboardDraft {
             self.slots_changed = true;
         }
         Ok(changed)
+    }
+
+    pub fn set_command_history_property(
+        &mut self,
+        token: SlotToken,
+        property: CommandHistoryProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(
+            slot.slot.widget == "command_history",
+            "Command History slot changed"
+        );
+
+        if matches!(property, CommandHistoryProperty::Reset) {
+            let updated = to_raw_value(&CommandHistoryConfig::default())?;
+            let settings = serde_json::from_str(updated.get())?;
+            let has_duplicate_members = slot
+                .raw
+                .get("settings", 6)
+                .is_some_and(|raw| {
+                    raw.get().trim_start().starts_with('{')
+                        && unique_object(raw.get().as_bytes()).is_err()
+                });
+            if slot.slot.settings == settings && !has_duplicate_members {
+                return Ok(false);
+            }
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+            return Ok(true);
+        }
+
+        let (_, mut settings) = command_history_settings(slot)?;
+        let (key, value) = match property {
+            CommandHistoryProperty::Count(count) => {
+                anyhow::ensure!(
+                    (1..=50).contains(&count),
+                    "Show between 1 and 50 history items."
+                );
+                ("count", to_raw_value(&count)?)
+            }
+            CommandHistoryProperty::ShowPinnedOnly(show) => {
+                ("show_pinned_only", to_raw_value(&show)?)
+            }
+            CommandHistoryProperty::ShowFilter(show) => ("show_filter", to_raw_value(&show)?),
+            CommandHistoryProperty::Reset => unreachable!(),
+        };
+        if settings
+            .get(key)
+            .is_some_and(|current| current.get() == value.get())
+        {
+            return Ok(false);
+        }
+        settings.insert(key.into(), value);
+        let updated = to_raw_value(&settings)?;
+        slot.slot.settings = serde_json::from_str(updated.get())?;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
     }
 
     pub fn set_recent_commands_property(
@@ -2000,7 +2104,10 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty, RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty};
+    use super::{
+        CommandHistoryProperty, DashboardDraft, FrequentCommandsProperty, PinnedCommandsProperty,
+        RecentCommandsProperty, RecentNotesProperty, SaveError, TodoProperty,
+    };
     use super::DashboardPlacementProblem;
     use super::{ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty};
 
@@ -3143,6 +3250,160 @@ mod tests {
         }).unwrap());
         assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"action_ids":[], "layout":"list"}));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), reset);
+    }
+
+    #[test]
+    fn command_history_properties_preserve_opaque_settings_and_exact_slot() {
+        use CommandHistoryProperty as Property;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let initial = r#"{"slots":[["history","command_history",0,0,1,1,{"count":8,"show_pinned_only":false,"opaque":{"keep": [1, 2]}}],{"id":"history","widget":"command_history","row":1,"col":0,"settings":{"count":4,"show_filter":false,"sibling":true}},{"widget":"recent_commands","row":2,"col":0,"settings":{"count":3}}]}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let history = draft.slots()[0].token;
+        let sibling = draft.slots()[1].token;
+        let other_widget = draft.slots()[2].token;
+
+        assert!(draft
+            .set_command_history_property(other_widget, Property::Count(10))
+            .is_err());
+        for invalid in [0, 51] {
+            assert!(draft
+                .set_command_history_property(history, Property::Count(invalid))
+                .is_err());
+        }
+        assert!(draft
+            .set_command_history_property(history, Property::Count(50))
+            .unwrap());
+        assert!(draft
+            .set_command_history_property(history, Property::ShowPinnedOnly(true))
+            .unwrap());
+        assert!(draft
+            .set_command_history_property(history, Property::ShowFilter(false))
+            .unwrap());
+        assert!(!draft
+            .set_command_history_property(history, Property::ShowFilter(false))
+            .unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        draft.save(|| true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#"{"keep": [1, 2]}"#));
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            saved["slots"][0][6],
+            serde_json::json!({
+                "count": 50,
+                "show_pinned_only": true,
+                "show_filter": false,
+                "opaque": {"keep": [1, 2]}
+            })
+        );
+        assert_eq!(
+            saved["slots"][1]["settings"],
+            serde_json::json!({"count": 4, "show_filter": false, "sibling": true})
+        );
+        assert_eq!(saved["slots"][2]["settings"]["count"], 3);
+
+        assert!(draft
+            .set_command_history_property(history, Property::Reset)
+            .unwrap());
+        draft.save(|| true).unwrap();
+        let reset: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            reset["slots"][0][6],
+            serde_json::json!({
+                "count": 8,
+                "show_pinned_only": false,
+                "show_filter": true
+            })
+        );
+        assert_eq!(reset["slots"][1]["settings"], saved["slots"][1]["settings"]);
+        assert_eq!(reset["slots"][2]["settings"]["count"], 3);
+        assert_ne!(history, sibling);
+    }
+
+    #[test]
+    fn command_history_malformed_settings_require_reset_and_reset_repairs_duplicates() {
+        use CommandHistoryProperty as Property;
+
+        let directory = tempfile::tempdir().unwrap();
+        let malformed_path = directory.path().join("malformed.json");
+        std::fs::write(
+            &malformed_path,
+            r#"{"slots":[{"widget":"command_history","row":0,"col":0,"settings":[1,2]}]}"#,
+        )
+        .unwrap();
+        let mut malformed = DashboardDraft::load(&malformed_path).unwrap();
+        let malformed_token = malformed.slots()[0].token;
+        assert!(malformed
+            .set_command_history_property(malformed_token, Property::Count(12))
+            .is_err());
+        assert!(malformed
+            .set_command_history_property(malformed_token, Property::Reset)
+            .unwrap());
+        assert_eq!(
+            malformed.slots()[0].slot.settings,
+            serde_json::json!({
+                "count": 8,
+                "show_pinned_only": false,
+                "show_filter": true
+            })
+        );
+
+        let duplicate_path = directory.path().join("duplicate.json");
+        std::fs::write(
+            &duplicate_path,
+            r#"{"slots":[{"widget":"command_history","row":0,"col":0,"settings":{"count":8,"count":8,"show_pinned_only":false,"show_filter":true}}]}"#,
+        )
+        .unwrap();
+        let mut duplicate = DashboardDraft::load(&duplicate_path).unwrap();
+        let duplicate_token = duplicate.slots()[0].token;
+        assert!(
+            duplicate
+                .command_history_config(duplicate_token)
+                .is_err()
+        );
+        assert!(duplicate
+            .set_command_history_property(duplicate_token, Property::ShowFilter(false))
+            .is_err());
+        assert!(duplicate
+            .set_command_history_property(duplicate_token, Property::Reset)
+            .unwrap());
+        duplicate.save(|| true).unwrap();
+        let raw_settings = duplicate.slots()[0]
+            .raw
+            .get("settings", 6)
+            .expect("Reset writes Command History settings");
+        assert!(super::unique_object(raw_settings.get().as_bytes()).is_ok());
+        let reset: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&duplicate_path).unwrap()).unwrap();
+        assert_eq!(
+            reset["slots"][0]["settings"],
+            serde_json::json!({
+                "count": 8,
+                "show_pinned_only": false,
+                "show_filter": true
+            })
+        );
+
+        let mut reopened = DashboardDraft::load(&duplicate_path).unwrap();
+        let reopened_token = reopened.slots()[0].token;
+        let config = reopened.command_history_config(reopened_token).unwrap();
+        assert_eq!(config.count, 8);
+        assert!(!config.show_pinned_only);
+        assert!(config.show_filter);
+        assert!(reopened
+            .set_command_history_property(reopened_token, Property::ShowFilter(false))
+            .unwrap());
+        reopened.save(|| true).unwrap();
+        let edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&duplicate_path).unwrap()).unwrap();
+        assert_eq!(edited["slots"][0]["settings"]["count"], 8);
+        assert_eq!(edited["slots"][0]["settings"]["show_pinned_only"], false);
+        assert_eq!(edited["slots"][0]["settings"]["show_filter"], false);
     }
 
     #[test]

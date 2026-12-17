@@ -1,18 +1,63 @@
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
-use multi_launcher::dashboard::checked_editor::{FrequentCommandsProperty, RecentCommandsProperty};
-use multi_launcher::dashboard::widgets::{FrequentCommandsConfig, RecentCommandsConfig};
+use multi_launcher::dashboard::checked_editor::{
+    CommandHistoryProperty, FrequentCommandsProperty, RecentCommandsProperty,
+};
+use multi_launcher::dashboard::widgets::{
+    CommandHistoryConfig, FrequentCommandsConfig, RecentCommandsConfig,
+};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CountWidget { RecentCommands, FrequentCommands }
+pub(super) enum CountWidget {
+    CommandHistory,
+    RecentCommands,
+    FrequentCommands,
+}
 
 impl CountWidget {
     pub(super) fn widget_name(self) -> &'static str {
-        match self { Self::RecentCommands => "recent_commands", Self::FrequentCommands => "frequent_commands" }
+        match self {
+            Self::CommandHistory => "command_history",
+            Self::RecentCommands => "recent_commands",
+            Self::FrequentCommands => "frequent_commands",
+        }
     }
     fn label(self) -> &'static str {
-        match self { Self::RecentCommands => "Recent Commands", Self::FrequentCommands => "Frequent Commands" }
+        match self {
+            Self::CommandHistory => "Command History",
+            Self::RecentCommands => "Recent Commands",
+            Self::FrequentCommands => "Frequent Commands",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryToggle {
+    PinnedOnly,
+    ShowFilter,
+}
+
+impl HistoryToggle {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::PinnedOnly => 0,
+            Self::ShowFilter => 1,
+        }
+    }
+
+    fn property(self, checked: bool) -> CommandHistoryProperty {
+        match self {
+            Self::PinnedOnly => CommandHistoryProperty::ShowPinnedOnly(checked),
+            Self::ShowFilter => CommandHistoryProperty::ShowFilter(checked),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PinnedOnly => "Show pinned only",
+            Self::ShowFilter => "Show filter",
+        }
     }
 }
 
@@ -44,6 +89,18 @@ impl RenderOnce for Properties {
 }
 
 impl Editor {
+    pub(super) fn command_history_config(
+        &self,
+        token: SlotToken,
+    ) -> Option<Result<CommandHistoryConfig, String>> {
+        let draft = self.draft.as_ref()?.try_lock().ok()?;
+        Some(
+            draft
+                .command_history_config(token)
+                .map_err(|error| error.to_string()),
+        )
+    }
+
     pub(super) fn recent_commands_config(
         &self,
         token: SlotToken,
@@ -71,12 +128,37 @@ impl Editor {
         })
     }
 
-    fn selected_count(&self, token: SlotToken) -> Option<(CountWidget, usize)> {
-        if let Some(result) = self.recent_commands_config(token) {
-            return result.ok().map(|config| (CountWidget::RecentCommands, config.count));
+    fn count_configuration(
+        &self,
+        token: SlotToken,
+    ) -> Option<(CountWidget, Result<usize, String>)> {
+        if let Some(config) = self.command_history_config(token) {
+            return Some((
+                CountWidget::CommandHistory,
+                config.map(|config| config.count),
+            ));
         }
-        self.frequent_commands_config(token)?.ok()
-            .map(|config| (CountWidget::FrequentCommands, config.count))
+        if let Some(config) = self.recent_commands_config(token) {
+            return Some((
+                CountWidget::RecentCommands,
+                config
+                    .map(|config| config.count)
+                    .map_err(|error| error.to_string()),
+            ));
+        }
+        self.frequent_commands_config(token).map(|config| {
+            (
+                CountWidget::FrequentCommands,
+                config
+                    .map(|config| config.count)
+                    .map_err(|error| error.to_string()),
+            )
+        })
+    }
+
+    fn selected_count(&self, token: SlotToken) -> Option<(CountWidget, usize)> {
+        let (kind, count) = self.count_configuration(token)?;
+        count.ok().map(|count| (kind, count))
     }
 
     pub(super) fn current_count_fields(&self) -> Option<&Fields> {
@@ -115,15 +197,9 @@ impl Editor {
         self.recent_commands_count_receipt(cx)
             .is_some_and(|(kind, _, text)| {
                 self.selected
-                    .and_then(|token| self.recent_commands_config(token))
-                    .and_then(Result::ok)
-                    .filter(|_| kind == CountWidget::RecentCommands)
-                    .is_some_and(|config| text.as_str() != config.count.to_string())
-                    || self.selected
-                        .and_then(|token| self.frequent_commands_config(token))
-                        .and_then(Result::ok)
-                        .filter(|_| kind == CountWidget::FrequentCommands)
-                        .is_some_and(|config| text.as_str() != config.count.to_string())
+                    .and_then(|token| self.selected_count(token))
+                    .filter(|(current_kind, _)| *current_kind == kind)
+                    .is_some_and(|(_, count)| text.as_str() != count.to_string())
             })
     }
 
@@ -267,6 +343,8 @@ impl Editor {
             .map_err(|_| "Dashboard draft unavailable".to_owned())
             .and_then(|mut draft| {
                 match kind {
+                    CountWidget::CommandHistory => draft
+                        .set_command_history_property(token, CommandHistoryProperty::Count(count)),
                     CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Count(count)),
                     CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Count(count)),
                 }.map_err(|error| error.to_string())
@@ -288,6 +366,68 @@ impl Editor {
                 false
             }
         }
+    }
+
+    fn apply_command_history_property(
+        &mut self,
+        token: SlotToken,
+        property: CommandHistoryProperty,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected != Some(token) {
+            return false;
+        }
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        let result = draft
+            .lock()
+            .map_err(|_| "Dashboard draft unavailable".to_owned())
+            .and_then(|mut draft| {
+                draft
+                    .set_command_history_property(token, property)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(changed) => {
+                if changed {
+                    self.preview_pointer = None;
+                    self.dirty = true;
+                    let previous = self.revision;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.rebase_unchanged_numeric_edits(previous);
+                    self.status = None;
+                }
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn command_history_controls_current(
+        &self,
+        token: SlotToken,
+        mount: &utility_mount::MountReceipt,
+        revision: u64,
+        input: &Entity<InputState>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.selected == Some(token)
+            && self.revision == revision
+            && self.mount_is_current(mount)
+            && self.current_count_fields().is_some_and(|fields| {
+                fields.token == token
+                    && fields.kind == CountWidget::CommandHistory
+                    && fields.mount.matches(mount)
+                    && &fields.input == input
+            })
+            && self.current(window, cx)
     }
 
     fn reset_recent_commands_properties(
@@ -341,22 +481,18 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let token = self.selected?;
-        let config = self.recent_commands_config(token)
-            .map(|result| result.map(|config| (CountWidget::RecentCommands, config.count)))
-            .or_else(|| self.frequent_commands_config(token)
-                .map(|result| result.map(|config| (CountWidget::FrequentCommands, config.count))));
-        let config = config?;
-        let kind = match &config {
-            Ok((kind, _)) => *kind,
-            Err(_) if self.frequent_commands_config(token).is_some() => CountWidget::FrequentCommands,
-            Err(_) => CountWidget::RecentCommands,
-        };
+        let (kind, config) = self.count_configuration(token)?;
         let fields = self.current_count_fields();
         let mount = self.mount.clone();
         let revision = self.revision;
         let disabled = disabled || self.rehosting;
         let panel = div()
-            .id("dashboard-recent-commands-properties")
+            .id(match kind {
+                CountWidget::CommandHistory => "dashboard-command-history-properties",
+                CountWidget::RecentCommands | CountWidget::FrequentCommands => {
+                    "dashboard-recent-commands-properties"
+                }
+            })
             .flex()
             .flex_col()
             .gap_1()
@@ -370,7 +506,12 @@ impl Editor {
                     .child(settings_available(cx))
                     .child(self.jump_reset(
                         token, kind.widget_name(), disabled,
-                        Button::new("dashboard-recent-commands-reset")
+                        Button::new(match kind {
+                            CountWidget::CommandHistory => "dashboard-command-history-reset",
+                            CountWidget::RecentCommands | CountWidget::FrequentCommands => {
+                                "dashboard-recent-commands-reset"
+                            }
+                        })
                             .small()
                             .label("Reset to defaults")
                             .disabled(disabled)
@@ -382,27 +523,138 @@ impl Editor {
                         cx,
                     )),
             );
-        let (kind, count) = match config {
-            Ok((kind, count)) => (kind, count),
-            Err(_) => return Some(panel.child(Label::new("Settings are invalid. Reset to defaults to edit this widget.")).into_any_element()),
+        let count = match config {
+            Ok(count) => count,
+            Err(_) => {
+                let message = match kind {
+                    CountWidget::CommandHistory => {
+                        "Command History settings are invalid. Reset to defaults to edit this widget."
+                    }
+                    CountWidget::RecentCommands | CountWidget::FrequentCommands => {
+                        "Settings are invalid. Reset to defaults to edit this widget."
+                    }
+                };
+                return Some(
+                    panel
+                        .child(Label::new(message))
+                        .into_any_element(),
+                );
+            }
         };
         let Some(fields) = fields.filter(|fields| fields.kind == kind) else {
             return Some(panel.into_any_element());
         };
-        Some(
-            panel
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(Label::new("Count").text_sm())
-                        .child(self.jump_command_count(
-                            token, kind, disabled, count_input(fields, kind, count, disabled, cx), cx,
-                        )),
-                )
-                .into_any_element(),
-        )
+        let panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Label::new("Count").text_sm())
+                .child(self.jump_command_count(
+                    token,
+                    kind,
+                    disabled,
+                    count_input(fields, kind, count, disabled, cx),
+                    cx,
+                )),
+        );
+        if kind == CountWidget::CommandHistory {
+            let Some(Ok(config)) = self.command_history_config(token) else {
+                return Some(panel.into_any_element());
+            };
+            return Some(
+                panel
+                    .child(self.command_history_toggle(
+                        token,
+                        HistoryToggle::PinnedOnly,
+                        config.show_pinned_only,
+                        &fields.input,
+                        disabled,
+                        cx,
+                    ))
+                    .child(self.command_history_toggle(
+                        token,
+                        HistoryToggle::ShowFilter,
+                        config.show_filter,
+                        &fields.input,
+                        disabled,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        Some(panel.into_any_element())
+    }
+
+    fn command_history_toggle(
+        &self,
+        token: SlotToken,
+        toggle: HistoryToggle,
+        checked: bool,
+        input: &Entity<InputState>,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let input = input.clone();
+        let label = toggle.label();
+        let id = match toggle {
+            HistoryToggle::PinnedOnly => "dashboard-command-history-show-pinned-only",
+            HistoryToggle::ShowFilter => "dashboard-command-history-show-filter",
+        };
+        let palette = appearance::current(cx).palette;
+        let checkbox = Checkbox::new(id)
+            .accessibility_label(label)
+            .checked(checked)
+            .disabled(disabled)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        CheckboxIndicator::new()
+                            .checked(checked)
+                            .size(px(16.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(appearance::to_hsla(palette.control_border))
+                            .when(checked, |indicator| {
+                                indicator
+                                    .bg(appearance::to_hsla(palette.accent))
+                                    .text_color(appearance::to_hsla(palette.primary_text))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .child(Label::new(label).text_sm()),
+            )
+            .on_change(move |value, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.busy
+                        || view.unverified
+                        || view.rehosting
+                        || window.has_active_dialog(cx)
+                        || !view.command_history_controls_current(
+                            token, &mount, revision, &input, window, cx,
+                        )
+                        || !view.settle_recent_commands_count(window, cx)
+                    {
+                        return;
+                    }
+                    view.apply_command_history_property(
+                        token,
+                        toggle.property(value == CheckboxState::Checked),
+                        cx,
+                    );
+                });
+            });
+        self.jump_command_history_toggle(token, toggle, disabled, checkbox, cx)
     }
 }
 
@@ -411,6 +663,7 @@ impl Editor {
         let Some(draft) = self.draft.clone() else { return false; };
         let result = draft.lock().map_err(|_| "Dashboard draft unavailable".to_owned()).and_then(|mut draft| {
             match kind {
+                CountWidget::CommandHistory => draft.set_command_history_property(token, CommandHistoryProperty::Reset),
                 CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Reset),
                 CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Reset),
             }.map_err(|error| error.to_string())

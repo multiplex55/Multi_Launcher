@@ -2005,6 +2005,7 @@ impl Editor {
             "query_list" => query_list_properties::Properties { editor, disabled }.into_any_element(),
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
+            "command_history" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "frequent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
