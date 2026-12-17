@@ -66,8 +66,23 @@ pub(super) struct Fields {
     pub(super) kind: CountWidget,
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) input: Entity<InputState>,
+    history_count_blur: Option<(u64, u64)>,
     drag: Rc<RefCell<Option<NumberDrag>>>,
     _events: Subscription,
+}
+
+fn history_count_blur(
+    kind: CountWidget,
+    event: &InputEvent,
+    before: u64,
+    after: u64,
+) -> Option<(u64, u64)> {
+    (kind == CountWidget::CommandHistory && matches!(event, InputEvent::Blur) && before != after)
+        .then_some((before, after))
+}
+
+fn history_revision_current(rendered: u64, current: u64, blur: Option<(u64, u64)>) -> bool {
+    rendered == current || blur == Some((rendered, current))
 }
 
 #[derive(IntoElement)]
@@ -88,17 +103,26 @@ impl RenderOnce for Properties {
     }
 }
 
+fn history_config_for_slot(
+    draft: &DashboardDraft,
+    token: SlotToken,
+) -> Option<Result<CommandHistoryConfig, String>> {
+    let slot = draft.slots().iter().find(|slot| slot.token == token)?;
+    // A different widget must fall through; only malformed History owns an error panel.
+    (slot.slot.widget == CountWidget::CommandHistory.widget_name()).then(|| {
+        draft
+            .command_history_config(token)
+            .map_err(|error| error.to_string())
+    })
+}
+
 impl Editor {
     pub(super) fn command_history_config(
         &self,
         token: SlotToken,
     ) -> Option<Result<CommandHistoryConfig, String>> {
         let draft = self.draft.as_ref()?.try_lock().ok()?;
-        Some(
-            draft
-                .command_history_config(token)
-                .map_err(|error| error.to_string()),
-        )
+        history_config_for_slot(&draft, token)
     }
 
     pub(super) fn recent_commands_config(
@@ -259,8 +283,18 @@ impl Editor {
                         shift: false,
                     }
                     | InputEvent::Blur => {
-                        if view.settle_recent_commands_count(window, cx)
-                            && matches!(event, InputEvent::PressEnter { .. })
+                        let before = view.revision;
+                        if !view.settle_recent_commands_count(window, cx) {
+                            return;
+                        }
+                        // Focus can leave Count before the same frame's checkbox fires.
+                        if let Some(blur) = history_count_blur(kind, event, before, view.revision)
+                            && let Some(fields) = &mut view.recent_commands_fields
+                            && &fields.input == input
+                        {
+                            fields.history_count_blur = Some(blur);
+                        }
+                        if matches!(event, InputEvent::PressEnter { .. })
                             && input.focus_handle(cx).is_focused(window)
                         {
                             view.focus.focus(window, cx);
@@ -275,6 +309,7 @@ impl Editor {
             kind,
             mount,
             input,
+            history_count_blur: None,
             drag: Default::default(),
             _events: events,
         });
@@ -419,13 +454,13 @@ impl Editor {
         cx: &App,
     ) -> bool {
         self.selected == Some(token)
-            && self.revision == revision
             && self.mount_is_current(mount)
             && self.current_count_fields().is_some_and(|fields| {
                 fields.token == token
                     && fields.kind == CountWidget::CommandHistory
                     && fields.mount.matches(mount)
                     && &fields.input == input
+                    && history_revision_current(revision, self.revision, fields.history_count_blur)
             })
             && self.current(window, cx)
     }
@@ -793,4 +828,78 @@ fn count_input(fields: &Fields, kind: CountWidget, value: usize, disabled: bool,
         ))
         .child(capture)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CommandHistoryProperty, CountWidget, DashboardDraft, HistoryToggle, InputEvent,
+        history_config_for_slot, history_count_blur, history_revision_current,
+    };
+
+    #[test]
+    fn command_history_config_leaves_recent_and_frequent_commands_to_their_own_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = serde_json::json!({"slots":[
+            {"widget":"recent_commands","row":0,"col":0,"settings":{"count":3}},
+            {"widget":"frequent_commands","row":1,"col":0,"settings":{"count":7}},
+            {"widget":"command_history","row":2,"col":0,"settings":[1,2]},
+            {"widget":"command_history","row":3,"col":0,"settings":{"count":9}}
+        ]});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let config = |index: usize| history_config_for_slot(&draft, draft.slots()[index].token);
+        assert!(config(0).is_none());
+        assert!(config(1).is_none());
+        assert!(matches!(config(2), Some(Err(_))));
+        assert_eq!(config(3).unwrap().unwrap().count, 9);
+    }
+
+    #[test]
+    fn command_history_checkbox_accepts_only_its_count_blur_before_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = serde_json::json!({"slots":[{"widget":"command_history","row":0,"col":0}]});
+        std::fs::write(&path, original.to_string()).unwrap();
+        for toggle in [HistoryToggle::PinnedOnly, HistoryToggle::ShowFilter] {
+            let mut draft = DashboardDraft::load(&path).unwrap();
+            let token = draft.slots()[0].token;
+            let initial = draft.command_history_config(token).unwrap();
+            let checked = match toggle {
+                HistoryToggle::PinnedOnly => initial.show_pinned_only,
+                HistoryToggle::ShowFilter => initial.show_filter,
+            };
+            let rendered = 5;
+            assert!(history_revision_current(rendered, rendered, None));
+
+            // Count blur commits before dispatch of the already rendered checkbox.
+            let count = if initial.count == 17 { 18 } else { 17 };
+            assert!(
+                draft
+                    .set_command_history_property(token, CommandHistoryProperty::Count(count))
+                    .unwrap()
+            );
+            let current = rendered + 1;
+            let kind = CountWidget::CommandHistory;
+            let blur = history_count_blur(kind, &InputEvent::Blur, rendered, current);
+            let enter = InputEvent::PressEnter { secondary: false, shift: false };
+            assert_eq!(history_count_blur(kind, &enter, rendered, current), None);
+            assert!(!history_revision_current(rendered, current, None));
+            assert!(!history_revision_current(rendered - 1, current, blur));
+            assert!(history_revision_current(rendered, current, blur));
+            assert!(
+                draft
+                    .set_command_history_property(token, toggle.property(!checked))
+                    .unwrap()
+            );
+            let config = draft.command_history_config(token).unwrap();
+            assert_eq!(config.count, count);
+            match toggle {
+                HistoryToggle::PinnedOnly => assert_eq!(config.show_pinned_only, !checked),
+                HistoryToggle::ShowFilter => assert_eq!(config.show_filter, !checked),
+            }
+            assert!(!history_revision_current(rendered, current + 1, blur));
+        }
+    }
 }

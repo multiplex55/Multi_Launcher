@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **G23-B History checkbox handoff:** The checkbox accepts its own Count blur revision without accepting unrelated stale callbacks. Recent and Frequent Commands retain their own Properties panels. Scoped Nextest passed 3/3 (`d0ea89e1-450a-459a-b042-9a660f95b3db`); scoped review found no production defect. Paired Windows first-click replay remains pending for both checkboxes.
+
 - **G23-B Command History Properties:** Count, pinned-only and filter visibility use the checked draft, with reviewed Reset and Jump targets. After review corrections, focused fast-dev Nextest passed 3/3 (`f0140552-b07e-4297-a004-166621b300be`), including duplicate validation and Reset recovery after reopening. Paired Windows acceptance remains pending for Save, Reset and Pop Out/Dock, including whether Count blur can cause the first checkbox click to be rejected.
 
 - **G23-B Command History runtime:** GPUI projects the widget with count, pinned-only and filter behavior, duplicate-aware rows, checked pin writes and saved-action replay, and Jump targets. Focused fast-dev Nextest passed 22/22 (`9c1f8ae7-1307-4557-8d69-345a26191d34`); after the final review correction to resolve display by ID independently of replay, the widget rerun passed 5/5 (`9ff7710c-4c5e-4186-85ba-677a05de85e0`). Editor Properties, wider command replay, and paired Windows filter/Jump focus, pin and visual verification remain open.
