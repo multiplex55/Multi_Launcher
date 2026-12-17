@@ -4,9 +4,9 @@
 
 Stage 3 requires ordinary structural parity and a representative actual comparison alongside essential functional and native evidence. Stage 4 and Stage 5 retain broader visual acceptance. [Visual parity directive](VISUAL_PARITY.md)
 
-**Milestone open.** To complete Pass A, each of the 19 P0 workflows must reach Stage 3 with essential Windows evidence. The [windowing contract](DAILY_DRIVER_WINDOWING.md) also requires applicable tools to support floating attached windows, concurrent independent use and state-preserving native Undock/Dock where available in egui. This milestone measures regular usability. The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and [parity matrix](PARITY_MATRIX.md).
+**Milestone open.** This register owns the 19 P0 workflow-level gates and their aggregate maturity/readiness; its denominator is not the set of providers, goals or individual GUI criteria. To complete Pass A, each P0 workflow must reach Stage 3 with essential Windows evidence. The [windowing contract](DAILY_DRIVER_WINDOWING.md) also requires applicable tools to support floating attached windows, concurrent independent use and state-preserving native Undock/Dock where available in egui. Individual GUI criterion status and acceptance remain in the [parity matrix](PARITY_MATRIX.md); provider stages remain in the [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md). The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md).
 
-Read the [User Priorities](USER_PRIORITIES.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md) and [startup sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Use the 19 ordered rows below for P0 counts. The gaps column tracks individual operations within each workflow.
+Read the [User Priorities](USER_PRIORITIES.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md) and [startup sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Use the 19 ordered rows below for P0 counts and gate status. The gaps column tracks workflow-level operations; use the parity matrix for per-GUI criterion status and evidence.
 
 ## Shared window and workspace acceptance
 

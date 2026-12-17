@@ -8,12 +8,14 @@ orchestrator and `openai/gpt-6.2-sol#low`. The root model field does not retain 
 variant. Run `/kickstart` with the goal and kickstart paths. Existing commands
 are retained.
 
-All seven Codex specialist instruction bodies are preserved, with OpenCode
-coordination and permissions appended. The primary agent includes the Codex
-root instructions. The custom `planner` is Sol Low; the built-in `plan` agent
-is configured for Sol High, and built-in `general` for Sol Low. The orchestrator
-launches only named specialists. Model availability and billing depend on the
-connected provider; no credentials are included.
+Named role prompts retain their role-specific responsibilities and defer shared
+startup, implementation and verification policy to `AGENTS.md` and the active
+goal's `EXECUTION.md`. Their current model and permission frontmatter is
+preserved. The primary agent includes the Codex root instructions. The custom
+`planner` is Sol Low; the built-in `plan` agent is configured for Sol High, and
+built-in `general` for Sol Low. The orchestrator launches only named specialists.
+Model availability and billing depend on the connected provider; no credentials
+are included.
 
 ## Model allocation
 

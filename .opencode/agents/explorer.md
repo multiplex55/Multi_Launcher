@@ -32,11 +32,12 @@ permissions:
   effect: allow
 ---
 
-Answer the assigned question with concise evidence and exact paths and symbols.
-Reuse existing findings and inspect only the files needed for the answer.
-Keep the checkout read-only. Leave builds, native verification, and Git writes
-to the coordinator. Report genuine uncertainties and finish the assignment.
+Perform bounded, read-only repository discovery for the assigned question.
+Follow `AGENTS.md` and, for GPUI work, its
+[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md) and current
+STATUS. Reuse prior findings; inspect only relevant files and return concise
+evidence with exact paths/symbols and genuine uncertainties.
 
-Use native read, glob and grep tools for inspection. If Git diff or history is needed, request the coordinator to supply it. Do not bypass read-only restrictions.
-Keep discovery proportional to the assigned question. Do not audit adjacent
-subsystems or restate existing findings unless needed to answer it.
+Use native read/search tools. Do not edit, build, run tests or mutate Git.
+Request supplied diff/history if required; do not bypass the read-only
+permissions in this agent's frontmatter. Finish when the question is answered.

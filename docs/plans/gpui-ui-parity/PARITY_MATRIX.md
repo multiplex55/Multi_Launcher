@@ -1,6 +1,6 @@
 # GPUI parity matrix
 
-This is the authoritative GUI, feature and acceptance register. It reflects the current migration, where implementation and verification have progressed across many families. Use [STATUS.md](STATUS.md) for the current continuation point and derive aggregate progress from these criteria.
+This is the authoritative register for the 219 GUI criterion statuses and their acceptance distinctions. The implementation stage, functional verification, native verification, visual equivalence, formal acceptance, evidence applicability and reviewer disposition below are separate facts; do not collapse them into one completion state. Provider-level maturity is tracked in [PLUGIN_MATURITY_REGISTER.md](PLUGIN_MATURITY_REGISTER.md), the 19 P0 workflow gates in [DAILY_DRIVER_READINESS.md](DAILY_DRIVER_READINESS.md), goal ownership and dependencies in [GOAL_REGISTER.md](GOAL_REGISTER.md), and the active continuation in [STATUS.md](STATUS.md). These registers use different denominators and do not replace the criterion-level status here.
 
 Use one criterion per meaningful behavior/control group or supported window mode, with enough granularity to expose omissions. Do not require a separate test for each row when a scenario proves several rows.
 

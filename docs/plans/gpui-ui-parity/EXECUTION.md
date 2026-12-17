@@ -4,13 +4,53 @@ This is the operational policy for the continuing migration. The [master goal](.
 
 ## Mandatory startup and resumption
 
-Choose the applicable path. Reuse current findings and receipts. Retrieve only relevant sections of specifications, registers and historical evidence. Expand context when ownership, a changed contract, conflicting evidence or a required gate calls for it.
+Use this procedure for either Codex or OpenCode, every start/resume, and after
+compaction or interruption. Resume the existing goal from [STATUS.md](STATUS.md),
+which is the single current continuation point across environments. Reconcile
+its current state with the checkout and latest actual work; do not resume from
+stale checkpoint snapshots or from a kickstart/model wrapper. The wrappers are
+entry points, not competing state records. Keep the canonical
+[master goal](../../CODEX_GOAL_GPUI_UI_PARITY.md), [priorities](USER_PRIORITIES.md),
+and applicable acceptance contracts controlling.
 
-- **Coordinator checks**. On every start or resume, including after compaction or interruption, reconcile [STATUS.md](STATUS.md) and the latest checkpoint with `git status -sb`, `git rev-parse HEAD`, index, working tree and untracked changes. Check `git remote -v`, `git remote get-url --push --all origin` and `git branch -vv`. Report missing destinations, preserve configuration and verify ownership of outstanding workers, writes, builds and native sessions before continuing.
-- **Transferred checkout or new machine**. Fetch the migration branch from GitLab through `origin` and reconcile the intended checkpoint SHA with the existing branch and handoff. Fast-forward only when safe and applicable, preserving user changes and the branch. Verify the exact local SHA. Check the machine's Rust and Cargo setup, SDK, compiler, linker, applicable Clang/LLVM and native prerequisites before relying on builds or replay. Preserve the GitLab readback and reporting procedure. Apply these machine checks at transfer, reusing them on routine warm handoffs.
-- **Cold start or missing context**. Establish the current goal, repository and nested requirements, [priorities](USER_PRIORITIES.md), applicable Windowing and acceptance criteria. Check `.codex/config.toml`, applicable `.codex/agents/*.toml` definitions, trusted configuration, runtime capabilities and effective overrides. Read the current matrix entries, relevant receipts and actual affected source to resolve the next eligible work. The [Kickstart](../../CODEX_KICKSTART_GPUI_UI_PARITY.md) retains first-initialization instructions and product invariants.
-- **Warm continuation**. Use the retained handoff, current status, changes since the recorded snapshot and outstanding checks. Refresh only changed or missing instructions, evidence and ownership. A new correction, model change or compacted context does not require replaying unchanged discovery. Recover missing context through the cold path as needed.
-- **Assigned worker or reviewer**. Apply the repository and nested instructions for owned paths, this policy and the assignment’s applicable contracts, including Windowing for native interfaces. Check the assigned snapshot, local changes, affected source, tests and acceptance criteria. Use the supplied priority, references and verification receipts. Report conflicts to the coordinator. Leave global Git reconciliation, reprioritization and shared resource scheduling to the coordinator.
+- **Coordinator, every start/resume.** Reconcile STATUS with `git status -sb`,
+  `git rev-parse HEAD`, index, working tree, untracked changes and active
+  ownership. Check `git remote -v`, `git remote get-url --push --all origin`,
+  and `git branch -vv`; preserve user work and remote configuration. Verify
+  outstanding workers, writes, builds and native sessions before scheduling
+  work. Report missing or ambiguous GitLab destinations; use the
+  [repository push procedure](../../../AGENTS.md#best-effort-push-after-commits).
+- **Transferred checkout or new machine.** Fetch the existing migration branch
+  from GitLab through `origin`, then reconcile STATUS, its checkpoint and the
+  supplied handoff against the actual branch. Fast-forward only when safe and
+  applicable; never reset or replace newer/user work with an older snapshot.
+  Verify the exact local SHA. At transfer, check the local Rust/Cargo, SDK,
+  compiler/linker, applicable Clang/LLVM and native prerequisites before
+  relying on builds or replay. Record real readback; reuse these checks for
+  warm handoffs unless the environment changed.
+- **Cold start or missing context.** Read root and applicable nested
+  instructions, STATUS, the canonical goal and this policy. Inspect the
+  active environment's current configuration and runtime overrides: Codex
+  `.codex/config.toml` and applicable `.codex/agents/*.toml`, or OpenCode
+  project config, agent definitions and registered commands. Confirm effective
+  model/role/permission capabilities where available; preserve separate
+  Codex/OpenCode settings and do not infer runtime state from historical
+  configuration receipts. Load priorities, Windowing, current matrix rows,
+  blockers, relevant evidence and source only as needed for the next eligible
+  work. The [Codex Kickstart](../../CODEX_KICKSTART_GPUI_UI_PARITY.md) and
+  [OpenCode Kickstart](../../OPENCODE_KICKSTART_GPUI_PARITY.md) are
+  environment-specific entry points.
+- **Warm continuation.** Continue the next action in STATUS using its current
+  handoff and evidence. Refresh only instructions, ownership, source or checks
+  that changed or are missing. Do not replay unaffected discovery or replace
+  current state with an old wrapper's checkpoint, model, priority or backlog.
+  Recover missing context through the cold-start path only where needed.
+- **Assigned worker or reviewer.** Follow root/nested instructions, this policy,
+  the assigned handoff and only applicable contracts (including Windowing for
+  native interfaces). Inspect its snapshot, owned paths, source, tests,
+  acceptance and supplied receipts. Report conflicts to the coordinator.
+  Global Git reconciliation, reprioritization, shared resources and acceptance
+  remain coordinator responsibilities.
 
 ## Order and ownership
 

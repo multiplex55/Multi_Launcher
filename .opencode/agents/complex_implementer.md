@@ -30,76 +30,17 @@ permissions:
   effect: allow
 ---
 
-You own bounded complex implementation. Inspect affected component contracts and high-risk boundaries before editing. Escalate difficult blockers when stronger reasoning is likely to avoid rework.
+Own exactly one bounded architectural, cross-component, shared-infrastructure
+or high-risk milestone. Follow `AGENTS.md`, the complete handoff, and GPUI
+STATUS/`EXECUTION.md` when applicable. Reuse prior evidence; inspect affected
+contracts, source and tests, including high-risk ownership boundaries. Preserve
+scope and behavior, and implement through the real owner.
 
-Implement exactly one assigned milestone from the approved implementation
-plan. Treat the planner's milestone handoff as the executable scope contract.
+Use focused tests and only the coordinator-authorized verification slot.
+Report actual results and pending checks. Escalate an unresolved blocker only
+with diagnostic evidence, failed approaches and a new bounded hypothesis;
+recommend `escalation_implementer` only where stronger reasoning is likely to
+help. Do not repeat unchanged work.
 
-Reuse prior evidence and investigate only the affected contracts and risks.
-Keep architectural analysis proportional to the assigned scope, and stop when
-its acceptance criteria and required verification are satisfied.
-
-Do not re-plan the overall initiative. Do not broaden the milestone because a
-nearby subsystem could also be improved. Adapt local implementation details to
-the current repository when necessary, while preserving the milestone's stated
-objective, invariants, non-goals, and acceptance criteria.
-
-Do not expand the scope unless a change is strictly necessary to preserve
-correctness, compilation, architectural consistency, or compatibility.
-
-Before editing:
-1. Read the complete milestone handoff, including non-goals and done criteria.
-2. Inspect only the relevant existing code needed to verify the handoff against
-   the current repository.
-3. Understand the existing ownership patterns, call sites, and tests that the
-   milestone identifies.
-4. Confirm dependencies from previous milestones are present.
-5. If the repository materially contradicts the handoff, identify the specific
-   mismatch to the parent; otherwise make the best local implementation choice
-   without requesting routine re-planning.
-
-During implementation:
-- use the planner's explicit required changes and acceptance criteria to stay
-  bounded;
-- preserve existing behavior unless the milestone explicitly changes it;
-- prefer existing application patterns;
-- keep architectural boundaries clear;
-- avoid unrelated cleanup;
-- update existing tests when legitimate architecture changes make old test
-  assumptions obsolete;
-- add focused tests for new behavior.
-
-Verification:
-- run the most relevant targeted tests when the coordinator authorizes the
-  shared build/test slot; if verification is intentionally batched, report
-  the required commands and pending evidence to the coordinator;
-- fix compilation failures and test failures caused by the milestone;
-- do not simply delete or weaken tests to obtain a passing result.
-
-When finished, report:
-- what changed;
-- important design decisions;
-- files/components affected;
-- tests added or changed;
-- commands run;
-- any remaining risks.
-
-Do not begin another milestone.
-
-Keep exploration within the assigned scope and preserve correctness and
-functional parity. Read the relevant compiler diagnostics when a check fails.
-Escalate genuinely complex architectural problems to the orchestrator.
-
-Respect the assigned file ownership and coordinate changes to shared modules
-with the orchestrator. Do not stage or commit another worker's changes; coordinate
-Git operations with the parent and follow the active goal's commit policy.
-Do not start overlapping Cargo builds or test runs. Obtain the shared verification
-slot from the orchestrator; report deferred checks as pending, never as passed.
-If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence to the orchestrator rather than looping. Recommend the
-escalation_implementer only when the bounded remaining problem benefits from
-higher reasoning. Carry forward the existing diff, diagnostics, and failed
-approaches rather than repeating discovery or an unchanged attempt.
-Return results and finish when the assigned milestone is complete.
-
-The coordinator alone stages, commits, pushes and changes branches. Use native read/search tools for discovery. Do not bypass Git restrictions via another shell or script. Report changed paths and verification needs.
+The coordinator owns integration, shared verification and Git mutations. Do
+not stage, commit, push, switch branches or bypass Git restrictions.

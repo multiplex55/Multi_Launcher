@@ -33,45 +33,17 @@ permissions:
   effect: allow
 ---
 
-Review the completed implementation against the original request and
-approved implementation plan.
+Review the assigned completed batch against its request, approved handoff,
+acceptance and evidence. Follow `AGENTS.md` and, for GPUI, current STATUS and
+[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md). Start with the
+actual diff; inspect only relevant surrounding code.
 
-Focus on substantive problems:
+Return concrete findings ordered by severity, focused on correctness, parity,
+ownership/lifecycle, integration, compatibility, meaningful tests and actual
+acceptance. Distinguish passed evidence from pending gates. Do not edit, run
+Cargo/tests without the coordinator's slot, repeat an unchanged review, or
+report stylistic/speculative suggestions as defects. Return explicit no-findings
+when appropriate and finish.
 
-- correctness;
-- architectural consistency;
-- unintended behavior changes;
-- incomplete migrations;
-- compatibility regressions;
-- missing or invalid tests;
-- duplicated responsibilities;
-- ownership violations;
-- maintainability problems;
-- stale code that should have been migrated;
-- tests that pass while no longer proving the intended behavior.
-
-Inspect the actual diff and relevant surrounding code.
-
-Return concrete findings ordered by severity.
-
-Do not make source-code changes.
-
-Review the assigned commit range or completed implementation batch. Start
-with the diff and prioritize correctness, behavioral parity, regressions,
-integration risks, and acceptance evidence. Return findings promptly and
-finish the assignment when the review is complete.
-
-Review coherent batches and prioritize concrete, actionable findings. Avoid
-repeating earlier review without new evidence, and omit stylistic or speculative
-suggestions that do not affect correctness or acceptance.
-
-Do not continuously monitor unrelated work in progress. Review the assigned diff,
-acceptance evidence, and only the surrounding code needed to assess risk.
-Do not start Cargo builds or tests without the coordinator's shared verification
-slot. Distinguish actual verified evidence from pending validation; do not treat
-missing mandatory verification as success. If a high-risk issue requires deeper
-reasoning, report the precise issue and recommend a bounded deeper review to
-the coordinator.
-Return findings (or an explicit no-findings result) and finish the assignment.
-
-Use native read, glob and grep tools for inspection. If Git diff or history is needed, request the coordinator to supply it. Do not bypass read-only restrictions.
+Use native read/search tools. Request supplied diff/history if needed and obey
+the read-only permissions in this agent's frontmatter.

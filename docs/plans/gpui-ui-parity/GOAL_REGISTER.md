@@ -4,7 +4,7 @@ Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPU
 
 The goal resumed after the agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Resumption checkpoint](CHECKPOINTS.md#p018-retained-mouse-gestures-operation-settlement)
 
-The initial program has 27 goals. All remain on **one migration branch** with a single writer for shared source and [balanced allocation](EXECUTION_STRATEGY.md#balanced-agent-allocation) for independent work. The numerical table records ownership and dependencies. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
+The initial program has 27 goals. This register owns their G00–G26 scope, ownership, dependency graph and goal-level stage; goal stages are not per-GUI acceptance states. The [parity matrix](PARITY_MATRIX.md) remains authoritative for GUI criterion status and acceptance, while [STATUS.md](STATUS.md) identifies the active continuation. All goals remain on **one migration branch** with a single writer for shared source and [balanced allocation](EXECUTION_STRATEGY.md#balanced-agent-allocation) for independent work. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
 
 | Goal | Outcome and packet | Dependencies | Current stage |
 | --- | --- | --- | --- |
