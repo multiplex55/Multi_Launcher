@@ -56,13 +56,24 @@ pub(super) enum PositionSlot {
     Click,
     Move,
     Drag(DragEndpoint),
+    SetVariablePoint,
 }
 
 impl PositionSlot {
     pub(super) fn fields_start(self) -> usize {
         match self {
-            Self::Click | Self::Move => 0,
+            Self::Click | Self::Move | Self::SetVariablePoint => 0,
             Self::Drag(endpoint) => endpoint.fields_start(),
+        }
+    }
+
+    fn coordinate_indices(self) -> [usize; 2] {
+        match self {
+            Self::SetVariablePoint => [
+                action_draft::VARIABLE_POINT_X_FIELD,
+                action_draft::VARIABLE_POINT_Y_FIELD,
+            ],
+            _ => [CLICK_X, CLICK_Y].map(|index| self.fields_start() + index),
         }
     }
 
@@ -72,6 +83,13 @@ impl PositionSlot {
             (Self::Click, Payload::MouseClick { draft, .. }) => Some(draft.target()),
             (Self::Move, Payload::MouseMove(draft)) => Some(draft.target()),
             (Self::Drag(endpoint), Payload::MouseDrag(draft)) => Some(draft.target(endpoint)),
+            (
+                Self::SetVariablePoint,
+                Payload::SetVariable {
+                    value: MkValue::Point(_),
+                    ..
+                },
+            ) => Some(ClickTarget::Screen),
             _ => None,
         }
     }
@@ -82,6 +100,7 @@ impl PositionSlot {
             Self::Move => "Pick Move Position",
             Self::Drag(DragEndpoint::Start) => "Pick Start Position",
             Self::Drag(DragEndpoint::Destination) => "Pick Destination Position",
+            Self::SetVariablePoint => "Pick Variable Point Position",
         }
     }
 }
@@ -104,6 +123,7 @@ pub(super) struct PositionPicker {
     token: Arc<()>,
     mount: utility_mount::MountReceipt,
     receipt: Receipt,
+    draft: EntityId,
     host: AnyWindowHandle,
     native: NativeWindow,
     slot: PositionSlot,
@@ -119,19 +139,22 @@ pub(super) struct PositionPicker {
 impl PositionPicker {
     fn endpoint_is_current(&self, pane: &Pane, cx: &App) -> bool {
         let Some(Editor {
-            payload, fields, ..
+            payload, fields, comment, ..
         }) = &pane.editor
         else {
             return false;
         };
         let offset = self.slot.fields_start();
-        self.slot.target(payload) == Some(self.target)
-            && [CLICK_X, CLICK_Y]
+        comment.entity_id() == self.draft
+            && self.slot.target(payload) == Some(self.target)
+            && self
+                .slot
+                .coordinate_indices()
                 .into_iter()
                 .zip(&self.x_y)
                 .zip(&self.authored)
                 .all(|((index, issued), expected)| {
-                    fields.get(offset + index) == Some(issued)
+                    fields.get(index) == Some(issued)
                         && issued.read(cx).value().as_str() == expected.as_str()
                         && !issued.read(cx).has_active_composition()
                 })
@@ -213,7 +236,7 @@ impl Pane {
             _ => return,
         };
         let Some(Editor {
-            payload, fields, ..
+            payload, fields, comment, ..
         }) = &self.editor
         else {
             return;
@@ -222,10 +245,11 @@ impl Pane {
             return;
         }
         let start = slot.fields_start();
-        let x_y = [
-            fields[start + CLICK_X].clone(),
-            fields[start + CLICK_Y].clone(),
-        ];
+        let [x, y] = slot.coordinate_indices();
+        let (Some(x), Some(y)) = (fields.get(x), fields.get(y)) else {
+            return;
+        };
+        let x_y = [x.clone(), y.clone()];
         let authored = x_y
             .each_ref()
             .map(|field| field.read(cx).value().to_string());
@@ -255,6 +279,7 @@ impl Pane {
             token: token.clone(),
             mount: self.mount.clone(),
             receipt: self.receipt,
+            draft: comment.entity_id(),
             host: self.host,
             native,
             slot,
@@ -564,6 +589,8 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = self.editor.as_ref().map(|editor| editor.comment.entity_id());
         Button::new(slot.label())
             .small()
             .h(px(28.0))
@@ -571,7 +598,11 @@ impl Pane {
             .accessibility_label(slot.label())
             .disabled(!enabled || self.position_picker.is_some() || !cfg!(windows))
             .on_click(cx.listener(move |pane, _, window, cx| {
-                if mount.is_current() && mount.matches(&pane.mount) {
+                if mount.is_current()
+                    && mount.matches(&pane.mount)
+                    && pane.receipt == receipt
+                    && pane.editor.as_ref().map(|editor| editor.comment.entity_id()) == draft
+                {
                     pane.start_position_picker(slot, target, window, cx);
                 }
             }))
@@ -738,6 +769,28 @@ mod tests {
             matched_position(&matcher, &candidate, screen, origin),
             Ok(MkPoint { x: 133, y: 87 })
         );
+    }
+
+    #[test]
+    fn variable_point_picker_targets_only_current_screen_coordinates() {
+        use super::super::action_draft::{Kind, Payload, VariableValueKind};
+        use super::{ClickTarget, PositionSlot};
+
+        let slot = PositionSlot::SetVariablePoint;
+        let mut payload = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert_eq!(slot.target(&payload), None);
+        assert!(payload.select_variable_value_kind(VariableValueKind::Point));
+        assert_eq!(slot.target(&payload), Some(ClickTarget::Screen));
+        assert_eq!(PositionSlot::Click.target(&payload), None);
+        let mut fields = ["name", "hidden", "0", "1", "repeat", "delay"];
+        let [x, y] = slot.coordinate_indices();
+        fields[x] = "-120";
+        fields[y] = "82";
+        assert_eq!(fields, ["name", "hidden", "-120", "82", "repeat", "delay"]);
+        assert!(payload.select_variable_value_kind(VariableValueKind::String));
+        assert_eq!(slot.target(&payload), None);
+        let click = Payload::from_action(Kind::MouseClick.default_action()).unwrap();
+        assert_eq!(slot.target(&click), None);
     }
 
     #[test]

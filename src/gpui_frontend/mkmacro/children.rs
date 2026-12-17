@@ -1984,6 +1984,9 @@ impl Pane {
                                                 return;
                                             }
                                             let values = editor.payload.values();
+                                            // Type changes reuse the field entities, even on a Point round trip.
+                                            pane.position_picker = None;
+                                            pane.position_capture_error = None;
                                             let fields = editor.fields
                                                 [action_draft::VARIABLE_VALUE_FIELD
                                                     ..action_draft::VARIABLE_FIELD_COUNT]
@@ -2196,6 +2199,14 @@ impl Pane {
                     .child(name_field)
                     .child(self.variable_type_choice(kind, cx))
                     .child(value_fields)
+                    .when(matches!(value, MkValue::Point(_)), |form| {
+                        form.child(self.render_position_picker_button(
+                            position_picker::PositionSlot::SetVariablePoint,
+                            action_draft::ClickTarget::Screen,
+                            enabled,
+                            cx,
+                        ))
+                    })
                     .into_any_element()
             }
             action_draft::Payload::UnsetVariable { .. } => div()

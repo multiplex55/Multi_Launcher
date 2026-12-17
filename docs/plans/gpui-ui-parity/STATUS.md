@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Variable Point picker:** Set Variable reuses the checked screen-coordinate picker for X/Y. Focused Nextest passed 5/5 (`e3031497-a2c6-4a7e-a39c-96424bdc2ba3`); review found no production defect. Native confirmation must verify X/Y-only writeback and stale capture rejection after type round trip or draft replacement.
+
 - **P1.08/G19 Variable actions:** GPUI authors Set/Unset Variable using canonical typed values and stock description search. Corrected Nextest passed 5/5 (`5675f297-7279-4267-9f8d-b8f15596a727`). Point coordinates are editable; Pick Position and paired Windows invalid Apply, Cancel and exact-step replacement remain open.
 
 - **P1.08/G19 Choose Window:** Nested Window exists/active predicates reuse the checked picker. Focused Nextest passed 9/9 (`82499494-63b8-4fd3-af9a-d7b44c3d292c`); review found no implementation defect. Tests cover route identity, not live Apply/teardown. Paired Windows replay must confirm Use Target changes only the selected leaf and a retired picker closes without writing.
