@@ -2,6 +2,7 @@ use super::*;
 use floating_workspace::{
     FittedFloatingRect, FloatingWindowKey, MountIdentity, PointerCapturePayload, PointerKind,
 };
+use multi_launcher::mkmacro::MkValue;
 
 mod native;
 pub(super) mod review;
@@ -1047,7 +1048,14 @@ impl Pane {
                 ),
             )
             .children(
-                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing"), (4, "Notifications"), (3, "Logic")]
+                [
+                    (0u64, "Keyboard & Text"),
+                    (2, "Mouse"),
+                    (1, "Timing"),
+                    (4, "Notifications"),
+                    (5, "Variables"),
+                    (3, "Logic"),
+                ]
                     .into_iter()
                     .filter_map(|(index, heading)| {
                         let logic = heading == "Logic";
@@ -1091,6 +1099,12 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::WaitUntil, |button| {
                                     button.tooltip(action_draft::WAIT_UNTIL_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::SetVariable, |button| {
+                                    button.tooltip(action_draft::SET_VARIABLE_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::UnsetVariable, |button| {
+                                    button.tooltip(action_draft::UNSET_VARIABLE_DESCRIPTION)
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
@@ -1886,6 +1900,317 @@ impl Pane {
             .into_any_element()
     }
 
+    fn variable_type_choice(
+        &self,
+        expected: action_draft::VariableValueKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use action_draft::VariableValueKind;
+
+        const KINDS: &[(&str, VariableValueKind)] = &[
+            ("String", VariableValueKind::String),
+            ("Number", VariableValueKind::Number),
+            ("Boolean", VariableValueKind::Boolean),
+            ("Point", VariableValueKind::Point),
+            ("Null", VariableValueKind::Null),
+        ];
+
+        let enabled = self.interactive(cx);
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = self.editor.as_ref().map(|editor| editor.comment.entity_id());
+        let menu_epoch = self.repeat_form_menu_epoch.clone();
+        let selected = KINDS
+            .iter()
+            .find_map(|(label, kind)| (*kind == expected).then_some(*label))
+            .unwrap_or_default();
+
+        div()
+            .id("mkmacro-variable-type-choice")
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("mkmacro-variable-type")
+                    .small()
+                    .h(px(28.))
+                    .w(px(130.))
+                    .px(px(6.))
+                    .accessibility_label("Type")
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(Label::new(selected).id("choice").text_size(px(13.)))
+                            .child(Label::new("▼").id("caret").text_size(px(10.))),
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let opening = menu_epoch.get().wrapping_add(1);
+                        menu_epoch.set(opening);
+                        for &(label, selected_kind) in KINDS {
+                            let owner = owner.clone();
+                            let mount = mount.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(expected == selected_kind)
+                                    .on_click(move |_, window, app| {
+                                        let _ = owner.update(app, |pane, cx| {
+                                            if pane.receipt != receipt
+                                                || pane.repeat_form_menu_epoch.get() != opening
+                                                || !mount.matches(&pane.mount)
+                                                || !pane.in_host(window)
+                                                || !pane.interactive(cx)
+                                                || !window.is_window_active()
+                                                || window.has_active_dialog(cx)
+                                                || window.has_active_prompt()
+                                            {
+                                                return;
+                                            }
+                                            let Some(editor) = pane.editor.as_mut() else {
+                                                return;
+                                            };
+                                            if Some(editor.comment.entity_id()) != draft
+                                                || editor.payload.variable_value_kind()
+                                                    != Some(expected)
+                                                || !editor
+                                                    .payload
+                                                    .select_variable_value_kind(selected_kind)
+                                            {
+                                                return;
+                                            }
+                                            let values = editor.payload.values();
+                                            let fields = editor.fields
+                                                [action_draft::VARIABLE_VALUE_FIELD
+                                                    ..action_draft::VARIABLE_FIELD_COUNT]
+                                                .to_vec();
+                                            for (field, value) in fields.into_iter().zip(
+                                                values
+                                                    .into_iter()
+                                                    .skip(action_draft::VARIABLE_VALUE_FIELD),
+                                            ) {
+                                                field.update(cx, |input, cx| {
+                                                    input.set_value(value, window, cx);
+                                                });
+                                            }
+                                            editor.error = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(Label::new("Type").id("mkmacro-variable-type-label").text_size(px(13.)))
+            .into_any_element()
+    }
+
+    fn variable_boolean_field(&self, expected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = editor.comment.entity_id();
+        let theme = cx.theme();
+        let indicator = CheckboxIndicator::new()
+            .checked(expected)
+            .size(px(16.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(theme.input)
+            .when(expected, |square| {
+                square.bg(theme.accent).text_color(theme.accent_foreground)
+            })
+            .items_center()
+            .justify_center()
+            .child(if expected { "✓" } else { "" });
+
+        Checkbox::new("mkmacro-variable-boolean")
+            .checked(expected)
+            .disabled(!enabled)
+            .accessibility_label("Value")
+            .on_change(move |state, _, window, app| {
+                let selected = state == CheckboxState::Checked;
+                let _ = owner.update(app, |pane, cx| {
+                    if pane.receipt != receipt
+                        || !mount.matches(&pane.mount)
+                        || !pane.in_host(window)
+                        || !pane.interactive(cx)
+                    {
+                        return;
+                    }
+                    if let Some(editor) = pane.editor.as_mut()
+                        && editor.comment.entity_id() == draft
+                        && editor
+                            .payload
+                            .select_variable_boolean_value(expected, selected)
+                    {
+                        editor.error = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(indicator)
+                    .child(
+                        Label::new("Value")
+                            .id("mkmacro-variable-boolean-label")
+                            .text_size(px(13.)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn variable_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let name_field = div()
+            .id("mkmacro-variable-name")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Name").id("mkmacro-variable-name-label"))
+            .child(
+                div()
+                    .w(px(280.))
+                    .max_w_full()
+                    .child(
+                        Input::new(&editor.fields[action_draft::VARIABLE_NAME_FIELD])
+                            .aria_label("Name")
+                            .disabled(!enabled),
+                    ),
+            );
+
+        match &editor.payload {
+            action_draft::Payload::SetVariable { value, .. } => {
+                let Some(kind) = editor.payload.variable_value_kind() else {
+                    return Empty.into_any_element();
+                };
+                let value_fields = match value {
+                    MkValue::String(_) => div()
+                        .id("mkmacro-variable-string-value")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Label::new("Value").id("mkmacro-variable-value-label"))
+                        .child(
+                            div()
+                                .w(px(280.))
+                                .max_w_full()
+                                .child(
+                                    Input::new(
+                                        &editor.fields[action_draft::VARIABLE_VALUE_FIELD],
+                                    )
+                                    .aria_label("Value")
+                                    .disabled(!enabled),
+                                ),
+                        )
+                        .into_any_element(),
+                    MkValue::Number(_) => {
+                        let field = &editor.fields[action_draft::VARIABLE_VALUE_FIELD];
+                        let digits = field.read(cx).value().as_str().chars().take(15).count();
+                        div()
+                            .id("mkmacro-variable-number-value")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(Label::new("Value").id("mkmacro-variable-value-label"))
+                            .child(
+                                div()
+                                    .w(px(40. + 8. * digits.saturating_sub(3) as f32))
+                                    .child(
+                                        Input::new(field)
+                                            .aria_label("Value")
+                                            .disabled(!enabled),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    MkValue::Boolean(value) => self.variable_boolean_field(*value, cx),
+                    MkValue::Point(_) => div()
+                        .id("mkmacro-variable-point-fields")
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Label::new("X").id("mkmacro-variable-point-x-label"))
+                                .child(
+                                    div().w(px(88.)).child(
+                                        Input::new(
+                                            &editor.fields[action_draft::VARIABLE_POINT_X_FIELD],
+                                        )
+                                        .aria_label("X")
+                                        .disabled(!enabled),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Label::new("Y").id("mkmacro-variable-point-y-label"))
+                                .child(
+                                    div().w(px(88.)).child(
+                                        Input::new(
+                                            &editor.fields[action_draft::VARIABLE_POINT_Y_FIELD],
+                                        )
+                                        .aria_label("Y")
+                                        .disabled(!enabled),
+                                    ),
+                                ),
+                        )
+                        .into_any_element(),
+                    MkValue::Null => div()
+                        .id("mkmacro-variable-null-value")
+                        .child(Label::new("Null has no value.").text_sm())
+                        .into_any_element(),
+                };
+                div()
+                    .id("mkmacro-variable-fields")
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .child(Label::new("Set Variable").id("mkmacro-variable-heading").text_size(px(18.)))
+                    .child(name_field)
+                    .child(self.variable_type_choice(kind, cx))
+                    .child(value_fields)
+                    .into_any_element()
+            }
+            action_draft::Payload::UnsetVariable { .. } => div()
+                .id("mkmacro-variable-fields")
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .child(Label::new("Unset Variable").id("mkmacro-variable-heading").text_size(px(18.)))
+                .child(name_field)
+                .into_any_element(),
+            _ => Empty.into_any_element(),
+        }
+    }
+
     #[inline(never)]
     fn action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(delay) = &self.editor else {
@@ -1984,6 +2309,12 @@ impl Pane {
                     self.notify_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {
                     self.play_sound_fields(cx)
+                } else if matches!(
+                    delay.payload,
+                    action_draft::Payload::SetVariable { .. }
+                        | action_draft::Payload::UnsetVariable { .. }
+                ) {
+                    self.variable_fields(cx)
                 } else if delay.text.is_some() {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {

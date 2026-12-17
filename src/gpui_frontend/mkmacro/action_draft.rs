@@ -1,10 +1,12 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkClickWithinRegionPayload, ScreenRect, MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload,
-    MkMouseScrollAxis, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload,
-    MkCondition, MkNotifyPayload, MkPlaySoundPayload, MkWaitOptions, MkWindowMatcher,
+    MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
+    MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
+    MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode,
+    MkTextPayload, MkValue, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
+    variables::validate_variable_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,15 +80,19 @@ pub(super) enum Kind {
     Notify,
     PlaySound,
     WaitUntil,
+    SetVariable,
+    UnsetVariable,
 }
 
 pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notification";
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
 pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and continue the macro";
 pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
+pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
+pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
 
 impl Kind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -106,6 +112,8 @@ impl Kind {
         Self::If,
         Self::Repeat,
         Self::While,
+        Self::SetVariable,
+        Self::UnsetVariable,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -128,6 +136,8 @@ impl Kind {
             Self::Notify => 16,
             Self::PlaySound => 17,
             Self::WaitUntil => 18,
+            Self::SetVariable => 19,
+            Self::UnsetVariable => 20,
         }
     }
     pub fn name(self) -> &'static str {
@@ -151,6 +161,8 @@ impl Kind {
             Self::Notify => "Notify",
             Self::PlaySound => "Play Sound",
             Self::WaitUntil => "Wait Until",
+            Self::SetVariable => "Set Variable",
+            Self::UnsetVariable => "Unset Variable",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -174,6 +186,8 @@ impl Kind {
             MkAction::Notify(_) => Some(Self::Notify),
             MkAction::PlaySound(_) => Some(Self::PlaySound),
             MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
+            MkAction::SetVariable { .. } => Some(Self::SetVariable),
+            MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             _ => None,
         }
     }
@@ -230,12 +244,20 @@ impl Kind {
                 clicks: 1,
                 edge_padding_px: 0,
             }),
+            Self::SetVariable => MkAction::SetVariable {
+                name: "value".into(),
+                value: MkValue::Null,
+            },
+            Self::UnsetVariable => MkAction::UnsetVariable {
+                name: "value".into(),
+            },
         }
     }
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
+            Self::SetVariable | Self::UnsetVariable => "Variables",
             Self::Repeat | Self::If | Self::While => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
@@ -254,8 +276,49 @@ impl Kind {
                 && (PLAY_SOUND_DESCRIPTION.to_ascii_lowercase().contains(query)
                     || ["audio", "sound", "alarm", "reminder"]
                         .iter().any(|term| term.contains(query))))
+            || (self == Self::SetVariable
+                && SET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::UnsetVariable
+                && UNSET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VariableValueKind {
+    String,
+    Number,
+    Boolean,
+    Point,
+    Null,
+}
+
+impl VariableValueKind {
+    fn of(value: &MkValue) -> Self {
+        match value {
+            MkValue::String(_) => Self::String,
+            MkValue::Number(_) => Self::Number,
+            MkValue::Boolean(_) => Self::Boolean,
+            MkValue::Point(_) => Self::Point,
+            MkValue::Null => Self::Null,
+        }
+    }
+
+    fn default_value(self) -> MkValue {
+        match self {
+            Self::String => MkValue::String(String::new()),
+            Self::Number => MkValue::Number(0.),
+            Self::Boolean => MkValue::Boolean(false),
+            Self::Point => MkValue::Point(MkPoint::default()),
+            Self::Null => MkValue::Null,
+        }
+    }
+}
+
+pub(super) const VARIABLE_NAME_FIELD: usize = 0;
+pub(super) const VARIABLE_VALUE_FIELD: usize = 1;
+pub(super) const VARIABLE_POINT_X_FIELD: usize = 2;
+pub(super) const VARIABLE_POINT_Y_FIELD: usize = 3;
+pub(super) const VARIABLE_FIELD_COUNT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClickTarget {
@@ -668,6 +731,8 @@ pub(super) enum Payload {
         edge: MouseButtonEdge,
         button: MkMouseButton,
     },
+    SetVariable { name: String, value: MkValue },
+    UnsetVariable { name: String },
 }
 
 impl Payload {
@@ -711,6 +776,8 @@ impl Payload {
             MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
+            MkAction::SetVariable { name, value } => Self::SetVariable { name, value },
+            MkAction::UnsetVariable { name } => Self::UnsetVariable { name },
             _ => return None,
         })
     }
@@ -756,7 +823,54 @@ impl Payload {
                 payload.edge_padding_px.to_string(),
             ].into(),
             Self::MouseButton { .. } => Vec::new(),
+            Self::SetVariable { name, value } => {
+                let (value, x, y) = match value {
+                    MkValue::String(value) => (value.clone(), String::new(), String::new()),
+                    MkValue::Number(value) => (value.to_string(), String::new(), String::new()),
+                    MkValue::Point(point) => {
+                        (String::new(), point.x.to_string(), point.y.to_string())
+                    }
+                    MkValue::Boolean(_) | MkValue::Null => {
+                        (String::new(), String::new(), String::new())
+                    }
+                };
+                vec![name.clone(), value, x, y]
+            }
+            Self::UnsetVariable { name } => vec![name.clone()],
         }
+    }
+
+    pub fn variable_value_kind(&self) -> Option<VariableValueKind> {
+        match self {
+            Self::SetVariable { value, .. } => Some(VariableValueKind::of(value)),
+            _ => None,
+        }
+    }
+
+    pub fn select_variable_value_kind(&mut self, kind: VariableValueKind) -> bool {
+        let Self::SetVariable { value, .. } = self else {
+            return false;
+        };
+        if VariableValueKind::of(value) == kind {
+            return false;
+        }
+        *value = kind.default_value();
+        true
+    }
+
+    pub fn select_variable_boolean_value(&mut self, expected: bool, selected: bool) -> bool {
+        let Self::SetVariable {
+            value: MkValue::Boolean(current),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *current != expected {
+            return false;
+        }
+        *current = selected;
+        true
     }
 
     pub fn compose_condition(
@@ -815,6 +929,8 @@ impl Payload {
                     | Kind::If
                     | Kind::While
                     | Kind::WaitUntil
+                    | Kind::SetVariable
+                    | Kind::UnsetVariable
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -900,6 +1016,49 @@ impl Payload {
                 Ok(match edge {
                     MouseButtonEdge::Down => MkAction::MouseDown(button.clone()),
                     MouseButtonEdge::Up => MkAction::MouseUp(button.clone()),
+                })
+            }
+            Self::SetVariable { value, .. } => {
+                let [name, value_field, x, y] = fields else {
+                    return Err("Set Variable fields changed.");
+                };
+                validate_variable_name(name)?;
+                let value = match value {
+                    MkValue::String(_) => MkValue::String((*value_field).to_owned()),
+                    MkValue::Number(_) => MkValue::Number(
+                        value_field
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|number| number.is_finite())
+                            .ok_or("Enter a finite number.")?,
+                    ),
+                    MkValue::Boolean(value) => MkValue::Boolean(*value),
+                    MkValue::Point(_) => {
+                        let coordinate = |field: &str| {
+                            field.trim().parse::<i32>().map_err(|_| {
+                                "Enter a signed whole number for each point coordinate."
+                            })
+                        };
+                        MkValue::Point(MkPoint {
+                            x: coordinate(x)?,
+                            y: coordinate(y)?,
+                        })
+                    }
+                    MkValue::Null => MkValue::Null,
+                };
+                Ok(MkAction::SetVariable {
+                    name: (*name).to_owned(),
+                    value,
+                })
+            }
+            Self::UnsetVariable { .. } => {
+                let [name] = fields else {
+                    return Err("Unset Variable fields changed.");
+                };
+                validate_variable_name(name)?;
+                Ok(MkAction::UnsetVariable {
+                    name: (*name).to_owned(),
                 })
             }
         }
@@ -1056,12 +1215,16 @@ pub(super) fn matching_keys(query: &str) -> Vec<(usize, MkKey, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ErrorChoice, Kind, MkAction, MkDelayPayload, MkErrorPolicy, MkKey, MkRetry, MkStep,
-        MkStepMetadata, MkTextMode, MkTextPayload, Payload, StepSettings, append_hotkey_key,
-        matching_keys, raw_key, toggle_hotkey_key,
+        ErrorChoice, Kind, MkDelayPayload, MkErrorPolicy, MkKey, MkRetry, MkStep,
+        MkStepMetadata, MkTextMode, MkTextPayload, Payload, StepSettings, VariableValueKind,
+        VARIABLE_FIELD_COUNT, VARIABLE_NAME_FIELD, VARIABLE_POINT_X_FIELD,
+        VARIABLE_POINT_Y_FIELD, VARIABLE_VALUE_FIELD, append_hotkey_key, matching_keys, raw_key,
+        toggle_hotkey_key,
     };
     use super::super::action_edit_matches;
-    use multi_launcher::mkmacro::{MkCondition, MkStepAccent, MkWaitOptions};
+    use multi_launcher::mkmacro::{
+        MkAction, MkCondition, MkPoint, MkStepAccent, MkValue, MkWaitOptions,
+    };
 
     #[test]
     fn mkmacro_wait_until_catalog_uses_stock_timing_defaults() {
@@ -1607,8 +1770,10 @@ mod tests {
                     | Kind::ClickWithinRegion
                     | Kind::Repeat
                     | Kind::If
-                    | Kind::While
-                    | Kind::WaitUntil
+                | Kind::While
+                | Kind::WaitUntil
+                | Kind::SetVariable
+                | Kind::UnsetVariable
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()
@@ -1799,5 +1964,221 @@ mod tests {
         let mut new_settings = StepSettings::default();
         new_settings.select_error_policy(ErrorChoice::Retry);
         assert_eq!(new_settings.on_error, settings.on_error);
+    }
+
+    fn compose_variable_fields(
+        payload: &Payload,
+        fields: &[String],
+    ) -> Result<MkAction, &'static str> {
+        payload.compose(fields.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn mkmacro_variable_action_catalog_defaults_and_typed_payloads_roundtrip() {
+        let set = Kind::SetVariable;
+        let unset = Kind::UnsetVariable;
+        assert_eq!(set.index(), 19);
+        assert_eq!(unset.index(), 20);
+        assert_eq!(set.name(), "Set Variable");
+        assert_eq!(unset.name(), "Unset Variable");
+        assert_eq!(set.category(), "Variables");
+        assert_eq!(unset.category(), "Variables");
+        assert_eq!(
+            Kind::ALL
+                .into_iter()
+                .filter(|kind| kind.category() == "Variables")
+                .collect::<Vec<_>>(),
+            [set, unset],
+        );
+        assert!(set.matches_query("set variable"));
+        assert!(unset.matches_query("unset variable"));
+        assert!(set.matches_query("variables"));
+        assert!(unset.matches_query("variables"));
+        assert!(set.matches_query("store a value"));
+        assert!(unset.matches_query("remove a value"));
+        assert!(!set.matches_query("remove a value"));
+        assert!(!unset.matches_query("store a value"));
+
+        let default_set = MkAction::SetVariable {
+            name: "value".into(),
+            value: MkValue::Null,
+        };
+        let default_unset = MkAction::UnsetVariable {
+            name: "value".into(),
+        };
+        assert_eq!(set.default_action(), default_set);
+        assert_eq!(unset.default_action(), default_unset);
+
+        for (value, value_kind, expected_fields) in [
+            (
+                MkValue::String("raw ${name}".into()),
+                VariableValueKind::String,
+                ["value", "raw ${name}", "", ""],
+            ),
+            (
+                MkValue::Number(-12.5),
+                VariableValueKind::Number,
+                ["value", "-12.5", "", ""],
+            ),
+            (
+                MkValue::Boolean(true),
+                VariableValueKind::Boolean,
+                ["value", "", "", ""],
+            ),
+            (
+                MkValue::Point(MkPoint { x: -30, y: 82 }),
+                VariableValueKind::Point,
+                ["value", "", "-30", "82"],
+            ),
+            (
+                MkValue::Null,
+                VariableValueKind::Null,
+                ["value", "", "", ""],
+            ),
+        ] {
+            let original = MkAction::SetVariable {
+                name: "value".into(),
+                value,
+            };
+            assert_eq!(Kind::of(&original), Some(set));
+            let draft = Payload::from_action(original.clone()).unwrap();
+            assert_eq!(draft.variable_value_kind(), Some(value_kind));
+            let fields = draft.values();
+            assert_eq!(fields.len(), VARIABLE_FIELD_COUNT);
+            assert_eq!(fields, expected_fields);
+            assert_eq!(compose_variable_fields(&draft, &fields), Ok(original));
+        }
+
+        let unset_draft = Payload::from_action(default_unset.clone()).unwrap();
+        assert_eq!(Kind::of(&default_unset), Some(unset));
+        assert_eq!(unset_draft.values(), ["value"]);
+        assert_eq!(unset_draft.compose(["value"]), Ok(default_unset));
+    }
+
+    #[test]
+    fn mkmacro_set_variable_type_changes_reset_values_and_boolean_is_checked() {
+        let mut draft = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert_eq!(draft.variable_value_kind(), Some(VariableValueKind::Null));
+
+        assert!(draft.select_variable_value_kind(VariableValueKind::String));
+        assert_eq!(draft.values(), ["value", "", "", ""]);
+        assert!(draft.select_variable_value_kind(VariableValueKind::Number));
+        assert_eq!(draft.values(), ["value", "0", "", ""]);
+        assert!(!draft.select_variable_value_kind(VariableValueKind::Number));
+        assert!(draft.select_variable_value_kind(VariableValueKind::Boolean));
+        assert!(draft.select_variable_boolean_value(false, true));
+        assert!(!draft.select_variable_boolean_value(false, false));
+        let fields = draft.values();
+        assert_eq!(
+            compose_variable_fields(&draft, &fields),
+            Ok(MkAction::SetVariable {
+                name: "value".into(),
+                value: MkValue::Boolean(true),
+            }),
+        );
+
+        assert!(draft.select_variable_value_kind(VariableValueKind::Point));
+        assert_eq!(draft.values(), ["value", "", "0", "0"]);
+        assert!(draft.select_variable_value_kind(VariableValueKind::Null));
+        assert_eq!(draft.values(), ["value", "", "", ""]);
+    }
+
+    #[test]
+    fn mkmacro_variable_action_uses_canonical_name_validation_and_rejects_invalid_values() {
+        let unset = Payload::from_action(Kind::UnsetVariable.default_action()).unwrap();
+        for invalid in ["", "macro.name", "contains.dot"] {
+            assert!(
+                unset.compose([invalid]).is_err(),
+                "invalid variable name must not apply: {invalid:?}",
+            );
+        }
+        assert_eq!(
+            unset.compose(["valid_name2"]),
+            Ok(MkAction::UnsetVariable {
+                name: "valid_name2".into(),
+            }),
+        );
+        assert!(unset.compose(["value", "unexpected"]).is_err());
+
+        let set = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(set.compose([""]).is_err());
+        assert!(set.compose(["value", "", ""]).is_err());
+        for invalid in ["macro.name", "contains.dot"] {
+            assert!(set.compose([invalid, "", "", ""]).is_err());
+        }
+
+        let mut number = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(number.select_variable_value_kind(VariableValueKind::Number));
+        for invalid in ["", "NaN", "inf", "1e999"] {
+            assert!(number.compose(["count", invalid, "", ""]).is_err());
+        }
+        assert_eq!(
+            number.compose(["count", "1.25e2", "", ""]),
+            Ok(MkAction::SetVariable {
+                name: "count".into(),
+                value: MkValue::Number(125.),
+            }),
+        );
+
+        let mut point = Payload::from_action(Kind::SetVariable.default_action()).unwrap();
+        assert!(point.select_variable_value_kind(VariableValueKind::Point));
+        for (x, y) in [("2147483648", "0"), ("0", "invalid")] {
+            assert!(point.compose(["position", "", x, y]).is_err());
+        }
+        assert_eq!(
+            point.compose(["position", "", "-15", "24"]),
+            Ok(MkAction::SetVariable {
+                name: "position".into(),
+                value: MkValue::Point(MkPoint { x: -15, y: 24 }),
+            }),
+        );
+    }
+
+    #[test]
+    fn mkmacro_variable_action_payload_helper_composition_keeps_kind_and_baseline() {
+        let original = MkAction::SetVariable {
+            name: "source".into(),
+            value: MkValue::String("before".into()),
+        };
+        let draft = Payload::from_action(original.clone()).unwrap();
+        let mut fields = draft.values();
+        fields[VARIABLE_NAME_FIELD] = "target".into();
+        fields[VARIABLE_VALUE_FIELD] = "after".into();
+        let replacement = compose_variable_fields(&draft, &fields).unwrap();
+        assert!(action_edit_matches(&original, &replacement));
+        assert!(!action_edit_matches(
+            &MkAction::UnsetVariable {
+                name: "source".into(),
+            },
+            &replacement,
+        ));
+        assert_eq!(
+            replacement,
+            MkAction::SetVariable {
+                name: "target".into(),
+                value: MkValue::String("after".into()),
+            },
+        );
+        drop(draft);
+
+        let reopened = Payload::from_action(original.clone()).unwrap();
+        let fields = reopened.values();
+        assert_eq!(compose_variable_fields(&reopened, &fields), Ok(original));
+
+        let point = Payload::from_action(MkAction::SetVariable {
+            name: "position".into(),
+            value: MkValue::Point(MkPoint { x: 1, y: 2 }),
+        })
+        .unwrap();
+        let mut fields = point.values();
+        fields[VARIABLE_POINT_X_FIELD] = "-100".into();
+        fields[VARIABLE_POINT_Y_FIELD] = "200".into();
+        assert_eq!(
+            compose_variable_fields(&point, &fields),
+            Ok(MkAction::SetVariable {
+                name: "position".into(),
+                value: MkValue::Point(MkPoint { x: -100, y: 200 }),
+            }),
+        );
     }
 }

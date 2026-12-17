@@ -2,6 +2,8 @@
 
 ## Current checkpoint
 
+- **P1.08/G19 Variable actions:** GPUI authors Set/Unset Variable using canonical typed values and stock description search. Corrected Nextest passed 5/5 (`5675f297-7279-4267-9f8d-b8f15596a727`). Point coordinates are editable; Pick Position and paired Windows invalid Apply, Cancel and exact-step replacement remain open.
+
 - **P1.08/G19 Choose Window:** Nested Window exists/active predicates reuse the checked picker. Focused Nextest passed 9/9 (`82499494-63b8-4fd3-af9a-d7b44c3d292c`); review found no implementation defect. Tests cover route identity, not live Apply/teardown. Paired Windows replay must confirm Use Target changes only the selected leaf and a retired picker closes without writing.
 
 - **P1.08/G19 window predicates:** If, While and Wait Until now support typed Window exists/active criteria and retain untouched legacy empty fields. Corrected Nextest passed 8/8 (`d49ce397-f1f4-4cae-ba44-3dab23c627a3`). Choose Window and native nested-leaf title editing after Dock/Undock remain open.
