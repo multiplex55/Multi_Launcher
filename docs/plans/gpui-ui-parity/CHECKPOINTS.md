@@ -4295,3 +4295,7 @@ The compact Browse Todo menu wrapping correction is implemented; the worker repo
 ## P0.09/G12 Note Editor Find
 
 The parsed Find path is limited to the first parsed paragraph, including soft and hard breaks; later blocks use the existing fallback. Worker-verified focused tests passed 5/5 in app run `bd1ddda0-1c5e-4a54-9a4d-e2eaf2f860a4` and 3/3 in isolated vendor run `36ef9f35-072a-4617-bc57-1b81f95276ce`. Independent re-review remains pending, and no native acceptance is claimed. This source slice does not change the ordered P0 and G07/G11 native replay queue. [Validation](VALIDATION_LOG.md#p009g12-note-editor-find-first-paragraph) · [Current continuation](STATUS.md)
+
+## G15 Calculation Pad Reference selector-only local palette
+
+The selector-only local palette has focused fast-dev verification: binary run `5823619a-78f7-4f80-997c-2a8906042ae6` passed 5/5, and library baseline run `e8b9c3ed-c83a-4c3d-9b8f-e3f21c51c6fc` passed 1/1. Review reported no production findings. Hosted forced-focus coverage does not prove native keyboard reachability or accessibility state. Matched native visuals at compact and 1516 × 937 sizes, keyboard reachability, and accessibility remain pending. Preserve the ordered P0 and G07/G11 native replay queue. [Validation](VALIDATION_LOG.md#g15-calculation-pad-reference-selector-only-local-palette) · [Reference criteria](gui/calculation-pad-reference.md) · [Current continuation](STATUS.md)

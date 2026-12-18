@@ -5199,3 +5199,9 @@ This is focused functional evidence only. No native Windows acceptance, paired v
 ## P0.09/G12 Note Editor Find in the first parsed paragraph
 
 The parsed Note Editor Find path is limited to the first parsed paragraph and treats both soft and hard breaks as within that paragraph; later blocks retain the existing fallback. Worker-verified focused tests passed 5/5 in the app run `bd1ddda0-1c5e-4a54-9a4d-e2eaf2f860a4` and 3/3 in the isolated vendor run `36ef9f35-072a-4617-bc57-1b81f95276ce`. Exact commands and timings were not supplied. Independent re-review is pending. This is implementation and focused-test evidence only: no native replay or acceptance is claimed.
+
+## G15 Calculation Pad Reference selector-only local palette
+
+The selector-only local palette is implemented. Fast-dev binary run `5823619a-78f7-4f80-997c-2a8906042ae6` passed 5/5; the supplied receipt did not include its exact command, filter, or candidate/source SHA. Library baseline run `e8b9c3ed-c83a-4c3d-9b8f-e3f21c51c6fc` passed 1/1 with `--lib --build-jobs 1` and filter `reference_api_keyboard_search_and_related_navigation_preserve_the_pad`; its build took 9m15. Test execution duration and candidate/source SHA were not supplied. Review reported no production findings.
+
+This hosted/focused evidence does not establish native keyboard reachability or accessibility-tree state; forced focus in a hosted test is not native input evidence. Matched native visual comparison at compact and 1516 × 937 sizes, native keyboard reachability, and accessibility-state verification remain pending. No native acceptance or full G15 acceptance is claimed.

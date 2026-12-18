@@ -68,6 +68,10 @@ struct Browser {
     history: Vec<(ReferenceId, ScrollHandle, bool)>,
 }
 impl Browser {
+    fn select_mode(&mut self, api: bool) {
+        self.api = api;
+    }
+
     fn open(&mut self, id: ReferenceId) {
         if self.history.is_empty() {
             self.selected = Some(id);
@@ -951,7 +955,7 @@ impl Companion {
                     self.pop_out(cx);
                 }
             }
-            Command::Mode(api) => self.browser.api = api,
+            Command::Mode(api) => self.browser.select_mode(api),
             Command::Filters => self.browser.filters = !self.browser.filters,
             Command::Group(index) => {
                 if !self.browser.collapsed.remove(&index) {
@@ -1115,24 +1119,6 @@ impl Render for Companion {
                     cx.listener(move |view, _, window, cx| view.act(action, &ticket, window, cx)),
                 )
         };
-        let host = || {
-            button(
-                "host".into(),
-                if self.native { "Dock" } else { "Pop Out" },
-                Command::Host,
-            )
-        };
-        let scroll = |handle: &ScrollHandle| {
-            div()
-                .id("reference-content")
-                .min_h_0()
-                .flex_1()
-                .overflow_y_scroll()
-                .track_scroll(handle)
-                .flex()
-                .flex_col()
-                .gap_1()
-        };
         if let Some(message) = &self.feedback {
             body = body.child(text("reference-feedback", message.clone()));
         }
@@ -1179,17 +1165,76 @@ impl Render for Companion {
                         .child(button("cancel".into(), "Cancel insertion", Command::Cancel)),
                 );
         }
-        let mut tabs = row()
-            .child(
-                button("examples".into(), "Grouped Examples", Command::Mode(false))
-                    .when(self.browser.api, |button| button.ghost())
-                    .selected(!self.browser.api),
+        BrowserPane {
+            browser: &self.browser,
+            examples: &self.examples,
+            api: &self.api,
+            native: self.native,
+            can_insert: ticket.anchor.is_some(),
+        }
+        .render(body, button, cx)
+    }
+}
+
+struct BrowserPane<'a> {
+    browser: &'a Browser,
+    examples: &'a Entity<InputState>,
+    api: &'a Entity<InputState>,
+    native: bool,
+    can_insert: bool,
+}
+
+fn mode_buttons(
+    browser: &Browser,
+    button: impl Fn(String, &str, Command) -> Button,
+    cx: &App,
+) -> [Button; 2] {
+    [
+        ("examples", "Grouped Examples", false),
+        ("api", "API Reference", true),
+    ]
+    .map(|(id, label, api)| {
+        let selected = browser.api == api;
+        // Kit's selected state only controls styling. Expose the same choice to
+        // assistive technology and use the selectable-value palette, not primary.
+        button(id.into(), label, Command::Mode(api))
+            .selected(selected)
+            .toggled(selected)
+            .when(selected, |button| {
+                button
+                    .bg(cx.theme().selection)
+                    .text_color(cx.theme().list_active_border)
+            })
+            .when(!selected, |button| button.ghost())
+    })
+}
+
+impl BrowserPane<'_> {
+    fn render(
+        self,
+        mut body: gpui::Stateful<gpui::Div>,
+        button: impl Fn(String, &str, Command) -> Button,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let host = || {
+            button(
+                "host".into(),
+                if self.native { "Dock" } else { "Pop Out" },
+                Command::Host,
             )
-            .child(
-                button("api".into(), "API Reference", Command::Mode(true))
-                    .when(!self.browser.api, |button| button.ghost())
-                    .selected(self.browser.api),
-            );
+        };
+        let scroll = |handle: &ScrollHandle| {
+            div()
+                .id("reference-content")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .flex()
+                .flex_col()
+                .gap_1()
+        };
+        let mut tabs = row().children(mode_buttons(self.browser, &button, cx));
         if self.browser.api {
             tabs = tabs.child(host());
         }
@@ -1206,7 +1251,7 @@ impl Render for Companion {
                                 .max_w(gpui::relative(0.72))
                                 .min_w(px(80.))
                                 .child(
-                                    Input::new(&self.examples)
+                                    Input::new(self.examples)
                                         .small()
                                         .aria_label("Search examples"),
                                 ),
@@ -1400,12 +1445,12 @@ impl Render for Companion {
                                         "Insert Example into Pad",
                                         Command::Insert(*example),
                                     )
-                                    .disabled(ticket.anchor.is_none()),
+                                    .disabled(!self.can_insert),
                                 ),
                         ),
                 );
             }
-            if ticket.anchor.is_none() {
+            if !self.can_insert {
                 detail = detail.child(
                     Label::new("Place the caret in the Pad source to enable insertion.")
                         .id("api-caret-hint")
@@ -1433,7 +1478,7 @@ impl Render for Companion {
             row()
                 .child(
                     div().flex_1().min_w(px(80.)).child(
-                        Input::new(&self.api)
+                        Input::new(self.api)
                             .small()
                             .aria_label("Search API reference"),
                     ),
@@ -1846,6 +1891,108 @@ mod tests {
         Filter, ReferenceId, Review, SourceCaretState, catalog, example_label_ids,
     };
     use multi_launcher::platform::app_data::AppDataRoot;
+
+    #[test]
+    fn pad_reference_hosted_mode_selector_retains_both_panes() {
+        use super::*;
+
+        struct Host {
+            browser: Browser,
+            examples: Entity<InputState>,
+            api: Entity<InputState>,
+            examples_focus: FocusHandle,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // Exercise the real browser below the native foreground/ticket gate.
+                let button = |id: String, label: &str, action: Command| {
+                    Button::new(SharedString::from(id.clone()))
+                        .small()
+                        .compact()
+                        .label(label.to_owned())
+                        .debug_selector(|| id)
+                        .when(matches!(action, Command::Mode(false)), |button| {
+                            button.track_focus(&self.examples_focus)
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let Command::Mode(api) = action else {
+                                panic!("expected a mode command");
+                            };
+                            view.browser.select_mode(api);
+                            cx.notify();
+                        }))
+                };
+                BrowserPane {
+                    browser: &self.browser,
+                    examples: &self.examples,
+                    api: &self.api,
+                    native: false,
+                    can_insert: false,
+                }
+                .render(
+                    div().id("browser").size_full().flex().flex_col(),
+                    button,
+                    cx,
+                )
+            }
+        }
+
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, view) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Host {
+                    browser: Browser::default(),
+                    examples: cx.new(|cx| InputState::new(window, cx).default_value("sum")),
+                    api: cx.new(|cx| InputState::new(window, cx).default_value("pop")),
+                    examples_focus: cx.focus_handle(),
+                })
+            })
+            .unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        let check = |visual: &mut gpui_test::VisualTestContext, api: bool| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let host = view.read(cx);
+                let buttons = mode_buttons(
+                    &host.browser,
+                    |id, _, _| Button::new(SharedString::from(id)),
+                    cx,
+                );
+                for (mut button, selected) in buttons.into_iter().zip([!api, api]) {
+                    assert_eq!(button.is_selected(), selected);
+                    assert_eq!(
+                        button.style().background,
+                        selected.then(|| cx.theme().selection.into())
+                    );
+                }
+                assert_eq!(&*host.examples.read(cx).value(), "sum");
+                assert_eq!(&*host.api.read(cx).value(), "pop");
+            });
+            assert_eq!(visual.debug_bounds("clear").is_some(), !api);
+            assert_eq!(visual.debug_bounds("clear-api").is_some(), api);
+            assert_eq!(visual.debug_bounds("filters").is_some(), api);
+        };
+        check(&mut visual, false);
+        let api = visual.debug_bounds("api").unwrap();
+        visual.simulate_click(api.center(), Modifiers::default());
+        check(&mut visual, true);
+        visual.update(|window, cx| {
+            let focus = view.read(cx).examples_focus.clone();
+            focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        let keystroke = Keystroke::parse("enter").unwrap();
+        visual.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(KeyUpEvent { keystroke });
+        check(&mut visual, false);
+    }
 
     #[test]
     fn pad_reference_first_paint_has_distinct_accessible_labels_for_the_full_catalog() {
