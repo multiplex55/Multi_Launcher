@@ -453,6 +453,9 @@ struct LauncherSearchCatalog {
     bookmark_aliases_lc: HashMap<String, Option<String>>,
 }
 
+// Keep this route's notification IDs disjoint from ExternalLaunch's per-root sequence.
+static NEXT_NOTE_RELOAD_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1 << 63);
+
 use search_providers::InstalledLauncherProviders;
 
 fn notes_provider_row_is_current(
@@ -490,6 +493,72 @@ fn cached_unused_note_assets_current(
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
         && unused_note_assets::action("notes unused").as_ref() == Some(action)
         && commands.contains(action)
+}
+
+fn cached_note_reload_current(
+    commands: &[Action],
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    enabled.is_none_or(|set| set.contains("notes"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
+        && search_providers::note_reload_query_is_stock_completion(query)
+        && search_providers::note_reload_action_is_stock(action)
+        && commands.contains(action)
+}
+
+fn note_reload_result_is_current(
+    providers: &InstalledLauncherProviders,
+    commands: &[Action],
+    query: &str,
+    result: &LauncherSearchResult,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    if !search_providers::note_reload_action_is_stock(&result.action) {
+        return false;
+    }
+    match &result.origin {
+        LauncherResultOrigin::Provider(name) if name == "notes" => {
+            search_providers::note_reload_query_is_stock_completion(query)
+                && notes_provider_row_is_current(
+                    providers,
+                    query,
+                    &result.action,
+                    enabled,
+                    capabilities,
+                )
+        }
+        LauncherResultOrigin::CachedCommand => {
+            cached_note_reload_current(commands, query, &result.action, enabled, capabilities)
+        }
+        _ => false,
+    }
+}
+
+fn is_note_reload_candidate(result: &LauncherSearchResult) -> bool {
+    (matches!(
+        &result.origin,
+        LauncherResultOrigin::Provider(name) if name == "notes"
+    ) || result.origin == LauncherResultOrigin::CachedCommand)
+        && matches!(
+            parse_action(&result.action),
+            Ok(Command::Note(multi_launcher::commands::NoteCommand::Reload))
+        )
+}
+
+fn note_reload_activation_is_supported(
+    origin: LauncherResultActivationOrigin,
+    source: ActivationSource,
+) -> bool {
+    matches!(
+        origin,
+        LauncherResultActivationOrigin::DeferredSearchEnter
+            | LauncherResultActivationOrigin::ResultWidget
+    )
+        && matches!(source, ActivationSource::Enter | ActivationSource::Click)
 }
 
 fn note_owner_settings(
@@ -957,6 +1026,126 @@ impl LauncherSearchCatalog {
         .into_iter()
         .map(|row| row.action)
         .collect()
+    }
+}
+
+#[derive(Default)]
+struct NoteReloadFlight {
+    serial: u64,
+    pending: bool,
+    effect_gate: Option<Arc<external_launch::EffectGate>>,
+    focus_guard: Option<Subscription>,
+    activation_guard: Option<Subscription>,
+}
+
+fn invalidate_queued_note_reload(gate: &external_launch::EffectGate) {
+    gate.revoke_pending();
+}
+
+impl NoteReloadFlight {
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn begin(&mut self) -> Option<u64> {
+        if self.pending {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.pending = true;
+        Some(self.serial)
+    }
+
+    fn settle(&mut self, serial: u64) -> bool {
+        if !self.pending || self.serial != serial {
+            return false;
+        }
+        self.pending = false;
+        if let Some(gate) = &self.effect_gate {
+            invalidate_queued_note_reload(gate);
+        }
+        self.effect_gate = None;
+        self.focus_guard = None;
+        self.activation_guard = None;
+        true
+    }
+}
+
+struct NoteReloadReceipt {
+    serial: u64,
+    generation: u64,
+    index: usize,
+    query: String,
+    action: Action,
+    origin: LauncherResultOrigin,
+    source: ActivationSource,
+    command_epoch: u64,
+    visibility_revision: u64,
+    host: WindowId,
+    focus: Option<FocusHandle>,
+    settings: ExternalLaunchPreferences,
+}
+
+struct NoteReloadBookkeeping {
+    history_error: Option<String>,
+    usage_result: Result<u32, String>,
+}
+
+enum NoteReloadWork<T> {
+    Superseded,
+    Failed(String),
+    Succeeded(T),
+}
+
+fn execute_checked_note_reload<T>(
+    action: &Action,
+    current: impl FnOnce() -> bool,
+    execute: impl FnOnce(&Action) -> Result<(), String>,
+    record_success: impl FnOnce() -> T,
+) -> NoteReloadWork<T> {
+    if !search_providers::note_reload_action_is_stock(action) || !current() {
+        return NoteReloadWork::Superseded;
+    }
+    match execute(action) {
+        Ok(()) => NoteReloadWork::Succeeded(record_success()),
+        Err(error) => NoteReloadWork::Failed(error),
+    }
+}
+
+fn settle_note_reload_wake<T>(
+    work: NoteReloadWork<T>,
+    notes_wake: &HashWakeSignal,
+) -> NoteReloadWork<T> {
+    if matches!(&work, NoteReloadWork::Succeeded(_)) {
+        notes_wake.notify();
+    }
+    work
+}
+
+fn record_note_reload_history(
+    action: &Action,
+    query: &str,
+    source: ActivationSource,
+    history_limit: usize,
+) -> NoteReloadBookkeeping {
+    let history_error = multi_launcher::history::append_history(
+        multi_launcher::history::HistoryEntry {
+            query: query.to_owned(),
+            query_lc: String::new(),
+            action: action.clone(),
+            source: Some(source.label().to_owned()),
+            timestamp: 0,
+        },
+        history_limit,
+    )
+    .err()
+    .map(|error| error.to_string());
+    let usage_result =
+        multi_launcher::usage::record_usage(multi_launcher::usage::USAGE_FILE, &action.action)
+            .map_err(|error| error.to_string());
+    NoteReloadBookkeeping {
+        history_error,
+        usage_result,
     }
 }
 
@@ -2236,6 +2425,32 @@ fn quick_notes_template_query_outcome() -> CommandOutcome {
     CommandOutcome::query("note templates".to_owned())
 }
 
+fn note_reload_success_outcome(
+    action: &Action,
+    settings: &ExternalLaunchPreferences,
+) -> CommandOutcome {
+    // The effect goes through the shared typed headless executor; retain
+    // note_link::reload's Search success policy in this frontend.
+    let mut outcome = CommandOutcome {
+        search: true,
+        invalidate_results: true,
+        focus: true,
+        history: HistoryPolicy::Record,
+        toasts: vec![
+            multi_launcher::commands::ToastPolicy::Launched(action.label.clone()),
+            multi_launcher::commands::ToastPolicy::Success("Reloaded notes".into()),
+        ],
+        ..CommandOutcome::default()
+    };
+    if settings.clear_query_after_run {
+        outcome.query = QueryPolicy::Set(String::new());
+    }
+    if settings.hide_after_run {
+        outcome.visibility = VisibilityPolicy::Hide;
+    }
+    outcome
+}
+
 fn classify_installed_search_command(
     command: &Command,
     source: ActivationSource,
@@ -2862,6 +3077,7 @@ struct RootWindow {
     history_clear: history_clear::Owner,
     recycle_clean: recycle_clean::Owner,
     note_remove: note_remove::Owner,
+    note_reload: NoteReloadFlight,
     action_sheet: Option<action_sheet::Sheet>,
     action_sheet_serial: u64,
     context_favorite_popup: Option<ContextFavoritePopup>,
@@ -14048,6 +14264,321 @@ impl RootWindow {
         self.search_command_epoch
     }
 
+    fn start_note_reload(
+        &mut self,
+        generation: u64,
+        index: usize,
+        query: String,
+        result: LauncherSearchResult,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = window.focused(cx) else {
+            return;
+        };
+        if !window.is_window_active()
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || self
+                .launcher_results
+                .resolve_result(generation, index, &query)
+                .as_ref()
+                != Some(&result)
+            || !note_reload_result_is_current(
+                &self.search_catalog.providers,
+                &self.search_catalog.commands,
+                &query,
+                &result,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            )
+            || self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "notes")
+        {
+            return;
+        }
+        let Some(serial) = self.note_reload.begin() else {
+            return;
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            self.note_reload.settle(serial);
+            return;
+        };
+
+        let effect_gate = Arc::new(external_launch::EffectGate::default());
+        self.note_reload.effect_gate = Some(effect_gate.clone());
+        let revoke_on_blur = effect_gate.clone();
+        self.note_reload.focus_guard = Some(cx.on_blur(&focus, window, move |_, _, _| {
+            invalidate_queued_note_reload(&revoke_on_blur);
+        }));
+        let revoke_on_deactivation = effect_gate.clone();
+        self.note_reload.activation_guard = Some(cx.observe_window_activation(
+            window,
+            move |_, window, _| {
+                if !window.is_window_active() {
+                    invalidate_queued_note_reload(&revoke_on_deactivation);
+                }
+            },
+        ));
+
+        self.launcher_search_error = None;
+        let command_epoch = self.claim_search_command_epoch();
+        let visibility_revision = self
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let receipt = NoteReloadReceipt {
+            serial,
+            generation,
+            index,
+            query: query.clone(),
+            action: result.action.clone(),
+            origin: result.origin,
+            source,
+            command_epoch,
+            visibility_revision,
+            host: window.window_handle().window_id(),
+            focus: Some(focus),
+            settings: self.external_launch_preferences.clone(),
+        };
+        let action = receipt.action.clone();
+        let effect_gate = effect_gate.clone();
+        let generation_signal = self.launcher_results.generation_signal.clone();
+        let command_epoch_signal = self.search_command_epoch_signal.clone();
+        let visibility_revision_signal = self.root_visibility.request_revision.clone();
+        let visibility_signal = self.root_visibility.visible.clone();
+        let active_signal = self.root_visibility.active.clone();
+        let admission = self.restart_admission.clone();
+        let history_query = receipt.query.clone();
+        let history_source = receipt.source;
+        let history_limit = receipt.settings.history_limit;
+        let task = cx.background_executor().spawn(async move {
+            execute_checked_note_reload(
+                &action,
+                || effect_gate.claim(|| {
+                    generation_signal.load(Ordering::Acquire) == generation
+                        && command_epoch_signal.load(Ordering::Acquire) == command_epoch
+                        && visibility_revision_signal.load(Ordering::Acquire) == visibility_revision
+                        && visibility_signal.load(Ordering::Acquire)
+                        && active_signal.load(Ordering::Acquire)
+                        && !admission.is_fenced()
+                }),
+                |action| {
+                    multi_launcher::launcher::launch_action(action)
+                        .map_err(|error| error.to_string())
+                },
+                || {
+                    record_note_reload_history(
+                        &action,
+                        &history_query,
+                        history_source,
+                        history_limit,
+                    )
+                },
+            )
+        });
+        let root = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let work = task.await;
+            let Some(root) = root.upgrade() else {
+                drop(permit);
+                return;
+            };
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.finish_note_reload(receipt, work, permit, window, cx);
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn note_reload_completion_is_current(
+        &self,
+        receipt: &NoteReloadReceipt,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let query = self.query.read(cx).value().to_string();
+        let Some(result) = self.launcher_results.resolve_result(
+            receipt.generation,
+            receipt.index,
+            &receipt.query,
+        ) else {
+            return false;
+        };
+        self.root_window
+            .is_some_and(|host| host.window_id() == receipt.host)
+            && window.window_handle().window_id() == receipt.host
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.active.load(Ordering::Acquire)
+            && self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire)
+                == receipt.visibility_revision
+            && !self.restart_admission.is_fenced()
+            && window.is_window_active()
+            && query == receipt.query
+            && self.launcher_results.query == receipt.query
+            && self.search_command_epoch == receipt.command_epoch
+            && result.action == receipt.action
+            && result.origin == receipt.origin
+            && note_reload_result_is_current(
+                &self.search_catalog.providers,
+                &self.search_catalog.commands,
+                &receipt.query,
+                &result,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            )
+            && !self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "notes")
+            && self.external_owner_is_current(receipt.focus.as_ref(), window, cx)
+    }
+
+    fn apply_note_reload_outcome(
+        &mut self,
+        outcome: &CommandOutcome,
+        receipt: &NoteReloadReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut query_replaced = false;
+        if let QueryPolicy::Set(query) = &outcome.query
+            && self.query.read(cx).value().as_str() != query
+        {
+            self.set_launcher_query_and_local_focus(query.clone(), outcome.focus, window, cx);
+            query_replaced = true;
+        }
+        if !query_replaced && (outcome.search || outcome.invalidate_results) {
+            self.launcher_search_error = None;
+            let query = self.query.read(cx).value().to_string();
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        if outcome.visibility == VisibilityPolicy::Hide {
+            self.root_visibility
+                .request_external_hide(receipt.visibility_revision);
+        }
+        if outcome.focus && !query_replaced {
+            self.query.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn finish_note_reload(
+        &mut self,
+        receipt: NoteReloadReceipt,
+        work: NoteReloadWork<NoteReloadBookkeeping>,
+        _permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.note_reload.settle(receipt.serial) {
+            return;
+        }
+        let current = self.note_reload_completion_is_current(&receipt, window, cx);
+        let work = settle_note_reload_wake(
+            work,
+            &self.search_catalog.providers.notes_wake,
+        );
+        let ticket = NEXT_NOTE_RELOAD_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+        match work {
+            NoteReloadWork::Superseded => {}
+            NoteReloadWork::Failed(error) => {
+                let message = format!("Failed: {error}");
+                if current && receipt.settings.show_inline_errors {
+                    self.launcher_search_error = Some(message.clone());
+                }
+                if current {
+                    self.query.focus_handle(cx).focus(window, cx);
+                }
+                if receipt.settings.enable_toasts && receipt.settings.show_error_toasts {
+                    self.external_notification(
+                        ticket,
+                        0,
+                        message,
+                        true,
+                        receipt.settings.toast_duration,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            NoteReloadWork::Succeeded(bookkeeping) => {
+                let usage_error = match bookkeeping.usage_result {
+                    Ok(count) => {
+                        self.search_catalog
+                            .usage
+                            .insert(receipt.action.action.clone(), count);
+                        None
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Notes reloaded, but usage history could not be updated");
+                        Some(error)
+                    }
+                };
+                let history_error = bookkeeping.history_error;
+                if let Some(error) = &history_error {
+                    tracing::error!(%error, "Notes reloaded, but action history could not be updated");
+                }
+                let outcome =
+                    note_reload_success_outcome(&receipt.action, &receipt.settings);
+                if current {
+                    self.apply_note_reload_outcome(&outcome, &receipt, window, cx);
+                }
+                if let Some(error) = history_error.or(usage_error) {
+                    let message =
+                        format!("Notes reloaded, but action history could not be updated: {error}");
+                    if current && receipt.settings.show_inline_errors {
+                        self.launcher_search_error = Some(message.clone());
+                    }
+                    if receipt.settings.enable_toasts && receipt.settings.show_error_toasts {
+                        self.external_notification(
+                            ticket,
+                            100,
+                            message,
+                            true,
+                            receipt.settings.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                if receipt.settings.enable_toasts {
+                    for (index, toast) in outcome.toasts.iter().enumerate() {
+                        let message = match toast {
+                            multi_launcher::commands::ToastPolicy::Launched(label) => {
+                                format!("Launched {label}")
+                            }
+                            multi_launcher::commands::ToastPolicy::Copied(label) => {
+                                format!("Copied {label}")
+                            }
+                            multi_launcher::commands::ToastPolicy::Info(message)
+                            | multi_launcher::commands::ToastPolicy::Success(message)
+                            | multi_launcher::commands::ToastPolicy::Error(message) => {
+                                message.clone()
+                            }
+                        };
+                        self.external_notification(
+                            ticket,
+                            index,
+                            message,
+                            false,
+                            receipt.settings.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn activate_launcher_result(
         &mut self,
         generation: u64,
@@ -14068,6 +14599,26 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
         if network_search::passive(&result) { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
+            return;
+        }
+        if is_note_reload_candidate(&result) {
+            if !note_reload_activation_is_supported(origin, source)
+                || self.note_reload.is_pending()
+                || self
+                    .plugin_membership_pending
+                    .is_some_and(|plugin| plugin.id() == "notes")
+                || !note_reload_result_is_current(
+                    &self.search_catalog.providers,
+                    &self.search_catalog.commands,
+                    &query,
+                    &result,
+                    self.enabled_plugins.as_ref(),
+                    self.enabled_capabilities.as_ref(),
+                )
+            {
+                return;
+            }
+            self.start_note_reload(generation, index, query, result, source, window, cx);
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "layout") {
@@ -22544,6 +23095,7 @@ pub(crate) fn run_foundation_window(
                 history_clear: history_clear::Owner::default(),
                 recycle_clean: recycle_clean::Owner::default(),
                 note_remove: note_remove::Owner::default(),
+                note_reload: NoteReloadFlight::default(),
                 action_sheet: None,
                 action_sheet_serial: 0,
                 context_favorite_popup: None,
@@ -26848,6 +27400,467 @@ mod tests {
         assert!(catalog
             .commands
             .contains(&multi_launcher::plugins::note::note_remove_command_action()));
+    }
+
+    #[test]
+    fn note_reload_admits_only_the_current_stock_provider_or_cached_command() {
+        use super::*;
+
+        assert!(note_reload_activation_is_supported(
+            LauncherResultActivationOrigin::DeferredSearchEnter,
+            ActivationSource::Enter,
+        ));
+        assert!(note_reload_activation_is_supported(
+            LauncherResultActivationOrigin::ResultWidget,
+            ActivationSource::Click,
+        ));
+        assert!(!note_reload_activation_is_supported(
+            LauncherResultActivationOrigin::DeferredGesture,
+            ActivationSource::Gesture,
+        ));
+        assert!(!note_reload_activation_is_supported(
+            LauncherResultActivationOrigin::DashboardQuickTool,
+            ActivationSource::Dashboard,
+        ));
+
+        let enabled = HashSet::from(["notes".to_owned()]);
+        let capabilities = HashMap::from([("notes".to_owned(), vec!["search".to_owned()])]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        let stock = search_providers::note_reload_action().expect("stock note reload row");
+        assert!(stock.args.is_none());
+
+        for query in ["note", "note reload"] {
+            let rows = search_providers::search_routed(
+                catalog.providers.plugins(),
+                query,
+                Some(&enabled),
+                Some(&capabilities),
+            );
+            let (provider, action) = rows
+                .iter()
+                .find(|(_, action)| action == &stock)
+                .expect("stock reload is retained in Notes search");
+            assert_eq!(provider, "notes");
+            assert!(notes_provider_row_is_current(
+                &catalog.providers,
+                query,
+                action,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+            let result = LauncherSearchResult {
+                action: action.clone(),
+                origin: LauncherResultOrigin::Provider("notes".into()),
+                display_label: None,
+                hide_description: false,
+            };
+            assert!(note_reload_result_is_current(
+                &catalog.providers,
+                &catalog.commands,
+                query,
+                &result,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+        }
+
+        let cached = LauncherSearchResult {
+            action: stock.clone(),
+            origin: LauncherResultOrigin::CachedCommand,
+            display_label: None,
+            hide_description: false,
+        };
+        assert!(is_note_reload_candidate(&cached));
+        assert!(note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "note rel",
+            &cached,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+        assert!(note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "",
+            &cached,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+        assert!(!note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "reload",
+            &cached,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+        assert!(!note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "note reload extra",
+            &cached,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+        let favorite = LauncherSearchResult {
+            origin: LauncherResultOrigin::Provider("favorites".into()),
+            ..cached.clone()
+        };
+        assert!(!is_note_reload_candidate(&favorite));
+        assert!(!cached_note_reload_current(
+            &[],
+            "note rel",
+            &stock,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+
+        for mutate in [
+            (true, false),
+            (false, true),
+        ] {
+            let mut forged = stock.clone();
+            if mutate.0 {
+                forged.label.push('!');
+            } else if mutate.1 {
+                forged.args = Some("{}".into());
+            }
+            let provider_result = LauncherSearchResult {
+                action: forged.clone(),
+                origin: LauncherResultOrigin::Provider("notes".into()),
+                display_label: None,
+                hide_description: false,
+            };
+            let cached_result = LauncherSearchResult {
+                origin: LauncherResultOrigin::CachedCommand,
+                ..provider_result.clone()
+            };
+            assert!(!note_reload_result_is_current(
+                &catalog.providers,
+                &catalog.commands,
+                "note reload",
+                &provider_result,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+            assert!(!note_reload_result_is_current(
+                &catalog.providers,
+                &catalog.commands,
+                "note reload",
+                &cached_result,
+                Some(&enabled),
+                Some(&capabilities),
+            ));
+        }
+        assert!(
+            search_providers::search_routed(
+                catalog.providers.plugins(),
+                "note reload extra",
+                Some(&enabled),
+                Some(&capabilities),
+            )
+            .is_empty()
+        );
+        assert!(
+            search_providers::search_routed(
+                catalog.providers.plugins(),
+                "note reload",
+                Some(&HashSet::new()),
+                Some(&capabilities),
+            )
+            .is_empty()
+        );
+        let denied = HashMap::from([("notes".to_owned(), Vec::new())]);
+        assert!(
+            search_providers::search_routed(
+                catalog.providers.plugins(),
+                "note reload",
+                Some(&enabled),
+                Some(&denied),
+            )
+            .is_empty()
+        );
+        assert!(!note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "note reload",
+            &cached,
+            Some(&HashSet::new()),
+            Some(&capabilities),
+        ));
+        assert!(!note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "note reload",
+            &cached,
+            Some(&enabled),
+            Some(&denied),
+        ));
+
+        let stale_rows = search_providers::search_routed(
+            catalog.providers.plugins(),
+            "note reload",
+            Some(&enabled),
+            Some(&capabilities),
+        );
+        let stale_action = stale_rows
+            .into_iter()
+            .find_map(|(provider, action)| (provider == "notes" && action == stock).then_some(action))
+            .expect("current reload row");
+        let stale = LauncherSearchResult {
+            action: stale_action,
+            origin: LauncherResultOrigin::Provider("notes".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        let _ = search_providers::search_routed(
+            catalog.providers.plugins(),
+            "note create",
+            Some(&enabled),
+            Some(&capabilities),
+        );
+        assert!(!note_reload_result_is_current(
+            &catalog.providers,
+            &catalog.commands,
+            "note reload",
+            &stale,
+            Some(&enabled),
+            Some(&capabilities),
+        ));
+    }
+
+    #[test]
+    fn note_reload_checks_staleness_before_effect_and_records_only_success() {
+        use super::*;
+
+        let mut flight = NoteReloadFlight::default();
+        let serial = flight.begin().unwrap();
+        assert_eq!(flight.begin(), None);
+        assert!(!flight.settle(serial.wrapping_add(1)));
+        assert!(flight.settle(serial));
+
+        let stock = search_providers::note_reload_action().expect("stock note reload row");
+        let mut effects = 0;
+        let mut success_bookkeeping = 0;
+        assert!(matches!(
+            execute_checked_note_reload(
+                &stock,
+                || false,
+                |_| {
+                    effects += 1;
+                    Ok(())
+                },
+                || success_bookkeeping += 1,
+            ),
+            NoteReloadWork::Superseded
+        ));
+        let mut forged = stock.clone();
+        forged.args = Some("{}".into());
+        assert!(matches!(
+            execute_checked_note_reload(
+                &forged,
+                || true,
+                |_| {
+                    effects += 1;
+                    Ok(())
+                },
+                || success_bookkeeping += 1,
+            ),
+            NoteReloadWork::Superseded
+        ));
+        let mut forged_label = stock.clone();
+        forged_label.label.push('!');
+        assert!(matches!(
+            execute_checked_note_reload(
+                &forged_label,
+                || true,
+                |_| {
+                    effects += 1;
+                    Ok(())
+                },
+                || success_bookkeeping += 1,
+            ),
+            NoteReloadWork::Superseded
+        ));
+        assert_eq!(effects, 0);
+        assert_eq!(success_bookkeeping, 0);
+
+        assert!(matches!(
+            execute_checked_note_reload(
+                &stock,
+                || true,
+                |_| {
+                    effects += 1;
+                    Err("injected reload failure".into())
+                },
+                || success_bookkeeping += 1,
+            ),
+            NoteReloadWork::Failed(error) if error == "injected reload failure"
+        ));
+        assert_eq!(effects, 1);
+        assert_eq!(success_bookkeeping, 0, "failed reloads do not record success/history");
+
+        assert!(matches!(
+            execute_checked_note_reload(
+                &stock,
+                || true,
+                |_| {
+                    effects += 1;
+                    Ok(())
+                },
+                || {
+                    success_bookkeeping += 1;
+                },
+            ),
+            NoteReloadWork::Succeeded(())
+        ));
+        assert_eq!(effects, 2);
+        assert_eq!(success_bookkeeping, 1);
+    }
+
+    #[test]
+    fn note_reload_local_search_blur_revokes_the_queued_effect() {
+        use super::*;
+        use gpui_kit::{Render, div};
+
+        struct FocusFixture {
+            search: FocusHandle,
+            other: FocusHandle,
+            _blur: Subscription,
+        }
+
+        impl FocusFixture {
+            fn new(
+                window: &mut Window,
+                cx: &mut Context<Self>,
+                gate: Arc<external_launch::EffectGate>,
+                blurred: Arc<AtomicBool>,
+            ) -> Self {
+                let search = cx.focus_handle();
+                let other = cx.focus_handle();
+                let revoke = gate.clone();
+                let blur_observed = blurred.clone();
+                let blur = cx.on_blur(&search, window, move |_, _, _| {
+                    blur_observed.store(true, Ordering::Release);
+                    invalidate_queued_note_reload(&revoke);
+                });
+                Self {
+                    search,
+                    other,
+                    _blur: blur,
+                }
+            }
+        }
+
+        impl Render for FocusFixture {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(div().id("notes-search-owner").track_focus(&self.search))
+                    .child(div().id("other-local-owner").track_focus(&self.other))
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let gate = Arc::new(external_launch::EffectGate::default());
+        let fixture_gate = gate.clone();
+        let blurred = Arc::new(AtomicBool::new(false));
+        let fixture_blurred = blurred.clone();
+        let handle = app.open_window(
+            size(px(320.0), px(120.0)),
+            move |window, cx| {
+                FocusFixture::new(window, cx, fixture_gate, fixture_blurred)
+            },
+        );
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle
+            .update(&mut app, |_, window, _| window.activate_window())
+            .unwrap();
+        app.run_until_parked();
+        handle.update(&mut app, |fixture, window, cx| {
+            fixture.search.focus(window, cx);
+        }).unwrap();
+        app.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle.update(&mut app, |fixture, window, cx| {
+            assert!(fixture.search.is_focused(window));
+            fixture.other.focus(window, cx);
+        }).unwrap();
+        app.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle.update(&mut app, |fixture, window, _| {
+            assert!(fixture.other.is_focused(window));
+            assert!(!fixture.search.is_focused(window));
+            assert!(blurred.load(Ordering::Acquire));
+        }).unwrap();
+
+        let action = search_providers::note_reload_action().expect("stock reload action");
+        let mut effects = 0;
+        let mut history = 0;
+        assert!(matches!(
+            execute_checked_note_reload(
+                &action,
+                || gate.claim(|| true),
+                |_| {
+                    effects += 1;
+                    Ok(())
+                },
+                || history += 1,
+            ),
+            NoteReloadWork::Superseded
+        ));
+        assert_eq!(effects, 0);
+        assert_eq!(history, 0);
+    }
+
+    #[test]
+    fn note_reload_outcome_keeps_shared_history_clear_hide_and_favorite_policy() {
+        use super::*;
+
+        let action = search_providers::note_reload_action().expect("stock note reload row");
+        let settings = external_launch::Settings {
+            preserve_command: true,
+            clear_query_after_run: true,
+            hide_after_run: true,
+            history_limit: 10,
+            enable_toasts: true,
+            show_error_toasts: true,
+            show_inline_errors: true,
+            toast_duration: 1.0,
+            clipboard_modify_hide_after_apply: false,
+        };
+        let outcome = note_reload_success_outcome(&action, &settings);
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert_eq!(outcome.query, QueryPolicy::Set(String::new()));
+        assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+        assert!(outcome.focus && outcome.search && outcome.invalidate_results);
+        assert_eq!(
+            outcome.toasts,
+            vec![
+                multi_launcher::commands::ToastPolicy::Launched(action.label.clone()),
+                multi_launcher::commands::ToastPolicy::Success("Reloaded notes".into()),
+            ]
+        );
+        assert_eq!(
+            outcome.favorite_log,
+            multi_launcher::commands::FavoriteLogPolicy::None
+        );
+
+        let settings = external_launch::Settings {
+            clear_query_after_run: false,
+            hide_after_run: false,
+            ..settings
+        };
+        let outcome = note_reload_success_outcome(&action, &settings);
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
     }
 
     #[test]

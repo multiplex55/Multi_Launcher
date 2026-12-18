@@ -308,11 +308,49 @@ pub(super) fn bare_notes_query(query: &str) -> bool {
 }
 
 fn installed_note_root_query(row: &Action) -> bool {
-    row.args.is_none() && matches!(row.action.as_str(),
-        "query:note search " | "query:note list" | "query:note backlinks " | "query:note mentions " | "query:note templates" |
-        "query:note template list" | "query:note new " | "query:note add " |
-        "query:note create " | "query:note alias " | "query:note aliases" |
-        "query:note open " | "query:note today" | "query:note rm ")
+    row.args.is_none()
+        && (matches!(row.action.as_str(),
+            "query:note search " | "query:note list" | "query:note backlinks " | "query:note mentions " | "query:note templates" |
+            "query:note template list" | "query:note new " | "query:note add " |
+            "query:note create " | "query:note alias " | "query:note aliases" |
+            "query:note open " | "query:note today" | "query:note rm ")
+            || note_reload_action_is_stock(row))
+}
+
+/// The one argument-free Notes reload completion admitted by the stock plugin.
+pub(super) fn note_reload_action() -> Option<Action> {
+    multi_launcher::plugins::note::note_command_suggestions(true, true, true)
+        .into_iter()
+        .find(|action| {
+            action.args.is_none()
+                && matches!(
+                    multi_launcher::commands::parse_action(action),
+                    Ok(multi_launcher::commands::Command::Note(
+                        multi_launcher::commands::NoteCommand::Reload
+                    ))
+                )
+        })
+}
+
+pub(super) fn note_reload_action_is_stock(action: &Action) -> bool {
+    note_reload_action().as_ref() == Some(action)
+}
+
+pub(super) fn note_reload_query_is_stock_completion(query: &str) -> bool {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    if effective.trim().is_empty() {
+        return true;
+    }
+    let mut words = effective.split_whitespace();
+    let Some(prefix) = words.next() else {
+        return false;
+    };
+    let Some(second) = words.next() else {
+        return bare_notes_query(prefix);
+    };
+    words.next().is_none()
+        && (prefix.eq_ignore_ascii_case("note") || prefix.eq_ignore_ascii_case("notes"))
+        && "reload".starts_with(&second.to_ascii_lowercase())
 }
 
 pub(super) fn note_relationship_query(effective: &str) -> bool {
@@ -1597,13 +1635,14 @@ mod tests {
     fn bare_notes_publish_installed_stock_rows_and_require_explicit_selection() {
         use super::super::{LauncherSearchResults, QuerySelectionMove, notes_provider_row_is_current};
         use multi_launcher::commands::{Command, parse_action};
+        use multi_launcher::plugin::Plugin;
         let catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
         let providers = &catalog.providers;
         let notes = &providers.quick_notes as &dyn Plugin;
         let mut results = LauncherSearchResults::default();
         let expected = [
             "note:dialog", "query:note search ", "query:note list", "query:note backlinks ", "query:note mentions ", "query:note templates", "query:note new ",
-            "query:note add ", "query:note open ", "query:note today", "query:note rm ",
+            "query:note add ", "query:note open ", "query:note today", "query:note rm ", "note:reload",
             "note:unused_assets",
         ];
         for query in ["note", "NoTeS", "kind:note note"] {
@@ -1621,6 +1660,14 @@ mod tests {
                 assert!(!notes_provider_row_is_current(providers, query, &forged, None, None));
                 if row.action.starts_with("query:") {
                     assert!(matches!(parse_action(row), Ok(Command::Query(_))));
+                    assert!(providers.note_query_row(&effective, row, true));
+                    assert!(!providers.note_query_row("note list", row, true));
+                } else if row.action == "note:reload" {
+                    assert_eq!(Some(row.clone()), super::note_reload_action());
+                    assert!(matches!(
+                        parse_action(row),
+                        Ok(Command::Note(multi_launcher::commands::NoteCommand::Reload))
+                    ));
                     assert!(providers.note_query_row(&effective, row, true));
                     assert!(!providers.note_query_row("note list", row, true));
                 }
@@ -1653,9 +1700,18 @@ mod tests {
         assert!(commands.iter().all(|row| canonical.contains(row)));
         for label in ["note", "note add", "note alias", "note aliases", "note create", "note new",
             "note list", "note open", "note search", "note today", "note rm", "note templates",
-            "note template list", "note backlinks", "note mentions", "notes unused"] {
+            "note template list", "note backlinks", "note mentions", "note reload", "notes unused"] {
             assert!(commands.iter().any(|row| row.label == label), "{label}");
         }
+        let reload = super::note_reload_action().expect("stock Notes reload completion");
+        let reload_position = canonical.iter().position(|row| row == &reload).unwrap();
+        assert!(reload_position > canonical.iter().position(|row| row.action == "query:note rm ").unwrap());
+        assert!(reload_position < canonical.iter().position(|row| row.action == "note:unused_assets").unwrap());
+        let root = multi_launcher::plugins::note::note_root_actions(true, true);
+        let root_reload_position = root.iter().position(|row| row == &reload).unwrap();
+        assert!(root_reload_position > root.iter().position(|row| row.action == "query:note rm ").unwrap());
+        assert!(root_reload_position < root.iter().position(|row| row.action == "note:unused_assets").unwrap());
+        assert!(reload.args.is_none());
         assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note links" | "note link" | "note graph")));
         assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
         let denied = HashMap::from([("notes".to_owned(), Vec::new())]);
@@ -1681,6 +1737,21 @@ mod tests {
                 assert!(outcome.toasts.is_empty());
             }
         }
+        for query in ["note", "note reload", "note re", "notes rel"] {
+            let rows = providers.quick_notes.search(query);
+            assert!(rows.contains(&reload), "{query}");
+            assert!(providers.note_query_row(query, &reload, true));
+            let mut forged = reload.clone();
+            forged.label.push('!');
+            assert!(!providers.note_query_row(query, &forged, true));
+            forged = reload.clone();
+            forged.args = Some("{}".into());
+            assert!(!providers.note_query_row(query, &forged, true));
+        }
+        assert!(providers.quick_notes.search("note reload extra").is_empty());
+        let stale_reload = providers.quick_notes.search("note reload").remove(0);
+        providers.quick_notes.search("note create");
+        assert!(!providers.note_query_row("note reload", &stale_reload, true));
         let stale = providers.quick_notes.search("note add").remove(0);
         providers.quick_notes.search("note create");
         assert!(!providers.note_query_row("note add", &stale, true));
@@ -1714,6 +1785,36 @@ mod tests {
         assert!(providers.quick_notes.search("note aliases").is_empty());
         assert!(super::super::unused_note_assets::current_provider("notes unused",
             &providers.quick_notes.search("notes unused")[0], Some(&enabled), None));
+    }
+
+    #[test]
+    fn note_reload_cached_completion_uses_only_stock_prefixes_and_browse() {
+        for query in [
+            "",
+            "note",
+            "notes",
+            "note r",
+            "NOTE rel",
+            "notes reload",
+            "kind:note note rel",
+        ] {
+            assert!(
+                super::note_reload_query_is_stock_completion(query),
+                "{query}"
+            );
+        }
+        for query in [
+            "reload",
+            "note reload extra",
+            "notes reload extra",
+            "note reloadx",
+            "note new",
+        ] {
+            assert!(
+                !super::note_reload_query_is_stock_completion(query),
+                "{query}"
+            );
+        }
     }
 
     #[test]

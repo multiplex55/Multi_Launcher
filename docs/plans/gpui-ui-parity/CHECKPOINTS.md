@@ -4299,3 +4299,7 @@ The parsed Find path is limited to the first parsed paragraph, including soft an
 ## G15 Calculation Pad Reference selector-only local palette
 
 The selector-only local palette has focused fast-dev verification: binary run `5823619a-78f7-4f80-997c-2a8906042ae6` passed 5/5, and library baseline run `e8b9c3ed-c83a-4c3d-9b8f-e3f21c51c6fc` passed 1/1. Review reported no production findings. Hosted forced-focus coverage does not prove native keyboard reachability or accessibility state. Matched native visuals at compact and 1516 × 937 sizes, keyboard reachability, and accessibility remain pending. Preserve the ordered P0 and G07/G11 native replay queue. [Validation](VALIDATION_LOG.md#g15-calculation-pad-reference-selector-only-local-palette) · [Reference criteria](gui/calculation-pad-reference.md) · [Current continuation](STATUS.md)
+
+## P0.09/G05+G12 GPUI Notes Reload
+
+GPUI admits the stock Notes Reload command through its typed Search handler. Queued work is revoked on focus loss or native deactivation; a dirty draft is retained and refresh is deferred. The worker reported 12/12 focused cases plus 1/1 isolated focus case, without run IDs or exact commands. Independent re-review is clear. The locked release build is still running, so no build success is recorded; native Notes Reload replay remains pending. Stop at this checkpoint with no successor source slice, preserving the ordered P0 and G07/G11 native replay queue. [Validation](VALIDATION_LOG.md#p009g05g12-gpui-notes-reload) · [Current continuation](STATUS.md)

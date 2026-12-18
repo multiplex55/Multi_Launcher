@@ -5205,3 +5205,11 @@ The parsed Note Editor Find path is limited to the first parsed paragraph and tr
 The selector-only local palette is implemented. Fast-dev binary run `5823619a-78f7-4f80-997c-2a8906042ae6` passed 5/5; the supplied receipt did not include its exact command, filter, or candidate/source SHA. Library baseline run `e8b9c3ed-c83a-4c3d-9b8f-e3f21c51c6fc` passed 1/1 with `--lib --build-jobs 1` and filter `reference_api_keyboard_search_and_related_navigation_preserve_the_pad`; its build took 9m15. Test execution duration and candidate/source SHA were not supplied. Review reported no production findings.
 
 This hosted/focused evidence does not establish native keyboard reachability or accessibility-tree state; forced focus in a hosted test is not native input evidence. Matched native visual comparison at compact and 1516 × 937 sizes, native keyboard reachability, and accessibility-state verification remain pending. No native acceptance or full G15 acceptance is claimed.
+
+## P0.09/G05+G12 GPUI Notes Reload
+
+GPUI admits the stock Notes Reload command through the typed Search handler. Queued reload work is revoked on focus loss or native deactivation. If a dirty draft owns Notes, the draft is kept and refresh is deferred.
+
+The worker reported 12/12 focused cases and 1/1 isolated focus case. Test run IDs, exact commands/selectors, timings, and candidate identity were not supplied. Independent re-review is clear. The worker verified `cargo build --locked --release -p multi_launcher --bin multi_launcher` passed in 15m 23s with four existing `vendor/image` warnings.
+
+**Native gate pending.** The Notes Reload replay has not run. Keep it pending and preserve the ordered P0 and G07/G11 native replay queue. No successor source slice is authorized at this checkpoint.

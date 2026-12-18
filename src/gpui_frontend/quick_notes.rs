@@ -49,6 +49,13 @@ fn notes_wake_reprojects(query: &str, omni_allowed: bool, link_allowed: bool) ->
         || (link_allowed && super::link_search::needs_note_snapshot(&effective))
 }
 
+pub(super) fn refresh_from_notes_wake(
+    view: &Entity<QuickNotesView>,
+    cx: &mut App,
+) {
+    view.update(cx, |view, cx| view.refresh(cx));
+}
+
 // A watcher wake can insert Templates into an already navigable bare menu.
 // Only carry the selected command across this synchronous republication.
 struct BareNotesSelection {
@@ -1907,10 +1914,7 @@ impl QuickNotesView {
                 }
                 self.draft = None;
                 self.message = None;
-                if self.reload_requested {
-                    self.reload_requested = false;
-                    self.refresh(cx);
-                }
+                self.settle_deferred_reload(cx);
                 self.filter.focus_handle(cx).focus(window, cx);
             } else {
                 self.close(window, cx);
@@ -2086,6 +2090,11 @@ impl QuickNotesView {
         })
         .detach();
         cx.notify();
+    }
+    fn settle_deferred_reload(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.reload_requested) {
+            self.refresh(cx);
+        }
     }
     fn begin_edit(&mut self, original: Option<Note>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.draft.is_some() || !self.current(window, cx) {
@@ -3154,16 +3163,13 @@ impl Render for QuickNotesView {
                                 .label("Cancel")
                                 .disabled(self.pending || self.rehosting)
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    if view.current(window, cx) && !view.pending {
-                                        view.draft = None;
-                                        view.message = None;
-                                        if view.reload_requested {
-                                            view.reload_requested = false;
-                                            view.refresh(cx);
-                                        }
-                                        view.filter.focus_handle(cx).focus(window, cx);
-                                        cx.notify();
-                                    }
+                                     if view.current(window, cx) && !view.pending {
+                                         view.draft = None;
+                                         view.message = None;
+                                         view.settle_deferred_reload(cx);
+                                         view.filter.focus_handle(cx).focus(window, cx);
+                                         cx.notify();
+                                     }
                                 })),
                         )
                         .child(presentation_action),
@@ -3577,7 +3583,7 @@ impl RootWindow {
                             return;
                         }
                         if let Some(view) = root.quick_notes_view.clone() {
-                            view.update(cx, |view, cx| view.refresh(cx));
+                            refresh_from_notes_wake(&view, cx);
                         }
                         root.note_editors.refresh_backlinks(cx);
                         root.refresh_dashboard_recent_notes(true, cx);
@@ -3714,7 +3720,7 @@ impl RootWindow {
 mod tests {
     use super::super::note_editor;
     use super::{
-        browse_menu_optional_actions, browse_todo_menu_item, browse_todo_menu_label,
+        Draft, HashWakeSignal, NotePlugin, browse_menu_optional_actions, browse_todo_menu_item, browse_todo_menu_label,
         current_provider, draft_blocks, fit_browse_context_menu, notes_owner_needed,
         notes_wake_reprojects, row_receipt_current, stage_list_scroll,
     };
@@ -3723,6 +3729,7 @@ mod tests {
         size,
     };
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     struct BrowseTodoMenuHost {
         menu: Option<Entity<PopupMenu>>,
@@ -4125,6 +4132,245 @@ mod tests {
         assert!(draft_blocks(false, Some("saved"), "changed"));
         assert!(draft_blocks(true, Some("saved"), "saved"));
         assert!(draft_blocks(false, Some(""), "new note"));
+    }
+
+    struct QuickNotesWakeHost {
+        view: Entity<super::QuickNotesView>,
+    }
+
+    impl QuickNotesWakeHost {
+        fn new(
+            window: &mut Window,
+            cx: &mut Context<Self>,
+            note_owner: Arc<std::sync::Mutex<Option<Arc<NotePlugin>>>>,
+            reload_error: Arc<std::sync::Mutex<Option<String>>>,
+            notes_wake: Arc<HashWakeSignal>,
+        ) -> Self {
+            let view = cx.new(|cx| {
+                super::QuickNotesView::new(
+                    window,
+                    cx,
+                    super::super::WeakEntity::new_invalid(),
+                    None,
+                    Arc::new(super::super::quick_notes_host::HostAuthority::default()),
+                    super::super::RootVisibility::new(),
+                    Arc::new(super::super::RestartAdmission::default()),
+                    multi_launcher::settings::NoteSettings::default(),
+                    note_owner,
+                    reload_error,
+                    notes_wake,
+                )
+            });
+            Self { view }
+        }
+    }
+
+    impl Render for QuickNotesWakeHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    struct NoopWake;
+
+    impl std::task::Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    #[test]
+    fn note_reload_wakes_actual_dirty_quick_notes_and_settles_after_draft_cancel() {
+        use std::future::Future as _;
+        use std::task::{Context as TaskContext, Poll, Waker};
+
+        const CHILD_ENV: &str = "ML_GPUI_NOTES_DRAFT_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let notes_dir = std::path::PathBuf::from(
+                std::env::var_os("ML_NOTES_DIR").expect("disposable Notes directory"),
+            );
+            multi_launcher::plugins::note::refresh_cache().unwrap();
+            let old_version = multi_launcher::plugins::note::note_version();
+            let original = multi_launcher::plugins::note::note_cache_snapshot_with_version()
+                .unwrap()
+                .1
+                .into_iter()
+                .find(|note| note.slug == "alpha")
+                .expect("initial disposable Note");
+            let baseline = original.content.clone();
+            let dirty_text = "# Alpha\n\nUnpublished Quick Notes draft";
+            let note_owner: Arc<std::sync::Mutex<Option<Arc<NotePlugin>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let reload_error = Arc::new(std::sync::Mutex::new(None));
+            let notes_wake = Arc::new(HashWakeSignal::default());
+            let wake_for_view = notes_wake.clone();
+            let owner_for_view = note_owner.clone();
+            let error_for_view = reload_error.clone();
+            let mut app = gpui_test::TestAppContext::single();
+            app.update(gpui_kit::init);
+            let handle = app.open_window(
+                size(px(480.0), px(320.0)),
+                move |window, cx| {
+                    QuickNotesWakeHost::new(
+                        window,
+                        cx,
+                        owner_for_view,
+                        error_for_view,
+                        wake_for_view,
+                    )
+                },
+            );
+            let mut visual =
+                gpui_test::VisualTestContext::from_window(handle.into(), &app);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let view = handle
+                .update(&mut app, |host, window, cx| {
+                    host.view.update(cx, |view, cx| {
+                    view.draft = Some(Draft {
+                        original: Some(original.clone()),
+                        baseline: baseline.clone(),
+                    });
+                    view.body.update(cx, |body, cx| {
+                        body.set_value(dirty_text.to_owned(), window, cx)
+                    });
+                    assert!(draft_blocks(
+                        false,
+                        Some(&baseline),
+                        view.body.read(cx).value().as_str(),
+                    ));
+                    });
+                    host.view.clone()
+                })
+                .unwrap();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+
+            std::fs::write(
+                notes_dir.join("alpha.md"),
+                "# Alpha\n\nExternal update from another editor",
+            )
+            .unwrap();
+            let action = super::super::search_providers::note_reload_action()
+                .expect("stock Note reload action");
+            let mut effects = 0;
+            let work = super::super::execute_checked_note_reload(
+                &action,
+                || true,
+                |action| {
+                    effects += 1;
+                    multi_launcher::launcher::launch_action(action)
+                        .map_err(|error| error.to_string())
+                },
+                || {
+                    super::super::record_note_reload_history(
+                        &action,
+                        "note reload",
+                        multi_launcher::commands::ActivationSource::Enter,
+                        10,
+                    )
+                },
+            );
+            let waker = Waker::from(Arc::new(NoopWake));
+            let mut wake_context = TaskContext::from_waker(&waker);
+            let mut wake_wait = Box::pin(notes_wake.wait());
+            assert!(matches!(
+                wake_wait.as_mut().poll(&mut wake_context),
+                Poll::Pending
+            ));
+            let work = super::super::settle_note_reload_wake(work, &notes_wake);
+            let super::super::NoteReloadWork::Succeeded(bookkeeping) = work else {
+                panic!("disposable Note reload did not succeed");
+            };
+            assert_eq!(effects, 1);
+            assert!(bookkeeping.history_error.is_none());
+            assert_eq!(bookkeeping.usage_result, Ok(1));
+            let history = multi_launcher::history::get_history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].query, "note reload");
+            assert_eq!(history[0].action, action);
+            assert_eq!(
+                multi_launcher::usage::load_usage(multi_launcher::usage::USAGE_FILE)
+                    .unwrap()
+                    .get("note:reload"),
+                Some(&1)
+            );
+            assert!(matches!(
+                wake_wait.as_mut().poll(&mut wake_context),
+                Poll::Ready(true)
+            ));
+            assert_eq!(
+                multi_launcher::plugins::note::note_version(),
+                old_version + 1
+            );
+
+            *note_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::new(NotePlugin::new()));
+            app.update(|cx| super::refresh_from_notes_wake(&view, cx));
+            handle.update(&mut app, |host, _, cx| {
+                host.view.update(cx, |view, cx| {
+                    assert!(view.reload_requested);
+                    assert!(!view.loading);
+                    assert!(view.draft.is_some());
+                    assert_eq!(view.body.read(cx).value().as_str(), dirty_text);
+                    assert!(draft_blocks(
+                        false,
+                        Some(&baseline),
+                        view.body.read(cx).value().as_str(),
+                    ));
+                });
+            }).unwrap();
+
+            handle.update(&mut app, |host, _, cx| {
+                host.view.update(cx, |view, cx| {
+                    view.draft = None;
+                    view.settle_deferred_reload(cx);
+                    assert!(!view.reload_requested);
+                    assert!(view.loading);
+                });
+            }).unwrap();
+            app.run_until_parked();
+            handle.update(&mut app, |host, _, cx| {
+                host.view.update(cx, |view, _| {
+                    assert!(!view.loading);
+                    assert!(view.draft.is_none());
+                    assert_eq!(view.version, multi_launcher::plugins::note::note_version());
+                    assert_eq!(
+                        view.rows
+                            .iter()
+                            .find(|row| row.note.slug == "alpha")
+                            .unwrap()
+                            .note
+                            .content,
+                        "# Alpha\n\nExternal update from another editor"
+                    );
+                });
+            }).unwrap();
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let notes_dir = directory.path().join("notes");
+        let templates_dir = directory.path().join("templates");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&templates_dir).unwrap();
+        std::fs::write(notes_dir.join("alpha.md"), "# Alpha\n\nOriginal").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gpui_frontend::quick_notes::tests::note_reload_wakes_actual_dirty_quick_notes_and_settles_after_draft_cancel",
+                "--nocapture",
+            ])
+            .current_dir(directory.path())
+            .env(CHILD_ENV, "1")
+            .env("ML_NOTES_DIR", &notes_dir)
+            .env("ML_NOTE_TEMPLATES_DIR", &templates_dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "isolated Quick Notes reload test failed:\n{stdout}\n{stderr}"
+        );
     }
 
     #[test]
