@@ -1,5 +1,7 @@
 # File Operations Center
 
+The [G11 draft checkpoint](../VALIDATION_LOG.md#g11-file-operations-draft-authoring-checkpoint) adds checked Copy, Move and Duplicate authoring, ordered source selection, destination and verification controls. Focused tests passed 42/42 in the authorized environment and independent re-review cleared the batch. Native draft authoring, queue and recovery acceptance remain pending.
+
 The [post-correction paired replay](../VALIDATION_LOG.md#file-operations-paired-rehost-replay-2026-12-19) verified GPUI direct Pop Out/Dock draft and review retention and picker cancellation. Stock native retention and Dock, GPUI hidden-root/tray rollback, and broader workflows remain pending.
 
 The direct GPUI host now exposes checked manual Pop Out and Dock with retained draft, review and source. Destination checks, source authority and rollback have focused evidence and architectural re-review. Native post-correction replay and broader Copy/Move, Queue and History remain pending. [Validation receipt](../VALIDATION_LOG.md#file-operations-direct-rehost-implementation)

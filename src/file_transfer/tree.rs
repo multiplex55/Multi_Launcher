@@ -211,6 +211,24 @@ pub fn inspect_source_tree(
     )
 }
 
+/// Check picker kind when admitting each root, before enumerating descendants.
+/// An unavailable path remains a blocked review row, just like an ordinary source.
+pub fn inspect_picked_source_tree(
+    paths: &[PathBuf],
+    kind: EntryKind,
+    cancellation: &ScanCancellation,
+) -> Result<SourceTree, SourceTreeError> {
+    inspect_expected_with_budget(
+        paths,
+        RootAdmission::Picked(kind),
+        cancellation,
+        Budget {
+            entries: MAX_ENTRIES,
+            bytes: MAX_METADATA_BYTES,
+        },
+    )
+}
+
 /// Admit the reviewed roots before opening any of their descendants.
 pub(crate) fn inspect_exact_source_tree(
     expected: &[EntrySnapshot],
@@ -219,7 +237,7 @@ pub(crate) fn inspect_exact_source_tree(
     let paths: Vec<_> = expected.iter().map(EntrySnapshot::path).collect();
     inspect_expected_with_budget(
         &paths,
-        Some(expected),
+        RootAdmission::Exact(expected),
         cancellation,
         Budget {
             entries: MAX_ENTRIES,
@@ -233,12 +251,18 @@ fn inspect_with_budget(
     cancellation: &ScanCancellation,
     budget: Budget,
 ) -> Result<SourceTree, SourceTreeError> {
-    inspect_expected_with_budget(paths, None, cancellation, budget)
+    inspect_expected_with_budget(paths, RootAdmission::Ordinary, cancellation, budget)
+}
+
+enum RootAdmission<'a> {
+    Ordinary,
+    Picked(EntryKind),
+    Exact(&'a [EntrySnapshot]),
 }
 
 fn inspect_expected_with_budget(
     paths: &[PathBuf],
-    expected: Option<&[EntrySnapshot]>,
+    admission: RootAdmission<'_>,
     cancellation: &ScanCancellation,
     mut budget: Budget,
 ) -> Result<SourceTree, SourceTreeError> {
@@ -254,9 +278,18 @@ fn inspect_expected_with_budget(
     for (index, path) in paths.iter().enumerate() {
         check_cancel(cancellation).map_err(|_| SourceTreeError::Cancelled)?;
         let entry = observed(path, inspect_source(path, cancellation))?;
-        if let Some(expected) = expected
-            && !matches!(&entry, SourceObservation::Ready(actual) if expected.get(index) == Some(actual))
-        {
+        let admitted = match (&admission, &entry) {
+            (RootAdmission::Ordinary, _) => true,
+            (RootAdmission::Picked(_), SourceObservation::Unavailable(_)) => true,
+            (RootAdmission::Picked(kind), SourceObservation::Ready(actual)) => {
+                actual.metadata().kind == *kind
+            }
+            (RootAdmission::Exact(expected), SourceObservation::Ready(actual)) => {
+                expected.get(index) == Some(actual)
+            }
+            (RootAdmission::Exact(_), SourceObservation::Unavailable(_)) => false,
+        };
+        if !admitted {
             return Err(SourceTreeError::Changed(path.clone()));
         }
         if let SourceObservation::Ready(entry) = &entry
@@ -330,6 +363,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_operations_center_rejects_file_replaced_by_folder_before_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("picked.txt");
+        fs::write(&selected, b"selected").unwrap();
+        let cancel = ScanCancellation::new();
+        fs::rename(&selected, root.path().join("original")).unwrap();
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("unrelated.txt"), b"foreign").unwrap();
+        // A single-entry budget would fail with Limit if the replacement were opened.
+        let result = inspect_expected_with_budget(
+            std::slice::from_ref(&selected),
+            RootAdmission::Picked(EntryKind::File),
+            &cancel,
+            Budget { entries: 1, bytes: MAX_METADATA_BYTES },
+        );
+        assert!(matches!(result, Err(SourceTreeError::Changed(path)) if path == selected));
+    }
+
+    #[test]
     fn downloads_triage_transfer_rejects_replaced_root_before_enumerating_children() {
         let root = tempfile::tempdir().unwrap();
         let selected = root.path().join("selected");
@@ -341,7 +393,7 @@ mod tests {
         std::fs::write(selected.join("unrelated.txt"), b"foreign").unwrap();
         let result = inspect_expected_with_budget(
             std::slice::from_ref(&selected),
-            Some(std::slice::from_ref(&expected)),
+            RootAdmission::Exact(std::slice::from_ref(&expected)),
             &cancellation,
             Budget {
                 entries: 1,

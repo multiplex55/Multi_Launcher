@@ -1,5 +1,7 @@
 # MkMacro Action Editor
 
+The [paired Run Program replay](../VALIDATION_LOG.md#paired-run-program-authoring-replay-2026-12-19) observed step authoring and Save in both frontends and GPUI Cancel. Stock Cancel and saved Program conversion remain pending. No program executed.
+
 G19 owns `mkmacro-action-editor`. A current step edit or configurable [Action Catalog](mkmacro-action-catalog.md) selection opens the retained action editor. `ActionEditorState` owns a typed local action draft and existing child pickers/test effects. The existing macro editor mutation applies accepted changes to the bound draft.
 
 | Criterion | Source-backed behavior |

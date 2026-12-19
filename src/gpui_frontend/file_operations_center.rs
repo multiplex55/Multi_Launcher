@@ -1,11 +1,12 @@
-//! Retained File Operations Center. Only the shared read-only Duplicate planner is available.
+//! Retained File Operations Center. Draft editing and shared read-only transfer review.
 use super::*;
+use gpui_kit::{base::RadioGroup, component::radio::Radio};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     file_operations::ScanCancellation,
     file_transfer::{
         EntryKind, ReviewState, SourceObservation, TransferAction, TransferDraft, TransferReview,
-        inspect_source, inspect_source_tree, recheck_source_metadata, review_transfer,
+        inspect_picked_source_tree, inspect_source_tree, recheck_source_metadata, review_transfer,
     },
     plugin::Plugin,
     plugins::file_operations::FileOperationsPlugin,
@@ -13,7 +14,7 @@ use multi_launcher::{
 use std::path::PathBuf;
 use utility_mount::{MountOwner, MountReceipt};
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::FileOperationsCenter;
-pub(super) const WAIT: &str = "Wait for File Operations to finish changing windows or choosing a file.";
+pub(super) const WAIT: &str = "Wait for File Operations to finish changing windows or choosing a path.";
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 420.,
     height: 320.,
@@ -46,29 +47,42 @@ pub(super) fn provider_is_current(
     .any(|(name, current)| name == "file_operations" && current == *action)
 }
 
-fn review_duplicate(path: &PathBuf, cancel: &ScanCancellation) -> Result<TransferReview, String> {
-    // Reject folders before requesting a tree. A replacement during observation
-    // must not silently turn this single-file review into a different proposal.
-    let expected = inspect_source(path, cancel).map_err(|err| err.to_string())?;
-    if expected.metadata().kind != EntryKind::File {
-        return Err("Choose a single file for Duplicate review.".into());
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActionKind {
+    #[default]
+    Copy,
+    Move,
+    Duplicate,
+}
+
+#[derive(Clone, Copy)]
+enum PickerKind {
+    Files,
+    Folder,
+    Destination,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewRequest {
+    sources: Vec<PathBuf>,
+    expected_kind: Option<EntryKind>,
+    transfer: TransferDraft,
+}
+
+fn review_draft(request: &ReviewRequest, cancel: &ScanCancellation) -> Result<TransferReview, String> {
+    // File picks must not silently expand into trees. File Search can supply either kind.
+    let tree = match request.expected_kind {
+        Some(kind) => inspect_picked_source_tree(&request.sources, kind, cancel),
+        None => inspect_source_tree(&request.sources, cancel),
     }
-    let tree =
-        inspect_source_tree(std::slice::from_ref(path), cancel).map_err(|err| err.to_string())?;
-    if !matches!(tree.entries(), [entry] if matches!(entry.observation(), SourceObservation::Ready(current) if current == &expected))
-    {
-        return Err("The selected file changed. Review the selection again.".into());
-    }
-    let review = review_transfer(
-        Arc::new(tree),
-        TransferDraft {
-            action: TransferAction::Duplicate,
-            verify: false,
-        },
-        cancel,
-    )
     .map_err(|err| err.to_string())?;
-    recheck_source_metadata(&expected, cancel).map_err(|err| err.to_string())?;
+    let review = review_transfer(Arc::new(tree), request.transfer.clone(), cancel)
+        .map_err(|err| err.to_string())?;
+    for root in review.source().entries().iter().filter(|entry| entry.parent().is_none()) {
+        if let SourceObservation::Ready(entry) = root.observation() {
+            recheck_source_metadata(entry, cancel).map_err(|err| err.to_string())?;
+        }
+    }
     Ok(review)
 }
 
@@ -81,7 +95,12 @@ struct Ticket {
 #[derive(Default)]
 struct Draft {
     revision: u64,
-    source: Option<PathBuf>,
+    sources: Vec<PathBuf>,
+    expected_kind: Option<EntryKind>,
+    action: ActionKind,
+    destination: Option<PathBuf>,
+    verify: bool,
+    review_page: usize,
     picker: Option<Arc<AtomicBool>>,
     pending: Option<ScanCancellation>,
     review: Option<TransferReview>,
@@ -103,12 +122,29 @@ impl Draft {
             cancel.cancel();
         }
         self.review = None;
+        self.review_page = 0;
         self.notice = None;
         self.revision = self.revision.wrapping_add(1);
     }
     fn select(&mut self, source: PathBuf) {
         self.invalidate();
-        self.source = Some(source);
+        self.sources = vec![source];
+        self.expected_kind = None;
+    }
+    fn edit(&mut self, action: ActionKind, verify: bool) {
+        if self.action != action || self.verify != verify {
+            self.invalidate();
+            self.action = action;
+            self.verify = verify;
+        }
+    }
+    fn transfer(&self) -> Option<TransferDraft> {
+        let action = match self.action {
+            ActionKind::Copy => TransferAction::CopyTo(self.destination.clone()?),
+            ActionKind::Move => TransferAction::MoveTo(self.destination.clone()?),
+            ActionKind::Duplicate => TransferAction::Duplicate,
+        };
+        Some(TransferDraft { action, verify: self.verify })
     }
     fn commit_native(&mut self, presentation: Presentation, foreground: bool, path: &PathBuf) -> bool {
         if presentation != Presentation::Activating || !foreground || self.picker.is_some() || self.pending.is_some() {
@@ -117,7 +153,13 @@ impl Draft {
         self.select(path.clone());
         true
     }
-    fn finish_picker(&mut self, lease: &Arc<AtomicBool>, current: bool, selected: Option<PathBuf>) {
+    fn finish_picker(
+        &mut self,
+        lease: &Arc<AtomicBool>,
+        current: bool,
+        kind: PickerKind,
+        selected: Option<Vec<PathBuf>>,
+    ) {
         if !self
             .picker
             .as_ref()
@@ -126,32 +168,49 @@ impl Draft {
             return;
         }
         self.picker = None;
-        if current && let Some(source) = selected {
-            self.select(source);
+        let Some(paths) = selected.filter(|paths| current && !paths.is_empty()) else { return; };
+        self.invalidate();
+        match kind {
+            PickerKind::Files => {
+                self.sources = paths;
+                self.expected_kind = Some(EntryKind::File);
+            }
+            PickerKind::Folder => {
+                self.sources = vec![paths[0].clone()];
+                self.expected_kind = Some(EntryKind::Directory);
+            }
+            PickerKind::Destination => self.destination = Some(paths[0].clone()),
         }
     }
     fn begin_review(
         &mut self,
         mount: MountIdentity,
-    ) -> Option<(Ticket, PathBuf, ScanCancellation)> {
+    ) -> Option<(Ticket, ReviewRequest, ScanCancellation)> {
         if self.pending.is_some() || self.picker.is_some() {
             return None;
         }
-        let path = self.source.clone()?;
+        if self.sources.is_empty() { return None; }
+        let request = ReviewRequest {
+            transfer: self.transfer()?,
+            sources: self.sources.clone(),
+            expected_kind: self.expected_kind,
+        };
         self.invalidate();
         let cancel = ScanCancellation::new();
         self.pending = Some(cancel.clone());
-        Some((self.ticket(mount), path, cancel))
+        Some((self.ticket(mount), request, cancel))
     }
     fn finish_review(
         &mut self,
         mount: MountIdentity,
         ticket: Ticket,
-        path: &PathBuf,
+        request: &ReviewRequest,
         result: Result<TransferReview, String>,
     ) {
         if ticket != self.ticket(mount)
-            || self.source.as_ref() != Some(path)
+            || self.sources != request.sources
+            || self.expected_kind != request.expected_kind
+            || self.transfer().as_ref() != Some(&request.transfer)
             || self.pending.take().is_none()
         {
             return;
@@ -355,7 +414,14 @@ impl FileOperationsCenterView {
         cx.notify();
     }
 
-    fn choose(&mut self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit(&mut self, ticket: Ticket, action: ActionKind, verify: bool, cx: &mut Context<Self>) {
+        if self.current(ticket, cx) && self.draft.picker.is_none() && self.draft.pending.is_none() {
+            self.draft.edit(action, verify);
+            cx.notify();
+        }
+    }
+
+    fn choose(&mut self, ticket: Ticket, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(ticket, cx) || self.draft.picker.is_some() || self.draft.pending.is_some()
             || window.has_active_dialog(cx)
         {
@@ -376,7 +442,7 @@ impl FileOperationsCenterView {
             .flatten()
             .filter(|n| Some(*n) == self.native)
         else {
-            self.draft.notice = Some("Activate File Operations before choosing a file.".into());
+            self.draft.notice = Some("Activate File Operations before choosing a path.".into());
             cx.notify();
             return;
         };
@@ -404,7 +470,10 @@ impl FileOperationsCenterView {
             {
                 return None;
             }
-            picker.pick_file()
+            match kind {
+                PickerKind::Files => picker.pick_files(),
+                PickerKind::Folder | PickerKind::Destination => picker.pick_folder().map(|path| vec![path]),
+            }
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -425,12 +494,12 @@ impl FileOperationsCenterView {
                         Some(native),
                         popout,
                     );
-                view.draft.finish_picker(&active, current, path);
+                view.draft.finish_picker(&active, current, kind, path);
                 cx.notify();
             });
             if result.is_err() {
                 let _ = view.update(cx, |view, cx| {
-                    view.draft.finish_picker(&active, false, None);
+                    view.draft.finish_picker(&active, false, kind, None);
                     cx.notify();
                 });
             }
@@ -446,19 +515,19 @@ impl FileOperationsCenterView {
         let Some(permit) = self.admission.admit() else {
             return;
         };
-        let Some((issued, source, cancel)) = self.draft.begin_review(self.mount) else {
+        let Some((issued, request, cancel)) = self.draft.begin_review(self.mount) else {
             return;
         };
         let task = cx.background_executor().spawn(async move {
-            let review = review_duplicate(&source, &cancel);
-            (source, review)
+            let review = review_draft(&request, &cancel);
+            (request, review)
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
-            let (path, result) = task.await;
+            let (request, result) = task.await;
             let _ = weak.update(cx, |view, cx| {
                 if view.current(issued, cx) {
-                    view.draft.finish_review(view.mount, issued, &path, result);
+                    view.draft.finish_review(view.mount, issued, &request, result);
                     cx.notify();
                 }
             });
@@ -473,6 +542,41 @@ impl Render for FileOperationsCenterView {
         let ticket = self.draft.ticket(self.mount);
         let busy = self.draft.pending.is_some() || self.close_blocked();
         let root = self.root.clone();
+        let action = self.draft.action;
+        let verify = self.draft.verify;
+        let actions = RadioGroup::new("file-operations-action")
+            .flex().flex_wrap().gap_3().aria_label("Operation")
+            .children([
+                (ActionKind::Copy, "Copy", "file-operations-copy"),
+                (ActionKind::Move, "Move", "file-operations-move"),
+                (ActionKind::Duplicate, "Duplicate", "file-operations-duplicate"),
+            ].into_iter().map(|(kind, label, id)| {
+                let weak = cx.weak_entity();
+                Radio::new(id).checked(action == kind).disabled(busy)
+                    .accessibility_label(label).child(Label::new(label))
+                    .on_change(move |_, _, app| {
+                        let _ = weak.update(app, |view, cx| view.edit(ticket, kind, verify, cx));
+                    })
+            }));
+        let weak = cx.weak_entity();
+        let verification = Checkbox::new("file-operations-verify")
+            .accessibility_label("Verify copied data").checked(verify).disabled(busy)
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(verify))
+                .child(Label::new("Verify copied data")))
+            .on_change(move |state, _, _, app| {
+                let _ = weak.update(app, |view, cx| {
+                    view.edit(ticket, action, state == CheckboxState::Checked, cx);
+                });
+            });
+        let pickers = div().flex().flex_wrap().gap_2().children([
+            (PickerKind::Files, "Choose files…", "file-operations-choose"),
+            (PickerKind::Folder, "Choose folder…", "file-operations-folder"),
+            (PickerKind::Destination, "Choose destination…", "file-operations-destination"),
+        ].into_iter().map(|(kind, label, id)| {
+            Button::new(id).label(label).disabled(busy)
+                .on_click(cx.listener(move |view, _, window, cx| view.choose(ticket, kind, window, cx)))
+        }));
         let mut body = div()
             .id("file-operations-body")
             .flex()
@@ -482,29 +586,22 @@ impl Render for FileOperationsCenterView {
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(Label::new("Transfer draft"))
-            .child(Label::new("Duplicate"))
-            .child(
-                div().flex().child(
-                    Button::new("file-operations-choose")
-                        .label("Choose file…")
-                        .disabled(busy)
-                        .on_click(
-                            cx.listener(move |view, _, window, cx| view.choose(ticket, window, cx)),
-                        ),
-                ),
-            )
-            .child(Label::new(format!(
-                "Sources: {}",
-                usize::from(self.draft.source.is_some())
-            )));
-        if let Some(source) = &self.draft.source {
-            body =
-                body.child(Label::new(source.display().to_string()).id("file-operations-source"));
+            .child(actions)
+            .child(verification)
+            .child(pickers)
+            .child(Label::new(format!("Sources: {}", self.draft.sources.len())));
+        for (index, source) in self.draft.sources.iter().enumerate() {
+            body = body.child(Label::new(source.display().to_string())
+                .id(format!("file-operations-source-{index}")).whitespace_normal());
+        }
+        if let Some(destination) = &self.draft.destination {
+            body = body.child(Label::new(format!("Destination: {}", destination.display()))
+                .id("file-operations-destination-path").whitespace_normal());
         }
         let mut controls = div().flex().flex_wrap().gap_2().child(
             Button::new("file-operations-review")
                 .label("Review")
-                .disabled(busy || self.draft.source.is_none())
+                .disabled(busy || self.draft.sources.is_empty() || self.draft.transfer().is_none())
                 .on_click(cx.listener(move |view, _, _, cx| view.review(ticket, cx))),
         );
         if self.draft.pending.is_some() || self.draft.review.is_some() {
@@ -536,21 +633,43 @@ impl Render for FileOperationsCenterView {
         }
         if let Some(review) = &self.draft.review {
             body = body.child(Label::new("Review"));
-            if let [row] = review.rows()
-                && let Some(entry) = review.source().get(row.source())
-            {
+            const PAGE_ROWS: usize = 50;
+            let pages = review.rows().len().div_ceil(PAGE_ROWS).max(1);
+            let page = self.draft.review_page.min(pages - 1);
+            let page_button = |id: &'static str, label: &'static str, target: Option<usize>| {
+                Button::new(id).label(label).disabled(busy || target.is_none())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(target) = target
+                            && view.current(ticket, cx) && view.draft.picker.is_none()
+                            && view.draft.review.is_some() && view.draft.review_page == page
+                        {
+                            view.draft.review_page = target;
+                            cx.notify();
+                        }
+                    }))
+            };
+            body = body.child(div().flex().flex_wrap().gap_2()
+                .child(page_button("file-operations-prev", "Previous review page", page.checked_sub(1)))
+                .child(Label::new(format!("Page {} / {}", page + 1, pages)))
+                .child(page_button("file-operations-next", "Next review page", (page + 1 < pages).then_some(page + 1))));
+            for (index, row) in review.rows().iter().enumerate().skip(page * PAGE_ROWS).take(PAGE_ROWS) {
+                let Some(entry) = review.source().get(row.source()) else { continue; };
                 let state = match row.state() {
                     ReviewState::Vacant(_) => "Ready".to_owned(),
                     ReviewState::Blocked(reason) => format!("Blocked ({reason:?})"),
                     ReviewState::Conflict(_) => "Choose an action".to_owned(),
-                    _ => "Not ready".to_owned(),
+                    ReviewState::PlannedParent { .. } => "Parent will be created".to_owned(),
+                    ReviewState::WaitingParent { .. } => "Waiting for parent".to_owned(),
+                    ReviewState::Skipped => "Skipped".to_owned(),
+                    ReviewState::Replace(_) => "Replace".to_owned(),
+                    ReviewState::Merge { .. } => "Merge".to_owned(),
                 };
                 let target = row
                     .destination_path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "Destination unavailable".into());
                 let text = format!("{} → {} — {}", entry.path().display(), target, state);
-                body = body.child(Label::new(text).id("file-operations-review-row"));
+                body = body.child(Label::new(text).id(format!("file-operations-review-row-{index}")).whitespace_normal());
             }
         }
         div()
@@ -957,7 +1076,7 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{Draft, MountIdentity, Presentation, provider_is_current, review_duplicate, search_providers};
+    use super::{ActionKind, Draft, MountIdentity, PickerKind, Presentation, provider_is_current, review_draft, search_providers};
     use multi_launcher::file_transfer::{ReviewState, TransferAction};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -1024,9 +1143,9 @@ mod tests {
         assert_eq!(Presentation::Attached.rehost(true).rehost(false), Presentation::Attached);
         assert_eq!(Presentation::Closed.rehost(false), Presentation::Closed);
         assert_eq!(draft.ticket(mount(1)), previous);
-        assert_eq!(draft.source.as_ref(), Some(&first));
+        assert_eq!(draft.sources.first(), Some(&first));
         assert!(draft.commit_native(reuse, true, &exact));
-        assert_eq!(draft.source.as_deref().unwrap().as_os_str(), exact.as_os_str());
+        assert_eq!(draft.sources.first().unwrap().as_os_str(), exact.as_os_str());
         assert_ne!(draft.ticket(mount(1)), previous);
         assert!(!Presentation::Native.may_close(false, draft.ticket(mount(1)) == previous));
         assert!(!draft.commit_native(Presentation::Native, true, &first));
@@ -1036,6 +1155,7 @@ mod tests {
     #[test]
     fn native_picker_blocks_replacement_and_close_until_matching_lease_finishes() {
         let mut draft = Draft::default();
+        draft.edit(ActionKind::Duplicate, false);
         let old = PathBuf::from("fixtures/old");
         draft.select(old.clone());
         let lease = Arc::new(AtomicBool::new(true));
@@ -1045,10 +1165,10 @@ mod tests {
             assert!(!phase.may_close(draft.picker.is_some(), true));
             assert!(!phase.may_close(false, false));
         }
-        draft.finish_picker(&Arc::new(AtomicBool::new(true)), true, Some("wrong".into()));
+        draft.finish_picker(&Arc::new(AtomicBool::new(true)), true, PickerKind::Files, Some(vec!["wrong".into()]));
         assert!(draft.picker.is_some());
-        draft.finish_picker(&lease, false, Some("late".into()));
-        assert_eq!(draft.source.as_ref(), Some(&old));
+        draft.finish_picker(&lease, false, PickerKind::Files, Some(vec!["late".into()]));
+        assert_eq!(draft.sources.first(), Some(&old));
         assert!(Presentation::Native.may_close(draft.picker.is_some(), true));
         for phase in [Presentation::Opening, Presentation::Activating, Presentation::Closed] {
             assert!(!phase.may_close(false, true));
@@ -1067,28 +1187,29 @@ mod tests {
         draft.select(source.clone());
         let first = Arc::new(AtomicBool::new(true));
         draft.picker = Some(first.clone());
-        draft.finish_picker(&first, true, None);
-        assert_eq!(draft.source.as_ref(), Some(&source));
+        draft.finish_picker(&first, true, PickerKind::Files, None);
+        assert_eq!(draft.sources.first(), Some(&source));
         draft.picker = Some(first.clone());
         draft.invalidate();
         assert!(!first.load(Ordering::Acquire));
         let second = Arc::new(AtomicBool::new(true));
         draft.picker = Some(second.clone());
-        draft.finish_picker(&first, true, Some("late".into()));
+        draft.finish_picker(&first, true, PickerKind::Files, Some(vec!["late".into()]));
         assert!(draft.picker.is_some());
-        draft.finish_picker(&second, false, Some("stale".into()));
-        assert_eq!(draft.source.as_ref(), Some(&source));
+        draft.finish_picker(&second, false, PickerKind::Files, Some(vec!["stale".into()]));
+        assert_eq!(draft.sources.first(), Some(&source));
         assert!(draft.picker.is_none());
         let third = Arc::new(AtomicBool::new(true));
         draft.picker = Some(third.clone());
-        draft.finish_picker(&third, true, Some("replacement".into()));
-        assert_eq!(draft.source, Some(PathBuf::from("replacement")));
+        draft.finish_picker(&third, true, PickerKind::Files, Some(vec!["replacement".into()]));
+        assert_eq!(draft.sources, [PathBuf::from("replacement")]);
         assert!(draft.pending.is_none() && draft.review.is_none());
     }
 
     #[test]
     fn late_review_cannot_overwrite_another_source_mount_or_request() {
         let mut draft = Draft::default();
+        draft.edit(ActionKind::Duplicate, false);
         assert!(draft.begin_review(mount(1)).is_none());
         draft.select("first".into());
         let (old, path, cancel) = draft.begin_review(mount(1)).unwrap();
@@ -1117,6 +1238,11 @@ mod tests {
         handle.update(&mut app, |view, window, cx| {
             let root = window.window_handle();
             let original = view.receipt.clone();
+            let sources = vec![PathBuf::from("second"), PathBuf::from("first")];
+            pick(&mut view.draft, PickerKind::Files, sources.clone());
+            pick(&mut view.draft, PickerKind::Destination, vec!["output".into()]);
+            view.draft.edit(ActionKind::Move, true);
+            let original_transfer = view.draft.transfer().unwrap();
             let ticket = view.draft.ticket(view.mount);
             assert_eq!(view.presentation.begin_manual(&view.draft, ticket, view.mount), Some(true));
             assert!(view.direct_popout());
@@ -1141,6 +1267,9 @@ mod tests {
             view.set_rehosting(false);
             assert!(!view.dock_destination(&view.receipt, root.window_id()));
             assert!(view.attached());
+            assert_eq!(view.draft.sources, sources);
+            assert_eq!(view.draft.transfer().unwrap(), original_transfer);
+            assert_eq!(view.draft.revision, ticket.revision);
             view.set_rehosting(true);
             view.set_popout(true);
             assert!(!view.direct_candidate());
@@ -1153,13 +1282,14 @@ mod tests {
         let source = dir.path().join("file.txt");
         std::fs::write(&source, b"unchanged").unwrap();
         let mut draft = Draft::default();
+        draft.edit(ActionKind::Duplicate, false);
         let mut host = Presentation::Attached;
         let stale = draft.ticket(mount(1));
         draft.select(source.clone());
         assert_eq!(host.begin_manual(&draft, stale, mount(1)), None);
         let (issued, path, cancel) = draft.begin_review(mount(1)).unwrap();
         assert_eq!(host.begin_manual(&draft, issued, mount(1)), None);
-        draft.finish_review(mount(1), issued, &path, review_duplicate(&path, &cancel));
+        draft.finish_review(mount(1), issued, &path, review_draft(&path, &cancel));
         let ticket = draft.ticket(mount(1));
         draft.picker = Some(Arc::new(AtomicBool::new(true)));
         assert_eq!(host.begin_manual(&draft, ticket, mount(1)), None);
@@ -1174,7 +1304,7 @@ mod tests {
         assert_eq!(host.begin_manual(&draft, native, mount(2)), Some(false));
         assert_eq!(host.rehost(false), Presentation::Native);
         assert_eq!(Presentation::Docking.rehost(false), Presentation::Attached);
-        assert_eq!(draft.source.as_ref(), Some(&source));
+        assert_eq!(draft.sources.first(), Some(&source));
         assert_eq!(draft.revision, ticket.revision);
         let review = draft.review.as_ref().unwrap();
         assert_eq!(review.rows().len(), 1);
@@ -1187,9 +1317,10 @@ mod tests {
         let source = dir.path().join("file.txt");
         std::fs::write(&source, b"unchanged").unwrap();
         let mut draft = Draft::default();
+        draft.edit(ActionKind::Duplicate, false);
         draft.select(source.clone());
         let (ticket, path, cancel) = draft.begin_review(mount(1)).unwrap();
-        draft.finish_review(mount(1), ticket, &path, review_duplicate(&path, &cancel));
+        draft.finish_review(mount(1), ticket, &path, review_draft(&path, &cancel));
         let review = draft.review.as_ref().unwrap();
         assert_eq!(review.draft().action, TransferAction::Duplicate);
         assert_eq!(review.rows().len(), 1);
@@ -1201,7 +1332,114 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"unchanged");
         draft.invalidate();
         assert!(draft.review.is_none());
-        assert_eq!(draft.source.as_ref(), Some(&source));
-        assert!(review_duplicate(&dir.path().to_owned(), &cancel).is_err());
+        assert_eq!(draft.sources.first(), Some(&source));
+        let mut wrong_type = path;
+        wrong_type.sources = vec![dir.path().to_owned()];
+        wrong_type.expected_kind = Some(super::EntryKind::File);
+        assert!(review_draft(&wrong_type, &cancel).is_err());
+    }
+
+    fn pick(draft: &mut Draft, kind: PickerKind, paths: Vec<PathBuf>) {
+        let lease = Arc::new(AtomicBool::new(true));
+        draft.picker = Some(lease.clone());
+        draft.finish_picker(&lease, true, kind, Some(paths));
+    }
+
+    #[test]
+    fn ordered_files_copy_move_and_folder_review_leave_sources_and_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("input");
+        let output = dir.path().join("output");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        let sources = vec![folder.join("z.txt"), folder.join("a.txt")];
+        for source in &sources {
+            std::fs::write(source, b"original").unwrap();
+        }
+        let mut draft = Draft::default();
+        pick(&mut draft, PickerKind::Files, sources.clone());
+        assert_eq!(draft.action, ActionKind::Copy);
+        assert!(!draft.verify);
+        assert!(draft.begin_review(mount(1)).is_none());
+        pick(&mut draft, PickerKind::Destination, vec![output.clone()]);
+        for (kind, action) in [
+            (ActionKind::Copy, TransferAction::CopyTo(output.clone())),
+            (ActionKind::Move, TransferAction::MoveTo(output.clone())),
+            (ActionKind::Duplicate, TransferAction::Duplicate),
+        ] {
+            draft.edit(kind, true);
+            assert!(draft.review.is_none());
+            let (ticket, request, cancel) = draft.begin_review(mount(1)).unwrap();
+            assert_eq!(request.sources, sources);
+            draft.finish_review(mount(1), ticket, &request, review_draft(&request, &cancel));
+            let review = draft.review.as_ref().unwrap();
+            assert_eq!(review.draft().action, action);
+            assert!(review.draft().verify);
+            assert_eq!(review.rows().len(), sources.len());
+            for (row, source) in review.rows().iter().zip(&sources) {
+                assert_eq!(review.source().get(row.source()).unwrap().path(), source);
+                assert!(!row.destination_path().unwrap().exists());
+            }
+        }
+        let unchanged = draft.ticket(mount(1));
+        pick(&mut draft, PickerKind::Destination, Vec::new());
+        assert_eq!(unchanged, draft.ticket(mount(1)));
+        assert!(draft.review.is_some());
+        draft.edit(ActionKind::Duplicate, false);
+        assert!(draft.review.is_none());
+        pick(&mut draft, PickerKind::Folder, vec![folder.clone(), output.clone()]);
+        assert_eq!(draft.sources, [folder]);
+        draft.edit(ActionKind::Copy, false);
+        let (_, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        let review = review_draft(&request, &cancel).unwrap();
+        assert_eq!(review.rows().len(), 3);
+        assert_eq!(review.draft().action, TransferAction::CopyTo(output.clone()));
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
+        for source in &sources {
+            assert_eq!(std::fs::read(source).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn ordinary_unavailable_sources_stay_blocked_alongside_ready_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let ready = dir.path().join("ready.txt");
+        std::fs::write(&ready, b"original").unwrap();
+        let mut draft = Draft::default();
+        draft.edit(ActionKind::Duplicate, false);
+        pick(&mut draft, PickerKind::Files, vec![missing.clone(), ready.clone()]);
+        let (_, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        let review = review_draft(&request, &cancel).unwrap();
+        assert_eq!(review.rows().len(), 2);
+        assert!(matches!(review.rows()[0].state(),
+            ReviewState::Blocked(multi_launcher::file_transfer::ReviewBlock::SourceUnavailable)));
+        assert!(matches!(review.rows()[1].state(), ReviewState::Vacant(_)));
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(&ready).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn destination_and_verify_edits_revoke_old_reviews_and_stale_picker_results() {
+        let mut draft = Draft::default();
+        draft.select("source".into());
+        pick(&mut draft, PickerKind::Destination, vec!["old".into()]);
+        let (old, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        draft.edit(ActionKind::Copy, true);
+        assert!(cancel.is_cancelled());
+        let lease = Arc::new(AtomicBool::new(true));
+        draft.picker = Some(lease.clone());
+        draft.finish_picker(&lease, false, PickerKind::Destination, Some(vec!["late".into()]));
+        assert_eq!(draft.destination, Some("old".into()));
+        pick(&mut draft, PickerKind::Destination, vec!["new".into()]);
+        let (current, next, _) = draft.begin_review(mount(1)).unwrap();
+        draft.finish_review(mount(1), old, &request, Err("stale".into()));
+        draft.finish_review(mount(1), current, &request, Err("wrong draft".into()));
+        assert!(draft.pending.is_some() && draft.notice.is_none());
+        assert_eq!(next.transfer.action, TransferAction::CopyTo("new".into()));
+        assert!(next.transfer.verify);
+        draft.finish_review(mount(1), current, &next, Err("current".into()));
+        assert_eq!(draft.notice.as_deref(), Some("current"));
     }
 }

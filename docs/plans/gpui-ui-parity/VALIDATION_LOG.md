@@ -8,6 +8,26 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### G11 File Operations draft authoring checkpoint
+
+Checked GPUI draft authoring now supports Copy, Move and Duplicate, ordered file and folder selection, destination and verification controls. Canonical picker-kind validation precedes traversal, unavailable rows remain blocked, review pages are read-only, and stale work is revoked. The host retains its draft. Independent re-review cleared the batch. Native draft authoring, queue and recovery acceptance remain pending.
+
+Combined Nextest compilation took 15m34s. Run `6ca61210-c761-482d-bbf8-6f786fa52d64` exited 1 after 6 passes and 2 failures, leaving 34 unrun. The sandbox denied hard-link access with OS 5 and stock queue/start returned NotFound OS 2. The same intended selection with `--no-fail-fast` in the authorized elevated environment passed 42/42, exit 0, run `1364d943-9a9f-47be-a263-4dea178a8234`, reusing the build in 2.04s. Jump changes compiled and selected tests passed, with review corrections still pending.
+
+### Paired Note Editor Find and Quick Notes Todo replay 2026-12-19
+
+Stable launcher SHA-256 `53B9B77B722CF4668E9CEAB48F7176DD229C291246E62E5CBD5877864D35EA7F` ran paired isolated synthetic Markdown with CRLF, café and three alpha hits. Both frontends opened the actual Note Editor through `note search synthetic`. Find showed alpha 1/3, Next showed 2/3, and Escape closed Find while the editor stayed open.
+
+Quick Notes opened through `note` → `note: edit notes` → right-click exact row → Link to todo. Both short and 80-λ labels were exercised. Escape dismissed the menu and preserved the row in both. GPUI wrapped the long text across multiple lines. Stock showed two lines with the second reaching the right edge and apparent truncation. Accessibility exposed the full label in both. No Todo dispatch or clipboard action ran. Keyboard focus return and selection remain unverified, as does full visual acceptance.
+
+The synthetic Markdown hash remained unchanged, with prefix `A76D69BB`. Owned PIDs 40556 and 37764 were checked and stopped with elevated cleanup. The initial cleanup command failed parsing with exit 1 before action. Corrected cleanup exited 0 and confirmed no processes.
+
+### Paired Run Program authoring replay 2026-12-19
+
+Stable launcher SHA-256 `53B9B77B722CF4668E9CEAB48F7176DD229C291246E62E5CBD5877864D35EA7F` was built from `216ca51a3`. GPUI PID 17460 opened MkMacro, New Macro, +Action, Run Program. Program, Arguments, Working directory, Wait, annotations, step settings, Apply and Cancel were exposed. After entering `synthetic-program` and `--sample alpha`, Cancel and reopen restored defaults. Reapplying the step and saving showed `Macro document saved.` Stock PID 27724 reached the same action through search. Its screenshot showed the synthetic program and arguments. Apply created the matching step and Save removed the unsaved marker. Neither frontend executed the program.
+
+GPUI Quick Notes accepted `note` → `note: edit notes` → Add Note and saved a synthetic note. Click and double-click did not expose normal Note Editor Find. Stock Find, saved Program conversion and stock Cancel remain unverified. Owned processes were checked and stopped with elevated cleanup. Launcher process query was empty. FileOps documentation commit `8a313db78` was verified remotely.
+
 ### File Operations paired rehost replay 2026-12-19
 
 At `216ca51a388d755c8056449143d870465d481156`, `cargo build --locked --profile fast-dev -p multi_launcher --bin multi_launcher` initially exited 101 with file access denied from owned Notes PID 37524. After verified cleanup, retry exited 0 in 29.68s. Launcher SHA-256 was `53B9B77B722CF4668E9CEAB48F7176DD229C291246E62E5CBD5877864D35EA7F`.

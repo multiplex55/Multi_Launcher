@@ -1,5 +1,7 @@
 # Quick Notes
 
+The [paired Todo menu replay](../VALIDATION_LOG.md#paired-note-editor-find-and-quick-notes-todo-replay-2026-12-19) verified Escape and row retention for short and long labels. GPUI wrapped the long label across multiple lines. Keyboard focus return and selection remain pending.
+
 G12 owns `quick-notes`. The `notes` plugin accepts the bare `note` or `notes` query and emits `note:dialog` for the Quick Notes panel. `src/gui/notes_dialog.rs` owns the retained list, inline draft and row actions. `src/plugins/note.rs` owns source files, slugs and the shared notes cache.
 
 | Criterion | Source-backed behavior |

@@ -55,7 +55,7 @@ pub use relocate::{MoveEffect, MoveLocation, MoveSourceDisposition, MovedFile};
 pub(crate) use tree::inspect_exact_source_tree;
 pub use tree::{
     SourceNodeId, SourceObservation, SourceTree, SourceTreeEntry, SourceTreeError,
-    inspect_source_tree,
+    inspect_picked_source_tree, inspect_source_tree,
 };
 
 use std::cmp::Ordering;

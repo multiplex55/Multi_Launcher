@@ -1,5 +1,7 @@
 # Note Editor
 
+The [paired Find replay](../VALIDATION_LOG.md#paired-note-editor-find-and-quick-notes-todo-replay-2026-12-19) verified Find, Next and Escape in both frontends. Full visual acceptance remains open.
+
 G12 owns `note-editor`, with runtime navigation ID `note-panel`. The [Quick Notes](quick-notes.md) row Open action, Jump Mode and the `note open <title or alias>` and `note new|add|create <title>` routes reach the full editor. The retained `NotePanel` owns per-note view and selection. A checked native Quick Notes parent opens the exact child in a popup or promotes the existing attached editor, while a matching native editor stays in its current host. [Quick Notes native host checkpoint](../CHECKPOINTS.md#p009-checked-native-quick-notes-and-parent-open) The notes plugin owns authoritative persistence, slug identity and cache updates. Daily-driver acceptance includes independent windows for different notes, reuse of the same note, and a dirty editor round trip preserving document, selection, scroll, undo, and close decisions. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md)
 
 | Criterion | Source-backed behavior |

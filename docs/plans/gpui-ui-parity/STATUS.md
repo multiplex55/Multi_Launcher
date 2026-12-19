@@ -13,6 +13,12 @@ Phase A3 Calculation Pad Reference preflight observed GPUI category and type fil
 
 The stronger [Notes Reload effect replay](VALIDATION_LOG.md#notes-reload-effect-replay-2026-12-19) left effect readback unproven in both frontends. GPUI watcher activity preceded Reload. Dirty-draft deferral remains pending. FileOps source commit `216ca51a388d755c8056449143d870465d481156` was verified on GitLab. The new stable build and paired GPUI direct rehost replay passed their scoped checks. Stock native retention and Dock, hidden-root/tray rollback and broader workflows remain open. See the [rehost replay](VALIDATION_LOG.md#file-operations-paired-rehost-replay-2026-12-19).
 
+Phase A3 [paired Run Program authoring replay](VALIDATION_LOG.md#paired-run-program-authoring-replay-2026-12-19) observed creation, apply and save in both frontends. GPUI Cancel restored defaults. Stock Cancel, saved Program conversion and Note Editor Find remain unverified. No program ran.
+
+Phase A3 [paired Note Editor Find and Quick Notes Todo replay](VALIDATION_LOG.md#paired-note-editor-find-and-quick-notes-todo-replay-2026-12-19) verified Find/Next/Escape and menu dismissal with row retention. Keyboard focus return and full visual acceptance remain open.
+
+**Paused at user request for agent-file updates.** G11 FileOps draft authoring passed 42/42 elevated focused tests and independent re-review. Native draft, queue and recovery remain pending. See the [checkpoint receipt](VALIDATION_LOG.md#g11-file-operations-draft-authoring-checkpoint). Jump remains uncommitted and requires corrections for held-key ownership on disable, native Alt+Space exclusion, early dashboard toolbar guard, retained Help admission restoration and checked Paste playback reservation/swap/rollback/re-adoption. Custom conflicts remain rejected. Local Jump Save/Cancel differs visually from stock global save. Preserve the worktree and untracked workspace JSON. See the [pause report](../execution/standalone/gpui-daily-driver-stabilization/stalls/20261219T232125Z.md).
+
 ## Native queue and next source slice
 
 Items 1–2 remain the ordered native replay queue. The completed source slices
