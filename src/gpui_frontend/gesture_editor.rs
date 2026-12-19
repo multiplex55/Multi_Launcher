@@ -681,11 +681,6 @@ impl GestureEditor {
             cx.notify();
             return;
         }
-        if row.dir_mode != multi_launcher::mouse_gestures::engine::DirMode::Four {
-            self.status = Some("Choose a Four direction gesture to bind a query.".into());
-            cx.notify();
-            return;
-        }
         if self.selected != Some(index) {
             self.select(index, window, cx);
         }
@@ -1188,9 +1183,8 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let four_way = row.dir_mode == DirMode::Four;
         panel = panel.child(self.render_direction_mode(index, &row, busy, cx));
-        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (!editable_query(binding) && !editable_executable(binding))) {
+        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !editable_query(binding) && !editable_executable(binding)) {
             let edit = self.render_existing_binding_edit(index, &row, binding_index, busy, cx);
             let label = if edit.is_some() { binding.label.clone() } else { format!("{} (read-only)", binding.label) };
             panel = panel.child(
@@ -1203,10 +1197,8 @@ impl GestureEditor {
         }
         panel = panel.child(self.render_recorder(index, &row, busy, cx));
         panel = panel.child(self.render_direction_tokens(index, &row, busy, cx));
-        if four_way {
-            panel = self.render_query_bindings(panel, index, &row, busy, cx);
-            panel = self.render_executable(panel, index, row, busy, cx);
-        }
+        panel = self.render_query_bindings(panel, index, &row, busy, cx);
+        panel = self.render_executable(panel, index, row, busy, cx);
         panel
     }
 

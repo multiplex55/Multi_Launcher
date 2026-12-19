@@ -44,7 +44,7 @@ impl BindingEditBasis {
     }
 
     pub fn is_current(&self, row: &GestureEntry) -> bool {
-        if row.dir_mode != DirMode::Four || row.bindings.get(self.slot) != Some(&self.entry)
+        if row.bindings.get(self.slot) != Some(&self.entry)
             || row.bindings.iter().filter(|entry| *entry == &self.entry).take(2).count() != 1
             || !super::gpui_binding_supported(&self.entry)
             || self.entry.label.contains(['\r', '\n'])
@@ -159,7 +159,6 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         }
         GestureEdit::ClearStroke { .. } => db.gestures[index].stroke.clear(),
         GestureEdit::SetQuery { target, label, query, .. } => {
-            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
             let row = &mut db.gestures[index];
@@ -177,7 +176,6 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             row.bindings.push(BindingEntry { label, kind, action: query, args: None, enabled });
         }
         GestureEdit::AddToggleLauncher { label, enabled, .. } => {
-            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             db.gestures[index].bindings.push(BindingEntry {
                 label,
@@ -188,7 +186,6 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             });
         }
         GestureEdit::Execute { binding, label, target, args, .. } => {
-            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             let enabled = matches!(binding, ExecuteBindingTarget::Create { enabled: true });
             let candidate = BindingEntry { label, kind: BindingKind::Execute, action: target, args, enabled };
@@ -246,7 +243,6 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             db.gestures[index].enabled = enabled;
         }
         GestureEdit::BindingEnabled { binding, enabled, .. } => {
-            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             let entry = db.gestures[index].bindings.get_mut(binding)
                 .ok_or_else(|| anyhow::anyhow!("Binding changed; reload before saving"))?;
             anyhow::ensure!(super::gpui_binding_supported(entry), "This binding is read-only");
@@ -331,6 +327,56 @@ mod tests {
     use super::{apply_edit, BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
+
+    #[test]
+    fn eight_direction_bindings_create_edit_and_enable_without_changing_gesture() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        db.gestures[0].dir_mode = DirMode::Eight;
+        db.gestures[0].tokens = "93".into();
+        db.gestures[0].stroke = vec![[0, 0], [20, 20]];
+        let original = db.gestures[0].clone();
+
+        for target in [
+            QueryBindingTarget::Create { enabled: true },
+            QueryBindingTarget::CreateAndShow { enabled: false },
+            QueryBindingTarget::CreateAndExecute { enabled: true },
+        ] {
+            let expected = db.gestures[0].clone();
+            apply_edit(&mut db, GestureEdit::SetQuery {
+                index: 0, expected, target, label: "Query".into(), query: "search".into(),
+            }).unwrap();
+        }
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::AddToggleLauncher {
+            index: 0, expected, label: "Toggle".into(), enabled: true,
+        }).unwrap();
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::Execute {
+            index: 0, expected, binding: ExecuteBindingTarget::Create { enabled: true },
+            label: "Tool".into(), target: r"C:\Tools\sample.exe".into(), args: None,
+        }).unwrap();
+        let expected = db.gestures[0].clone();
+        let basis = BindingEditBasis::capture(&expected, 0).unwrap();
+        apply_edit(&mut db, GestureEdit::EditBinding {
+            index: 0, expected: expected.clone(), basis: basis.clone(),
+            label: "Updated".into(),
+            payload: BindingEditPayload::Query { kind: BindingKind::SetQuery, query: "updated".into() },
+            enabled: false,
+        }).unwrap();
+        assert!(!basis.is_current(&db.gestures[0]));
+        assert!(apply_edit(&mut db, GestureEdit::EditBinding {
+            index: 0, expected, basis, label: "Stale".into(),
+            payload: BindingEditPayload::Toggle, enabled: true,
+        }).is_err());
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::BindingEnabled { index: 0, expected, binding: 0, enabled: true }).unwrap();
+        assert!(db.gestures[0].bindings[0].enabled);
+        assert_eq!(db.gestures[0].dir_mode, original.dir_mode);
+        assert_eq!(db.gestures[0].tokens, original.tokens);
+        assert_eq!(db.gestures[0].stroke, original.stroke);
+        assert_eq!(db.gestures[0].bindings.len(), 5);
+    }
 
     #[test]
     fn checked_direction_mode_updates_only_the_exact_row_mode() {

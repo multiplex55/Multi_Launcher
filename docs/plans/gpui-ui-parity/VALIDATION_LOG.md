@@ -8,6 +8,16 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### P0.18 eight-direction gesture binding authoring
+
+GPUI checked create and edit now admit Eight mode using the existing canonical binding transaction. Independent review cleared the source batch. Focused Nextest run `7535af66-bb8d-47a7-97e3-e56bd2d7b0ca` passed 16/16, exit 0 in 8m04s, with `cargo nextest run --locked --cargo-profile fast-dev --lib -E 'test(plugins::mouse_gestures::editor::tests::)'`. Native and visual authoring comparison and physical gesture release remain pending.
+
+### Paired activation preflight 2026-12-19
+
+At `83ce24e628d770ff0ac3ae99530029dd3ce08084`, `cargo build --locked --profile fast-dev -p multi_launcher --bin multi_launcher` exited 0 in 2.62 seconds. Stable launcher SHA-256 `512686056618C898337D1647889B9CF8E72AD501F7DF0837980254584F759BC9`. Live GitLab readback matched the development SHA and main `195902cef68f3bce54eff357517fe634a47cb365`.
+
+Matched disposable profiles under `target/activation-replay-20261219/{egui,gpui}` had both Paste Sequence shortcuts unset and invocation `Ctrl+Alt+Shift+F10`. Computer Use identified `process:D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe` and `process:D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher_test_fixture.exe`. The Activation Witness chord was attempted in each frontend. Stock capture failed twice with `encode capture bitmap failed: window crop is outside captured monitor`. GPUI accessibility reported Search focused, while the witness occluded the launcher in the screenshot. Foreground handoff and immediate typing remained unconfirmed. Both processes remained alive during testing and owned processes were closed afterward. Only the build passed. Paired native activation, G07/G11 replay and recent OpenCode workflow comparisons remain pending.
+
 ### Priority Zero native activation and plugin focus
 
 Commit `b49c6c02d` covers owner-thread native activation, delayed foreground handoff, minimized-window toggle, and plugin focus. Independent re-review cleared both findings after one structural worker correction round; no escalation or measured allowance. Locked Nextest (`fast-dev`, `--bin multi_launcher`, focused root activation/visibility and Search History filter) passed 7/7 in run `4d89774e-4de5-45aa-99f8-0dddc96141b3`, superseding v1's 6/6. GitLab reported the exact source SHA on `feat/gpui-ui-parity-gitlab`. No native Computer Use tool was found in OpenCode, so no native replay is claimed here.

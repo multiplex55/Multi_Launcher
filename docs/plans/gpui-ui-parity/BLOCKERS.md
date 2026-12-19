@@ -4,6 +4,7 @@ Independent implementation can continue. The current Windows environment leaves 
 
 | Gate | Observed limitation | Capability needed |
 | --- | --- | --- |
+| P0 activation and focus | Paired preflight could not confirm foreground handoff or first keystroke. Stock capture reported an outside-monitor crop twice and the witness occluded GPUI. [Preflight](VALIDATION_LOG.md#paired-activation-preflight-2026-12-19) | An unobstructed launcher and foreground witness with a working capture path for paired immediate typing, repeat invocation, minimized, virtual desktop and plugin-focus replay. |
 | P0.05 Explorer drag and drop | The controller rejects the drag when its destination hits the launcher HWND, including when the destination is within the captured Explorer bounds. No OLE drop was delivered. [Replay](VALIDATION_LOG.md#p005-windows-explorer-overlap-replay) | A physical Explorer-to-launcher drag with a disposable file. |
 | P0.12 Numpad | The controller replay established List/Grid navigation with its injected keypad form. Hardware behavior with Num Lock on and off remains unverified. [Replay](VALIDATION_LOG.md#g05-gpui-keypad-native-checkpoint) | A hardware keypad in both Num Lock states. |
 | P0.13 Launcher invocation and mixed DPI | The measured synthetic custom chord and checked cross-desktop invocation passed their scopes. The current host exposed one 2560 × 1440 display. [Readiness](DAILY_DRIVER_READINESS.md#current-readiness) | Physical default F2 and movement across displays with distinct DPI scaling. |

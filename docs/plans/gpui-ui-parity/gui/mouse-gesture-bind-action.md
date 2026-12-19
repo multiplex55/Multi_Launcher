@@ -13,6 +13,8 @@ The [Windows stock reference](../evidence/visual/mouse-gestures/egui/bind-query-
 
 ## Checked GPUI bindings
 
+Eight-direction gestures now use the checked binding create and edit transaction. Focused Nextest passed 16/16 and independent review cleared the source batch. Native and visual comparison and physical release remain open. [Validation receipt](../VALIDATION_LOG.md#p018-eight-direction-gesture-binding-authoring)
+
 The retained gesture editor can save an exact Set Query binding while retaining other bindings and their enabled or unsupported state. The retained editor also supports creating or editing the ordinary local application Execute binding, with its path and Args. The exact released binding uses the shared launch worker. The separate child host, other binding kinds and native release and focus replay remain open. [Gesture Execute checkpoint](../CHECKPOINTS.md#p018-checked-local-application-gesture-execute) [Mouse Gestures checkpoint](../CHECKPOINTS.md#p018-checked-ordinary-mouse-gestures)
 
 Existing enabled Set Query and Show bindings with a nonempty single-line query can now use the checked GPUI reveal route. The action retains its stock persisted kind and passes its exact query to Search. Focused Nextest run `264f4aa8-d80e-4724-9159-f12fde61ff57` passed the exact Show outcome and the existing release-authority regression.
