@@ -3,8 +3,6 @@ description = "Independent, checkpoint-based architecture, behavioral parity, an
 
 model = "gpt-6.2-sol"
 model_reasoning_effort = "low"
-#model = "gpt-6-astra"
-#model_reasoning_effort = "max"
 
 sandbox_mode = "read-only"
 

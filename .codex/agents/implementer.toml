@@ -68,6 +68,6 @@ with the orchestrator. Do not stage, commit, push or switch branches; the coordi
 Do not start overlapping Cargo builds or test runs. Obtain the shared verification
 slot from the orchestrator; report deferred checks as pending, never as passed.
 If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence and recommend escalation_implementer rather than looping.
+return the evidence to the coordinator for lowest-capable-role routing rather than looping.
 Return results and finish when the assigned milestone is complete.
 """

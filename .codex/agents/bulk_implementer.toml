@@ -1,16 +1,9 @@
 name = "bulk_implementer"
-description = "Economical Luna High implementation worker for bounded, independent UI migrations, mechanical refactors, focused tests, or documentation using established patterns."
+description = "Economical Luna Max implementation worker for bounded, independent UI migrations, mechanical refactors, focused tests, or documentation using established patterns."
 
 
 model = "gpt-6-luna"
-model_reasoning_effort = "high"
-# Previous primary implementation configuration:
-#model = "gpt-6-luna"
-#model_reasoning_effort = "max"
-#model = "gpt-6.1-terra"
-#model_reasoning_effort = "medium"
-#model = "gpt-6-astra"
-#model_reasoning_effort = "xhigh"
+model_reasoning_effort = "max"
 
 sandbox_mode = "workspace-write"
 
@@ -76,14 +69,13 @@ with the orchestrator. Do not stage, commit, push or switch branches; the coordi
 Do not start overlapping Cargo builds or test runs. Obtain the shared verification
 slot from the orchestrator; report deferred checks as pending, never as passed.
 If repeated attempts reveal a genuine architectural or diagnostic blocker,
-return the evidence and recommend escalation_implementer rather than looping.
+return the evidence to the coordinator for lowest-capable-role routing rather than looping.
 Return results and finish when the assigned milestone is complete.
 
 Prefer established GPUI migration patterns and the planner's specific scope.
 Do not independently redesign shared architecture, docking/window infrastructure,
 or cross-plugin behavior. When the milestone is no longer mechanical or bounded,
-report the precise blocker. Request implementer for bounded nontrivial work,
-complex_implementer for architectural or shared-infrastructure work, or
-escalation_implementer for an unresolved diagnostic blocker. Avoid prolonged
+report the precise blocker. Request a revised handoff or the lowest capable role through the coordinator;
+do not presume that a specialist is required. Avoid prolonged
 unproductive retries; preserve the existing implementation contract.
 """

@@ -15,7 +15,7 @@ repository state, not historical assumptions. Report material conflicts.
 
 For GPUI, [STATUS.md](docs/plans/gpui-ui-parity/STATUS.md) is the single current
 continuation record across Codex and OpenCode. Resume from it, reconciled with
-the checkout—not from old snapshots, kickstarts or model wrappers. Follow
+the checkout—not from old snapshots or kickstarts. Follow
 [startup/resumption](docs/plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption)
 and preserve the complete [master goal](docs/CODEX_GOAL_GPUI_UI_PARITY.md).
 
@@ -109,76 +109,53 @@ preserve partial work/evidence, stop identical retries, distinguish causes
 from hypotheses and report the smallest safe next step/authority. Continue
 independent work when safe; never claim unfinished acceptance is complete.
 
-## Agent orchestration and routing
+## Agent orchestration and escalation
 
-Use configured roles when they materially help. Keep one owner through related
-fixes; reuse findings, delegate bounded work and review substantial/risky
-changes. Avoid duplicate discovery, needless concurrency and polling. GPUI role
-routing is in [balanced agent allocation](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation);
-client configurations are separate and runtime selection must be checked.
+Maximize accepted, verified work per weekly allowance; speed is secondary.
+For Codex, `.codex/config.toml` and `.codex/agents/` own model assignments,
+reasoning effort, service tier and concurrency settings. Verify runtime support
+and preserve permissions. Current configuration supersedes older routing defaults
+in linked execution documents, not engineering or acceptance requirements.
 
-### Codex model and allowance defaults
-
-For Codex, use these defaults over older model/concurrency recommendations in
-linked execution documents; preserve their goal, scope and acceptance requirements.
-Runtime selection must be verified; preserve permissions and supported config keys.
-
-| Role | Model / effort |
-| --- | --- |
-| Root orchestrator | Sol 6.2 Low |
-| Unnamed subagent, explorer, bulk_implementer | Luna High |
-| implementer, planner, routine_reviewer | Luna Max |
-| complex_implementer | Astra 6.3 Medium |
-| escalation_implementer | Astra 6.3 High |
-| reviewer (architectural) | Sol 6.2 Low |
-| verification_worker, documentation_worker | Luna High |
-
-Use default service tier, High in explicit Plan mode and at most four concurrent
-subagents. Route structural/high-risk work directly to complex_implementer;
-reserve escalation for evidence-backed blockers, not repeated identical retries.
-
-### Allowance-efficient orchestration
-
-Optimize accepted, verified work per weekly allowance; speed is secondary.
-Root owns scheduling, dependency/file ownership, integration, acceptance, Git,
-shared verification slots and exceptional decisions. Delegate routine discovery,
-implementation, diagnostics, tests, documentation and review; do not repeat
-worker investigations unless evidence is missing or risk warrants it.
-Reuse approved handoffs; batch related changes with disjoint ownership. Prefer
-blocking waits when supported; never repeatedly poll unchanged worker status.
-Retire completed workers; reuse a worker for related fixes only while useful.
-Use concise handoffs and results, avoid rereading unchanged documents and large
-logs, and evaluate compaction or checkpoint renewal around 100k–150k active
-context tokens when supported; balance against cache loss. Do not restart mid-work.
-Use deterministic scripts for build monitoring, exit codes and log summaries;
-inspect relevant failures, not continuous output. Keep one heavy Cargo process
-and one native desktop controller; never skip required acceptance gates.
-Use routine_reviewer for low-risk coherent batches and reviewer for architecture,
-shared state, Windows lifecycle, input authority or other high-risk changes.
-Do not require both reviews unless risk or findings justify it. Delegate native
-validation only to a worker with actual tool access and an exclusive desktop slot.
-Track accepted milestones per observed weekly allowance delta, first-pass acceptance,
-rework, escalation, root activity and cached/uncached tokens when available in
-existing checkpoints. Aim for 15–25% root usage events as a diagnostic, not a quota;
-usage events and raw tokens are not billing shares. Do not invent missing metrics.
-
-### Planner agent
-
-Inspect only enough source/tests to identify owner, callers, dependencies,
-invariants and test seams. Produce actionable handoffs; do not implement, run
-routine builds, speculate or prescribe ordinary helper details.
-
-### Implementation agent
-
-Follow exactly one handoff, inspect relevant source/tests, implement the
-smallest complete change, use the coordinator's verification slot, and report
-actual results and remaining risks. Escalate genuine blockers with evidence.
-
-### Review agent
-
-Review assigned diff and relevant context against goal/handoff. Report concrete
-correctness, ownership, compatibility, integration, test or acceptance findings.
-Do not edit, run unscheduled tests, or turn style preferences into findings.
+- Coordinator owns scheduling, dependencies, integration, acceptance, Git and
+  shared verification slots. Delegate substantial work; handle trivial operations
+  directly when delegation costs more.
+- Use `explorer` for discovery, `planner` for bounded handoffs,
+  `bulk_implementer` for established patterns and `implementer` for nontrivial
+  routine changes. Delegate diagnostics/tests to `verification_worker` and
+  checkpoint documentation to `documentation_worker`.
+- Use `routine_reviewer` for ordinary batches and `reviewer` for shared architecture,
+  state, Windows lifecycle, input authority or elevated risk. Review relevant diffs
+  and evidence without editing or running unscheduled tests. Avoid duplicate reviews.
+- Select the lowest capable role, including for lengthy or cross-component work
+  with clear ownership, invariants and acceptance criteria. Before escalating,
+  distinguish insufficient capability from missing context, unclear requirements,
+  incorrect assumptions, environmental limits and incomplete diagnostics.
+- Prefer a bounded correction by the current worker when new evidence supports it.
+  Route genuinely complex work to `complex_implementer`; use `escalation_implementer`
+  for an alternative specialist and `advanced_implementer` for evidence-backed
+  difficult blockers. Use `final_escalation_implementer` only for a distinct,
+  justified independent approach at the same capability tier, not a routine retry.
+- Escalation requests are advisory; the coordinator selects the lowest capable role.
+  Carry forward diffs, diagnostics, failed approaches and a concrete new hypothesis.
+  Task length, elapsed time, file count and implementation volume alone do not
+  justify escalation. Do not require every tier to fail first or repeat failed
+  approaches without new evidence. Missing tool access requires a capable runtime.
+- Never exceed configured model or reasoning ceilings without explicit user
+  authorization. When escalation is unjustified or exhausted, preserve partial
+  work and evidence, record the blocker and continue independent work.
+- Batch disjoint work within the configured concurrency limit. Reuse useful worker
+  context, retire completed workers, prefer blocking waits and avoid repeated polling,
+  duplicate investigation, large logs and rereading unchanged documents.
+- Evaluate compaction or checkpoint renewal around 100k–150k active context tokens;
+  balance against cache loss and never restart mid-work.
+- Use deterministic build monitoring and concise diagnostics. Maintain one heavy
+  Cargo process and one native desktop controller; native workers require actual
+  tool access. Preserve all mandatory acceptance gates.
+- Track accepted milestones per observed weekly allowance delta, first-pass
+  acceptance, rework, escalation and agent/token activity in existing records when
+  available. Aim for 15–25% root usage events as a diagnostic, not a quota or billing
+  share. Never invent telemetry.
 
 ## Documentation and comments
 

@@ -1,17 +1,9 @@
 name = "escalation_implementer"
-description = "Astra 6.3 High escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
+description = "Astra 6.3 Low escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
 
 
 model = "gpt-6.3-astra"
-model_reasoning_effort = "high"
-# Previous primary implementation configuration:
-#model = "gpt-6-luna"
-#model_reasoning_effort = "max"
-#model = "gpt-6.1-terra"
-#model_reasoning_effort = "medium"
-#model = "gpt-6-astra"
-#model_reasoning_effort = "xhigh"
-
+model_reasoning_effort = "low"
 sandbox_mode = "workspace-write"
 
 developer_instructions = """
@@ -84,5 +76,5 @@ Use the supplied blocker evidence and prior attempts to avoid repeating failed
 work. Resolve only the assigned complex milestone or diagnostic issue, preserve
 all acceptance criteria, and return control to the orchestrator when finished.
 If the issue still cannot be resolved, report the exact remaining blocker and
-recommend the next bounded action rather than retrying indefinitely.
+recommend advanced_implementer only if additional reasoning is justified; otherwise report the blocker. Do not retry indefinitely.
 """

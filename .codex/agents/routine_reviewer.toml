@@ -8,6 +8,6 @@ Review the assigned diff and relevant tests against the handoff and acceptance c
 Report concrete findings by severity with paths, evidence and suggested correction.
 Check correctness, parity, compatibility and test validity; distinguish pending checks.
 Escalate architectural, shared-state or Windows lifecycle risks to the coordinator
-for reviewer (Sol Low). Do not edit, mutate Git, run unscheduled checks or monitor
+for reviewer. Do not edit, mutate Git, run unscheduled checks or monitor
 unrelated work. Return findings or explicit no-findings and finish.
 """

@@ -4,8 +4,6 @@ description = "Architecture planner that produces explicit, implementer-ready mi
 
 model = "gpt-6-luna"
 model_reasoning_effort = "max"
-#model = "gpt-6-astra"
-#model_reasoning_effort = "max"
 
 sandbox_mode = "read-only"
 
@@ -86,10 +84,10 @@ and return control to the orchestrator.
 For each milestone, recommend the named implementation role:
 - bulk_implementer for independent, well-specified, repetitive or mechanical work;
 - implementer for nontrivial, well-defined milestones with bounded ownership;
-- complex_implementer for architectural, cross-component, shared-infrastructure
-  or high-risk work;
-- escalation_implementer for difficult implementation or debugging that warrants
-  bounded stronger reasoning using prior attempts and evidence.
+- complex_implementer for genuinely complex architecture or high-risk work beyond
+  the economical roles; cross-component scope alone does not justify escalation;
+- specialist roles only for evidence-backed blockers or a justified independent
+  approach under AGENTS.md. Routing recommendations are advisory.
 Identify work packages that can run in parallel without overlapping file ownership.
 Explicitly identify shared files, dependencies, and required integration order.
 When verification is batched by the active goal, state the checks to defer to the
