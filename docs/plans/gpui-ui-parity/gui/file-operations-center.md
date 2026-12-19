@@ -1,5 +1,7 @@
 # File Operations Center
 
+The [post-correction paired replay](../VALIDATION_LOG.md#file-operations-paired-rehost-replay-2026-12-19) verified GPUI direct Pop Out/Dock draft and review retention and picker cancellation. Stock native retention and Dock, GPUI hidden-root/tray rollback, and broader workflows remain pending.
+
 The direct GPUI host now exposes checked manual Pop Out and Dock with retained draft, review and source. Destination checks, source authority and rollback have focused evidence and architectural re-review. Native post-correction replay and broader Copy/Move, Queue and History remain pending. [Validation receipt](../VALIDATION_LOG.md#file-operations-direct-rehost-implementation)
 
 The [paired direct preflight](../VALIDATION_LOG.md#paired-file-operations-direct-preflight-2026-12-19) reached read-only Duplicate review in both frontends with no transfer. Stock exposed Pop Out, while GPUI lacked the visible route. Native draft retention, host lifecycle, Copy/Move, Queue and History remain pending.

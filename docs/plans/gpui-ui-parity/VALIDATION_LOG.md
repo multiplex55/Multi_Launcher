@@ -8,6 +8,18 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### File Operations paired rehost replay 2026-12-19
+
+At `216ca51a388d755c8056449143d870465d481156`, `cargo build --locked --profile fast-dev -p multi_launcher --bin multi_launcher` initially exited 101 with file access denied from owned Notes PID 37524. After verified cleanup, retry exited 0 in 29.68s. Launcher SHA-256 was `53B9B77B722CF4668E9CEAB48F7176DD229C291246E62E5CBD5877864D35EA7F`.
+
+GPUI PID 44748 opened FileOps through focused Search and selected the exact synthetic `fixtures/rehost-sample.txt` using the native picker. Sources showed 1 and Duplicate Review showed the exact copy as Ready. Pop Out retained the source and review in a distinct native Center, Dock restored both, and picker Escape preserved them. Close/reopen retained source and Duplicate while clearing review. Stock PID 44924 selected the exact source and Duplicate; review was clipped and the native `File Operations Center — 1` capture was blank. Stock native review retention and Dock remain unverified. GPUI hidden-root/tray rollback remains open.
+
+The only original file remained 26 bytes with SHA-256 `63F56DE25239CE1D4AD979C507E3987E103C99526745E7A5E86CD7A2223BC15C`. No queue or start occurred. Owned process identities were checked and cleanup confirmed. Full acceptance remains pending.
+
+### Notes Reload effect replay 2026-12-19
+
+Isolated `target/notes-effect-replay-20261219/{egui,gpui}` profiles used `ML_NOTES_DIR` and null Paste shortcuts. In egui a probe created after launch was initially absent from `zz-reload-probe` search. Enter on `note reload` showed `Launched Reload notes` and `Reloaded notes`, but subsequent search omitted the result, leaving effect readback unproven. In GPUI the probe moved in after launch already appeared in search before Reload, so watcher activity confounded the effect check. Enter and click exposed no accessible toast receipt. Dirty-draft deferral remains unverified. Owned PIDs 18700, 36028 and 40972 were closed.
+
 ### File Operations direct rehost implementation
 
 GPUI now exposes checked manual Pop Out and Dock for the direct File Operations host, retaining the same draft, review and source. The handoff rechecks source HWND, foreground and modal ownership before show, activation and commit. It checks the destination and supports rollback while preserving distinct inherited File Search authority. Architectural review identified a high-risk issue that was corrected and cleared on re-review.
