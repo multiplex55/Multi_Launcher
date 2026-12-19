@@ -10,7 +10,7 @@ Maximize accepted milestones and verified functionality per percentage point
 of weekly Codex allowance. Time is secondary. Preserve the approved goal,
 AGENTS.md, branch policy, functional parity and acceptance requirements.
 
-Keep the primary agent and unnamed default subagents on Sol 6.2 Low.
+Keep the primary agent on Sol 6.2 Low; unnamed default subagents use Luna High.
 Use bulk_implementer (Luna High) for established-pattern or mechanical work
 and implementer (Luna Max) for bounded, specified nontrivial work. Route
 structural GPUI work directly to complex_implementer (Astra 6.3 Medium),
@@ -23,10 +23,9 @@ escalation_implementer (Astra 6.3 High). Avoid repeated weak retries. If the
 prior attempt used the same model and effort, require a new diagnostic hypothesis
 or a justified, bounded increase in supported reasoning before repeating it.
 Use explorer (Luna High) for bounded routine discovery. Reuse approved
-handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
-coherent batches and earlier review where risk requires it.
+handoffs before invoking planner (Luna Max), and use risk-based review as specified below.
 
-Keep no more than six concurrent subagents in addition to the primary agent.
+Keep no more than four concurrent subagents in addition to the primary agent.
 Spawn only when useful work and ownership justify it. Assign disjoint ownership, reuse
 discovery, minimize polling and repeated context, and retire completed agents.
 Centralize shared edits, Git, Cargo and native verification. Use origin for GitLab
@@ -41,10 +40,32 @@ Keep one heavy
 Cargo process and one native desktop controller, and preserve the goal's
 verification cadence and acceptance evidence. Track allocation, acceptance,
 rework, escalation and measured allowance in existing checkpoints.
+Optimize accepted, verified work per weekly allowance; speed is secondary.
+Root owns scheduling, dependency/file ownership, integration, acceptance, Git,
+shared verification slots and exceptional decisions. Delegate routine discovery,
+implementation, diagnostics, tests, documentation and review; do not repeat
+worker investigations unless evidence is missing or risk warrants it.
+Reuse approved handoffs; batch related changes with disjoint ownership. Prefer
+blocking waits when supported; never repeatedly poll unchanged worker status.
+Retire completed workers; reuse a worker for related fixes only while useful.
+Use concise handoffs and results, avoid rereading unchanged documents and large
+logs, and evaluate compaction or checkpoint renewal around 100k–150k active
+context tokens when supported; balance against cache loss. Do not restart mid-work.
+Use deterministic scripts for build monitoring, exit codes and log summaries;
+inspect relevant failures, not continuous output. Keep one heavy Cargo process
+and one native desktop controller; never skip required acceptance gates.
+Use routine_reviewer for low-risk coherent batches and reviewer for architecture,
+shared state, Windows lifecycle, input authority or other high-risk changes.
+Do not require both reviews unless risk or findings justify it. Delegate native
+validation only to a worker with actual tool access and an exclusive desktop slot.
+Track accepted milestones per observed weekly allowance delta, first-pass acceptance,
+rework, escalation, root activity and cached/uncached tokens when available in
+existing checkpoints. Aim for 15–25% root usage events as a diagnostic, not a quota;
+usage events and raw tokens are not billing shares. Do not invent missing metrics.
 """
 
 [agents]
 enabled = true
-max_concurrent_threads_per_session = 6
-default_subagent_model = "gpt-6.2-sol"
-default_subagent_reasoning_effort = "low"
+max_concurrent_threads_per_session = 4
+default_subagent_model = "gpt-6-luna"
+default_subagent_reasoning_effort = "high"

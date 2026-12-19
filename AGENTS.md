@@ -117,15 +117,50 @@ changes. Avoid duplicate discovery, needless concurrency and polling. GPUI role
 routing is in [balanced agent allocation](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation);
 client configurations are separate and runtime selection must be checked.
 
-### Codex model and speed defaults
+### Codex model and allowance defaults
 
-Codex defaults: Sol 6.2 Low for orchestrator/planner/reviewer/unnamed; Luna
-Max for bounded nontrivial implementation; Luna High for exploration and
-established/bulk work; Astra 6.3 Medium for structural/shared work; Astra 6.3
-High for evidence-backed escalation. Use default service tier, High in explicit
-Plan mode and at most six concurrent subagents. These are defaults, not proof
-of runtime selection or a quota. Preserve config/permissions and verify support
-and overrides. See the execution strategy for roles.
+For Codex, use these defaults over older model/concurrency recommendations in
+linked execution documents; preserve their goal, scope and acceptance requirements.
+Runtime selection must be verified; preserve permissions and supported config keys.
+
+| Role | Model / effort |
+| --- | --- |
+| Root orchestrator | Sol 6.2 Low |
+| Unnamed subagent, explorer, bulk_implementer | Luna High |
+| implementer, planner, routine_reviewer | Luna Max |
+| complex_implementer | Astra 6.3 Medium |
+| escalation_implementer | Astra 6.3 High |
+| reviewer (architectural) | Sol 6.2 Low |
+| verification_worker, documentation_worker | Luna High |
+
+Use default service tier, High in explicit Plan mode and at most four concurrent
+subagents. Route structural/high-risk work directly to complex_implementer;
+reserve escalation for evidence-backed blockers, not repeated identical retries.
+
+### Allowance-efficient orchestration
+
+Optimize accepted, verified work per weekly allowance; speed is secondary.
+Root owns scheduling, dependency/file ownership, integration, acceptance, Git,
+shared verification slots and exceptional decisions. Delegate routine discovery,
+implementation, diagnostics, tests, documentation and review; do not repeat
+worker investigations unless evidence is missing or risk warrants it.
+Reuse approved handoffs; batch related changes with disjoint ownership. Prefer
+blocking waits when supported; never repeatedly poll unchanged worker status.
+Retire completed workers; reuse a worker for related fixes only while useful.
+Use concise handoffs and results, avoid rereading unchanged documents and large
+logs, and evaluate compaction or checkpoint renewal around 100k–150k active
+context tokens when supported; balance against cache loss. Do not restart mid-work.
+Use deterministic scripts for build monitoring, exit codes and log summaries;
+inspect relevant failures, not continuous output. Keep one heavy Cargo process
+and one native desktop controller; never skip required acceptance gates.
+Use routine_reviewer for low-risk coherent batches and reviewer for architecture,
+shared state, Windows lifecycle, input authority or other high-risk changes.
+Do not require both reviews unless risk or findings justify it. Delegate native
+validation only to a worker with actual tool access and an exclusive desktop slot.
+Track accepted milestones per observed weekly allowance delta, first-pass acceptance,
+rework, escalation, root activity and cached/uncached tokens when available in
+existing checkpoints. Aim for 15–25% root usage events as a diagnostic, not a quota;
+usage events and raw tokens are not billing shares. Do not invent missing metrics.
 
 ### Planner agent
 
