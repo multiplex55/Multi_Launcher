@@ -8,6 +8,10 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### P0.14 Grid Rows and Grid Plugin Opt-Out
+
+Settings search, navigation and host now retain the checked Grid draft, including hidden values. The implementation follows stock 1..100 row limits and comma parsing, acknowledges the live catalog, and orders native transfer inputs. Independent review findings on a stale assertion and width were corrected. Targeted binary Nextest run `78c5604d-fedc-47c6-b740-71295657d066` passed 6/6, exit 0, after a 2m43s build. The included library gesture filter selected no tests in this binary run. The prior 16/16 library receipt remains authoritative for gestures. Native and visual verification remain pending.
+
 ### P0.18 eight-direction gesture binding authoring
 
 GPUI checked create and edit now admit Eight mode using the existing canonical binding transaction. Independent review cleared the source batch. Focused Nextest run `7535af66-bb8d-47a7-97e3-e56bd2d7b0ca` passed 16/16, exit 0 in 8m04s, with `cargo nextest run --locked --cargo-profile fast-dev --lib -E 'test(plugins::mouse_gestures::editor::tests::)'`. Native and visual authoring comparison and physical gesture release remain pending.

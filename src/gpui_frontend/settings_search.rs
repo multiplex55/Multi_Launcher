@@ -11,6 +11,7 @@ pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish."
 
 #[derive(Clone, Copy)]
 enum SettingRow {
+    Text(Target, usize, &'static str),
     Checkbox(Target, Field, &'static str),
     CheckboxGroup(&'static [(Target, Field, &'static str)]),
     Number(Target, usize, &'static str),
@@ -20,7 +21,7 @@ enum SettingRow {
 impl SettingRow {
     fn contains(self, target: Target) -> bool {
         match self {
-            Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) => row_target == target,
+            Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) | Self::Text(row_target, ..) => row_target == target,
             Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
             Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
         }
@@ -38,7 +39,7 @@ impl SettingRow {
 
     fn number_input(self, target: Target) -> Option<usize> {
         match self {
-            Self::Number(row_target, input, _) if row_target == target => Some(input),
+            Self::Text(row_target, input, _) | Self::Number(row_target, input, _) if row_target == target => Some(input),
             Self::NumberGroup(fields) => fields
                 .iter()
                 .find(|(field_target, ..)| *field_target == target)
@@ -67,7 +68,7 @@ pub(super) enum Projection {
 }
 
 fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
-    use SettingRow::{Checkbox, CheckboxGroup, Number, NumberGroup};
+    use SettingRow::{Checkbox, CheckboxGroup, Number, NumberGroup, Text};
     let rows: &[SettingRow] = match projection {
         Projection::Search => &[
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
@@ -76,8 +77,10 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Checkbox(Target::Exact, Field::MatchExact, "Match exact"),
         Number(Target::Page, 2, "Page jump"),
         Checkbox(Target::Grid, Field::GridEnabled, "Display results in grid layout"),
+        Number(Target::Rows, 8, "Grid rows"),
         Number(Target::Columns, 3, "Grid columns"),
         Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
+        Text(Target::PluginOptOut, 9, "Force list for plugins (comma separated)"),
         ],
         Projection::Launcher => &[
         CheckboxGroup(LAUNCHER_BRANDING_FIELDS),
@@ -87,7 +90,7 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         ],
     };
     rows.iter().copied().filter(move |row| match row {
-        Number(Target::Columns, ..) | Checkbox(Target::Respect, ..) => grid,
+        Number(Target::Rows | Target::Columns, ..) | Checkbox(Target::Respect, ..) | Text(Target::PluginOptOut, ..) => grid,
         NumberGroup(_) => static_geometry,
         _ => true,
     })
@@ -101,6 +104,8 @@ struct Values {
     usage: f32,
     page: usize,
     grid: bool,
+    rows: usize,
+    plugin_opt_out: Vec<String>,
     columns: usize,
     respect: bool,
     show_launcher_icon: bool,
@@ -119,6 +124,8 @@ impl Values {
             usage: settings.usage_weight,
             page: settings.page_jump,
             grid: settings.query_results_layout.enabled,
+            rows: settings.query_results_layout.rows,
+            plugin_opt_out: settings.query_results_layout.plugin_opt_out.clone(),
             columns: settings.query_results_layout.cols,
             respect: settings.query_results_layout.respect_plugin_capability,
             show_launcher_icon: settings.show_launcher_icon,
@@ -162,6 +169,16 @@ impl Values {
                 Value::Bool(next.grid),
             ),
             (
+                Field::GridRows,
+                Value::Count(self.rows),
+                Value::Count(next.rows),
+            ),
+            (
+                Field::GridPluginOptOut,
+                Value::Strings(self.plugin_opt_out.clone()),
+                Value::Strings(next.plugin_opt_out.clone()),
+            ),
+            (
                 Field::GridColumns,
                 Value::Count(self.columns),
                 Value::Count(next.columns),
@@ -200,7 +217,7 @@ impl Values {
         }
         changes
     }
-    fn texts(&self) -> [String; 8] {
+    fn texts(&self) -> [String; 10] {
         let (x, y) = self.static_position.unwrap_or((0, 0));
         let (width, height) = self.static_size.unwrap_or((400, 220));
         [
@@ -209,6 +226,7 @@ impl Values {
             self.page.to_string(),
             self.columns.to_string(),
             x.to_string(), y.to_string(), width.to_string(), height.to_string(),
+            self.rows.to_string(), self.plugin_opt_out.join(", "),
         ]
     }
 }
@@ -228,8 +246,18 @@ fn resolve_count(text: &str, baseline: usize, enabled: bool) -> Result<usize, &'
     match text.trim().parse::<usize>() {
         Ok(value) if (1..=100).contains(&value) => Ok(value),
         _ if !enabled => Ok(baseline),
-        _ => Err("Page jump and grid columns must be whole numbers from 1 to 100."),
+        _ => Err("Page jump and grid dimensions must be whole numbers from 1 to 100."),
     }
+}
+fn resolve_opt_out(text: &str, baseline: &[String], enabled: bool) -> Vec<String> {
+    if !enabled || text == baseline.join(", ") {
+        return baseline.to_vec();
+    }
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 fn resolve_coordinate(text: &str, fallback: i32, enabled: bool) -> Result<i32, &'static str> {
     match text.trim().parse::<i32>() {
@@ -272,7 +300,7 @@ fn static_geometry_snapshot(metrics: NativeWindowMetrics) -> Option<[i32; 4]> {
 pub(super) struct RestartDraft {
     baseline: Option<Values>,
     draft: Option<Values>,
-    texts: [String; 8],
+    texts: [String; 10],
     placement_text_baseline: [String; 4],
     busy: bool,
 }
@@ -282,7 +310,7 @@ impl RestartDraft {
             || self
                 .baseline
                 .as_ref()
-                .is_some_and(|base| self.texts[..4] != base.texts()[..4] || self.texts[4..] != self.placement_text_baseline)
+                .is_some_and(|base| self.texts[..4] != base.texts()[..4] || self.texts[4..8] != self.placement_text_baseline || self.texts[8..] != base.texts()[8..])
     }
 }
 
@@ -299,7 +327,7 @@ pub(super) struct SearchSettings {
     launcher_scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
-    inputs: [Entity<InputState>; 8],
+    inputs: [Entity<InputState>; 10],
     placement_text_baseline: [String; 4],
     _subscriptions: Vec<Subscription>,
     reading: bool,
@@ -422,7 +450,7 @@ impl SearchSettings {
 
     pub(super) fn install_native_transfer_controls(
         &mut self,
-        inputs: [Entity<InputState>; 8],
+        inputs: [Entity<InputState>; 10],
         cx: &mut Context<Self>,
     ) {
         self.inputs = inputs;
@@ -449,7 +477,7 @@ impl SearchSettings {
         };
         match target {
             Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
-            Columns | Respect => draft.grid,
+            Rows | Columns | Respect | PluginOptOut => draft.grid,
             LauncherIcon | LauncherTitle | FollowMouse => true,
             StaticPosition => !draft.follow_mouse,
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
@@ -485,7 +513,7 @@ impl SearchSettings {
         let focus = match row {
             SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
                 .and_then(|field| self.checkbox_focus.get(&field).cloned()),
-            SettingRow::Number(..) | SettingRow::NumberGroup(..) => row
+            SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::Text(..) => row
                 .number_input(target)
                 .map(|input| self.inputs[input].focus_handle(cx)),
         };
@@ -511,7 +539,7 @@ impl SearchSettings {
     pub(super) fn retire(&mut self) {
         self.owner.retire();
     }
-    fn texts(&self, cx: &App) -> [String; 8] {
+    fn texts(&self, cx: &App) -> [String; 10] {
         std::array::from_fn(|i| self.inputs[i].read(cx).value().to_string())
     }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
@@ -527,12 +555,13 @@ impl SearchSettings {
                 ControlSyncKind::Loaded => texts = canonical,
                 ControlSyncKind::Saved => {
                     texts[..4].clone_from_slice(&canonical[..4]);
+                    texts[8..].clone_from_slice(&canonical[8..]);
                     if !sync.values.follow_mouse && sync.values.static_enabled {
-                        texts[4..].clone_from_slice(&canonical[4..]);
+                        texts[4..8].clone_from_slice(&canonical[4..8]);
                     }
                 }
             }
-            placement_text_baseline.clone_from_slice(&texts[4..]);
+            placement_text_baseline.clone_from_slice(&texts[4..8]);
         }
         RestartDraft {
             baseline: self.baseline.clone(),
@@ -589,8 +618,11 @@ impl SearchSettings {
     }
     fn settle_texts(&mut self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
         self.set_search_texts(values, window, cx);
+        for (input, text) in self.inputs[8..].iter().zip(values.texts().into_iter().skip(8)) {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
         if !values.follow_mouse && values.static_enabled {
-            for (input, text) in self.inputs[4..].iter().zip(values.texts().into_iter().skip(4)) {
+            for (input, text) in self.inputs[4..8].iter().zip(values.texts().into_iter().skip(4).take(4)) {
                 input.update(cx, |input, cx| input.set_value(text, window, cx));
             }
         }
@@ -735,8 +767,10 @@ impl SearchSettings {
             desired.fuzzy = resolve_float(&texts[0], baseline.fuzzy)?;
             desired.usage = resolve_float(&texts[1], baseline.usage)?;
             desired.page = resolve_count(&texts[2], baseline.page, true)?;
+            desired.rows = resolve_count(&texts[8], baseline.rows, desired.grid)?;
+            desired.plugin_opt_out = resolve_opt_out(&texts[9], &baseline.plugin_opt_out, desired.grid);
             desired.columns = resolve_count(&texts[3], baseline.columns, desired.grid)?;
-            let placement_edited = desired.follow_mouse != baseline.follow_mouse || desired.static_enabled != baseline.static_enabled || texts[4..] != self.placement_text_baseline;
+            let placement_edited = desired.follow_mouse != baseline.follow_mouse || desired.static_enabled != baseline.static_enabled || texts[4..8] != self.placement_text_baseline;
             if placement_edited {
                 if desired.follow_mouse {
                     desired.static_enabled = false;
@@ -1044,7 +1078,7 @@ fn refresh_policy(changes: &[Change], query: &str) -> RefreshPolicy {
     let relayout = changes.iter().any(|change| {
         matches!(
             change.field,
-            Field::GridEnabled | Field::GridColumns | Field::GridRespectCapability
+            Field::GridEnabled | Field::GridRows | Field::GridColumns | Field::GridRespectCapability | Field::GridPluginOptOut
         )
     });
     let page_jump = changes.iter().any(|change| change.field == Field::PageJump);
@@ -1075,6 +1109,8 @@ fn apply_acknowledged(
             (Field::UsageWeight, Value::Float(v)) => catalog.usage_weight = *v,
             (Field::PageJump, Value::Count(v)) => catalog.page_jump = *v,
             (Field::GridEnabled, Value::Bool(v)) => catalog.query_results_layout.enabled = *v,
+            (Field::GridRows, Value::Count(v)) => catalog.query_results_layout.rows = *v,
+            (Field::GridPluginOptOut, Value::Strings(v)) => catalog.query_results_layout.plugin_opt_out = v.clone(),
             (Field::GridColumns, Value::Count(v)) => catalog.query_results_layout.cols = *v,
             (Field::GridRespectCapability, Value::Bool(v)) => {
                 catalog.query_results_layout.respect_plugin_capability = *v
@@ -1181,6 +1217,12 @@ impl SearchSettings {
         if let Some(draft) = &self.draft {
             for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
                 panel = match row {
+                    SettingRow::Text(_, index, label) => panel.child(
+                        div().id(("settings-text-row", index))
+                            .flex().flex_col().gap_1().w_full()
+                            .child(Label::new(label))
+                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label)),
+                    ),
                     SettingRow::Number(_, index, label) => panel.child(
                         div().id(("settings-number-row", index))
                             .flex().items_center().gap_2()
@@ -1368,7 +1410,7 @@ impl SearchSettings {
             return;
         }
 
-        for (input, value) in self.inputs[4..].iter().zip(geometry) {
+        for (input, value) in self.inputs[4..8].iter().zip(geometry) {
             input.update(cx, |input, cx| input.set_value(value.to_string(), window, cx));
         }
         self.status = None;
@@ -1490,7 +1532,7 @@ mod tests {
             for static_geometry in [false, true] {
                 let mut expected_search = basic.to_vec();
                 if grid {
-                    expected_search.extend([Columns, Respect]);
+                    expected_search.extend([Rows, Columns, Respect, PluginOptOut]);
                 }
                 let mut expected_window = window.to_vec();
                 if static_geometry {
@@ -1499,7 +1541,7 @@ mod tests {
                 for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
                         .flat_map(|row| match row {
-                            SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) => vec![target],
+                            SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) | SettingRow::Text(target, ..) => vec![target],
                             SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                         })
@@ -1571,6 +1613,31 @@ mod tests {
         resolve_count, resolve_float, save_settlement_is_current,
     };
     use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingValue as Value, Settings};
+
+    #[test]
+    fn grid_fields_update_live_catalog_only_after_exact_ack() {
+        use multi_launcher::settings::ScopedSettingsAcknowledgement;
+
+        let settings = Settings::default();
+        let baseline = Values::from_settings(&settings);
+        let mut desired = baseline.clone();
+        desired.rows = if baseline.rows == 7 { 8 } else { 7 };
+        desired.plugin_opt_out = vec!["Note".into()];
+        let changes = baseline.changes(&desired);
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        let original = catalog.query_results_layout.clone();
+        let wrong = ScopedSettingsAcknowledgement { values: vec![], persisted: true };
+        assert!(!apply_acknowledged(&mut catalog, &changes, &wrong));
+        assert_eq!(catalog.query_results_layout, original);
+        let correct = ScopedSettingsAcknowledgement {
+            values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+            persisted: true,
+        };
+        assert!(apply_acknowledged(&mut catalog, &changes, &correct));
+        assert_eq!(catalog.query_results_layout.rows, desired.rows);
+        assert_eq!(catalog.query_results_layout.plugin_opt_out, desired.plugin_opt_out);
+        assert_eq!(catalog.query_results_layout.cols, original.cols);
+    }
 
     #[test]
     fn launcher_branding_changes_apply_independently_only_after_exact_ack() {
@@ -1787,7 +1854,18 @@ mod tests {
         assert!(resolve_count("101", 3, true).is_err());
     }
     #[test]
-    fn changes_include_only_edited_search_values_and_preserve_unowned_grid_fields() {
+    fn grid_opt_out_preserves_hidden_values_and_parses_stock_list() {
+        let baseline = vec!["Note".to_owned(), "Todo".to_owned()];
+        assert_eq!(super::resolve_opt_out("other", &baseline, false), baseline);
+        assert_eq!(super::resolve_opt_out("Note, Todo", &baseline, true), baseline);
+        assert_eq!(
+            super::resolve_opt_out(" Note, , FILE, Note ", &baseline, true),
+            vec!["Note".to_owned(), "FILE".to_owned(), "Note".to_owned()]
+        );
+        assert!(super::resolve_opt_out(" , ", &baseline, true).is_empty());
+    }
+    #[test]
+    fn changes_include_only_edited_search_values_and_preserve_other_grid_fields() {
         let settings = Settings::default();
         let before = Values::from_settings(&settings);
         let mut after = before.clone();
@@ -1804,11 +1882,16 @@ mod tests {
                 .any(|change| change.field == Field::GridColumns
                     && change.desired == Value::Count(4))
         );
-        assert!(
-            !changes
-                .iter()
-                .any(|change| matches!(change.field, Field::GridRows | Field::GridPluginOptOut))
-        );
+        assert!(!changes.iter().any(|change| matches!(change.field, Field::GridRows | Field::GridPluginOptOut)));
+        let mut grid = before.clone();
+        grid.rows = if before.rows == 7 { 8 } else { 7 };
+        grid.plugin_opt_out = vec!["notes".into()];
+        let changes = before.changes(&grid);
+        assert!(changes.iter().any(|change| change.field == Field::GridRows
+            && change.desired == Value::Count(grid.rows)));
+        assert!(changes.iter().any(|change| change.field == Field::GridPluginOptOut
+            && change.desired == Value::Strings(grid.plugin_opt_out.clone())));
+        assert!(super::refresh_policy(&changes, "").relayout);
     }
 
     #[test]

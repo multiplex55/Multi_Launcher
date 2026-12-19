@@ -23,7 +23,9 @@ pub(super) enum Target {
     Usage,
     Page,
     Grid,
+    Rows,
     Columns,
+    PluginOptOut,
     Respect,
     PreserveCommand,
     RequireConfirmDestructive,
@@ -94,6 +96,8 @@ impl Target {
             ids::SEARCH_USAGE_WEIGHT | ids::SEARCH_USAGE_WEIGHT_VALUE => Self::Usage,
             "search.page_jump" => Self::Page,
             ids::SEARCH_GRID_LAYOUT => Self::Grid,
+            "search.grid_rows" => Self::Rows,
+            "search.plugin_opt_out" => Self::PluginOptOut,
             "search.grid_columns" => Self::Columns,
             ids::SEARCH_RESPECT_PLUGIN_CAPABILITY => Self::Respect,
             ids::ACTIONS_PRESERVE_COMMAND => Self::PreserveCommand,
@@ -148,6 +152,8 @@ impl Target {
                 | Self::Usage
                 | Self::Page
                 | Self::Grid
+                | Self::Rows
+                | Self::PluginOptOut
                 | Self::Columns
                 | Self::Respect
         )
@@ -1207,7 +1213,8 @@ mod tests {
             Target::from_id("feedback.toast_duration/value"),
             Some(Target::Duration)
         );
-        assert_eq!(Target::from_id("search.grid_rows"), None);
+        assert_eq!(Target::from_id("search.grid_rows"), Some(Target::Rows));
+        assert_eq!(Target::from_id("search.plugin_opt_out"), Some(Target::PluginOptOut));
         assert_eq!(Target::from_id("plugins.toggle_sections"), None);
     }
 
