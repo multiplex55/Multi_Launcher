@@ -21761,7 +21761,8 @@ impl RootWindow {
             #[cfg(windows)]
             utility_mount::UtilityKind::FileOperationsCenter => self.file_operations_center_view.as_ref().is_some_and(|entity| {
                 let view = entity.read(cx);
-                view.attached() && view.mounted(window, false) && receipt.matches(&view.receipt)
+                view.dock_destination(receipt, window)
+                    && self.floating_workspace.is_mounted(file_operations_center::KEY, view.mount)
             }),
             utility_mount::UtilityKind::FileLock => self.file_lock_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
@@ -24923,6 +24924,10 @@ pub(crate) fn run_foundation_window(
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
                                 let zip_extractor_requested = utility.is_some_and(|(_, kind)| is_zip_extractor_kind(*kind));
+                                #[cfg(windows)]
+                                let operations_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::FileOperationsCenter);
+                                #[cfg(not(windows))]
+                                let operations_requested = false;
                                 let duplicate_finder_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DuplicateFinder).and_then(|_| root.duplicate_finder_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let paste_sequences_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasteSequences)
@@ -25148,6 +25153,15 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = file_lock_view {
                                     root.raise_file_lock_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
+                                } else if operations_requested {
+                                    search_focus_selected = false;
+                                    #[cfg(windows)]
+                                    if let Some(view) = root.file_operations_center_view.clone()
+                                        && root.floating_workspace.raise(file_operations_center::KEY)
+                                    {
+                                        utility_focus_delivered = view.update(cx, |tool, cx| tool.focus_dock(window, cx));
+                                        cx.notify();
+                                    }
                                 } else if zip_extractor_requested {
                                     #[cfg(windows)]
                                     if let Some(view) = root.zip_extractor_view.clone() {

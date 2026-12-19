@@ -1549,7 +1549,29 @@ impl HostedUtility for file_operations_center::FileOperationsCenterView {
     const MINIMUM: (f32, f32) = (420., 320.);
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.file_operations_center_view.clone() }
     fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
-        Some((root.file_search_popup.as_ref()?.window, true))
+        if self.direct_popout() {
+            Some((root.root_window?, false))
+        } else {
+            Some((root.file_search_popup.as_ref()?.window, true))
+        }
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        if !self.transfer_unblocked(window.has_active_prompt(), modal)
+            || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+        { return false; }
+        let id = window.window_handle().window_id();
+        let Some(native) = checked_native_window(window).ok().flatten().filter(|n| native_window_is_valid(*n))
+        else { return false; };
+        if self.direct_candidate() {
+            root.root_window.is_some_and(|host| host.window_id() == id) && root.native_window == Some(native)
+        } else {
+            root.file_search_popup.as_ref().is_some_and(|source| source.window.window_id() == id && source.native == Some(native))
+        }
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        // Inherited activation commits the exact File Search receipt before this hook.
+        !self.direct_candidate() || self.candidate_current(root)
     }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.file_operations_popup.as_ref() }
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.file_operations_popup }
@@ -1564,8 +1586,22 @@ impl HostedUtility for file_operations_center::FileOperationsCenterView {
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
         if mode == RememberedPresentation::Popout {
             root.floating_workspace.unmount(file_operations_center::KEY);
+        } else if root.sync_operations_mount(cx) {
+            root.floating_workspace.raise(file_operations_center::KEY);
         }
         root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.root_window.is_some_and(|host| root.file_operations_center_view.as_ref()
+            .is_some_and(|view| view.read(cx).dock_destination(destination, host.window_id())))
+            && root.sync_operations_mount(cx)
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(file_operations_center::KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_operations_mount(cx) { cx.notify(); }
     }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         if let Some(entity) = &root.file_operations_center_view { entity.update(cx, |view, _| view.shutdown()); }
@@ -3363,6 +3399,27 @@ impl RootWindow {
         self.reveal_hosted_popup::<file_operations_center::FileOperationsCenterView>(window, cx);
     }
     #[cfg(windows)]
+    pub(super) fn start_operations_rehost(&mut self, popout: bool, gesture: hash_dock::Gesture, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        let Some(view) = self.file_operations_center_view.clone() else { return; };
+        if !source.is_current() || !source.matches(&view.read(cx).receipt) { return; }
+        let host = if popout { self.root_window } else { self.file_operations_popup.as_ref().map(|p| p.window) };
+        let authorized = self.action_sheet.is_none() && self.context_favorite_popup.is_none()
+            && host.is_some_and(|host| host.update(cx, |_, window, app| {
+                let dialog = window.has_active_dialog(app);
+                let state = view.read(app);
+                state.mounted(host.window_id(), !popout)
+                    && state.transfer_unblocked(window.has_active_prompt(), dialog)
+                    && checked_active_dialog_owner(window).ok().flatten() == Some(gesture.source)
+                    && current_foreground_identity() == Some(gesture.source.identity)
+            }).unwrap_or(false));
+        if !authorized {
+            view.update(cx, |view, cx| { view.set_rehosting(false); cx.notify(); });
+            cx.notify();
+            return;
+        }
+        self.start_hosted_rehost::<file_operations_center::FileOperationsCenterView>(popout, Some(gesture), source, None, None, cx);
+    }
+    #[cfg(windows)]
     pub(super) fn start_operations_popup(&mut self, source: utility_mount::MountReceipt, origin: file_search_handoff::FileSearchOrigin, permit: EffectPermit, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<file_operations_center::FileOperationsCenterView>(true, None, source, Some((InheritedOrigin::FileSearch(origin), permit)), None, cx);
     }
@@ -4594,6 +4651,10 @@ impl RootWindow {
                         displayed = false;
                     }
                 }
+                #[cfg(windows)]
+                if displayed && inherited.is_none() && T::KIND == utility_mount::UtilityKind::FileOperationsCenter {
+                    displayed = hosted_source_current(&root, &workspace, activation_source, cx);
+                }
                 if displayed {
                     displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
                     if !displayed && requires_checked_native_host(T::KIND) {
@@ -4724,6 +4785,10 @@ impl RootWindow {
                     if let Some((origin, _)) = inherited.as_ref() {
                         let restored = cx.update(|app| workspace.read(app).receipt());
                         let _ = root.update(cx, |root, cx| origin.abort(root, workspace.entity_id(), &restored, "The destination could not be activated.", cx));
+                    }
+                    #[cfg(windows)]
+                    if inherited.is_none() && T::KIND == utility_mount::UtilityKind::FileOperationsCenter {
+                        let _ = root.update(cx, |root, cx| T::recover_to_dock(root, cx));
                     }
                     retire_failed_utility_candidate(&root, window, native, T::KIND, cx).await;
                 }

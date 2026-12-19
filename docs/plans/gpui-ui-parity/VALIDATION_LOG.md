@@ -8,6 +8,26 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### File Operations direct rehost implementation
+
+GPUI now exposes checked manual Pop Out and Dock for the direct File Operations host, retaining the same draft, review and source. The handoff rechecks source HWND, foreground and modal ownership before show, activation and commit. It checks the destination and supports rollback while preserving distinct inherited File Search authority. Architectural review identified a high-risk issue that was corrected and cleared on re-review.
+
+Final expanded Nextest run `140519ac-70cc-42fe-9eac-acbcd78a4e1f` passed 14/14, exit 0, with a 39.62s build. Command `cargo nextest run --locked --cargo-profile fast-dev --bin multi_launcher -E 'test(file_operations_center) | test(manual_operations_host_actions) | test(utility_dock_refuses_modal_ownership) | test(file_search_file_operations)'`. Initial selection passed 9/9. The correction compile encountered E0502 and was fixed. Native post-correction replay and broader Copy/Move, Queue and History workflows remain pending.
+
+### Paired Calculation Pad Reference preflight 2026-12-19
+
+The stable launcher SHA-256 was `512686056618C898337D1647889B9CF8E72AD501F7DF0837980254584F759BC9`. Isolated calc-reference-replay profiles had both Paste shortcuts unset. GPUI PID 42104, window 1313508, used dark maximized 2560 × 1392 geometry. The route Calc Pad → Config → Tools → Examples & Reference → API Reference reached the selectors. Clicking Mathematics then Functions changed accessibility Filters from Mathematics / All types to Mathematics / Functions, with the visible list narrowed. Egui PID 21768 reached the same route, but its 402 × 252 root crop omitted the child, leaving selector interaction unverified. GPUI keyboard and scrolling and the 1516 × 937 comparison remain pending. Quick Notes spaced query amid open panels produced no result, leaving wrapping and Escape unverified. Both owned processes were stopped.
+
+### Paired Notes Reload preflight 2026-12-19
+
+The paired replay used stable launcher SHA-256 `512686056618C898337D1647889B9CF8E72AD501F7DF0837980254584F759BC9`, isolated working directories and `ML_NOTES_DIR` under `target/notes-reload-replay-20261219/{egui,gpui}`, with both Paste shortcuts unset. Egui Search `notes reload` and Enter showed `Launched Reload notes` and `Reloaded notes`. GPUI Search exposed `note reload: Note` for exact stock `note reload`. Enter and click did not expose a reload receipt in the accessibility tree, leaving execution unproven. Both synthetic fixtures retained SHA-256 `9F89D7A3E1BC6310DB667840202A81D143FB672500F6F8CA8EDAE5BBF29B4AF8`. Dirty-draft deferred refresh remains unverified. Owned PIDs 32100 and 37524 were stopped. Discrepancy investigation remains open.
+
+### Paired File Operations direct preflight 2026-12-19
+
+The stable launcher SHA-256 `512686056618C898337D1647889B9CF8E72AD501F7DF0837980254584F759BC9` came from `83ce24e62` before unrelated gesture and settings changes. Disposable profiles under `target/fileops-replay-20261219/{egui,gpui,fixtures}` had both Paste Sequence shortcuts unset. Both frontends opened the explicit File Operations command, returned to zero sources with Review disabled after picker Cancel, and reached Ready with the exact selected source and proposed Duplicate copy. Stock required manual Duplicate selection. GPUI exposed the read-only Duplicate route. The source `g11-ops-sample.txt` retained SHA-256 `4FCD3A2C20638C0DCE5E8C0F2FED2A881F1735D0722D62996540BC2B7B3F9532` and the `(copy).txt` target remained absent. No queue or start occurred.
+
+Dark maximized geometry was 2560 × 1392, with DPI unmeasured. Stock Pop Out created `File Operations Center — 1`, but Computer Use showed the root behind it and exposed only chrome twice. Native draft retention remains unconfirmed. GPUI lacked visible Pop Out, Copy/Move, Queue and History. Direct host Pop Out/Dock correction is assigned. Hidden-root staging, singleton reuse, rollback, modal ownership, full functionality and visual comparison remain pending. Owned test PIDs 4640 and 35696 were stopped. GitLab settings commit `fa81fee3683d07f1862bb8bd7c9f2ecc60a00683` was verified.
+
 ### P0.14 Grid Rows and Grid Plugin Opt-Out
 
 Settings search, navigation and host now retain the checked Grid draft, including hidden values. The implementation follows stock 1..100 row limits and comma parsing, acknowledges the live catalog, and orders native transfer inputs. Independent review findings on a stale assertion and width were corrected. Targeted binary Nextest run `78c5604d-fedc-47c6-b740-71295657d066` passed 6/6, exit 0, after a 2m43s build. The included library gesture filter selected no tests in this binary run. The prior 16/16 library receipt remains authoritative for gestures. Native and visual verification remain pending.

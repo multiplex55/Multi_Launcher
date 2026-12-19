@@ -1,5 +1,7 @@
 # Calculation Pad Examples & Reference
 
+The [paired preflight](../VALIDATION_LOG.md#paired-calculation-pad-reference-preflight-2026-12-19) observed GPUI Mathematics and Functions filtering. Stock child capture, keyboard and scroll behavior and matched baseline comparison remain pending.
+
 G15 owns `calculation-pad-reference`, runtime navigation `calculation-reference`. [Calculation Pad](calculation-pad.md) Config Menu → Tools → Examples & reference opens the separately hosted browser. The shared reference catalog, examples and insertion preparation own the source and result semantics.
 
 | Criterion | Source-backed behavior |

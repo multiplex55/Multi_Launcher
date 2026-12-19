@@ -168,7 +168,10 @@ enum Presentation {
     Closed,
     Attached,
     Opening,
+    Detaching,
+    Docking,
     Activating,
+    ActivatingDirect,
     Native,
 }
 
@@ -177,19 +180,27 @@ impl Presentation {
         match (self, active) {
             (Self::Attached, true) => Self::Opening,
             (Self::Native, true) => Self::Activating,
-            (Self::Opening, false) => Self::Attached,
-            (Self::Activating, false) => Self::Native,
+            (Self::Opening | Self::Detaching | Self::Docking, false) => Self::Attached,
+            (Self::Activating | Self::ActivatingDirect, false) => Self::Native,
             (state, _) => state,
         }
     }
     fn transitioning(self) -> bool {
-        matches!(self, Self::Opening | Self::Activating)
+        matches!(self, Self::Opening | Self::Detaching | Self::Docking | Self::Activating | Self::ActivatingDirect)
     }
     fn native(self) -> bool {
-        matches!(self, Self::Activating | Self::Native)
+        matches!(self, Self::Activating | Self::ActivatingDirect | Self::Native)
     }
     fn may_close(self, picker: bool, current_mount: bool) -> bool {
         current_mount && !picker && matches!(self, Self::Attached | Self::Native)
+    }
+    fn begin_manual(&mut self, draft: &Draft, ticket: Ticket, mount: MountIdentity) -> Option<bool> {
+        if draft.pending.is_some() || !self.may_close(draft.picker.is_some(), draft.ticket(mount) == ticket) {
+            return None;
+        }
+        let popout = *self == Self::Attached;
+        *self = if popout { Self::Detaching } else { Self::Activating };
+        Some(popout)
     }
 }
 
@@ -213,9 +224,25 @@ pub(super) struct FileOperationsCenterView {
 }
 
 impl FileOperationsCenterView {
+    fn new(
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+        Self {
+            presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
+            draft: Draft::default(), host_error: None, geometry_error: None,
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
+        }
+    }
     pub(super) fn open(&self) -> bool { self.presentation != Presentation::Closed }
     pub(super) fn attached(&self) -> bool {
-        self.presentation == Presentation::Attached && self.receipt.is_current()
+        matches!(self.presentation, Presentation::Attached | Presentation::Docking) && self.receipt.is_current()
     }
     pub(super) fn popout(&self) -> bool { self.presentation.native() }
     pub(super) fn rehosting(&self) -> bool { self.presentation.transitioning() }
@@ -233,10 +260,35 @@ impl FileOperationsCenterView {
         cx.notify();
     }
     pub(super) fn set_popout(&mut self, popup: bool) {
-        self.presentation = if popup { Presentation::Activating } else { Presentation::Opening };
+        self.presentation = match (popup, self.presentation) {
+            (true, Presentation::Detaching) => Presentation::ActivatingDirect,
+            (true, _) => Presentation::Activating,
+            (false, _) => Presentation::Docking,
+        };
     }
     pub(super) fn set_rehosting(&mut self, active: bool) {
         self.presentation = self.presentation.rehost(active);
+    }
+    pub(super) fn direct_popout(&self) -> bool { self.presentation == Presentation::Detaching }
+    pub(super) fn direct_candidate(&self) -> bool { self.presentation == Presentation::ActivatingDirect }
+    pub(super) fn candidate_current(&self, root: &RootWindow) -> bool {
+        root.file_operations_popup.as_ref().is_some_and(|popup| {
+            self.mounted(popup.window.window_id(), true) && popup.native == self.native
+                && popup.native.is_some_and(|native| native_window_is_valid(native)
+                    && current_foreground_identity() == Some(native.identity))
+        })
+    }
+    pub(super) fn transfer_unblocked(&self, prompt: bool, dialog: bool) -> bool {
+        self.rehosting() && self.receipt.is_current() && !self.admission.is_fenced()
+            && !prompt && !dialog && self.draft.picker.is_none() && self.draft.pending.is_none()
+    }
+    pub(super) fn dock_destination(&self, receipt: &MountReceipt, window: WindowId) -> bool {
+        self.presentation == Presentation::Docking && self.mounted(window, false)
+            && self.receipt.matches(receipt) && !self.admission.is_fenced()
+    }
+    pub(super) fn focus_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus.focus(window, cx);
+        self.focus.is_focused(window)
     }
     pub(super) fn shutdown(&mut self) {
         if self.open() {
@@ -275,6 +327,32 @@ impl FileOperationsCenterView {
             self.attached() && root.root_window.is_some_and(|w| w.window_id() == self.host.window_id())
                 && self.native == root.native_window && root.floating_workspace.is_mounted(KEY, self.mount)
         }
+    }
+
+    fn request_rehost(&mut self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(ticket, cx) || !self.mounted(window.window_handle().window_id(), self.popout())
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+        { return; }
+        let Some(source) = checked_active_dialog_owner(window).ok().flatten().filter(|n| {
+            Some(*n) == self.native && current_foreground_identity() == Some(n.identity)
+        })
+        else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let owner = root.read(cx);
+        if owner.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) {
+            return;
+        }
+        let gesture = hash_dock::Gesture {
+            source, foreground_authorized: true,
+            visibility_revision: owner.root_visibility.request_revision.load(Ordering::Acquire),
+        };
+        let Some(popout) = self.presentation.begin_manual(&self.draft, ticket, self.mount) else { return; };
+        self.host_error = None;
+        let receipt = self.receipt.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_operations_rehost(popout, gesture, receipt, cx));
+        }).detach();
+        cx.notify();
     }
 
     fn choose(&mut self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,7 +567,12 @@ impl Render for FileOperationsCenterView {
             .min_w(px(0.))
             .p_2()
             .child(
-                div().flex().flex_shrink_0().child(
+                div().flex().flex_shrink_0().gap_2().child(
+                    Button::new("file-operations-rehost")
+                        .label(if self.popout() { "Dock" } else { "Pop Out" })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(ticket, window, cx))),
+                ).child(
                     Button::new("file-operations-close")
                         .label("Close")
                         .disabled(self.close_blocked())
@@ -508,6 +591,16 @@ impl Render for FileOperationsCenterView {
 }
 
 impl RootWindow {
+    pub(super) fn sync_operations_mount(&mut self, cx: &App) -> bool {
+        let Some(entity) = &self.file_operations_center_view else { return false; };
+        let view = entity.read(cx);
+        if !view.attached() || self.root_window.is_none_or(|root| !view.mounted(root.window_id(), false)) {
+            return false;
+        }
+        self.floating_workspace.mount_preserving_focus(KEY, view.mount);
+        true
+    }
+
     pub(super) fn operations_destination(&self, cx: &App) -> Option<Destination> {
         self.file_operations_center_view.as_ref().map(|entity| {
             let view = entity.read(cx);
@@ -529,14 +622,7 @@ impl RootWindow {
         }
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
-        let owner = MountOwner::default();
-        let receipt = owner.attach();
-        let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
-        let view = cx.new(|cx| FileOperationsCenterView {
-            presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
-            draft: Draft::default(), host_error: None, geometry_error: None,
-            focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
-        });
+        let view = cx.new(|cx| FileOperationsCenterView::new(host, native, root, admission, cx));
         self.file_operations_center_view = Some(view.clone());
         view
     }
@@ -1017,6 +1103,82 @@ mod tests {
         assert!(running.is_cancelled());
         draft.finish_review(mount(1), current, &next, Err("late".into()));
         assert!(draft.notice.is_none());
+    }
+
+    #[test]
+    fn file_operations_center_host_rechecks_modal_ownership_and_dock_receipts() {
+        use super::{FileOperationsCenterView, RestartAdmission, WeakEntity, px, size};
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            FileOperationsCenterView::new(window.window_handle(), None, WeakEntity::new_invalid(),
+                Arc::new(RestartAdmission::default()), cx)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            let root = window.window_handle();
+            let original = view.receipt.clone();
+            let ticket = view.draft.ticket(view.mount);
+            assert_eq!(view.presentation.begin_manual(&view.draft, ticket, view.mount), Some(true));
+            assert!(view.direct_popout());
+            assert!(view.transfer_unblocked(false, false));
+            assert!(!view.transfer_unblocked(true, false));
+            assert!(!view.transfer_unblocked(false, true));
+            view.replace_host(root, None, cx);
+            view.set_popout(true);
+            assert!(view.direct_candidate());
+            assert!(!original.is_current());
+            assert!(!view.transfer_unblocked(false, true));
+            view.set_rehosting(false);
+            assert!(view.popout());
+            let popup = view.receipt.clone();
+            let ticket = view.draft.ticket(view.mount);
+            assert_eq!(view.presentation.begin_manual(&view.draft, ticket, view.mount), Some(false));
+            view.replace_host(root, None, cx);
+            view.set_popout(false);
+            assert!(!view.dock_destination(&popup, root.window_id()));
+            assert!(view.dock_destination(&view.receipt, root.window_id()));
+            assert!(view.focus_dock(window, cx));
+            view.set_rehosting(false);
+            assert!(!view.dock_destination(&view.receipt, root.window_id()));
+            assert!(view.attached());
+            view.set_rehosting(true);
+            view.set_popout(true);
+            assert!(!view.direct_candidate());
+        }).unwrap();
+    }
+
+    #[test]
+    fn manual_operations_host_actions_keep_review_and_reject_stale_or_busy_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("file.txt");
+        std::fs::write(&source, b"unchanged").unwrap();
+        let mut draft = Draft::default();
+        let mut host = Presentation::Attached;
+        let stale = draft.ticket(mount(1));
+        draft.select(source.clone());
+        assert_eq!(host.begin_manual(&draft, stale, mount(1)), None);
+        let (issued, path, cancel) = draft.begin_review(mount(1)).unwrap();
+        assert_eq!(host.begin_manual(&draft, issued, mount(1)), None);
+        draft.finish_review(mount(1), issued, &path, review_duplicate(&path, &cancel));
+        let ticket = draft.ticket(mount(1));
+        draft.picker = Some(Arc::new(AtomicBool::new(true)));
+        assert_eq!(host.begin_manual(&draft, ticket, mount(1)), None);
+        draft.picker = None;
+        assert_eq!(host.begin_manual(&draft, ticket, mount(1)), Some(true));
+        assert_eq!(host, Presentation::Detaching);
+        assert_eq!(host.begin_manual(&draft, ticket, mount(1)), None);
+        assert_eq!(host.rehost(false), Presentation::Attached);
+        host = Presentation::Activating.rehost(false);
+        assert_eq!(host.begin_manual(&draft, ticket, mount(2)), None);
+        let native = draft.ticket(mount(2));
+        assert_eq!(host.begin_manual(&draft, native, mount(2)), Some(false));
+        assert_eq!(host.rehost(false), Presentation::Native);
+        assert_eq!(Presentation::Docking.rehost(false), Presentation::Attached);
+        assert_eq!(draft.source.as_ref(), Some(&source));
+        assert_eq!(draft.revision, ticket.revision);
+        let review = draft.review.as_ref().unwrap();
+        assert_eq!(review.rows().len(), 1);
+        assert!(!review.rows()[0].destination_path().unwrap().exists());
     }
 
     #[test]

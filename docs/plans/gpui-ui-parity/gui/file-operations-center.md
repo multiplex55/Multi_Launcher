@@ -1,5 +1,9 @@
 # File Operations Center
 
+The direct GPUI host now exposes checked manual Pop Out and Dock with retained draft, review and source. Destination checks, source authority and rollback have focused evidence and architectural re-review. Native post-correction replay and broader Copy/Move, Queue and History remain pending. [Validation receipt](../VALIDATION_LOG.md#file-operations-direct-rehost-implementation)
+
+The [paired direct preflight](../VALIDATION_LOG.md#paired-file-operations-direct-preflight-2026-12-19) reached read-only Duplicate review in both frontends with no transfer. Stock exposed Pop Out, while GPUI lacked the visible route. Native draft retention, host lifecycle, Copy/Move, Queue and History remain pending.
+
 G11 owns `file-operations-center`. The built-in `file_operations` plugin matches `fileops`, `file operations` and `file operations center`. The accepted File Search toolbar or context action prefills the exact current source. Downloads Triage passes an exact Copy/Move source set and optional destination suggestion. Activity and Notification Inbox can focus an eligible exact job. Recovery decisions are part of the center's receipt History.
 
 `src/gui/file_operations_center_dialog.rs` owns the retained draft, review and accepted host. `src/gui/file_operations_center_runtime.rs` reobserves exact source identity for review. The existing file transfer planner, `TransferJobs` and receipt services own queued and active work, interruption and durable receipts.
