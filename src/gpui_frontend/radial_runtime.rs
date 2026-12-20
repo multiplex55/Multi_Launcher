@@ -52,6 +52,7 @@ use std::{
 
 mod sources;
 mod query;
+pub(super) mod todo_query;
 
 const FIRST_COMMAND: u64 = 1 << 63;
 
@@ -869,7 +870,7 @@ impl Runtime {
 }
 
 #[derive(Clone, Copy)]
-enum RadialQueryOwner { Windows, File, Calculator, Notes }
+enum RadialQueryOwner { Windows, File, Calculator, Notes, Todos }
 
 impl RootWindow {
     fn start_radial_owner_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, provider: RadialQueryOwner, turn: &invocation::Turn, cx: &mut Context<Self>) {
@@ -892,6 +893,9 @@ impl RootWindow {
         let worker_calculator_settings = calculator_settings.clone();
         let note_request = self.search_catalog.providers.radial_note_relationship_request(
             &multi_launcher::common::query::split_action_filters(&query).0, &self.todo_owner);
+        let todo_request = if matches!(provider, RadialQueryOwner::Todos) {
+            todo_query::Request::capture(self, &query)
+        } else { None };
         let configuration = query::QueryConfigurationWitness::capture(self);
         let worker_configuration = configuration.clone();
         let catalog = self.shared_window_catalog();
@@ -911,16 +915,21 @@ impl RootWindow {
             let result = if !current() { Err("Launcher query request retired".to_owned()) } else { match provider {
                 RadialQueryOwner::File => {
                     let receipt = super::file_search::project_radial_typed_search(&worker_query);
-                    if current() { Ok((None, Some(receipt), None, None)) } else { Err("File Search request retired".to_owned()) }
+                    if current() { Ok((None, Some(receipt), None, None, None)) } else { Err("File Search request retired".to_owned()) }
                 }
                 RadialQueryOwner::Calculator => super::calculator_search::RadialProjection::project(&worker_query, worker_calculator_settings.as_ref())
-                    .and_then(|projection| if current() { Ok((None, None, Some(projection), None)) } else { Err("Calculator request retired".to_owned()) }),
+                    .and_then(|projection| if current() { Ok((None, None, Some(projection), None, None)) } else { Err("Calculator request retired".to_owned()) }),
                 RadialQueryOwner::Notes => note_request.and_then(|request| request.project())
                     .filter(|projection| current() && projection.current())
-                    .map(|projection| (None, None, None, Some(Arc::new(projection))))
+                    .map(|projection| (None, None, None, Some(Arc::new(projection)), None))
                     .ok_or_else(|| "Note relationship request is unavailable or retired".to_owned()),
+                RadialQueryOwner::Todos => todo_request.ok_or_else(|| "Todo source is unavailable".to_owned())
+                    .and_then(|request| request.project())
+                    .and_then(|projection| if current() && projection.current() {
+                        Ok((None, None, None, None, Some(Arc::new(projection))))
+                    } else { Err("Todo request retired".to_owned()) }),
                 RadialQueryOwner::Windows => worker_catalog.resolve_operations_if_current(&filtered, current)
-                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None))
+                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None, None))
                     .map_err(str::to_owned),
             }};
             (result, permit)
@@ -932,10 +941,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
-                let result = projection.and_then(|(window, file, calculator, notes)| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, calculator_settings };
+                let result = projection.and_then(|(window, file, calculator, notes, todos)| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, todos, calculator_settings };
                     if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref())?;
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -955,6 +964,11 @@ impl RootWindow {
         anyhow::ensure!(self.radial_runtime.document.revision == reveal.config
             && (reveal.current)() && self.radial_identity_current(&reveal.binding),
             "The radial saved target changed before the launcher opened.");
+        if let Some(todo) = &reveal.todo {
+            anyhow::ensure!(parse_action(todo.selected.action()).is_ok_and(|command| command == reveal.command),
+                "The radial Todo command changed.");
+            return self.dispatch_radial_todo(&reveal.binding, todo, reveal.current.clone(), window, cx);
+        }
         if let Some(close) = &reveal.window_close {
             return self.show_radial_window_close_review(close.clone(), reveal.current.clone(), window, cx);
         }
@@ -1283,6 +1297,11 @@ impl RootWindow {
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Notes, turn, cx);
                                 continue;
                             }
+                            if query::pending_owner(query, self.enabled_plugins.as_ref(), effective.as_deref(), self.enabled_capabilities.as_ref(), self.mkmacro_search_enabled()) == Some("Todo") {
+                                let query = query.clone();
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Todos, turn, cx);
+                                continue;
+                            }
                             match self.freeze_radial_first(query) {
                                 Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
                                 Err(reason) => {
@@ -1314,6 +1333,7 @@ impl RootWindow {
                     let mut typed_file = None;
                     let mut query_configuration = None;
                     let mut query_notes = None;
+                    let mut query_todos = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
                         let receipt = self.radial_runtime.query_receipt.take();
@@ -1321,11 +1341,12 @@ impl RootWindow {
                             if receipt.window.as_ref().is_none_or(|window| self.shared_window_catalog().window_catalog().generation() == window.generation) {
                                 query_configuration = Some(receipt.configuration.clone());
                                 query_notes = receipt.notes.clone();
+                                query_todos = receipt.todos.clone();
                                 if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
                                     window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
                                     typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref()).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1370,6 +1391,37 @@ impl RootWindow {
                     if request.after_action == AfterActionPolicy::KeepOpen
                         && request.requirement != InteractionRequirement::None {
                         self.launcher_search_error = Some("KeepOpen is incompatible with this radial action.".into());
+                        continue;
+                    }
+                    if let Some((projection, selected)) = query_todos.as_ref().and_then(|projection|
+                        query_row.as_ref().and_then(|row| projection.select(row)).map(|selected| (projection.clone(), selected)))
+                    {
+                        if !selected.matches_binding(&request.binding) || !projection.current() {
+                            self.launcher_search_error = Some("The Todo query operation changed.".into());
+                            continue;
+                        }
+                        let configuration = query_configuration.clone();
+                        let turn = turn.clone();
+                        let admission = self.restart_admission.clone();
+                        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current()
+                            && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced()
+                            && configuration.as_ref().is_some_and(query::QueryConfigurationWitness::current));
+                        let worker_current = current.clone();
+                        let worker_projection = projection.clone();
+                        let task = cx.background_executor().spawn(async move {
+                            worker_projection.durable_current(|| worker_current())
+                        });
+                        let reveal = super::radial_saved_actions::TodoReveal { projection, selected, source: request.source,
+                            launcher_query: self.query.read(cx).value().to_string() };
+                        cx.spawn_in(window, async move |root, cx| {
+                            if !task.await || !current() || !reveal.projection.current() { return; }
+                            let _ = root.update_in(cx, |root, window, cx| {
+                                if let Err(error) = root.queue_radial_todo(request.binding, reveal, current,
+                                    permit, root.radial_runtime.foreground, root.radial_runtime.document.revision, window, cx) {
+                                    root.launcher_search_error = Some(error.to_string()); cx.notify();
+                                }
+                            });
+                        }).detach();
                         continue;
                     }
                     if let Some(notes) = query_notes.as_ref().filter(|notes| {

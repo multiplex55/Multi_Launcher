@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Radial Todo and typed style checkpoint
+
+G20 adds read-only terminal Todo direct/edit and Links projections using stock provider ranking and filtering. Exact owner, snapshot and ID guard checked native host reveal and action dispatch. Cross-catalog links require the note; attribution occurs once. Direct edit opens the existing editor and introduces no mutation routes.
+
+Designer retains color and opacity and provides typed scalar, offset, alpha and index controls with stock bounds. Font discovery uses system fallback. Resource modes and enums are validated, and unchanged managed resources are preserved. Gallery and fields share exact scope, close, modal and restart admission. The picker rechecks its own token, with one atomic commit per gesture.
+
+Reviews cleared corrections. Focused verification passed 233/233 after two compilation corrections. Native, visual and formal acceptance remain pending, as do Timer, Missing and Temporary files, work area and other remaining providers. Coordinator acceptance remains open. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-todo-and-typed-style)
+
 ## Radial relationships, Todo mentions and appearance gallery
 
 G20 adds independent Note relationship projection using shared scoring and ranking without foreground installation. Exact selected note and source projection guard native open, with one query history. Todo mentions use the durable projection and checked RadialSaved reveal through native, root, modal, focus, restart and configuration guards. Todo direct/edit and Todo Links remain pending.

@@ -157,3 +157,11 @@ Note relationship projection uses shared scoring and ranking on an independent w
 The appearance gallery retains the explicit destination and exact authored ID. A shared proposal preserves Simple value provenance and reset masks. Candidate navigation and preview do not modify the draft before atomic Apply. Cancel retires the candidate. Paged thumbnails have bounded correlation, cache and interest ownership. Blocked retirement and resource refresh guard stale Apply. Native controls are disabled during candidate preview.
 
 Independent reviews cleared corrections. Focused Nextest passed 222/222. Native, visual and formal acceptance and remaining providers remain pending. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)
+
+## Todo terminal queries and typed style
+
+Todo direct/edit and Links use read-only terminal projections with stock provider ranking and filtering. Exact owner, snapshot and ID guard native host reveal and exact action dispatch. Cross-catalog links require the note and attribution occurs once. Direct edit opens the existing editor. No new mutation routes are introduced.
+
+Designer retains color and opacity and uses typed scalar, offset, alpha and index controls with stock bounds. Discovered fonts use system fallback. Resource modes and enums are validated while unchanged managed resources are preserved. Gallery and fields share exact scope, close, modal and restart admission. The picker rechecks its own token and commits once atomically per gesture.
+
+Reviews cleared corrections and focused verification passed 233/233. Native, visual and formal acceptance remain pending, as do Timer, Missing and Temporary files, work area and other remaining providers. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)

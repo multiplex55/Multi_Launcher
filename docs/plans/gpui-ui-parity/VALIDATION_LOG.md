@@ -5665,3 +5665,11 @@ Run 9473911b-30ad-4853-8eaf-375b7ccca2ff passed 212/212, skipped 11,385, build 1
 Initial build exited 101 with E0433 for unresolved plugin_editor at radial_runtime.rs:1280. Log gpui-radial-relationship-gallery-verification.log. After correcting the qualification, run 0eabc2a5-bb96-40fb-ab1f-0dab5c361164 passed 222/222, with 11,383 skipped. Build 2m34s, tests 16.129s, exit 0 with VERIFY_EXIT. Log gpui-radial-relationship-gallery-verification-fixed.log.
 
 Independent reviews cleared corrections. Native, visual and formal acceptance and remaining providers remain pending.
+
+## Radial Todo and typed style
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_saved_actions) | test(radial_designer) | test(radial::authoring) | test(skin_editor) | test(todo_links) | test(todo_view) | test(todo_search) | test(radial::handoff) | test(asset_picker)'
+
+The initial build exited 101 with two E0308 errors involving an owned query and mutable App context. Log gpui-radial-todo-style-verification.log. The second build exited 101 with E0596 for a mutable Window. Log gpui-radial-todo-style-verification-fixed.log.
+
+Corrected run 8360f603-69c6-4690-a317-b6b79a2c219e passed 233/233, skipped 11,379, build 1m40s, tests 17.250s, exit 0 with VERIFY_EXIT. Log gpui-radial-todo-style-verification-final.log. Coverage includes all 72 style kinds, stale controller authority, bounds and undo, and Todo capture ownership. Reviews cleared corrections. Native, visual and formal acceptance remain pending.

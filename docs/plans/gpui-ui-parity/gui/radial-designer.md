@@ -48,3 +48,7 @@ Reviews cleared corrections. Native modal and focus behavior and visual acceptan
 ## Appearance gallery candidates
 
 The gallery retains the explicit destination and exact authored ID. The shared proposal preserves Simple value provenance and reset masks. Candidate preview and navigation leave the draft unchanged until atomic Apply. Cancel retires the candidate. Bounded paged thumbnails retain correlation, cache and interest ownership. Blocked retirement and resource refresh guard stale Apply. Native controls are disabled during candidate preview. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)
+
+## Typed style fields
+
+The Designer retains color and opacity and provides typed scalar, offset, alpha and index controls with stock bounds. Font discovery uses system fallback. Resource modes and enums are validated, and unchanged managed resources are preserved. Gallery and fields share exact scope, close, modal and restart admission. The picker rechecks its own token and each gesture commits once atomically. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)

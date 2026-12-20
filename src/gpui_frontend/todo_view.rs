@@ -110,6 +110,14 @@ fn todo_search_rows(
     filter: &str,
 ) -> Vec<(Action, TodoSearchEntry)> {
     let snapshot = owner.snapshot();
+    todo_search_rows_for_snapshot(owner, snapshot, filter)
+}
+
+pub(super) fn todo_search_rows_for_snapshot(
+    owner: Arc<CheckedTodoOwner>,
+    snapshot: Arc<CheckedTodoSnapshot>,
+    filter: &str,
+) -> Vec<(Action, TodoSearchEntry)> {
     if !snapshot.actionable {
         return Vec::new();
     }
@@ -1785,6 +1793,27 @@ impl RootWindow {
                     ).is_some_and(|row| {
                         matches!(row.origin, LauncherResultOrigin::TodoEdit(current) if current == source)
                     })
+            }),
+        };
+        self.open_todo_view_with(Some(handoff), window, cx);
+    }
+
+    pub(super) fn present_radial_todo(
+        &mut self,
+        entry: TodoSearchEntry,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !current() || !entry.is_current(self) { return; }
+        let Some(basis) = entry.owner.edit_basis(&entry.snapshot, &entry.id) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let query = self.query.read(cx).value().to_string();
+        let source = entry.clone();
+        let handoff = TodoEntryHandoff {
+            owner: entry.owner, snapshot: entry.snapshot, basis, permit, replacement_query: None,
+            origin_current: std::rc::Rc::new(move |root, _, cx| {
+                current() && source.is_current(root) && root.query.read(cx).value().as_str() == query
             }),
         };
         self.open_todo_view_with(Some(handoff), window, cx);

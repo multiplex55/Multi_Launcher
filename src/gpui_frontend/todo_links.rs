@@ -64,7 +64,7 @@ pub(super) struct Projection {
     rows: Vec<Arc<Receipt>>,
 }
 
-enum Destination {
+pub(super) enum Destination {
     Note(Arc<Note>),
     Set(String),
 }
@@ -116,6 +116,10 @@ fn destination(row: &Action, todos: &[todo::TodoEntry], notes: &[Note]) -> Optio
 }
 
 impl Request {
+    pub(super) fn pinned(query: &str, owner: Arc<CheckedTodoOwner>, snapshot: Arc<CheckedTodoSnapshot>) -> Self {
+        Self { query: query.to_owned(), owner, snapshot }
+    }
+
     pub(super) fn project(self) -> Option<Projection> {
         if !self.snapshot.actionable || !Arc::ptr_eq(&self.owner.snapshot(), &self.snapshot) {
             return None;
@@ -149,7 +153,17 @@ impl Source {
     }
 }
 
+impl Projection {
+    pub(super) fn radial_rows(&self) -> &[Arc<Receipt>] { &self.rows }
+
+    pub(super) fn radial_current(&self) -> bool { self.source.current() }
+
+}
+
 impl Receipt {
+    pub(super) fn radial_destination(&self) -> &Destination { &self.destination }
+    pub(super) fn radial_note_version(&self) -> u64 { self.source.version }
+
     pub(super) fn query(&self) -> &str { &self.source.request.query }
 
     pub(super) fn durable_current(&self, current: impl Fn() -> bool) -> bool {

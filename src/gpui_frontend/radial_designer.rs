@@ -33,7 +33,10 @@ pub(super) struct Designer {
     style_input: Entity<InputState>,
     simple_input: Entity<InputState>,
     style_field: Option<appearance::FieldSelection>,
+    style_widgets: appearance::StyleWidgets,
     style_picker: Option<Arc<()>>,
+    style_resource_token: Option<Arc<()>>,
+    font_catalog_requested: bool,
     packages: packages::PackageControls,
     preview: preview::Preview,
     gallery: gallery::Gallery,
@@ -73,7 +76,7 @@ impl Designer {
         let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -111,6 +114,13 @@ impl Designer {
             if accepted { self.finish_package_reply(receipt, cx); }
         }
         changed |= self.retire_stale_action_picker();
+        if !self.font_catalog_requested && self.appearance_available(cx) {
+            if let Some(_permit) = self.admission.admit() {
+                self.font_catalog_requested = true;
+                let request = self.session.request_font_catalog();
+                self.send(request);
+            }
+        }
         if changed { cx.notify(); }
         self.poll_preview(cx);
         self.poll_native_preview(cx);
@@ -177,6 +187,8 @@ impl Designer {
     fn select(&mut self, selection: StableSelection, name: String, skins: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.apply_name(cx) { return; }
         self.session.select(Some(selection));
+        self.style_field = None;
+        self.style_widgets = Default::default();
         self.bulk_field = None;
         self.bulk_input_scope = None;
         self.skins = skins;

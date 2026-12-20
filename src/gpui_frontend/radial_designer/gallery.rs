@@ -30,17 +30,17 @@ impl Receipt {
 }
 
 #[derive(Default)]
-struct AppearanceAdmission {
-    closed_or_retired: bool,
-    prompt_or_delete: bool,
-    conflict_or_pending: bool,
-    package_or_picker: bool,
-    native_or_owner: bool,
-    fenced: bool,
+pub(super) struct AppearanceAdmission {
+    pub(super) closed_or_retired: bool,
+    pub(super) prompt_or_delete: bool,
+    pub(super) conflict_or_pending: bool,
+    pub(super) package_or_picker: bool,
+    pub(super) native_or_owner: bool,
+    pub(super) fenced: bool,
 }
 
 impl AppearanceAdmission {
-    fn allowed(&self) -> bool {
+    pub(super) fn allowed(&self) -> bool {
         !(self.closed_or_retired || self.prompt_or_delete || self.conflict_or_pending
             || self.package_or_picker || self.native_or_owner || self.fenced)
     }
@@ -262,11 +262,17 @@ impl Gallery {
 
 impl Designer {
     fn appearance_blocked(&self, cx: &Context<Self>) -> bool {
+        self.appearance_blocked_with_picker(cx, None)
+    }
+
+    fn appearance_blocked_with_picker(&self, cx: &Context<Self>, picker: Option<&Arc<()>>) -> bool {
+        let own_picker = self.style_picker.as_ref().zip(picker)
+            .is_some_and(|(active, token)| Arc::ptr_eq(active, token));
         !AppearanceAdmission {
             closed_or_retired: self.retired || self.session.is_closed(),
             prompt_or_delete: self.prompt_close || self.delete_target.is_some(),
             conflict_or_pending: self.session.conflict.is_some() || self.session.pending_native_preview.is_some(),
-            package_or_picker: self.package_blocks_bulk() || self.style_picker.is_some()
+            package_or_picker: self.package_blocks_bulk() || (self.style_picker.is_some() && !own_picker)
                 || self.action_picker.is_some() || self.item_input.is_some(),
             native_or_owner: self.native_preview_active() || self.session.native_preview_may_be_open
                 || exclusive_owners() != 0 || !self.root.upgrade().is_some_and(|root| root.read(cx).radial_runtime.idle()),
@@ -274,8 +280,14 @@ impl Designer {
         }.allowed()
     }
 
-    fn appearance_available(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn appearance_available(&self, cx: &Context<Self>) -> bool {
         !self.appearance_blocked(cx) && !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none()
+    }
+
+    pub(super) fn appearance_available_for_picker(&self, cx: &Context<Self>, picker: &Arc<()>) -> bool {
+        self.style_picker.as_ref().is_some_and(|active| Arc::ptr_eq(active, picker))
+            && !self.appearance_blocked_with_picker(cx, Some(picker))
+            && !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none()
     }
 
     fn gallery_permit(&self, receipt: &Receipt, cx: &Context<Self>) -> Option<crate::gpui_restart::EffectPermit> {
@@ -284,6 +296,7 @@ impl Designer {
     }
 
     pub(super) fn synchronize_gallery(&mut self, dpi: f32, cx: &Context<Self>) {
+        self.synchronize_style(cx);
         if self.appearance_available(cx) {
             self.gallery.synchronize(&self.session, dpi);
         } else {

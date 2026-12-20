@@ -60,3 +60,7 @@ Relationship, Todo and remaining providers remain pending. Native clipboard and 
 ## Note relationships and Todo mentions
 
 Note relationships are projected independently using shared scoring and ranking without installing foreground state. The selected note and source projection guard native open. Query history has one owner. Todo mention queries use the durable projection and checked RadialSaved reveal with native, root, modal, focus, restart and configuration guards. Todo direct/edit and Todo Links remain pending. Native and visual acceptance remain unverified. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)
+
+## Todo direct and Links
+
+Todo direct/edit and Links project terminal results read-only using stock provider ranking and filtering. Owner, snapshot and ID guard checked native host reveal and exact action dispatch. Cross-catalog links require the note and attribution occurs once. Direct edit opens the existing editor without adding mutation routes. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)
