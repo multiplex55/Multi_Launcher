@@ -537,6 +537,7 @@ impl FileSearchSection {
                             root.update(cx, |root, cx| {
                                 let mut accepted = config;
                                 accepted.ui_preferences = root.file_search_settings.ui_preferences.clone();
+                                root.radial_runtime.invalidate_query_configuration();
                                 root.file_search_settings = accepted.clone();
                                 if let Some(search) = root.file_search.clone() {
                                     search.update(cx, |search, cx| search.apply_configuration(accepted, cx));
@@ -545,6 +546,7 @@ impl FileSearchSection {
                             });
                         }
                         Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
+                            root.update(cx, |root, _| root.radial_runtime.invalidate_query_configuration());
                             view.unverified = true;
                             view.status = Some("File Search Settings could not be verified. Cancel Settings and relaunch from the canonical Settings file.".into());
                         }

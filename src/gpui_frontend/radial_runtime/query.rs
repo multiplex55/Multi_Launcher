@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Only rank once every routed provider can supply a terminal projection.
 /// Returning an error leaves the original launcher and its provider receipts intact.
-fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>) -> Result<TerminalRows, String> {
+fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>) -> Result<TerminalRows, String> {
     if query.trim().is_empty() {
         return Ok(TerminalRows { rows: Vec::new(), history: None });
     }
@@ -19,12 +19,15 @@ fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&Windo
         query, root.enabled_plugins.as_ref(), effective.as_deref(),
         root.enabled_capabilities.as_ref(), root.mkmacro_search_enabled(),
     ) {
-        if owner != "Windows" || windows.is_none() { return Err(format!("{owner} requires its launcher owner receipt")); }
+        if !(owner == "Windows" && windows.is_some() || owner == "File Search" && file.is_some()) { return Err(format!("{owner} requires its launcher owner receipt")); }
     }
     project_terminal_rows(root.search_catalog.providers.plugins(), query,
         effective.as_deref(), root.enabled_capabilities.as_ref(),
         root.plugin_membership_pending.map(|plugin| plugin.id()),
         |plugin, effective| {
+            if plugin.name() == "file_search" {
+                if let Some(receipt) = file { return Ok(receipt.iter().map(|receipt| receipt.action().clone()).collect()); }
+            }
             if plugin.name() == "windows" {
                 if let Some(windows) = windows { return Ok(windows.rows.iter().map(|row| row.action.clone()).collect()); }
             }
@@ -106,7 +109,9 @@ pub(super) struct QueryReceipt {
     pub membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
     pub require_confirmation: bool,
     pub configuration: QueryConfigurationWitness,
-    pub window: WindowProjection,
+    pub window: Option<WindowProjection>,
+    // Outer None means File Search was not projected; inner None is a terminal empty projection.
+    pub file: Option<Option<super::super::file_search::ScopedReceipt>>,
 }
 
 #[derive(Clone)]
@@ -269,12 +274,12 @@ fn publication_allowed(
 }
 
 impl RootWindow {
-    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>) -> Result<LauncherSearchResult, String> {
-        let projected = terminal_provider_rows(self, query, windows)?;
+    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>) -> Result<LauncherSearchResult, String> {
+        let projected = terminal_provider_rows(self, query, windows, file)?;
         let empty = projected.rows.is_empty();
         let mut rows = Vec::new();
         for (provider, action) in projected.rows {
-            if (provider == "windows" && windows.is_some()) || publication_allowed(self, query, &provider, &action)? {
+            if (provider == "windows" && windows.is_some()) || (provider == "file_search" && file.is_some()) || publication_allowed(self, query, &provider, &action)? {
                 rows.push((provider, action));
             }
         }
@@ -289,20 +294,24 @@ impl RootWindow {
     }
 
     pub(super) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
-        self.freeze_radial_projected_first(query, None)
+        self.freeze_radial_projected_first(query, None, None)
     }
 
-    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         let revision = self.search_catalog.canonical_revision;
         let versions = MutableResultCatalogVersions::current();
-        let row = self.radial_terminal_first(query, windows)?;
+        let row = self.radial_terminal_first(query, windows, file)?;
         let selected_window = windows.and_then(|projection| projection.selected(&row).map(|candidate| (projection.generation, candidate)));
         if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "windows") && selected_window.is_none() {
             return Err("Window query operation receipt changed".into());
         }
         let command = parse_action(&row.action).map_err(|error| error.to_string())?;
         let association = super::super::external_launch::provider_association(&row.origin, &row.action);
-        let executable = supported(&command) || association.is_some() || row.saved_url().is_some();
+        let selected_file = file.and_then(|receipt| receipt.as_ref()).is_some_and(|receipt| matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") && receipt.matches(query, &row.action));
+        if file.is_some() && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") && !selected_file {
+            return Err("File Search query operation receipt changed".into());
+        }
+        let executable = selected_file || supported(&command) || association.is_some() || row.saved_url().is_some();
         if (!executable || catalog_command(&command)) && selected_window.is_none() {
             return Err("The first launcher result has no checked radial execution route".into());
         }
@@ -317,7 +326,7 @@ impl RootWindow {
         let primary = UniversalActionRegistry.resolve(&resolved, &context).into_iter()
             .find(|action| action.id == action_id && action.is_available())
             .ok_or_else(|| "The first launcher result has no available primary action".to_owned())?;
-        let requirement = query_requirement(close_window, self.require_confirm_destructive, &primary);
+        let requirement = if selected_file { InteractionRequirement::LauncherUi } else { query_requirement(close_window, self.require_confirm_destructive, &primary) };
         if revision != catalog.canonical_revision || versions != MutableResultCatalogVersions::current() {
             return Err("Launcher catalogs changed during read-only search".into());
         }
@@ -336,6 +345,27 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{Action, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn isolated_file_projection_obeys_provider_filter_and_terminal_empty() {
+        use crate::gpui_frontend::{file_search, search_providers};
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["file_search".to_owned()]);
+        let query = "fs content owned-fixture-unscoped-term";
+        let receipt = file_search::project_radial_typed_search(query).unwrap();
+        let project = |query: &str, row: Option<&file_search::ScopedReceipt>| {
+            super::project_terminal_rows(providers.plugins(), query, Some(&enabled), None, None,
+                |_, _| Ok(row.into_iter().map(|row| row.action().clone()).collect()))
+        };
+        let rows = project(query, Some(&receipt)).unwrap().rows;
+        assert_eq!(rows, vec![("file_search".to_owned(), receipt.action().clone())]);
+        assert!(project(query, None).unwrap().rows.is_empty());
+        let excluded = "fs content owned-fixture-unscoped-term id:unrelated";
+        let (filtered, filters) = multi_launcher::common::query::split_action_filters(excluded);
+        assert_eq!(filtered, query);
+        assert_eq!(filters.include_ids, vec!["unrelated".to_owned()]);
+        assert!(project(excluded, Some(&receipt)).unwrap().rows.is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn issued_configuration_witness_cannot_reacquire_later_policy_or_catalog_revision() {

@@ -34,3 +34,7 @@ The embedded preview navigates shared cascade and back controls without dispatch
 ## Action catalog picker
 
 The picker offers searchable persisted and contextual actions and typed query and command bindings. Primary, alternate action-cell, center and background edits validate atomically. Explicit close-policy changes preserve gesture-specific policy. Stale selection, close and conflict states retire the picker. Native and visual acceptance remain pending.
+
+## Tree selection and bulk editing
+
+Tree and search retain stable IDs. Modifier selection on canvas and tree tracks primary and member identity. Bulk edits operate on the exact selected scope and validate label, style and policies atomically, including managed media. Mixed values, reset and blockers are represented in the editor. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)

@@ -46,3 +46,7 @@ Checked prompted and system-only snippet dispatch preserves the external foregro
 ## Windows query provider
 
 Windows discovery runs asynchronously with invocation, configuration, catalog, membership and restart witnesses. Switch and close retain exact native identity. Close uses the destructive semantic and existing confirmation setting with a single-use target-labelled review. Native effects recheck authority. File Search, Calculator, relationship, Todo and other query owners remain pending. Native acceptance remains pending.
+
+## File Search terminal handoff
+
+The isolated File Search projection uses the stock typed classifier and canonical root, preserving provider ordering and filters. Checked popup and reveal require actual admission. Modal, focus, native scope, rehost, picker, restart and epoch guards remain active through asynchronous validation. Settings acknowledgement invalidates the receipt. Calculator and other query owners remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)

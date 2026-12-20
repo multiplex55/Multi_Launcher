@@ -2170,8 +2170,9 @@ impl FileSearchView {
         self.start_source(source, None, cx);
     }
 
-    fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form.picker_pending { return; }
+    fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !typed_file_entry_available(self.form.picker_pending, self.rehosting && receipt.radial_current.is_some(), receipt.current()) { return false; }
+        let radial_current = receipt.radial_current.clone();
         let (draft, canonical_root) = match receipt.intent {
             TypedIntent::Mode(kind) => {
                 if self.kind != kind {
@@ -2179,29 +2180,35 @@ impl FileSearchView {
                     self.kind = kind;
                 }
                 self.show(window, cx);
-                return;
+                return true;
             }
             TypedIntent::Start { draft, canonical_root } => (draft, canonical_root),
         };
-        if !self.settle_request_filter_inputs(cx) { return; }
+        if !self.settle_request_filter_inputs(cx) { return false; }
         let Some(source) = typed_source(draft, canonical_root, self.form.scope, self.directory_draft(cx)) else {
-            self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return;
+            self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return false;
         };
-        if !self.metadata_allows_search(source.kind, cx) { return; }
+        if !self.metadata_allows_search(source.kind, cx) { return false; }
         self.open = true;
         self.collapsed = false;
         self.kind = source.kind;
         self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
         self.term.focus_handle(cx).focus(window, cx);
         self.refresh_global_roots(cx);
-        self.start_source(source, None, cx);
+        self.start_source_checked(source, None, radial_current, cx)
     }
 
     fn start_source(&mut self, source: SearchSource, row_owner: Option<search_source::RowSearchOwner>, cx: &mut Context<Self>) {
+        self.start_source_checked(source, row_owner, None, cx);
+    }
+
+    fn start_source_checked(&mut self, source: SearchSource, row_owner: Option<search_source::RowSearchOwner>,
+        radial_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>, cx: &mut Context<Self>) -> bool {
+        if !radial_current.as_ref().is_none_or(|current| current()) { return false; }
         let Some(permit) = self.admission.admit() else {
             self.status = "Application is closing.".into();
             cx.notify();
-            return;
+            return false;
         };
         let submitted_filters = self.request_filters.draft.clone();
         // Capture the instant and local timezone at acceptance, before root
@@ -2215,7 +2222,7 @@ impl FileSearchView {
             Err(error) => {
                 self.request_filters.metadata_submission_error = Some(error);
                 cx.notify();
-                return;
+                return false;
             }
         };
         // Row validation must keep the actual issuing row and its focus node
@@ -2262,6 +2269,11 @@ impl FileSearchView {
                         return false;
                     }
                     this.validating = false;
+                    if !radial_current.as_ref().is_none_or(|current| current()) {
+                        this.status = "The radial File Search request expired.".into();
+                        cx.notify();
+                        return false;
+                    }
                     if from_row && (this.pending_row_search.take().is_none_or(|issued| !issued.current(this, window, cx))
                         || this.mode_preferences.draft.differs_for(matching_modes, kind)
                         || this.request_filters.draft.differs_for(&filters, kind, &this.settings.excluded_directory_names))
@@ -2326,6 +2338,7 @@ impl FileSearchView {
         })
         .detach();
         cx.notify();
+        true
     }
 
     fn poll(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
@@ -3016,6 +3029,7 @@ pub(super) struct ScopedReceipt {
     action: Action,
     generation: u64,
     intent: TypedIntent,
+    radial_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -3039,6 +3053,31 @@ pub(super) struct ProbeOwner {
     pending: Option<ProbeRequest>,
     receipt: Option<ScopedReceipt>,
     revision: u64,
+}
+
+impl ScopedReceipt {
+    pub(super) fn action(&self) -> &Action { &self.action }
+
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
+        self.query == query && self.action == *action && typed_action_matches(query, action)
+    }
+
+    pub(super) fn with_radial_authority(mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.radial_current = Some(current);
+        self
+    }
+
+    fn current(&self) -> bool { self.radial_current.as_ref().is_none_or(|current| current()) }
+}
+
+fn typed_file_entry_available(picker_pending: bool, rehosting: bool, current: bool) -> bool {
+    current && !picker_pending && !rehosting
+}
+
+pub(super) fn project_radial_typed_search(query: &str) -> Option<ScopedReceipt> {
+    let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    let (action, intent) = classify_typed_search(&filtered)?;
+    Some(ScopedReceipt { query: query.to_owned(), action, generation: 0, intent, radial_current: None })
 }
 
 impl ProbeOwner {
@@ -3176,6 +3215,11 @@ impl RootWindow {
     }
 
     fn file_search_typed_receipt_current(&self, typed: &ScopedReceipt, cx: &App) -> bool {
+        if typed.radial_current.is_some() {
+            return typed.current() && typed.matches(&typed.query, &typed.action)
+                && !self.restart_admission.is_fenced()
+                && enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
+        }
         self.query.read(cx).value().as_str() == typed.query && self.launcher_results.query == typed.query
             && self.launcher_results.generation == typed.generation
             && self.file_search_probe.receipt(typed.generation, &typed.query, &typed.action,
@@ -3189,10 +3233,11 @@ impl RootWindow {
     }
 
     pub(super) fn reveal_file_search_popup(&mut self, typed: Option<ScopedReceipt>, cx: &mut Context<Self>) -> bool {
+        let radial = typed.as_ref().is_some_and(|receipt| receipt.radial_current.is_some());
         let (Some(popup), Some(view), Some(root_native)) = (&self.file_search_popup, &self.file_search, self.native_window) else { return false; };
-        let Some(native) = popup.native else { return true; };
-        if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting { return true; }
-        let Some(permit) = self.restart_admission.admit() else { return true; };
+        let Some(native) = popup.native else { return !radial; };
+        if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting || (radial && view.read(cx).form.picker_pending) { return !radial; }
+        let Some(permit) = self.restart_admission.admit() else { return !radial; };
         let popup_window = popup.window;
         let view = view.clone();
         let receipt = view.read(cx).mount_receipt();
@@ -3204,6 +3249,7 @@ impl RootWindow {
         let intent = Arc::new(AtomicBool::new(true));
         self.file_search_popup_intent = intent.clone();
         let worker_intent = intent.clone();
+        let worker_typed = typed.clone();
         let accepted = Arc::new(AtomicBool::new(false));
         let root = cx.entity().downgrade();
         if let Some(typed) = typed.as_ref() {
@@ -3217,6 +3263,7 @@ impl RootWindow {
             let activated = cx.background_executor().spawn(async move {
                 activate_for_secondary_window_if(&worker, revision, native, Some(root_native.identity), &||
                     worker_intent.load(Ordering::Acquire) && worker_receipt.is_current() && !admission.is_fenced()
+                        && worker_typed.as_ref().is_none_or(ScopedReceipt::current)
                         && json_utility::native_host_current(&visibility, visibility_revision, Some(root_native), false))
             }).await;
             if !activated {
@@ -3333,7 +3380,7 @@ impl RootWindow {
                         rows.insert(index, ("file_search".into(), action.clone()));
                         root.publish_launcher_provider_results(request.query.clone(), rows, false, cx);
                         root.file_search_probe.receipt = Some(ScopedReceipt {
-                            query: request.query, action, generation: root.launcher_results.generation, intent,
+                            query: request.query, action, generation: root.launcher_results.generation, intent, radial_current: None,
                         });
                         cx.notify();
                     }
@@ -3344,9 +3391,29 @@ impl RootWindow {
     }
 
     pub(super) fn open_typed_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(_permit) = self.restart_admission.admit() else { return; };
-        if self.file_search_popup.is_some() { self.reveal_file_search_popup(Some(receipt), cx); return; }
-        if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
+        self.open_typed_file_search_checked(receipt, window, cx);
+    }
+
+    pub(super) fn open_radial_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let native = self.native_window.ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        anyhow::ensure!(receipt.radial_current.is_some() && receipt.current()
+            && enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && !self.restart_admission.is_fenced()
+            && self.root_window == Some(window.window_handle()) && checked_native_window(window) == Ok(Some(native))
+            && json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity) && window.is_window_active()
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx), "The launcher cannot accept the radial File Search request.");
+        anyhow::ensure!(self.open_typed_file_search_checked(receipt, window, cx), "The File Search workspace declined the radial request.");
+        Ok(())
+    }
+
+    fn open_typed_file_search_checked(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !receipt.current() { return false; }
+        let radial = receipt.radial_current.is_some();
+        let Some(_permit) = self.restart_admission.admit() else { return false; };
+        if self.file_search_popup.is_some() { return self.reveal_file_search_popup(Some(receipt), cx); }
+        if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || (radial && view.read(cx).form.picker_pending)) { return false; }
         let was_open = self.file_search.as_ref().is_some_and(|view| view.read(cx).open);
         let view = if let Some(view) = &self.file_search { view.clone() } else {
             let root = cx.entity().downgrade();
@@ -3357,16 +3424,18 @@ impl RootWindow {
             self.file_search = Some(view.clone());
             view
         };
-        view.update(cx, |view, cx| {
+        let started = view.update(cx, |view, cx| {
             if !view.open { view.popout = false; view.replace_mount(window.window_handle(), self.native_window, window, cx); }
-            view.start_typed(receipt, window, cx);
+            view.start_typed(receipt, window, cx)
         });
+        if radial && !started { return false; }
         if !was_open && self.file_search_prefers_popout() {
             let weak = view.downgrade(); cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_rehost(true, cx)); }).detach();
         }
         self.raise_file_search_workspace(window, cx);
-        self.query_history.reset();
+        if !radial { self.query_history.reset(); }
         cx.notify();
+        started
     }
 }
 
@@ -3376,6 +3445,30 @@ mod typed_tests {
     use multi_launcher::file_search::request::RootScope;
     use std::{collections::HashSet, path::PathBuf};
     use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
+
+    #[::core::prelude::v1::test]
+    fn radial_file_search_projection_is_exact_and_retires_before_effect() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let query = "fs content owned-fixture-unscoped-term";
+        let receipt = super::project_radial_typed_search(query).expect("typed File Search receipt");
+        assert!(receipt.matches(query, receipt.action()));
+        assert!(!receipt.matches("fs content different", receipt.action()));
+        let mut changed = receipt.action().clone();
+        changed.desc.push('!');
+        assert!(!receipt.matches(query, &changed));
+        assert!(super::project_radial_typed_search("fs here content owned-fixture-unscoped-term").is_none());
+        let live = Arc::new(AtomicBool::new(true));
+        let witness = live.clone();
+        let receipt = receipt.with_radial_authority(Arc::new(move || witness.load(Ordering::Acquire)));
+        assert!(receipt.current());
+        live.store(false, Ordering::Release);
+        assert!(!receipt.current());
+        assert!(!receipt.clone().current());
+        assert!(super::typed_file_entry_available(false, false, true));
+        assert!(!super::typed_file_entry_available(true, false, true));
+        assert!(!super::typed_file_entry_available(false, true, true));
+        assert!(!super::typed_file_entry_available(false, false, false));
+    }
 
     #[test]
     fn file_operations_toolbar_and_file_lock_handoffs_reject_stale_directory_content_and_wrong_file() {
@@ -3542,7 +3635,7 @@ mod typed_tests {
         let action = multi_launcher::plugins::file_search::start_action(draft.clone());
         let mut owner = ProbeOwner::default();
         owner.receipt = Some(ScopedReceipt { query: query.into(), action: action.clone(), generation: 7,
-            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) } });
+            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None });
         assert!(owner.receipt(6, query, &action, None, None, false).is_none());
         let mut forged = action.clone();
         forged.desc.push('!');
@@ -3565,7 +3658,7 @@ mod typed_tests {
             let query = format!(r#"fs {alias} "café needle" "C:\Owned Corpus""#);
             let mut owner = ProbeOwner::default();
             owner.receipt = Some(ScopedReceipt { query: query.clone(), action: action.clone(), generation: 7,
-                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) } });
+                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None });
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(8, &query, &action, None, None, false).is_none());

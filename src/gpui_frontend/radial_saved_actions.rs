@@ -14,6 +14,7 @@ pub(super) struct Reveal {
     pub(super) command: Command,
     pub(super) snippet: Option<SnippetReveal>,
     pub(super) window_close: Option<WindowCloseReveal>,
+    pub(super) file_search: Option<super::file_search::ScopedReceipt>,
     pub(super) current: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(super) _permit: EffectPermit,
 }
@@ -107,6 +108,28 @@ impl WindowCloseReveal {
 }
 
 impl RootWindow {
+    pub(super) fn queue_radial_file_search(&mut self, binding: FrozenBinding, receipt: super::file_search::ScopedReceipt,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
+        foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
+        window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(current() && super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search request changed.");
+        let FrozenBinding::Runtime { selected_action, action_id, .. } = &binding else { anyhow::bail!("The radial File Search target changed."); };
+        anyhow::ensure!(selected_action == receipt.action() && *action_id == multi_launcher::universal_actions::action_ids::RESULT_EXECUTE, "The radial File Search target changed.");
+        let command = multi_launcher::commands::parse_action(receipt.action()).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))), "The radial File Search command changed.");
+        let receipt = receipt.with_radial_authority(current.clone());
+        if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) && window.is_window_active() {
+            return self.open_radial_file_search(receipt, window, cx);
+        }
+        let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
+        let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            window_close: None, file_search: Some(receipt), current, _permit: permit };
+        anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial File Search request.");
+        Ok(())
+    }
+
     pub(super) fn queue_radial_window_close_review(&mut self, binding: FrozenBinding, command: Command, close: WindowCloseReveal,
         current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
         foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
@@ -119,7 +142,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
-            window_close: Some(close), current, _permit: permit };
+            window_close: Some(close), file_search: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial close review.");
         Ok(())
     }
@@ -254,7 +277,7 @@ impl RootWindow {
         let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, current, _permit: permit };
+        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, file_search: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial destination.");
         Ok(())

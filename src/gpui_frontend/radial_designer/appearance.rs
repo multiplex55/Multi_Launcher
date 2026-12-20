@@ -53,7 +53,7 @@ fn display_value(kind: StyleControlKind, value: &Value) -> String {
     }
 }
 
-fn parse_value(kind: StyleControlKind, text: &str) -> Result<Value, String> {
+pub(super) fn parse_value(kind: StyleControlKind, text: &str) -> Result<Value, String> {
     let text = text.trim();
     match kind {
         StyleControlKind::Toggle => text.parse::<bool>().map(Value::Bool).map_err(|_| "Enter true or false.".into()),
@@ -244,27 +244,7 @@ impl Designer {
         let picker = rfd::FileDialog::new().set_parent(&*window);
         let token = Arc::new(());
         self.style_picker = Some(token.clone());
-        let task = cx.background_executor().spawn(async move {
-            let Some(path) = picker.pick_file() else { return Ok(None); };
-            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            #[cfg(windows)]
-            let reparse = { use std::os::windows::fs::MetadataExt; metadata.file_attributes() & 0x400 != 0 };
-            #[cfg(not(windows))]
-            let reparse = false;
-            if reparse || metadata.file_type().is_symlink() || !metadata.is_file()
-                || metadata.len() > multi_launcher::radial::assets::MAX_SOURCE_BYTES {
-                return Err("Choose a regular file within the media size limit.".to_owned());
-            }
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path).map_err(|error| error.to_string())?
-                .take(multi_launcher::radial::assets::MAX_SOURCE_BYTES + 1)
-                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-            if bytes.len() as u64 > multi_launcher::radial::assets::MAX_SOURCE_BYTES {
-                return Err("Media exceeds the source size limit.".to_owned());
-            }
-            skin::ResourceChoice::from_selected_file(&path, bytes, kind, true).map(Some)
-        });
+        let task = cx.background_executor().spawn(async move { read_resource_choice(picker, kind) });
         // Keep this exact editor alive until the dialog and file read finish.
         // Closing its host and committing are blocked while the token is set.
         let owner = cx.entity().clone();
@@ -285,6 +265,28 @@ impl Designer {
                 });
         }).detach();
     }
+}
+
+pub(super) fn read_resource_choice(picker: rfd::FileDialog, kind: MediaKind) -> Result<Option<skin::ResourceChoice>, String> {
+            let Some(path) = picker.pick_file() else { return Ok(None); };
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            #[cfg(windows)]
+            let reparse = { use std::os::windows::fs::MetadataExt; metadata.file_attributes() & 0x400 != 0 };
+            #[cfg(not(windows))]
+            let reparse = false;
+            if reparse || metadata.file_type().is_symlink() || !metadata.is_file()
+                || metadata.len() > multi_launcher::radial::assets::MAX_SOURCE_BYTES {
+                return Err("Choose a regular file within the media size limit.".to_owned());
+            }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path).map_err(|error| error.to_string())?
+                .take(multi_launcher::radial::assets::MAX_SOURCE_BYTES + 1)
+                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            if bytes.len() as u64 > multi_launcher::radial::assets::MAX_SOURCE_BYTES {
+                return Err("Media exceeds the source size limit.".to_owned());
+            }
+            skin::ResourceChoice::from_selected_file(&path, bytes, kind, true).map(Some)
 }
 
 #[cfg(test)]

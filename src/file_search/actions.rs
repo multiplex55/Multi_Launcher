@@ -528,11 +528,15 @@ mod tests {
         std::fs::write(&file, b"fixture").unwrap();
         let raw = file.canonicalize().unwrap();
         let projected = checked_explorer_target(&raw, false).unwrap();
-        assert_eq!(projected, file);
+        // Canonicalization can change the spelling of parent directories on Windows.
+        let ordinary = PathBuf::from(raw.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        assert_eq!(projected, ordinary);
+        assert_eq!(projected.file_name().unwrap(), "Café Marker.txt");
+        assert_eq!(projected.canonicalize().unwrap(), raw);
         assert_ne!(raw, projected);
         let args = windows_reveal_args(&projected);
         let mut expected = std::ffi::OsString::from("/select,");
-        expected.push(file.as_os_str());
+        expected.push(ordinary.as_os_str());
         assert_eq!(args, vec![expected]);
         assert!(checked_explorer_target(&raw, true).is_err());
         assert!(checked_explorer_target(&folder, false).is_err());

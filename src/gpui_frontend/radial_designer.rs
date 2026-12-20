@@ -8,8 +8,10 @@ use multi_launcher::radial::model::{ActionBinding, CellContent, Control, Dynamic
 
 mod appearance;
 mod actions;
+mod bulk;
 mod packages;
 mod preview;
+mod tree;
 
 pub(super) struct Designer {
     root: WeakEntity<RootWindow>,
@@ -32,6 +34,11 @@ pub(super) struct Designer {
     packages: packages::PackageControls,
     preview: preview::Preview,
     action_picker: Option<actions::ActionPicker>,
+    tree_filter: Entity<InputState>,
+    bulk_input: Entity<InputState>,
+    bulk_field: Option<(authoring::menu::BulkCellEditRequest, String, String)>,
+    bulk_input_scope: Option<bulk::BulkInputScope>,
+    bulk_picker_token: Option<Arc<()>>,
     admission: Arc<crate::gpui_restart::RestartAdmission>,
 }
 
@@ -49,7 +56,12 @@ impl Designer {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
         let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, admission }
+        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter menus and cells"));
+        cx.subscribe_in(&tree_filter, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) { cx.notify(); }
+        }).detach();
+        let bulk_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bulk value"));
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -146,6 +158,8 @@ impl Designer {
     fn select(&mut self, selection: StableSelection, name: String, skins: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.apply_name(cx) { return; }
         self.session.select(Some(selection));
+        self.bulk_field = None;
+        self.bulk_input_scope = None;
         self.skins = skins;
         let name = match self.session.selection.as_ref() {
             Some(StableSelection::Menu(id)) => self.session.draft.menus.iter().find(|menu| &menu.id == id).map(|menu| menu.name.clone()),
@@ -300,6 +314,7 @@ impl Render for Designer {
         if self.property_receipt != self.session.selection.clone().map(|selection| (selection, self.session.generation)) {
             self.refresh_property_fields(window, cx);
         }
+        self.sync_bulk_input(window, cx);
         let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Radial Designer"))
@@ -308,7 +323,31 @@ impl Render for Designer {
                 .child(Button::new("skins").label("Skins").on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.skins = true; cx.notify(); } }))));
         let mut tree = div().id("radial-designer-tree").overflow_y_scroll().flex().flex_col().gap_1();
         if ready && !self.skins {
+            panel = panel.child(Input::new(&self.tree_filter).aria_label("Filter menus and cells"))
+                .child(Button::new("clear-tree-filter").label("Clear filter").on_click(cx.listener(|view, _, window, cx| {
+                    view.tree_filter.update(cx, |input, cx| input.set_value("", window, cx));
+                    cx.notify();
+                })));
+            let filter = self.tree_filter.read(cx).value().to_string().to_lowercase();
+            if !filter.trim().is_empty() {
+                tree = tree.child(Label::new("Search results"));
+                for (selection, label) in tree::search_hits(&self.session.draft, &filter) {
+                    let generation = self.session.generation;
+                    let query = filter.clone();
+                    tree = tree.child(Button::new(format!("designer-search-{selection:?}")).label(label.clone())
+                        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                            if view.session.generation != generation || view.tree_filter.read(cx).value().to_string().to_lowercase() != query { return; }
+                            match selection.clone() {
+                                StableSelection::Cell { menu_id, ring_id, cell_id } => view.select_cell(menu_id, ring_id, cell_id, label.clone(), event, window, cx),
+                                other => view.select(other, label.clone(), false, window, cx),
+                            }
+                            view.tree_filter.update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.notify();
+                        })));
+                }
+            }
             for menu in &self.session.draft.menus {
+                if !tree::menu_matches(menu, &filter) { continue; }
                 let id = menu.id.clone();
                 let name = menu.name.clone();
                 let label = name.clone();
@@ -323,15 +362,18 @@ impl Render for Designer {
                             menu_id: menu_id.clone(), ring_id: ring_id.clone(),
                         }, ring_name.clone(), false, window, cx))));
                     for cell in &ring.cells {
+                        if !tree::cell_matches(menu, ring, cell, &filter) { continue; }
                         let menu_id = menu.id.clone();
                         let ring_id = ring.id.clone();
                         let cell_id = cell.id.clone();
                         let name = cell.label.clone();
-                        let label = format!("    {name}");
+                        let target = authoring::AuthoredCellTarget { menu_id: menu_id.clone(), ring_id: ring_id.clone(), cell_id: cell_id.clone() };
+                        let marker = tree::cell_marker(self.session.selection.as_ref(), &target);
+                        let label = format!("    {marker}{name}");
                         tree = tree.child(Button::new(format!("cell-{}-{}-{}", menu_id.as_str(), ring_id.as_str(), cell_id.as_str())).label(label)
-                            .on_click(cx.listener(move |view, _, window, cx| view.select(StableSelection::Cell {
-                                menu_id: menu_id.clone(), ring_id: ring_id.clone(), cell_id: cell_id.clone(),
-                            }, name.clone(), false, window, cx))));
+                            .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                                view.select_cell(menu_id.clone(), ring_id.clone(), cell_id.clone(), name.clone(), event, window, cx);
+                            })));
                     }
                 }
             }
@@ -351,6 +393,7 @@ impl Render for Designer {
             let menu_id = match self.session.selection.as_ref() {
                 Some(StableSelection::Menu(id)) => Some(id),
                 Some(StableSelection::Ring { menu_id, .. } | StableSelection::Cell { menu_id, .. }) => Some(menu_id),
+                Some(StableSelection::CellSet(cells)) => Some(&cells.primary.menu_id),
                 _ => None,
             };
             if let Some(menu) = menu_id.and_then(|id| self.session.draft.menus.iter().find(|menu| &menu.id == id)) {
@@ -367,18 +410,26 @@ impl Render for Designer {
                         let ring_id = ring.id.clone();
                         let cell_id = cell.id.clone();
                         let name = cell.label.clone();
+                        let target = authoring::AuthoredCellTarget { menu_id: menu_id.clone(), ring_id: ring_id.clone(), cell_id: cell_id.clone() };
+                        let marker = tree::cell_marker(self.session.selection.as_ref(), &target);
+                        let label = format!("{marker}{name}");
                         canvas = canvas.child(div().absolute().left(px(x - 22.)).top(px(y - 12.))
-                            .child(Button::new(format!("canvas-{}", cell_id.as_str())).small().label(name.clone())
-                                .on_click(cx.listener(move |view, _, window, cx| view.select(StableSelection::Cell {
-                                    menu_id: menu_id.clone(), ring_id: ring_id.clone(), cell_id: cell_id.clone(),
-                                }, name.clone(), false, window, cx)))));
+                            .child(Button::new(format!("canvas-{}-{}", ring_id.as_str(), cell_id.as_str())).small().label(label)
+                                .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                                    view.select_cell(menu_id.clone(), ring_id.clone(), cell_id.clone(), name.clone(), event, window, cx);
+                                }))));
                     }
                 }
                 panel = panel.child(canvas);
             }
+            if matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
+                panel = panel.child(self.bulk_panel(cx));
+            }
             panel = panel.child(self.appearance_panel(window, cx));
-            panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))
-                .child(Button::new("apply-name").label("Update name").on_click(cx.listener(|view, _, _, cx| { view.apply_name(cx); })));
+            if !matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
+                panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))
+                    .child(Button::new("apply-name").label("Update name").on_click(cx.listener(|view, _, _, cx| { view.apply_name(cx); })));
+            }
             if let Some(StableSelection::Menu(id)) = self.session.selection.clone() {
                 for (index, (label, mode)) in [
                     ("Sticky click", InteractionMode::StickyClick),

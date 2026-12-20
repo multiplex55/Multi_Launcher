@@ -77313,8 +77313,7 @@ mod tests {
         for jump_mode in [false, true] {
             for settings_owner in [true, false] {
                 let ctx = egui::Context::default();
-                let (_workspace, mut app) =
-                    launcher_show_focus_test_app(&ctx, "ordinary tool query");
+                let (_workspace, mut app) = boxed_focus_app(&ctx, "ordinary tool query");
                 app.set_jump_mode_enabled(jump_mode);
 
                 let (tool_layer, tool_title, tool_id) = if settings_owner {
@@ -77364,7 +77363,33 @@ mod tests {
                     "the exposed query must not overlap the ordinary tool text field"
                 );
 
-                notes_query_mouse_click(&mut app, &ctx, screen_size, tool_response.rect);
+                // Window sizing and layer order settle over completed egui passes.
+                // Move over the actual field before pressing so the retained hit
+                // target is the field at its current position.
+                for _ in 0..3 {
+                    let rect = ctx
+                        .read_response(tool_id)
+                        .expect("tool field remains rendered")
+                        .rect;
+                    notes_query_mouse_run_frame(
+                        &mut app,
+                        &ctx,
+                        screen_size,
+                        vec![egui::Event::PointerMoved(rect.center())],
+                    );
+                    if ctx.interactive_rects_last_pass().contains(&rect) {
+                        break;
+                    }
+                }
+                let tool_rect = ctx
+                    .read_response(tool_id)
+                    .expect("tool field remains rendered")
+                    .rect;
+                notes_query_mouse_click(&mut app, &ctx, screen_size, tool_rect);
+                assert!(
+                    ctx.memory(|memory| memory.has_focus(tool_id)),
+                    "tool field must receive focus (settings={settings_owner}, jump={jump_mode})"
+                );
                 let query_before_tool_edit = app.query.clone();
                 notes_query_mouse_run_frame(
                     &mut app,
@@ -78551,7 +78576,7 @@ mod tests {
         let query_id = egui::Id::new("query_input");
         for jump_mode in jump_modes {
             let ctx = egui::Context::default();
-            let (workspace, mut app) = launcher_show_focus_test_app(&ctx, "");
+            let (workspace, mut app) = boxed_focus_app(&ctx, "");
             let today_content = install_real_today_note_query_fixture(&mut app, workspace.root());
             app.set_jump_mode_enabled(jump_mode);
             app.calculation_pad_dialog.open();

@@ -321,3 +321,11 @@ G20 verification update — initial broad run passed 210/214 with four fixture f
 G20 committed broad rerun passed 214/214 on clean `914fb37381318d446cd13109e03372310b5c80e4`. The prior broad rerun gap is closed. See [verification receipts](VALIDATION_LOG.md#radial-package-and-retained-query-verification). Native, visual and formal acceptance and the remaining implementation gates are pending.
 
 G20 draft preview and checked macro/note dispatch passed 357/357 focused tests with elevated filesystem access. The initial run exposed a Note Editor test stack overflow and a sandbox PDF rename error. The test-only fixture was boxed and the PDF test passed outside the sandbox without source changes. [Receipt](VALIDATION_LOG.md#radial-draft-preview-and-saved-actions). Interactive embedded preview, prompted snippets, remaining asynchronous owners, native and visual evidence, and formal acceptance remain pending.
+
+## G20 File Search and Designer bulk editing checkpoint
+
+File Search now uses an isolated terminal projection with the stock typed classifier and canonical root. Provider ordering and filters are preserved. Checked popup and reveal handoffs require actual admission, with modal, focus, native scope, rehost, picker, restart and epoch guards through asynchronous validation. Settings acknowledgement invalidates the receipt.
+
+Designer tree and search retain stable IDs. Canvas and tree modifier selection tracks primary and member identity. Scoped bulk edits apply label, style and policies atomically, including managed media, mixed values, reset and blockers.
+
+Independent review cleared the changes. Focused verification passed 718/718 with expanded access after earlier failures and test-only fixture corrections. See the [verification receipt](VALIDATION_LOG.md#radial-file-search-and-bulk-verification). Native, visual and formal acceptance remain pending, as do Calculator and other query owners. Coordinator acceptance remains pending.

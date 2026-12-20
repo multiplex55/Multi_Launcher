@@ -864,7 +864,7 @@ impl Runtime {
 }
 
 impl RootWindow {
-    fn start_radial_window_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, turn: &invocation::Turn, cx: &mut Context<Self>) {
+    fn start_radial_window_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, file_query: bool, turn: &invocation::Turn, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
         if self.radial_runtime.query_active {
             if envelope.reply.send(DeferredResolutionReply { identity: envelope.identity, attempt: envelope.attempt,
@@ -894,9 +894,15 @@ impl RootWindow {
         let worker_query = query.clone();
         let task = cx.background_executor().spawn(async move {
             let (filtered, _) = multi_launcher::common::query::split_action_filters(&worker_query);
-            let result = worker_catalog.resolve_operations_if_current(&filtered, || worker_configuration.current() && worker_invocation() && worker_turn.current()
-                && !admission.is_fenced() && !cancellation.load(Ordering::Acquire))
-                .map(|(generation, rows)| query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() });
+            let current = || worker_configuration.current() && worker_invocation() && worker_turn.current()
+                && !admission.is_fenced() && !cancellation.load(Ordering::Acquire);
+            let result = if file_query {
+                if !current() { Err("File Search request retired") } else {
+                    let receipt = super::file_search::project_radial_typed_search(&worker_query);
+                    if current() { Ok((None, Some(receipt))) } else { Err("File Search request retired") }
+                }
+            } else { worker_catalog.resolve_operations_if_current(&filtered, current)
+                .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None)) };
             (result, permit)
         });
         let owner = cx.entity().downgrade();
@@ -906,10 +912,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
-                let result = projection.map_err(str::to_owned).and_then(|window| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window };
-                    if !receipt.current(root, &envelope.identity, &query) || catalog.window_catalog().generation() != receipt.window.generation { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, Some(&receipt.window))?;
+                let result = projection.map_err(str::to_owned).and_then(|(window, file)| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file };
+                    if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -931,6 +937,10 @@ impl RootWindow {
             "The radial saved target changed before the launcher opened.");
         if let Some(close) = &reveal.window_close {
             return self.show_radial_window_close_review(close.clone(), reveal.current.clone(), window, cx);
+        }
+        if let Some(file) = &reveal.file_search {
+            anyhow::ensure!(super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search provider changed.");
+            return self.open_radial_file_search(file.clone(), window, cx);
         }
         if let Some(snippet) = &reveal.snippet {
             return self.start_radial_snippet_run(&reveal.binding, &reveal.command, snippet, reveal.current.clone(), window, cx);
@@ -1202,7 +1212,12 @@ impl RootWindow {
                         {
                             if super::window_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::window_search::query_is_windows(query) {
                                 let query = query.clone();
-                                self.start_radial_window_query(envelope, query, turn, cx);
+                                self.start_radial_window_query(envelope, query, false, turn, cx);
+                                continue;
+                            }
+                            if super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::file_search::typed_query(query) {
+                                let query = query.clone();
+                                self.start_radial_window_query(envelope, query, true, turn, cx);
                                 continue;
                             }
                             match self.freeze_radial_first(query) {
@@ -1233,17 +1248,19 @@ impl RootWindow {
                     if !invocation_current() { continue; }
                     let mut query_row = None;
                     let mut window_close_row = None;
+                    let mut typed_file = None;
                     let mut query_configuration = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
                         let receipt = self.radial_runtime.query_receipt.take();
                         let current = if let Some(receipt) = receipt.as_ref().filter(|receipt| receipt.current(self, &request.identity, &query)) {
-                            if self.shared_window_catalog().window_catalog().generation() == receipt.window.generation {
+                            if receipt.window.as_ref().is_none_or(|window| self.shared_window_catalog().window_catalog().generation() == window.generation) {
                                 query_configuration = Some(receipt.configuration.clone());
                                 if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
-                                    window_close_row = receipt.window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action)).cloned();
+                                    window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
+                                    typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, Some(&receipt.window)).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1251,6 +1268,7 @@ impl RootWindow {
                         });
                         query_row = current.map(|(_, row)| row);
                         if query_row.is_none() {
+                            typed_file = None;
                             let reason = "The first launcher result changed before dispatch.";
                             self.launcher_search_error = Some(reason.into());
                             if request.after_action != AfterActionPolicy::CloseTree { cx.notify(); continue; }
@@ -1287,6 +1305,16 @@ impl RootWindow {
                     if request.after_action == AfterActionPolicy::KeepOpen
                         && request.requirement != InteractionRequirement::None {
                         self.launcher_search_error = Some("KeepOpen is incompatible with this radial action.".into());
+                        continue;
+                    }
+                    if let Some(file) = typed_file.filter(|_| query_row.as_ref().is_some_and(|row| matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "file_search"))) {
+                        let Some(configuration) = query_configuration else { continue; };
+                        let turn = turn.clone();
+                        let admission = self.restart_admission.clone();
+                        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced() && configuration.current());
+                        if let Err(error) = self.queue_radial_file_search(request.binding, file, current, permit, self.radial_runtime.foreground, self.radial_runtime.document.revision, window, cx) {
+                            self.launcher_search_error = Some(error.to_string()); cx.notify();
+                        }
                         continue;
                     }
                     match dispatch_command(&request, &resolver) {

@@ -91,6 +91,10 @@ pub(super) struct PackageControls {
 }
 
 impl Designer {
+    pub(super) fn package_blocks_bulk(&self) -> bool {
+        self.packages.review.is_some() || self.packages.review_cancel.is_some() || self.packages.export.is_some()
+    }
+
     pub(super) fn package_review_pending(&self) -> bool {
         self.packages.review_cancel.is_some()
     }

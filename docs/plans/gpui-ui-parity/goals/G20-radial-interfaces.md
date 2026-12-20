@@ -135,3 +135,9 @@ Prompted and system-only snippets retain checked alias, command and snapshot ide
 ## Windows queries and action selection
 
 Asynchronous Windows results retain invocation, configuration, catalog, membership and native target identity. Checked close honors destructive confirmation settings and uses a single-use target-labelled review. The Designer supports catalog and contextual actions and typed query and command bindings in atomic primary, alternate, center and background edits. Selection and lifecycle guards protect edits. Independent review cleared corrections. Focused verification passed 247/247 with expanded filesystem access. Native acceptance remains pending. File Search, Calculator, relationship, Todo and other query owners and bulk/tree workflows remain open.
+
+## File Search and scoped bulk editing
+
+File Search projects terminal results independently using the stock typed classifier, canonical root, provider ordering and filters. Checked popup and reveal handoffs require actual admission and retain modal, focus, native scope, rehost, picker, restart and epoch guards through asynchronous validation. Settings acknowledgement invalidates the receipt.
+
+Designer tree and search use stable IDs. Modifier selection tracks primary and member identity across canvas and tree. Scoped bulk label, style and policy edits validate atomically, including managed media, mixed values, reset and blockers. Independent review cleared the changes. Focused verification passed 718/718 with expanded access. Calculator and other query owners, native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)
