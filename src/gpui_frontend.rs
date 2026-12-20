@@ -12505,6 +12505,7 @@ impl RootWindow {
     fn apply_launcher_query_change(&mut self, query: String, cx: &mut Context<Self>) -> bool {
         self.search_catalog.providers.network.revoke_changed_query(&query);
         self.search_catalog.providers.layout.revoke_changed_query(&query);
+        self.revoke_ocr_changed_query(&query, cx);
         self.reconcile_ocr_source(cx);
         self.note_remove.revoke_if_query_changed(&query);
         self.external_launch.retire_timer_before_effect();

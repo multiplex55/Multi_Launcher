@@ -29,3 +29,5 @@ WindowActivate, WindowClose and WindowWait use typed drafts with stock defaults 
 ### Move, resize and window state
 
 Typed WindowMoveResize and distinct Minimize, Maximize and Restore drafts preserve optional fields. Shared validation governs Apply and the checked matcher picker. Native and visual verification remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
+
+Existing Break and Continue steps retain checked editing. Direct catalog insertion uses the enclosing loop context.

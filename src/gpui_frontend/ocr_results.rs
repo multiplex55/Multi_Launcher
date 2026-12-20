@@ -38,6 +38,7 @@ struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     editor: Option<Editor>,
+    feedback: Option<Result<&'static str, String>>,
 }
 
 struct Editor {
@@ -147,6 +148,19 @@ fn edit_result(controller: &mut OcrSelectionController, generation: OcrGeneratio
     }
 }
 
+fn copy_result(
+    presentation: Option<&OcrPresentation>,
+    clipboard: &dyn ClipboardBackend,
+) -> Option<Result<&'static str, String>> {
+    let Some(OcrPresentation::Result(text)) = presentation else { return None };
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(clipboard.write_text(text)
+        .map(|()| "Copied to clipboard")
+        .map_err(|error| format!("Could not copy text: {error}")))
+}
+
 impl RootWindow {
     /// Called by the native owner only after restoration and source revalidation.
     /// A progress update must never recreate a dismissed or replaced pane.
@@ -172,6 +186,7 @@ impl RootWindow {
                 focus: cx.focus_handle(),
                 resize: cx.focus_handle(),
                 editor: None,
+                feedback: None,
             });
             self.floating_workspace.mount(KEY, mount);
         } else if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
@@ -213,6 +228,9 @@ impl RootWindow {
                         generation,
                         field.read(cx).value().to_string(),
                     );
+                    if let Some(pane) = root.ocr_results.pane.as_mut() {
+                        pane.feedback = None;
+                    }
                 },
             );
             if !opening
@@ -260,6 +278,28 @@ impl RootWindow {
         self.cancel_ocr_selection(cx);
         self.focus_focused_floating_window(window, cx);
         cx.notify();
+    }
+
+    fn ocr_action_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut App) -> bool {
+        self.floating_workspace_mount_is_current(KEY, mount, cx)
+            && self.ocr_results.mount() == Some(mount)
+            && self.live_ocr_source(cx)
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+    }
+
+    fn copy_ocr_results(&mut self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ocr_action_current(mount, window, cx) { return; }
+        let Some(pane) = self.ocr_results.pane.as_mut() else { return };
+        pane.feedback = copy_result(self.ocr_results.controller.presentation(), &ArboardClipboardBackend);
+        cx.notify();
+    }
+
+    fn recapture_ocr_results(&mut self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ocr_action_current(mount, window, cx) {
+            self.recapture_ocr(window, cx);
+        }
     }
 
     pub(super) fn handle_ocr_escape(
@@ -466,7 +506,15 @@ fn build_frame(
             }
         }))
         .child(
-            div().flex().flex_shrink_0().child(
+            div().flex().flex_shrink_0().gap_2()
+            .when(matches!(root.ocr_results.controller.presentation(), Some(OcrPresentation::Result(_))), |row| row.child(
+                Button::new("ocr-result-copy").label("Copy All").small()
+                    .disabled(!matches!(root.ocr_results.controller.presentation(), Some(OcrPresentation::Result(text)) if !text.trim().is_empty()))
+                    .on_click(cx.listener(move |root, _, window, cx| root.copy_ocr_results(mount, window, cx)))
+            ))
+            .child(Button::new("ocr-result-recapture").label("Re-capture").small()
+                .on_click(cx.listener(move |root, _, window, cx| root.recapture_ocr_results(mount, window, cx))))
+            .child(
                 Button::new("ocr-result-close")
                     .label("Close")
                     .small()
@@ -475,6 +523,14 @@ fn build_frame(
                     })),
             ),
         )
+        .when_some(pane.feedback.as_ref(), |body, feedback| {
+            let (message, error) = match feedback {
+                Ok(message) => (*message, false),
+                Err(message) => (message.as_str(), true),
+            };
+            let label = Label::new(message.to_owned()).id("ocr-result-feedback");
+            body.child(if error { label.text_color(cx.theme().danger) } else { label })
+        })
         .child(
             div()
                 .flex()
@@ -521,8 +577,9 @@ fn build_frame(
 mod tests {
     use super::{
         ActivityCenter, OcrBackend, OcrGeneration, OcrJobEvent, OcrJobEventKind, OcrPresentation,
-        OcrResults, ScreenCaptureBackend, edit_result, error_guidance, mount_for,
+        OcrResults, ScreenCaptureBackend, copy_result, edit_result, error_guidance, mount_for,
     };
+    use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
     use image::RgbaImage;
     use multi_launcher::{
         mkmacro::{
@@ -581,6 +638,44 @@ mod tests {
             generation,
             kind: OcrJobEventKind::Finished(result),
         });
+    }
+
+    #[derive(Default)]
+    struct TestClipboard {
+        writes: std::sync::Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl ClipboardBackend for TestClipboard {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            panic!("copy must not read the clipboard")
+        }
+
+        fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+            if self.fail {
+                return Err(ClipboardError::Busy("fixture".into()));
+            }
+            self.writes.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_uses_exact_current_edit_and_reports_failure_without_mutating_it() {
+        let mut results = OcrResults::default();
+        let generation = recognizing(&mut results);
+        finish(&mut results, generation, Ok("original".into()));
+        let clipboard = TestClipboard::default();
+        edit_result(&mut results.controller, generation, "  edited\ntext  ".into());
+        assert_eq!(copy_result(results.controller.presentation(), &clipboard), Some(Ok("Copied to clipboard")));
+        assert_eq!(*clipboard.writes.lock().unwrap(), ["  edited\ntext  "]);
+        let failing = TestClipboard { fail: true, ..Default::default() };
+        assert!(matches!(copy_result(results.controller.presentation(), &failing), Some(Err(message)) if message.starts_with("Could not copy text:")));
+        edit_result(&mut results.controller, generation, " \n ".into());
+        assert_eq!(copy_result(results.controller.presentation(), &clipboard), None);
+        results.cancel();
+        assert_eq!(copy_result(results.controller.presentation(), &clipboard), None);
+        assert_eq!(clipboard.writes.lock().unwrap().len(), 1);
     }
 
     #[test]

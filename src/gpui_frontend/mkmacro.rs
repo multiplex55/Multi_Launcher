@@ -1569,7 +1569,7 @@ impl Manager {
         let Some(item) = self.selected() else {
             return;
         };
-        let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If | action_draft::Kind::While) {
+        let block_intent = if matches!(action, action_draft::Kind::Repeat | action_draft::Kind::If | action_draft::Kind::While | action_draft::Kind::Break | action_draft::Kind::Continue) {
             match self.begin_block_intent(item, step, action) {
                 Ok(intent) => Some(intent),
                 Err(error) => {

@@ -190,6 +190,8 @@ pub(super) enum Kind {
     Repeat,
     If,
     While,
+    Break,
+    Continue,
     Notify,
     PlaySound,
     Process,
@@ -233,7 +235,7 @@ pub(super) const WRITE_CLIPBOARD_DESCRIPTION: &str = "Write literal text or a St
 pub(super) const READ_CLIPBOARD_DESCRIPTION: &str = "Read the current clipboard text into a String variable";
 
 impl Kind {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 39] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -271,6 +273,8 @@ impl Kind {
         Self::WindowMinimize,
         Self::WindowMaximize,
         Self::WindowRestore,
+        Self::Break,
+        Self::Continue,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -311,6 +315,8 @@ impl Kind {
             Self::WindowMinimize => 34,
             Self::WindowMaximize => 35,
             Self::WindowRestore => 36,
+            Self::Break => 37,
+            Self::Continue => 38,
         }
     }
     pub fn name(self) -> &'static str {
@@ -331,6 +337,8 @@ impl Kind {
             Self::Repeat => "Repeat",
             Self::If => "If",
             Self::While => "While",
+            Self::Break => "Break",
+            Self::Continue => "Continue",
             Self::Notify => "Notify",
             Self::PlaySound => "Play Sound",
             Self::WaitUntil => "Wait Until",
@@ -372,6 +380,8 @@ impl Kind {
             MkAction::RepeatStart { .. } => Some(Self::Repeat),
             MkAction::If(_) => Some(Self::If),
             MkAction::WhileStart { .. } => Some(Self::While),
+            MkAction::Break => Some(Self::Break),
+            MkAction::Continue => Some(Self::Continue),
             MkAction::Notify(_) => Some(Self::Notify),
             MkAction::PlaySound(_) => Some(Self::PlaySound),
             MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
@@ -479,6 +489,8 @@ impl Kind {
             Self::MouseDown => MkAction::MouseDown(MkMouseButton::Left),
             Self::MouseUp => MkAction::MouseUp(MkMouseButton::Left),
             Self::Repeat => MkAction::RepeatStart { count: 5 },
+            Self::Break => MkAction::Break,
+            Self::Continue => MkAction::Continue,
             Self::If => MkAction::If(multi_launcher::mkmacro::MkCondition::All { conditions: vec![] }),
             Self::While => MkAction::WhileStart {
                 condition: multi_launcher::mkmacro::MkCondition::All { conditions: vec![] },
@@ -512,7 +524,7 @@ impl Kind {
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable | Self::PromptInput | Self::ReadClipboardText | Self::WriteClipboardText => "Variables",
-            Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
+            Self::Repeat | Self::If | Self::While | Self::Break | Self::Continue | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
@@ -520,6 +532,8 @@ impl Kind {
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
+            || (self == Self::Break && "exit a loop".contains(query))
+            || (self == Self::Continue && "continue a loop".contains(query))
             || (self == Self::Return && RETURN_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::CallMacro && CALL_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::WaitUntil && WAIT_UNTIL_DESCRIPTION.to_ascii_lowercase().contains(query))
@@ -1014,6 +1028,7 @@ pub(super) enum Payload {
     Repeat(u32),
     If(multi_launcher::mkmacro::MkCondition),
     While(multi_launcher::mkmacro::MkCondition),
+    LoopControl(Kind),
     WaitUntil { condition: MkCondition, wait: MkWaitOptions },
     Window { kind: Kind, matcher: MkWindowMatcher, wait: Option<MkWaitOptions> },
     WindowMoveResize(MkWindowMoveResizePayload),
@@ -1107,6 +1122,7 @@ impl Payload {
             MkAction::RepeatStart { count } => Self::Repeat(count),
             MkAction::If(condition) => Self::If(condition),
             MkAction::WhileStart { condition } => Self::While(condition),
+            MkAction::Break | MkAction::Continue => Self::LoopControl(kind),
             MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
             MkAction::WindowActivate(payload) | MkAction::WindowWait(payload) => Self::Window {
                 kind, matcher: payload.matcher, wait: payload.wait,
@@ -1166,7 +1182,7 @@ impl Payload {
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
-            Self::If(_) | Self::While(_) => Vec::new(),
+            Self::If(_) | Self::While(_) | Self::LoopControl(_) => Vec::new(),
             Self::WindowMoveResize(payload) => {
                 let mut values = window_matcher_values(&payload.matcher);
                 values.extend([
@@ -1377,6 +1393,8 @@ impl Payload {
                     | Kind::Repeat
                     | Kind::If
                     | Kind::While
+                    | Kind::Break
+                    | Kind::Continue
                     | Kind::WaitUntil
                     | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
@@ -1560,6 +1578,12 @@ impl Payload {
                 }
             }
             Self::If(_) | Self::While(_) | Self::WaitUntil { .. } => Err("The condition editor is unavailable."),
+            Self::LoopControl(kind) if fields.is_empty() => match kind {
+                Kind::Break => Ok(MkAction::Break),
+                Kind::Continue => Ok(MkAction::Continue),
+                _ => Err("The loop control action changed."),
+            },
+            Self::LoopControl(_) => Err("Loop control fields changed."),
             Self::Repeat(_) => {
                 let [count] = fields else {
                     return Err("Repeat count field changed.");
@@ -1750,6 +1774,23 @@ pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<Sc
     let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
     rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
     Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_loop_control_catalog_and_drafts_roundtrip() {
+    for (kind, action) in [(Kind::Break, MkAction::Break), (Kind::Continue, MkAction::Continue)] {
+        assert!(Kind::ALL.contains(&kind));
+        assert_eq!(kind.category(), "Logic");
+        assert!(kind.matches_query("loop"));
+        assert_eq!(kind.default_action(), action);
+        assert_eq!(Kind::of(&action), Some(kind));
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert!(matches!(draft, Payload::LoopControl(_)));
+        assert!(draft.values().is_empty());
+        assert_eq!(draft.compose([]), Ok(action));
+        assert!(draft.compose(["unexpected"]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2670,6 +2711,8 @@ mod tests {
                     | Kind::Repeat
                     | Kind::If
                 | Kind::While
+                | Kind::Break
+                | Kind::Continue
                 | Kind::WaitUntil
                 | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                 | Kind::SetVariable

@@ -30,6 +30,7 @@ pub(super) fn current_provider(
     .any(|(provider, row)| provider == "ocr" && row == action)
 }
 
+#[derive(Clone)]
 struct Source {
     query: String,
     // A click need not change the keyboard selection. Capture both receipts.
@@ -99,10 +100,29 @@ pub(super) struct Session {
     parked_foreground: Option<ForegroundIdentity>,
     operation: Option<GeneralOcrOperation>,
     superseded: bool,
-    history_pending: bool,
+    retirement: OcrRetirement,
     restore_error: Option<String>,
     wake: Arc<HashWakeSignal>,
     _permit: EffectPermit,
+}
+
+struct OcrRetirement {
+    history_pending: bool,
+    recapture_pending: bool,
+}
+
+impl OcrRetirement {
+    fn new(history_pending: bool) -> Self {
+        Self { history_pending, recapture_pending: false }
+    }
+
+    fn ready(&self, controller_active: bool, job_running: bool) -> bool {
+        !controller_active && !job_running && !self.history_pending
+    }
+
+    fn cancel(&mut self) {
+        self.recapture_pending = false;
+    }
 }
 
 impl Drop for Session {
@@ -184,6 +204,42 @@ impl Session {
 }
 
 impl RootWindow {
+    /// Retire the previous result before admitting a fresh selection. The old
+    /// worker and History write retain ownership until their acknowledgements.
+    pub(super) fn recapture_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live_ocr_source(cx) {
+            return;
+        }
+        let Some(session) = self.ocr_session.as_ref() else { return };
+        let source = session.source.clone();
+        self.cancel_ocr_selection(cx);
+        if let Some(session) = self.ocr_session.as_mut() {
+            session.retirement.recapture_pending = true;
+        } else {
+            self.start_ocr_recapture(source, window, cx);
+        }
+    }
+
+    fn start_ocr_recapture(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ocr_session.is_some()
+            || self.launcher_results.query != source.query
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "ocr")
+            || !source.matches(self.query.read(cx).value().as_str(),
+                self.launcher_results.selected, &self.root_visibility)
+            || !source.row_current(&self.launcher_results.actions,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return };
+        if let Err(error) = self.begin_ocr_selection(source.activated_index,
+            &source.activated_action, permit, false, window, cx)
+        {
+            self.launcher_search_error = Some(error);
+            cx.notify();
+        }
+    }
+
     /// Search already resolved the exact generation and index. Re-check the
     /// installed provider and typed command before taking any effect permit.
     pub(super) fn activate_ocr_row(
@@ -219,6 +275,7 @@ impl RootWindow {
             index,
             &invocation.original_action,
             permit,
+            true,
             window,
             cx,
         ) {
@@ -244,9 +301,9 @@ impl RootWindow {
         let save = cx.background_executor().spawn(async move {
             multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string())
         });
-        cx.spawn(async move |root, cx| {
+        cx.spawn_in(window, async move |root, cx| {
             let result = save.await;
-            let _ = root.update(cx, |root, cx| {
+            let _ = root.update_in(cx, |root, window, cx| {
                 let Some(session) = root
                     .ocr_session
                     .as_mut()
@@ -254,7 +311,7 @@ impl RootWindow {
                 else {
                     return;
                 };
-                session.history_pending = false;
+                session.retirement.history_pending = false;
                 if let Err(error) = result
                     && root.live_ocr_source(cx)
                 {
@@ -263,7 +320,9 @@ impl RootWindow {
                     ));
                     cx.notify();
                 }
-                root.release_finished_ocr(cx);
+                if let Some(source) = root.release_finished_ocr(cx) {
+                    root.start_ocr_recapture(source, window, cx);
+                }
             });
         })
         .detach();
@@ -274,13 +333,16 @@ impl RootWindow {
         query: &str,
         actions: &[LauncherSearchResult],
     ) -> Option<usize> {
-        let session = self.ocr_session.as_mut().filter(|s| !s.superseded)?;
+        let session = self.ocr_session.as_mut()?;
         let source = &mut session.source;
         source.observe_publication(
             actions,
             self.enabled_plugins.as_ref(),
             self.enabled_capabilities.as_ref(),
         );
+        if session.superseded {
+            return None;
+        }
         let retained = source.retained_index(
             query,
             self.launcher_results.selected,
@@ -330,6 +392,7 @@ impl RootWindow {
         index: usize,
         action: &Action,
         permit: EffectPermit,
+        history_pending: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Option<OcrGeneration>, String> {
@@ -388,7 +451,7 @@ impl RootWindow {
             parked_foreground: None,
             operation: None,
             superseded: false,
-            history_pending: true,
+            retirement: OcrRetirement::new(history_pending),
             restore_error: None,
             wake: wake.clone(),
             _permit: permit,
@@ -419,12 +482,11 @@ impl RootWindow {
     pub(super) fn live_ocr_source(&self, cx: &App) -> bool {
         self.ocr_session
             .as_ref()
-            .is_some_and(|session| self.ocr_source_current(session, cx))
+            .is_some_and(|session| !session.superseded && self.ocr_source_current(session, cx))
     }
 
     fn ocr_source_current(&self, session: &Session, cx: &App) -> bool {
-        !session.superseded
-            && self.native_window == Some(session.root)
+        self.native_window == Some(session.root)
             && native_window_is_valid(session.root)
             && !self.restart_admission.is_fenced()
             && self.launcher_results.query == session.source.query
@@ -443,13 +505,21 @@ impl RootWindow {
             )
     }
 
+    /// Revoke the old source before publishing the new query.
+    pub(super) fn revoke_ocr_changed_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.ocr_session.as_ref().is_some_and(|session| session.source.query != query) {
+            self.cancel_ocr_selection(cx);
+        }
+    }
+
     /// Called on query, selection and visibility changes, including while a
     /// completed editor is idle and no polling task remains.
     pub(super) fn reconcile_ocr_source(&mut self, cx: &mut Context<Self>) {
         if self
             .ocr_session
             .as_ref()
-            .is_some_and(|session| !session.superseded && !self.ocr_source_current(session, cx))
+            .is_some_and(|session| (!session.superseded || session.retirement.recapture_pending)
+                && !self.ocr_source_current(session, cx))
         {
             self.cancel_ocr_selection(cx);
         }
@@ -460,6 +530,7 @@ impl RootWindow {
             return;
         };
         session.superseded = true;
+        session.retirement.cancel();
         if let Some(id) = self.ocr_results.cancel()
             && let Some(operation) = session.operation.as_ref().filter(|op| op.id() == id)
         {
@@ -470,21 +541,22 @@ impl RootWindow {
         self.release_finished_ocr(cx);
     }
 
-    fn release_finished_ocr(&mut self, cx: &mut Context<Self>) {
-        if !self.ocr_results.controller.is_active()
-            && !self.ocr_results.has_job()
-            && self
-                .ocr_session
-                .as_ref()
-                .is_some_and(|s| !s.history_pending)
+    fn release_finished_ocr(&mut self, cx: &mut Context<Self>) -> Option<Source> {
+        if self.ocr_session.as_ref().is_some_and(|session| {
+            session.retirement.ready(self.ocr_results.controller.is_active(), self.ocr_results.has_job())
+        })
         {
-            self.ocr_session = None;
+            let source = self.ocr_session.take().and_then(|session| {
+                session.retirement.recapture_pending.then(|| session.source.clone())
+            });
             self.retire_ocr_pane(cx);
             if self.restart_status.as_deref() == Some(WAIT) {
                 self.restart_status = None;
             }
             cx.notify();
+            return source;
         }
+        None
     }
 
     fn poll_ocr_selection(
@@ -567,7 +639,10 @@ impl RootWindow {
         {
             self.present_ocr_results(generation, window, cx);
         }
-        self.release_finished_ocr(cx);
+        if let Some(source) = self.release_finished_ocr(cx) {
+            self.start_ocr_recapture(source, window, cx);
+            return None;
+        }
         self.ocr_session.as_ref()?;
         if self.ocr_results.has_job() {
             Some(Next::Worker)
@@ -632,9 +707,28 @@ impl RootWindow {
 mod tests {
     use super::{
         ExclusiveOwner, HashMap, HashSet, LauncherResultOrigin, LauncherSearchResult, OcrPlugin,
-        Ordering, RootVisibility, Source, competing_owner, current_provider,
+        OcrRetirement, Ordering, RootVisibility, Source, competing_owner, current_provider,
     };
     use multi_launcher::plugin::Plugin;
+
+    #[test]
+    fn recapture_waits_for_owned_work_and_cancellation_retires_the_request() {
+        let mut original = OcrRetirement::new(true);
+        original.recapture_pending = true;
+        assert!(!original.ready(false, false));
+        original.history_pending = false;
+        assert!(!original.ready(true, false));
+        assert!(!original.ready(false, true));
+        assert!(original.ready(false, false));
+        assert!(original.recapture_pending);
+        original.cancel();
+        assert!(!original.recapture_pending);
+
+        let replacement = OcrRetirement::new(false);
+        assert!(!replacement.recapture_pending);
+        assert!(replacement.ready(false, false));
+        assert!(!replacement.ready(false, true));
+    }
 
     fn source(selected: Option<usize>) -> Source {
         Source {
@@ -699,6 +793,24 @@ mod tests {
         changed[0].origin = LauncherResultOrigin::Saved;
         assert_eq!(retained("ocr", Some(0), &changed), None);
         assert_eq!(retained("new", Some(0), &rows), None);
+    }
+
+    #[test]
+    fn pending_recapture_source_cannot_revive_after_publication_changes() {
+        let visibility = RootVisibility::new();
+        visibility.active.store(true, Ordering::Release);
+        let mut pending = source(Some(0));
+        let rows = [LauncherSearchResult {
+            action: pending.activated_action.clone(),
+            origin: LauncherResultOrigin::Provider("ocr".into()),
+            display_label: None,
+            hide_description: false,
+        }];
+        assert!(pending.matches("ocr", Some(0), &visibility));
+        pending.observe_publication(&[], None, None);
+        pending.observe_publication(&rows, None, None);
+        assert!(!pending.matches("ocr", Some(0), &visibility));
+        assert!(!pending.row_current(&rows, None, None));
     }
 
     #[test]

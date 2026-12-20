@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## OCR result actions and MkMacro loop control
+
+G22 OCR copies exact edited nonblank text and clears feedback on edit. Re-capture waits for prior history and worker ownership to retire, guarding publication, query and mount. Replacement sessions have no pending History ownership. G19 Break/Continue insert directly with stock defaults after the last selected row within an enclosing loop. Existing steps retain checked editing. Reviews cleared after corrections.
+
+Focused Nextest passed 106/106. Native and visual verification remains pending. No clipboard/window effects or native build ran. [Receipts](VALIDATION_LOG.md#ocr-result-actions-and-mkmacro-loop-control)
+
 ## Folder Size scan details and MkMacro window state
 
 G10 Folder Size shows bounded scan issues from the current publication, with stock path or kind wording and entry/issue counts. Retired publications cannot supply details. G19 adds typed WindowMoveResize and distinct Minimize, Maximize and Restore drafts, preserving optional fields and using shared validation and guarded matcher selection. Static reviews cleared.

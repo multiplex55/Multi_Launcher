@@ -282,6 +282,7 @@ enum CoordinateSelector {
 enum Action {
     Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
     InsertElse(else_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
+    InsertLoop(action_draft::Kind, repeat_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     Close,
     Apply(
         MkAction,
@@ -1088,7 +1089,8 @@ impl Pane {
         let mount = self.mount.clone();
         let entity = cx.entity_id();
         let offered = match &action {
-            Action::Open(_, offer, shown) | Action::InsertElse(_, offer, shown) => {
+            Action::Open(_, offer, shown) | Action::InsertElse(_, offer, shown)
+                | Action::InsertLoop(_, _, offer, shown) => {
                 if !shown.is_current() || !shown.matches(&mount) { return; }
                 Some(offer.clone())
             }
@@ -1141,7 +1143,7 @@ impl Pane {
                 {
                     return;
                 }
-                if matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _))
+                if matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _))
                     && (!window.is_window_active()
                         || window.has_active_dialog(cx)
                         || window.has_active_prompt()
@@ -1150,7 +1152,7 @@ impl Pane {
                     return;
                 }
                 let catalog_choice = receipt.catalog()
-                    && matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _));
+                    && matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _));
                 if catalog_choice {
                     let Some(offer) = offered.as_ref() else { return; };
                     if !offer.current(manager) {
@@ -1173,6 +1175,14 @@ impl Pane {
                         let before = manager.draft.revision().clone();
                         let source = CatalogSource { entity, mount: mount.clone() };
                         manager.apply_else(receipt, intent, cx);
+                        if !Arc::ptr_eq(&before, manager.draft.revision()) {
+                            manager.rebase_catalog(source, cx);
+                        }
+                    }
+                    Action::InsertLoop(kind, intent, _, _) => {
+                        let before = manager.draft.revision().clone();
+                        let source = CatalogSource { entity, mount: mount.clone() };
+                        manager.apply_loop_control(receipt, intent, kind, cx);
                         if !Arc::ptr_eq(&before, manager.draft.revision()) {
                             manager.rebase_catalog(source, cx);
                         }
@@ -1488,6 +1498,11 @@ impl Pane {
                         let mut entries: Vec<_> = actions.into_iter().map(|kind| {
                             let offer = self.catalog_offer.clone();
                             let mount = self.mount.clone();
+                            let is_loop = matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue);
+                            let loop_intent = if is_loop {
+                                self.manager.upgrade().and_then(|owner| owner.read(cx).loop_control_intent(kind))
+                            } else { None };
+                            let loop_available = loop_intent.is_some();
                             Button::new(("mkmacro-catalog-action", kind.index() as u64))
                                 .label(kind.name())
                                 .when(kind == action_draft::Kind::Notify, |button| {
@@ -1534,12 +1549,18 @@ impl Pane {
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
-                                .disabled(actions_disabled)
-                                .tab_stop(!actions_disabled)
+                                .disabled(actions_disabled || (is_loop && !loop_available))
+                                .tab_stop(!actions_disabled && (!is_loop || loop_available))
                                 .on_click(cx.listener(move |pane, _, window, cx| {
                                     pane.catalog_trigger = kind;
                                     if let Some(offer) = offer.clone() {
-                                        pane.deliver(Action::Open(kind, offer, mount.clone()), window, cx);
+                                        if is_loop {
+                                            if let Some(intent) = loop_intent.clone() {
+                                                pane.deliver(Action::InsertLoop(kind, intent, offer, mount.clone()), window, cx);
+                                            }
+                                        } else {
+                                            pane.deliver(Action::Open(kind, offer, mount.clone()), window, cx);
+                                        }
                                     }
                                 }))
                         }).collect();
@@ -2841,6 +2862,10 @@ impl Pane {
                         .child(Label::new(
                             "This legacy action is unavailable for editing; its saved payload is preserved.",
                         ))
+                        .into_any_element()
+                } else if matches!(delay.payload, action_draft::Payload::LoopControl(_)) {
+                    div().id("mkmacro-loop-control").p_2()
+                        .child(Label::new("Requires an enclosing Repeat or While loop."))
                         .into_any_element()
                 } else if delay.payload.window_picker_shape().is_some() {
                     self.window_action_fields(cx)

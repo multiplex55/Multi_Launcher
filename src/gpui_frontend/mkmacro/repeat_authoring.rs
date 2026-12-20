@@ -1,7 +1,7 @@
 use super::*;
 use multi_launcher::mkmacro::{
     analyze_structure,
-    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, insert_if_block, insert_repeat_block, insert_while_block},
+    editor_mutation::{MAX_REPEAT_BLOCK_COUNT, InsertionAnchor, insert_fragment, insert_if_block, insert_repeat_block, insert_while_block},
 };
 use std::collections::BTreeSet;
 
@@ -50,6 +50,37 @@ pub(super) fn physical_selection(steps: &[MkStep], selected: &BTreeSet<u64>) -> 
         .then_some(ids)
 }
 
+// Match the catalog's insertion-context stack, including loops around nested If blocks.
+fn has_enclosing_loop(prefix: &[MkStep]) -> bool {
+    let mut stack = Vec::new();
+    for step in prefix {
+        match step.action {
+            MkAction::If(_) => stack.push(false),
+            MkAction::RepeatStart { .. } | MkAction::WhileStart { .. } => stack.push(true),
+            MkAction::EndIf | MkAction::RepeatEnd | MkAction::WhileEnd => { stack.pop(); }
+            _ => {}
+        }
+    }
+    stack.into_iter().any(|is_loop| is_loop)
+}
+
+fn insert_loop_control(steps: &mut Vec<MkStep>, selected: &[u64], step: MkStep) -> Result<u64, String> {
+    let kind = action_draft::Kind::of(&step.action).ok_or("The loop control action changed.")?;
+    if !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+        return Err("The loop control action changed.".into());
+    }
+    let anchor = selected.last().copied().map_or(InsertionAnchor::End, InsertionAnchor::After);
+    let position = match selected.last() {
+        Some(id) => steps.iter().position(|step| step.id == *id).ok_or("The selected step changed.")? + 1,
+        None => steps.len(),
+    };
+    if !has_enclosing_loop(&steps[..position]) {
+        return Err(format!("{} is not valid at the current insertion position", kind.name()));
+    }
+    let receipt = insert_fragment(steps, &[step], anchor).map_err(|error| error.to_string())?;
+    receipt.inserted_ids.first().copied().ok_or_else(|| "The inserted step is unavailable.".into())
+}
+
 impl Intent {
     fn current(
         &self,
@@ -75,6 +106,43 @@ impl Intent {
 }
 
 impl Manager {
+    pub(super) fn loop_control_intent(&self, kind: action_draft::Kind) -> Option<Intent> {
+        if self.child != Child::Catalog || !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+            return None;
+        }
+        let item = self.selected()?;
+        let selected = physical_selection(&item.steps, &self.step_selection.ids)?;
+        let position = selected.last().and_then(|id| item.steps.iter().position(|step| step.id == *id))
+            .map_or(item.steps.len(), |index| index + 1);
+        has_enclosing_loop(&item.steps[..position]).then(|| self.begin_block_intent(item, None, kind).ok()).flatten()
+    }
+
+    pub(super) fn apply_loop_control(
+        &mut self,
+        preview: children::Receipt,
+        intent: Intent,
+        kind: action_draft::Kind,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(preview, children::Receipt::Manager { origin: Child::Catalog, .. })
+            || !preview.matches(self.selected, self.child)
+            || !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue)
+            || intent.kind != kind
+        {
+            return;
+        }
+        let step = authored_step(kind.default_action(), step_fields::Common { repeat: 1, delay: 0 }, Default::default());
+        match self.apply_block_intent(None, Some(intent), step) {
+            Ok(()) => {
+                self.step_table_epoch = Arc::new(());
+                self.step_reveal = None;
+                if self.child_blocks_manager(cx) { self.dismiss_child(cx); }
+            }
+            Err(error) => self.status = Some(error),
+        }
+        cx.notify();
+    }
+
     pub(super) fn begin_block_intent(
         &self,
         item: &MkMacro,
@@ -98,9 +166,10 @@ impl Manager {
                 .next()
                 .is_some_and(|step| action_draft::Kind::of(&step.action) == Some(kind))
                 || matches.next().is_some()
-                || !analyze_structure(&item.steps)
-                    .block_for_marker(id)
-                    .is_some_and(|block| block.opener_id == id)
+                || (!matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue)
+                    && !analyze_structure(&item.steps)
+                        .block_for_marker(id)
+                        .is_some_and(|block| block.opener_id == id))
             {
                 return Err(format!("The selected {} opener is no longer a complete block.", kind.name()));
             }
@@ -150,6 +219,15 @@ impl Manager {
                     .selected
                     .ok_or("The block macro is no longer selected.")?;
                 let mut candidate = self.draft.clone();
+                if matches!(intent.kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+                    let item = candidate.macros.iter_mut().find(|item| item.id == owner)
+                        .ok_or("The selected macro no longer exists.")?;
+                    let id = insert_loop_control(&mut item.steps, &physical_ids, opener)?;
+                    self.draft.replace_preserving_step_instances(candidate);
+                    self.step_selection.replace([id]);
+                    self.step_selection_epoch = Arc::new(());
+                    return Ok(());
+                }
                 let insert = match intent.kind {
                     action_draft::Kind::Repeat => insert_repeat_block,
                     action_draft::Kind::If => insert_if_block,
@@ -174,6 +252,7 @@ impl Manager {
                 opener.id = step.id;
                 opener.enabled = step.enabled;
                 opener.breakpoint = step.breakpoint;
+                opener.metadata = step.metadata.clone();
                 *step = opener;
                 self.step_selection.replace([id]);
                 self.step_selection_epoch = Arc::new(());
@@ -187,6 +266,61 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_loop_control_context_tracks_nested_blocks() {
+        let step = |action| authored_step(action, step_fields::Common { repeat: 1, delay: 0 }, Default::default());
+        let rows = [
+            MkAction::RepeatStart { count: 2 },
+            MkAction::If(multi_launcher::mkmacro::MkCondition::All { conditions: vec![] }),
+            MkAction::WhileStart { condition: multi_launcher::mkmacro::MkCondition::All { conditions: vec![] } },
+            MkAction::WhileEnd,
+            MkAction::EndIf,
+            MkAction::RepeatEnd,
+        ].map(step);
+        assert!(!has_enclosing_loop(&rows[..0]));
+        for end in 1..=5 {
+            assert!(has_enclosing_loop(&rows[..end]));
+        }
+        assert!(!has_enclosing_loop(&rows));
+        assert!(!has_enclosing_loop(&rows[1..2]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_loop_control_insertion_checks_scope_and_stale_offer() {
+        let step = |action| authored_step(action, step_fields::Common { repeat: 1, delay: 0 }, Default::default());
+        let mut rows: Vec<_> = [
+            MkAction::RepeatStart { count: 2 },
+            MkAction::If(multi_launcher::mkmacro::MkCondition::All { conditions: vec![] }),
+            MkAction::EndIf,
+            MkAction::RepeatEnd,
+        ].into_iter().enumerate().map(|(index, action)| {
+            let mut row = step(action);
+            row.id = index as u64 + 1;
+            row
+        }).collect();
+        let revision = Arc::new(());
+        let epoch = Arc::new(());
+        let selected = BTreeSet::from([2]);
+        let offer = Intent {
+            kind: action_draft::Kind::Break,
+            revision: revision.clone(),
+            target: Target::Insert { selection_epoch: epoch.clone(), physical_ids: vec![2] },
+        };
+        assert!(offer.current(&revision, None, &epoch, &selected));
+        assert!(!offer.current(&Arc::new(()), None, &epoch, &selected));
+        assert!(!offer.current(&revision, None, &Arc::new(()), &selected));
+        let id = insert_loop_control(&mut rows, &[2], step(MkAction::Break)).unwrap();
+        assert_eq!(rows[2].id, id);
+        assert_eq!(rows[2].action, MkAction::Break);
+        let before = rows.clone();
+        assert!(insert_loop_control(&mut rows, &[4], step(MkAction::Continue)).is_err());
+        assert!(insert_loop_control(&mut rows, &[999], step(MkAction::Continue)).is_err());
+        assert_eq!(rows, before);
+        let id = insert_loop_control(&mut rows, &[2], step(MkAction::Continue)).unwrap();
+        assert_eq!(rows[2].id, id);
+        assert_eq!(rows[2].action, MkAction::Continue);
+    }
 
     #[::core::prelude::v1::test]
     fn mkmacro_repeat_intent_uses_physical_order_and_rejects_changed_selection_or_draft() {

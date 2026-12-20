@@ -1,5 +1,13 @@
 # Validation log
 
+## OCR result actions and MkMacro loop control
+
+Reviews cleared after lifecycle and direct-insertion corrections. Two compilation attempts exited 101, first for mutable App and exhaustive test matching, then mutable Window. The corrected run exited 0.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(ocr_results) | test(ocr_selection) | test(mkmacro::action_draft) | test(mkmacro_loop_control) | test(repeat_authoring) | test(mkmacro::validation)'` passed 106/106 across 3 binaries, 11344 skipped. Run `8c7db841-68a2-4bf9-8002-08255fafdf3f` took 1m24s to build and 6.123s to execute. Log `gpui-ocr-break-verification-final.log`.
+
+Tests cover clipboard seams, retirement, stale sources and nested loop insertion guards. No real clipboard or window effects, stable build or native launch ran. PID 28184 was confirmed at the stable executable in the prior checkpoint. This batch did not recheck it. Native and visual acceptance remains pending.
+
 ## Folder Size scan details and MkMacro window state
 
 Static reviews cleared after stock issue wording and count corrections. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(folder_size) | test(mkmacro::action_draft) | test(mkmacro::children::window_picker) | test(window_matcher) | test(mkmacro::validation)'` passed 167/167, exit 0, with 11277 skipped. Run `511afaf7-d362-4e91-92c6-87baf91e15f5` took 7m19s to build and 10.982s to execute. Log `gpui-folder-move-state-verification.log`.
