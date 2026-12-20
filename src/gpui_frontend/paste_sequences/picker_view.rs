@@ -1,8 +1,10 @@
 use super::source_picker::{InsertOutcome, SourceKind, SourcePicker};
 use super::*;
+use multi_launcher::launcher::jump_mode::TargetKind;
 
 pub(super) struct PickerView {
     token: Arc<()>,
+    jump_instance: u64,
     kind: SourceKind,
     pub(super) query: Entity<InputState>,
     scroll: ScrollHandle,
@@ -13,6 +15,29 @@ pub(super) struct PickerView {
 }
 
 impl PickerView {
+    pub(super) fn jump_scope(&self, has_capacity: bool) -> jump::PickerScope {
+        jump::PickerScope {
+            kind: self.kind,
+            instance: self.jump_instance,
+            catalog: self.data.as_ref().map(SourcePicker::jump_generation),
+            inserting: self.inserting,
+            can_insert: has_capacity && !self.pending() && self.data.as_ref().is_some_and(SourcePicker::can_insert),
+        }
+    }
+
+    pub(super) fn jump_target_allowed(&self, name: &str, cx: &App) -> bool {
+        match name {
+            "picker-search" => !self.inserting,
+            "picker-insert" => !self.pending() && self.data.as_ref().is_some_and(SourcePicker::can_insert),
+            "picker-cancel" => true,
+            _ if !self.inserting && name.starts_with("picker-row-") => {
+                let query = self.query.read(cx).value();
+                self.data.as_ref().is_some_and(|data| data.has_jump_row(query.as_str(), name))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn placeholder(&self) -> &'static str {
         picker_placeholder(self.kind)
     }
@@ -53,12 +78,14 @@ impl PasteSequencesView {
             self.close_picker(window, cx);
             return;
         }
+        self.jump_focus.borrow_mut().retain(|name, _| !name.starts_with("picker-"));
         let token = Arc::new(());
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(picker_placeholder(kind)));
         let watch = cx.observe(&query, |_, _, cx| cx.notify());
         query.focus_handle(cx).focus(window, cx);
         self.picker = Some(PickerView {
             token: token.clone(),
+            jump_instance: source_picker::next_picker_generation(),
             kind,
             query,
             scroll: ScrollHandle::new(),
@@ -95,6 +122,7 @@ impl PasteSequencesView {
         if self.picker.take().is_none() {
             return false;
         }
+        self.jump_focus.borrow_mut().retain(|name, _| !name.starts_with("picker-"));
         self.last_editor_focus = None;
         self.draft.name.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -145,6 +173,7 @@ impl PasteSequencesView {
                         view.close_picker(window, cx);
                     }
                     InsertOutcome::RefreshRequired => {
+                        view.jump_focus.borrow_mut().retain(|name, _| !name.starts_with("picker-row-"));
                         picker
                             .query
                             .update(cx, |query, cx| query.set_value("", window, cx));
@@ -194,25 +223,29 @@ impl PasteSequencesView {
             }
             for row in choices {
                 let current = current.clone();
-                rows = rows.child(
-                    Button::new(("paste-picker-row", row.index))
-                        .label(row.label)
-                        .selected(row.selected)
-                        .tab_stop(true)
-                        .disabled(picker.inserting || self.rehosting)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if current(view, window)
-                                && let Some(picker) =
-                                    view.picker.as_mut().filter(|picker| !picker.inserting)
-                                && let Some(data) = picker.data.as_mut()
-                            {
-                                if data.select(&row.id) {
-                                    picker.needs_reveal = true;
-                                    cx.notify();
-                                }
+                let name = row.id.jump_name();
+                let focus = self.jump_button_focus(&name, cx);
+                let order = 1 + row.index as u64;
+                let button = Button::new(("paste-picker-row", row.index))
+                    .label(row.label.clone())
+                    .selected(row.selected)
+                    .tab_stop(true)
+                    .track_focus(&focus)
+                    .disabled(picker.inserting || self.rehosting)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if current(view, window)
+                            && let Some(picker) =
+                                view.picker.as_mut().filter(|picker| !picker.inserting)
+                            && let Some(data) = picker.data.as_mut()
+                        {
+                            if data.select(&row.id) {
+                                picker.needs_reveal = true;
+                                cx.notify();
                             }
-                        })),
-                );
+                        }
+                    }));
+                rows = rows.child(self.jump_wrap(button, name, "Source item", TargetKind::Button,
+                    order, focus, !picker.inserting && !self.rehosting, cx));
             }
         }
         let insert_current = current.clone();
@@ -228,6 +261,37 @@ impl PasteSequencesView {
         } else {
             Some("Loading sources…")
         };
+        let search = self.jump_wrap(
+            Input::new(&picker.query)
+                .aria_label("Search source items")
+                .readonly(picker.inserting || self.rehosting),
+            "picker-search".into(), "Search source items", TargetKind::TextEntry, 0,
+            picker.query.focus_handle(cx), !picker.inserting && !self.rehosting, cx,
+        );
+        let insert_enabled = !self.rehosting && !picker.pending()
+            && self.draft.steps.len() < MAX_STEPS_PER_SEQUENCE
+            && picker.data.as_ref().is_some_and(SourcePicker::can_insert);
+        let insert_focus = self.jump_button_focus("picker-insert", cx);
+        let insert = Button::new("paste-picker-insert")
+            .label("Insert selected")
+            .tab_stop(true)
+            .track_focus(&insert_focus)
+            .disabled(!insert_enabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if insert_current(view, window) {
+                    view.insert_picker(window, cx);
+                }
+            }));
+        let cancel_focus = self.jump_button_focus("picker-cancel", cx);
+        let cancel = Button::new("paste-picker-cancel")
+            .label("Cancel")
+            .tab_stop(true)
+            .track_focus(&cancel_focus)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if current(view, window) {
+                    view.close_picker(window, cx);
+                }
+            }));
         Some(
             div()
                 .id("paste-source-picker")
@@ -244,11 +308,7 @@ impl PasteSequencesView {
                         .gap_2()
                         .child(Label::new(title))
                         .child(
-                            div().min_w(px(0.0)).flex_1().child(
-                                Input::new(&picker.query)
-                                    .aria_label("Search source items")
-                                    .readonly(picker.inserting || self.rehosting),
-                            ),
+                            div().min_w(px(0.0)).flex_1().child(search),
                         )
                         .into_any_element(),
                 )
@@ -258,34 +318,10 @@ impl PasteSequencesView {
                     div()
                         .flex()
                         .gap_1()
-                        .child(
-                            Button::new("paste-picker-insert")
-                                .label("Insert selected")
-                                .tab_stop(true)
-                                .disabled(
-                                    self.rehosting
-                                        || self.draft.steps.len() >= MAX_STEPS_PER_SEQUENCE
-                                        || !picker
-                                            .data
-                                            .as_ref()
-                                            .is_some_and(SourcePicker::can_insert),
-                                )
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if insert_current(view, window) {
-                                        view.insert_picker(window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("paste-picker-cancel")
-                                .label("Cancel")
-                                .tab_stop(true)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if current(view, window) {
-                                        view.close_picker(window, cx);
-                                    }
-                                })),
-                        )
+                        .child(self.jump_wrap(insert, "picker-insert".into(), "Insert selected",
+                            TargetKind::Button, u64::MAX - 1, insert_focus, insert_enabled, cx))
+                        .child(self.jump_wrap(cancel, "picker-cancel".into(), "Cancel source picker",
+                            TargetKind::Button, u64::MAX, cancel_focus, !self.rehosting, cx))
                         .into_any_element(),
                 )
                 .children(preview.map(|preview| {

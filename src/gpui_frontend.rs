@@ -409,6 +409,7 @@ impl LauncherSearchResult {
 }
 
 struct LauncherSearchCatalog {
+    hotfolder_launcher: hotfolder::LauncherPublication,
     providers: InstalledLauncherProviders,
     branding: launcher_header::Branding,
     calculator_settings: Option<serde_json::Value>,
@@ -595,6 +596,8 @@ impl LauncherSearchCatalog {
         // boundary can execute without changing their Search payload. Saved
         // typed actions retain the shared local-action admission semantics.
         let canonical_saved: Arc<[Action]> = startup.actions.into();
+        let hotfolder_launcher = hotfolder::LauncherPublication::default();
+        hotfolder_launcher.publish(&canonical_saved, &startup.folder_aliases_lc, &startup.bookmark_aliases_lc);
         let actions = supported_saved_search_actions(canonical_saved.to_vec(), &startup.verified_folders);
         let saved_count = actions.len();
         #[cfg(not(test))]
@@ -631,6 +634,7 @@ impl LauncherSearchCatalog {
             .collect();
         let completion_index = multi_launcher::completion::build_index(&commands, &actions);
         Self {
+            hotfolder_launcher,
             providers,
             branding: startup.branding,
             calculator_settings: startup.calculator_settings,
@@ -683,9 +687,11 @@ impl LauncherSearchCatalog {
 
     fn replace_saved_actions_with(&mut self, rows: Vec<Action>, verified_folders: Vec<Action>, before_change: impl FnOnce()) -> bool {
         if self.canonical_saved.as_ref() != rows.as_slice() {
+            self.hotfolder_launcher.revoke();
             self.canonical_revision = self.canonical_revision.wrapping_add(1).max(1);
             self.canonical_epoch.store(self.canonical_revision, Ordering::Release);
             self.canonical_saved = rows.clone().into();
+            self.hotfolder_launcher.publish(&self.canonical_saved, &self.folder_aliases_lc, &self.bookmark_aliases_lc);
         }
         let saved = supported_saved_search_actions(rows, &verified_folders);
         if self.actions[..self.saved_count] == saved && self.verified_folders == verified_folders {
@@ -22825,7 +22831,8 @@ pub(crate) fn run_foundation_window(
     };
     let gesture_owner_for_run = gesture_lifetime.clone();
     let mkmacro_runtime_lifetime: mkmacro::playback::Lifetime = Default::default();
-    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")), mkmacro_runtime_lifetime.clone());
+    let hotfolder_launcher = launcher_search_catalog.hotfolder_launcher.clone();
+    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")), mkmacro_runtime_lifetime.clone(), hotfolder_launcher.clone(), restart_admission.clone());
     let hotfolder_runtime_for_root = hotfolder_runtime.clone();
     let mkmacro_runtime_for_run = mkmacro_runtime_lifetime.clone();
     let gesture_wake_for_run = gesture_wake.clone();
@@ -26044,6 +26051,7 @@ pub(crate) fn run_foundation_window(
     });
 
     restart_admission.fence();
+    hotfolder_launcher.revoke();
     {
         let mut runtime = hotfolder_runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         runtime.shutdown_and_reap();

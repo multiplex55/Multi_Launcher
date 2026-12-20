@@ -88,8 +88,14 @@ impl LauncherSearchCatalog {
                                 bookmarks.as_ref().unwrap_or(&self.bookmark_aliases_lc))
                 })
             });
+        let targets_changed = folders.as_ref().is_some_and(|aliases| aliases != &self.folder_aliases_lc)
+            || bookmarks.as_ref().is_some_and(|aliases| aliases != &self.bookmark_aliases_lc);
+        if targets_changed { self.hotfolder_launcher.revoke(); }
         if let Some(aliases) = folders { self.folder_aliases_lc = aliases; }
         if let Some(aliases) = bookmarks { self.bookmark_aliases_lc = aliases; }
+        if targets_changed {
+            self.hotfolder_launcher.publish(&self.canonical_saved, &self.folder_aliases_lc, &self.bookmark_aliases_lc);
+        }
         changed
     }
 }

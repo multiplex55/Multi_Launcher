@@ -1,5 +1,7 @@
 # Hot Folder Target Picker
 
+Saved local executable first targets use typed binding with exact identity and fingerprint checks. The current canonical publication and live membership resolve aliases with their established precedence. Selection retains strong confirmation for enablement. Actual launcher action verification remains pending. [Verification](../VALIDATION_LOG.md#hot-folder-saved-launcher-and-paste-sequences-nested-jump)
+
 G21 owns `hot-folder-target-picker`, the embedded manager pane for Registered launcher action or MkMacro. It reads the retained catalog snapshot. The editor owns the selected target draft.
 
 | Criterion | Source-backed behavior |

@@ -1028,9 +1028,12 @@ fn driver_main(
                     if adapter.current_macro_document().is_some() {
                         next_inputs.mkmacro_document = inputs.mkmacro_document.clone();
                     }
+                    if adapter.current_launcher_targets().is_some() {
+                        next_inputs.launcher_targets = inputs.launcher_targets.clone();
+                    }
                     inputs = next_inputs;
                 }
-                refresh_and_reconcile_macro_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
+                refresh_and_reconcile_external_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
                     &store, &mut watcher, &engine, &control, &mut last_error);
                 let gate_generation = request.gate_generation;
                 let restore_admission_on_error = request.restore_admission_on_error;
@@ -1090,7 +1093,7 @@ fn driver_main(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        refresh_and_reconcile_macro_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
+        refresh_and_reconcile_external_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
             &store, &mut watcher, &engine, &control, &mut last_error);
 
         if let (Some(center), Some(engine)) = (activity_center.as_ref(), engine.as_mut()) {
@@ -1148,7 +1151,7 @@ fn driver_main(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn refresh_and_reconcile_macro_inputs(
+fn refresh_and_reconcile_external_inputs(
     inputs: &mut HotFolderCapabilityInputs,
     adapter: &dyn crate::hotfolder::HotFolderExternalActionAdapter,
     enabled: bool,
@@ -1159,19 +1162,21 @@ fn refresh_and_reconcile_macro_inputs(
     control: &HotFolderExecutionControl,
     error: &mut Option<String>,
 ) {
-    let Some(document) = adapter.current_macro_document() else { return; };
-    if inputs.mkmacro_document == *document { return; }
-    let previous = std::mem::replace(&mut inputs.mkmacro_document, (*document).clone());
+    let document = adapter.current_macro_document();
+    let targets = adapter.current_launcher_targets();
+    let macro_changed = document.as_ref().is_some_and(|doc| inputs.mkmacro_document != **doc);
+    let targets_changed = targets.as_ref().is_some_and(|targets| inputs.launcher_targets.as_slice() != targets.as_ref());
+    if !macro_changed && !targets_changed { return; }
+    let previous = inputs.clone();
+    if let Some(document) = document { inputs.mkmacro_document = (*document).clone(); }
+    if let Some(targets) = targets { inputs.launcher_targets = targets.to_vec(); }
     if !enabled || *paused { return; }
     if let Some(watcher) = watcher.as_mut() {
         let rules = store.snapshot();
         let newly_valid = rules.rules.iter().filter_map(|rule| {
-            let RuleAction::MkMacro { macro_id, configuration_fingerprint } = &rule.action else { return None; };
-            let supported = |doc: &MkMacroDocument| matches!(
-                crate::hotfolder::validate_unattended_mkmacro(*macro_id, configuration_fingerprint, doc),
-                ActionCapability::Supported { .. }
-            );
-            (rule.enabled && adapter.supports(&rule.action) && !supported(&previous) && supported(&inputs.mkmacro_document))
+            if !matches!(rule.action, RuleAction::MkMacro { .. } | RuleAction::RegisteredLauncherAction { .. }) { return None; }
+            let supported = |source: &HotFolderCapabilityInputs| matches!(source.evaluate_rule(rule, adapter), ActionCapability::Supported { .. });
+            (rule.enabled && !supported(&previous) && supported(inputs))
                 .then(|| ConfigurationFingerprint::of_serializable(rule).ok().map(|fp| (rule.id.clone(), fp))).flatten()
         }).collect();
         let result = inputs.with_context(&rules, adapter, |context| watcher.reconcile_capabilities(&rules, &context, newly_valid));

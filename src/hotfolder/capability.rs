@@ -227,26 +227,48 @@ fn evaluate_registered_action(
     saved_fingerprint: &ConfigurationFingerprint,
     context: &HotFolderCapabilityContext<'_>,
 ) -> ActionCapability {
+    if let Err(capability) = resolve_registered_launcher_action(reference, saved_fingerprint, context.launcher_targets, &context.action_resolution) {
+        return capability;
+    }
+    let selected_action = RuleAction::RegisteredLauncherAction {
+        reference: reference.clone(),
+        configuration_fingerprint: saved_fingerprint.clone(),
+    };
+    if !context.external_adapter.is_some_and(|adapter| adapter.supports(&selected_action)) {
+        return ActionCapability::Unavailable { reason: "registered launcher completion bridge is unavailable" };
+    }
+    ActionCapability::Supported { enablement: ActionEnablement::StrongConfirmationRequired }
+}
+
+/// Resolve the exact persisted primary action against a current catalog snapshot.
+pub fn resolve_registered_launcher_action(
+    reference: &PersistedUniversalActionRef,
+    saved_fingerprint: &ConfigurationFingerprint,
+    launcher_targets: &[ResolvedActionTarget],
+    resolution: &ActionResolutionContext<'_>,
+) -> Result<ExternalCommand, ActionCapability> {
     if reference.action_id != action_ids::RESULT_EXECUTE {
-        return ActionCapability::Unsupported {
+        return Err(ActionCapability::Unsupported {
             reason: "only a registered primary launcher action is supported for unattended use",
-        };
+        });
     }
     let Some(saved_target) = reference.target.as_ref() else {
-        return ActionCapability::Invalid {
+        return Err(ActionCapability::Invalid {
             reason: "launcher action reference has no stable target",
-        };
+        });
     };
 
-    let same_identity = context
-        .launcher_targets
+    let same_identity = launcher_targets
         .iter()
         .filter(|entry| entry.target.persistent_ref().as_ref() == Some(saved_target))
         .collect::<Vec<_>>();
     if same_identity.is_empty() {
-        return ActionCapability::Unavailable {
+        return Err(ActionCapability::Unavailable {
             reason: "registered launcher target is missing",
-        };
+        });
+    }
+    if same_identity.len() != 1 {
+        return Err(ActionCapability::Invalid { reason: "registered launcher target is ambiguous" });
     }
 
     let mut exact = Vec::new();
@@ -256,9 +278,9 @@ fn evaluate_registered_action(
             &reference.action_id,
             &entry.selected_action,
         ) else {
-            return ActionCapability::Invalid {
+            return Err(ActionCapability::Invalid {
                 reason: "registered launcher configuration could not be fingerprinted",
-            };
+            });
         };
         if current_fingerprint == *saved_fingerprint {
             exact.push(*entry);
@@ -266,75 +288,59 @@ fn evaluate_registered_action(
     }
 
     if exact.is_empty() {
-        return ActionCapability::Unavailable {
+        return Err(ActionCapability::Unavailable {
             reason: "registered launcher configuration changed",
-        };
+        });
     }
     if exact.len() != 1 {
-        return ActionCapability::Invalid {
+        return Err(ActionCapability::Invalid {
             reason: "registered launcher target is ambiguous",
-        };
+        });
     }
 
     let entry = exact[0];
-    let actions = UniversalActionRegistry.resolve(entry, &context.action_resolution);
+    let actions = UniversalActionRegistry.resolve(entry, resolution);
     let selected = actions
         .iter()
         .find(|action| action.id == reference.action_id);
     let Some(selected) = selected else {
-        return ActionCapability::Unavailable {
+        return Err(ActionCapability::Unavailable {
             reason: "registered launcher action is no longer available",
-        };
+        });
     };
     if !selected.is_available() {
-        return ActionCapability::Unavailable {
+        return Err(ActionCapability::Unavailable {
             reason: "registered launcher action is currently disabled",
-        };
+        });
     }
 
     let primary = match &selected.operation {
         UniversalActionOperation::InvokePrimary(action) => action,
         UniversalActionOperation::Command { .. } | UniversalActionOperation::UiIntent(_) => {
-            return ActionCapability::Unsupported {
+            return Err(ActionCapability::Unsupported {
                 reason: "selected launcher action requires a UI or non-primary command path",
-            };
+            });
         }
     };
     let command = match parse_action(primary) {
         Ok(command) => command,
         Err(_) => {
-            return ActionCapability::Unsupported {
+            return Err(ActionCapability::Unsupported {
                 reason: "selected launcher action has invalid command semantics",
-            };
+            });
         }
     };
     let Command::External(external) = command else {
-        return ActionCapability::Unsupported {
+        return Err(ActionCapability::Unsupported {
             reason: "selected launcher action is not declared safe for unattended execution",
-        };
+        });
     };
     if !is_registered_process_target(&external) {
-        return ActionCapability::Unsupported {
+        return Err(ActionCapability::Unsupported {
             reason: "unknown commands, URLs, and UI-dependent targets are not supported",
-        };
+        });
     }
-
-    let selected_action = RuleAction::RegisteredLauncherAction {
-        reference: reference.clone(),
-        configuration_fingerprint: saved_fingerprint.clone(),
-    };
-    if !context
-        .external_adapter
-        .is_some_and(|adapter| adapter.supports(&selected_action))
-    {
-        return ActionCapability::Unavailable {
-            reason: "registered launcher completion bridge is unavailable",
-        };
-    }
-
-    ActionCapability::Supported {
-        enablement: ActionEnablement::StrongConfirmationRequired,
-    }
+    Ok(external)
 }
 
 fn evaluate_mkmacro(

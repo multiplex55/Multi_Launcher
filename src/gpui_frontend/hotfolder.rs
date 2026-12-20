@@ -288,13 +288,90 @@ fn evaluate_native_sample(request: SampleRequest) -> SampleResult {
 
 struct NativeActions;
 
+/// The launcher owner publishes only canonical saved local applications. A
+/// snapshot is also the dispatch lease, so replacement revokes in-flight work.
+#[derive(Clone, Default)]
+pub(super) struct LauncherPublication(Arc<std::sync::RwLock<Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>>>>);
+
+impl LauncherPublication {
+    pub(super) fn publish(&self, rows: &[Action], folders: &HashMap<String, Option<String>>, bookmarks: &HashMap<String, Option<String>>) {
+        let context = ActionTargetResolverContext::new(folders, bookmarks, rows);
+        let targets = rows.iter().filter(|row| saved_application(row).is_some())
+            .map(|row| ActionTargetResolver.resolve(row, &context))
+            .filter(|target| matches!(target.target, multi_launcher::universal_actions::ActionTarget::CustomAction { .. }))
+            .collect::<Vec<_>>();
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(targets.into());
+    }
+
+    pub(super) fn revoke(&self) {
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn snapshot(&self) -> Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    #[cfg(test)]
+    fn current(&self, snapshot: &Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>) -> bool {
+        self.snapshot().is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+    }
+}
+
+fn saved_application(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
+    let command = super::external_launch::saved_local_application(action)?;
+    std::path::Path::new(&command.target).extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        .then_some(command)
+}
+
+fn launch_registered_application(
+    launcher: &LauncherPublication,
+    admission: &Arc<RestartAdmission>,
+    reference: &multi_launcher::universal_actions::PersistedUniversalActionRef,
+    fingerprint: &multi_launcher::hotfolder::ConfigurationFingerprint,
+    cancelled: &dyn Fn() -> bool,
+    prepare: impl FnOnce(&multi_launcher::commands::ExternalCommand) -> Result<(), String>,
+    launch: impl FnOnce(&multi_launcher::commands::ExternalCommand, &dyn Fn() -> bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let _permit = admission.admit().ok_or("Application is closing")?;
+    let snapshot = launcher.snapshot().ok_or("Launcher catalog is unavailable")?;
+    let resolution = ActionResolutionContext::new(ActionSurface::LauncherList, "");
+    let command = multi_launcher::hotfolder::resolve_registered_launcher_action(reference, fingerprint, &snapshot, &resolution)
+        .map_err(|_| "Launcher action changed or is unavailable")?;
+    let Some(multi_launcher::universal_actions::PersistableActionTargetRef::CustomAction { action }) = reference.target.as_ref() else {
+        return Err("Launcher target is unavailable".into());
+    };
+    if saved_application(action).as_ref() != Some(&command) {
+        return Err("Launcher target is unavailable".into());
+    }
+    prepare(&command)?;
+    // Publication and revocation must wait until the spawn has completed.
+    let lease = launcher.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, &snapshot)) {
+        return Err("Launcher action changed".into());
+    }
+    let current = || !cancelled();
+    let result = admission.claim_if_unfenced(|| {
+        if !current() { return Err("Launcher action was cancelled".into()); }
+        launch(&command, &current)
+    }).ok_or("Application is closing")?;
+    drop(lease);
+    result
+}
+
 /// Uses the same playback owner as the macro editor and recorder.
 struct MacroActions {
     lifetime: super::mkmacro::playback::Lifetime,
     directory: PathBuf,
+    launcher: LauncherPublication,
+    admission: Arc<RestartAdmission>,
 }
 
 impl HotFolderExternalActionAdapter for MacroActions {
+    fn current_launcher_targets(&self) -> Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>> {
+        Some(self.launcher.snapshot().unwrap_or_else(|| Arc::from([])))
+    }
+
     fn current_macro_document(&self) -> Option<Arc<multi_launcher::mkmacro::MkMacroDocument>> {
         let Ok(store) = self.lifetime.source.open(self.directory.clone()) else {
             return Some(Arc::new(Default::default()));
@@ -304,8 +381,13 @@ impl HotFolderExternalActionAdapter for MacroActions {
     }
 
     fn supports(&self, action: &RuleAction) -> bool {
-        matches!(action, RuleAction::MkMacro { .. })
-            && self.lifetime.get().is_some_and(|pair| pair.playback().is_available())
+        match action {
+            RuleAction::MkMacro { .. } => self.lifetime.get().is_some_and(|pair| pair.playback().is_available()),
+            RuleAction::RegisteredLauncherAction { reference, .. } => matches!(reference.target.as_ref(),
+                Some(multi_launcher::universal_actions::PersistableActionTargetRef::CustomAction { action })
+                    if saved_application(action).is_some()) && self.launcher.snapshot().is_some(),
+            _ => false,
+        }
     }
 
     fn dispatch(&self, request: HotFolderExternalActionRequest, cancellation: &multi_launcher::file_operations::ScanCancellation) -> HotFolderExternalActionOutcome {
@@ -314,6 +396,27 @@ impl HotFolderExternalActionAdapter for MacroActions {
             phase: HotFolderExecutionPhase::Admission, reason: Some(reason.to_owned()),
         };
         if cancellation.is_cancelled() { return rejected("Cancelled before macro admission", HotFolderTerminalStatus::Cancelled); }
+        if let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } = &request.action {
+            if request.authorization.rule_fingerprint != request.rule_fingerprint
+                || request.authorization.enablement != multi_launcher::hotfolder::ActionEnablement::StrongConfirmationRequired {
+                return rejected("Hot Folder authorization changed", HotFolderTerminalStatus::Failure);
+            }
+            let result = launch_registered_application(&self.launcher, &self.admission, reference, configuration_fingerprint,
+                &|| cancellation.is_cancelled(), |command| {
+                    #[cfg(windows)]
+                    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).map_err(|e| e.to_string())?;
+                    Ok(())
+                }, |command, current| {
+                    multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), current)
+                        .map(|_| ()).map_err(|e| e.to_string())
+                });
+            return match result {
+                Ok(_) => HotFolderExternalActionOutcome { operation_id: request.operation_id, macro_run_id: None,
+                    status: HotFolderTerminalStatus::Success, phase: HotFolderExecutionPhase::Complete, reason: None },
+                Err(_) if cancellation.is_cancelled() => rejected("Cancelled before application launch", HotFolderTerminalStatus::Cancelled),
+                Err(error) => rejected(&format!("Application launch failed: {error}"), HotFolderTerminalStatus::Failure),
+            };
+        }
         let RuleAction::MkMacro { macro_id, configuration_fingerprint } = &request.action else {
             return rejected("External action is unavailable", HotFolderTerminalStatus::Failure);
         };
@@ -368,8 +471,8 @@ impl HotFolderExternalActionAdapter for NativeActions {
     }
 }
 
-pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool, lifetime: super::mkmacro::playback::Lifetime) -> Arc<Mutex<HotFolderRuntimeDriver>> {
-    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(MacroActions { lifetime, directory: root.path().to_path_buf() }), activity);
+pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool, lifetime: super::mkmacro::playback::Lifetime, launcher: LauncherPublication, admission: Arc<RestartAdmission>) -> Arc<Mutex<HotFolderRuntimeDriver>> {
+    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(MacroActions { lifetime, directory: root.path().to_path_buf(), launcher, admission }), activity);
     if enabled { let _ = driver.start(HotFolderCapabilityInputs::empty()); }
     Arc::new(Mutex::new(driver))
 }
@@ -400,6 +503,13 @@ pub(super) struct HotFolderView {
     generation: u64,
     pending: Option<Pending>,
     macro_picker: Option<MacroPicker>,
+    launcher_picker: Option<LauncherPicker>,
+}
+
+struct LauncherPicker {
+    receipt: Receipt,
+    snapshot: Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>,
+    choices: Vec<(String, RuleAction)>,
 }
 
 struct MacroPicker {
@@ -454,6 +564,7 @@ impl HotFolderView {
             generation: 0,
             pending: None,
             macro_picker: None,
+            launcher_picker: None,
             notice: None,
         };
         view.load(window, cx);
@@ -731,6 +842,7 @@ impl HotFolderView {
         if !self.current(receipt, window, cx) || self.pending.is_some() || window.has_active_dialog(cx) { return; }
         let Some(editor) = &mut self.editor else { return; };
         self.macro_picker = None;
+        self.launcher_picker = None;
         match change {
             EditorChange::Action(choice) => editor.select_action(choice, window, cx),
             EditorChange::Trigger(trigger) => editor.rule.trigger = trigger,
@@ -743,6 +855,39 @@ impl HotFolderView {
         cx.notify();
     }
 
+    fn launcher_snapshot(&self, cx: &App) -> Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>> {
+        self.root.upgrade()?.read(cx).search_catalog.hotfolder_launcher.snapshot()
+    }
+
+    fn open_launcher_picker(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.editor.is_none() { return; }
+        let Some(snapshot) = self.launcher_snapshot(cx) else { return; };
+        let resolution = ActionResolutionContext::new(ActionSurface::LauncherList, "");
+        let choices = snapshot.iter().filter_map(|target| {
+            let action = multi_launcher::hotfolder::bind_registered_launcher_action(target).ok()?;
+            let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } = &action else { return None; };
+            multi_launcher::hotfolder::resolve_registered_launcher_action(reference, configuration_fingerprint, &snapshot, &resolution).ok()?;
+            Some((target.selected_action.label.clone(), action))
+        }).collect();
+        self.macro_picker = None;
+        self.launcher_picker = Some(LauncherPicker { receipt, snapshot, choices });
+        cx.notify();
+    }
+
+    fn select_launcher(&mut self, receipt: Receipt, action: RuleAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() { return; }
+        let current = self.launcher_snapshot(cx);
+        let valid = self.launcher_picker.as_ref().is_some_and(|picker| picker.receipt == receipt
+            && current.as_ref().is_some_and(|snapshot| Arc::ptr_eq(snapshot, &picker.snapshot))
+            && picker.choices.iter().any(|(_, choice)| *choice == action));
+        self.launcher_picker = None;
+        if valid {
+            if let Some(editor) = &mut self.editor { editor.rule.action = action; editor.sample_result = None; }
+        } else { self.notice = Some("Saved applications changed. Open the picker again.".into()); }
+        self.generation = self.generation.wrapping_add(1);
+        cx.notify();
+    }
+
     fn macro_document(&self, cx: &App) -> Option<Arc<multi_launcher::mkmacro::MkMacroDocument>> {
         let root = self.root.upgrade()?;
         let pair = root.read(cx).mkmacro_playback.lifetime.get()?.clone();
@@ -751,6 +896,7 @@ impl HotFolderView {
 
     fn open_macro_picker(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.editor.is_none() { return; }
+        self.launcher_picker = None;
         let Some(document) = self.macro_document(cx) else {
             self.notice = Some("MkMacro store is unavailable.".into());
             cx.notify();
@@ -1225,6 +1371,21 @@ impl Render for HotFolderView {
                     .child(change("hf-rename", if matches!(editor.rule.action, RuleAction::Rename { .. }) { "✓ Rename" } else { "Rename" }, EditorChange::Action(NativeActionChoice::Rename), cx))));
             form = form.child(Button::new("hf-select-macro").small().label("Choose MkMacro…")
                 .on_click(cx.listener(move |view, _, window, cx| view.open_macro_picker(receipt, window, cx))));
+            form = form.child(Button::new("hf-select-launcher").small().label("Choose saved application…")
+                .on_click(cx.listener(move |view, _, window, cx| view.open_launcher_picker(receipt, window, cx))));
+            if let Some(picker) = &self.launcher_picker {
+                let picker_receipt = picker.receipt;
+                if picker_receipt == receipt {
+                    if picker.choices.is_empty() { form = form.child(Label::new("No saved local applications available.")); }
+                    for (index, (name, action)) in picker.choices.iter().enumerate() {
+                        let action = action.clone();
+                        form = form.child(Button::new(SharedString::from(format!("hf-launcher-choice-{index}")))
+                            .small().label(name.clone()).on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_launcher(picker_receipt, action.clone(), window, cx);
+                            })));
+                    }
+                }
+            }
             if let Some(picker) = &self.macro_picker {
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
@@ -1247,6 +1408,7 @@ impl Render for HotFolderView {
             } else {
                 let description = match &editor.rule.action {
                     RuleAction::MkMacro { macro_id, .. } => format!("MkMacro ID {macro_id}"),
+                    RuleAction::RegisteredLauncherAction { reference, .. } => format!("Saved application: {:?}", reference.target),
                     _ => format!("Preserved external action: {}", editor.rule.action.kind_name()),
                 };
                 form = form.child(Label::new(description));
@@ -1710,6 +1872,67 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn saved_application_dispatch_requires_current_unique_catalog_and_exact_arguments() {
+        use super::*;
+        use std::cell::Cell;
+        let row = Action { label: "Editor".into(), desc: "Application".into(),
+            action: r"C:\Tools\editor.exe".into(), args: Some(r#"--open "two words""#.into()) };
+        let publication = LauncherPublication::default();
+        let admission = Arc::new(RestartAdmission::default());
+        let empty = HashMap::new();
+        publication.publish(&[row.clone()], &empty, &empty);
+        let snapshot = publication.snapshot().unwrap();
+        let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } =
+            multi_launcher::hotfolder::bind_registered_launcher_action(&snapshot[0]).unwrap() else { panic!("expected launcher binding") };
+        let calls = Cell::new(0);
+        launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| Ok(()), |command, current| {
+            assert!(current());
+            assert_eq!(command.target, row.action);
+            assert_eq!(command.args, row.args);
+            calls.set(calls.get() + 1);
+            Ok(())
+        }).unwrap();
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+            launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| Ok(()), |_, current| {
+                let writer = publication.clone();
+                scope.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    writer.revoke();
+                    finished_tx.send(()).unwrap();
+                });
+                started_rx.recv().unwrap();
+                assert!(matches!(publication.0.try_write(), Err(std::sync::TryLockError::WouldBlock)));
+                assert!(finished_rx.try_recv().is_err());
+                assert!(current());
+                Ok(())
+            }).unwrap();
+            finished_rx.recv().unwrap();
+        });
+        publication.publish(&[row.clone()], &empty, &empty);
+        let fenced = Arc::new(RestartAdmission::default());
+        assert!(launch_registered_application(&publication, &fenced, &reference, &configuration_fingerprint, &|| false, |_| {
+            fenced.fence(); Ok(())
+        }, |_, _| panic!("launch after restart fence")).is_err());
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| true, |_| Ok(()), |_, _| {
+            calls.set(calls.get() + 1); Ok(())
+        }).is_err());
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| {
+            publication.revoke(); Ok(())
+        }, |_, _| panic!("revoked before spawn")).is_err());
+        assert!(!publication.current(&snapshot));
+        let mut changed = row.clone();
+        changed.args = Some("--different".into());
+        publication.publish(&[changed], &empty, &empty);
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| Ok(()), |_, _| panic!("stale launch")).is_err());
+        publication.publish(&[row.clone(), row], &empty, &empty);
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| Ok(()), |_, _| panic!("ambiguous launch")).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
     use super::{
         HotFolderRule, RuleAction, chosen_path,
         new_rule, provider_is_current, search_providers,
@@ -1902,6 +2125,7 @@ mod tests {
                 preview: None, paused: false, snapshot: None, editor: Some(editor),
                 delete_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
                 macro_picker: None,
+                launcher_picker: None,
             }
         });
         let mut driver = runtime.lock().unwrap();

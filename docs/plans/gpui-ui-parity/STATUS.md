@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Hot Folder saved launcher and Paste Sequences nested Jump
+
+Base `1fbcff393` matched GitLab. Hot Folder saved CustomAction supports the local executable first launcher route with canonical publication, alias precedence and live membership. Typed binding checks the exact target and fingerprint and retains strong confirmation. Guarded spawn preserves arguments without interpolation. Macro support remains intact. Scripts and other stock sources remain unsupported.
+
+The catalog read lease spans guarded spawn. The shared root effect permit serializes cancellation and competing revocation with admission. Paste Sequences nested source Jump checks the picker kind, open state, catalog generation, visible source ID and insertion eligibility. Search, rows, Insert and Cancel receive focus only. Parent scope retirement, rehosting and close remain guarded, and prompts stay separate.
+
+Reviews cleared and focused verification passed 71/71 after the authority selection correction. The fixture did not start a process. Native and visual checks, actual launcher action and picker key interaction remain pending. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#hot-folder-saved-launcher-and-paste-sequences-nested-jump)
+
 ## Hot Folder macro binding and Paste Sequences Jump
 
 Base `61f126cea` matched GitLab. Hot Folder adds typed MkMacro selection and uses the actual pair-bound GPUI runtime and store. Admission checks the exact ID, transitive fingerprint and runtime-compiled dependencies. Start, cancellation and terminal reporting remain owned by the run. Live capability refresh preserves pause and tripped roots and unrelated existing-only state while recognizing the exact newly valid macro ID and fingerprint. External launcher action verification remains pending.

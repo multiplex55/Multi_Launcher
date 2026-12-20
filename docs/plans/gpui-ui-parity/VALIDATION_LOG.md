@@ -1,5 +1,13 @@
 # Validation log
 
+## Hot Folder saved launcher and Paste Sequences nested Jump
+
+At base `1fbcff393`, reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(paste_sequences::jump) | test(saved_launcher)'` passed 71/71, exit 0, run `5b272ecb-30e4-432b-b30f-c77b06e24677`. Build took 8m34s and execution 7.072s.
+
+The authority correction used elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(saved_launcher) | test(saved_application)'`. Run `33c17c38-b2e6-4618-abb7-72dd45bbd4ff` passed 71/71, exit 0, with build 1m59s and execution 7.192s.
+
+The deterministic fixture covers checked executable binding and guarded admission without starting a process. Native and visual checks, actual action launch and picker key interaction remain pending.
+
 ## Hot Folder editing and Explorer Tabs saved-list operations
 
 At base `d3e5fa53a`, the elevated command `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(explorer_tabs)'` initially encountered E0502 in modal context handling. After correction, run `f26845ce-1230-4870-918c-4e2fdd28a3cb` passed 120/120, exit 0, build 1m38s, execution 10.117s. Reviews cleared.

@@ -5,11 +5,17 @@ use multi_launcher::plugins::{
     clipboard::{CLIPBOARD_FILE, load_history_typed},
     snippets::{SNIPPETS_FILE, SnippetEntry, load_snippets_for_reload},
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+// A jump name must never identify a row from a later catalog or picker.
+static NEXT_PICKER_GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(super) fn next_picker_generation() -> u64 {
+    NEXT_PICKER_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 const PREVIEW_LIMIT: usize = 16_384;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SourceKind {
     Snippet,
     History,
@@ -44,7 +50,14 @@ pub(super) struct SourceSnapshot(Rows);
 #[derive(Clone)]
 pub(super) struct SourceRowId {
     generation: Arc<()>,
+    jump_generation: u64,
     index: usize,
+}
+
+impl SourceRowId {
+    pub(super) fn jump_name(&self) -> String {
+        format!("picker-row-{}-{}", self.jump_generation, self.index)
+    }
 }
 
 pub(super) struct SourceRow {
@@ -133,6 +146,7 @@ impl InsertRequest {
 pub(super) struct SourcePicker {
     snapshot: SourceSnapshot,
     generation: Arc<()>,
+    jump_generation: u64,
     selected: Option<usize>,
     pending: Option<Arc<()>>,
     message: Option<&'static str>,
@@ -143,10 +157,21 @@ impl SourcePicker {
         Self {
             snapshot,
             generation: Arc::new(()),
+            jump_generation: next_picker_generation(),
             selected: None,
             pending: None,
             message: None,
         }
+    }
+
+    pub(super) fn jump_generation(&self) -> u64 {
+        self.jump_generation
+    }
+
+    /// Resolve only rows in the current filtered catalog. Focusing a match
+    /// leaves selection and the pending insert ticket untouched.
+    pub(super) fn has_jump_row(&self, query: &str, name: &str) -> bool {
+        self.rows(query).iter().any(|row| row.id.jump_name() == name)
     }
 
     pub(super) fn message(&self) -> Option<&'static str> {
@@ -170,6 +195,7 @@ impl SourcePicker {
         let row = |index, label| SourceRow {
             id: SourceRowId {
                 generation: self.generation.clone(),
+                jump_generation: self.jump_generation,
                 index,
             },
             index,
@@ -285,6 +311,7 @@ impl SourcePicker {
         self.pending = None;
         self.selected = None;
         self.generation = Arc::new(());
+        self.jump_generation = next_picker_generation();
         self.snapshot = result.snapshot;
         match result.checked {
             Ok(step) => InsertOutcome::Accepted(step),
@@ -405,6 +432,26 @@ mod tests {
             assert!(picker.preview().is_none());
             assert!(picker.message().is_some());
         }
+    }
+
+    #[test]
+    fn jump_rows_use_filtered_source_indices_and_do_not_select_or_insert() {
+        let mut picker = SourcePicker::new(SourceSnapshot(Rows::History(vec![
+            "first".into(), "second".into(), "third".into(),
+        ])));
+        let all = picker.rows("");
+        let filtered = picker.rows("third");
+        let target = filtered[0].id.jump_name();
+        assert_eq!(target, all[2].id.jump_name());
+        assert!(picker.has_jump_row("third", &target));
+        assert!(!picker.has_jump_row("first", &target));
+        assert!(picker.preview().is_none());
+        assert!(!picker.can_insert());
+        assert!(picker.select(&filtered[0].id));
+        let result = picker.begin_insert().unwrap().check(SourceSnapshot(Rows::History(vec![])));
+        assert!(matches!(picker.finish_insert(result), InsertOutcome::RefreshRequired));
+        assert!(!picker.has_jump_row("", &target));
+        assert!(!picker.select(&filtered[0].id));
     }
 
     #[test]

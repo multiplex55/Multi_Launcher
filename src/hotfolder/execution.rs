@@ -245,6 +245,9 @@ pub trait HotFolderExternalActionAdapter: Send + Sync {
     /// Optional live document source. Called on the Hot Folder worker.
     fn current_macro_document(&self) -> Option<Arc<crate::mkmacro::MkMacroDocument>> { None }
 
+    /// Optional live launcher catalog, published by the launcher owner.
+    fn current_launcher_targets(&self) -> Option<Arc<[crate::universal_actions::ResolvedActionTarget]>> { None }
+
     /// True only while the actual completion-bearing target bridge is
     /// installed. Target identity and fingerprint are validated separately.
     fn supports(&self, action: &RuleAction) -> bool;

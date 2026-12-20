@@ -1868,7 +1868,7 @@ impl Render for PasteSequencesView {
             self.jump.controller = previous.controller;
             self.jump_scope = Some(scope);
         }
-        self.jump_draft = if scope.allows("new-sequence") || scope.allows("confirm-remove") {
+        self.jump_draft = if scope.allows("new-sequence") || scope.allows("confirm-remove") || scope.allows("picker-cancel") {
             self.jump.begin()
         } else { None };
         let publisher = self.jump_draft.clone().map(|draft| {

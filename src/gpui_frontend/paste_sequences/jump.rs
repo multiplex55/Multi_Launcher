@@ -1,6 +1,16 @@
 //! Jump targets for the mounted Paste Sequences editor.
 use super::*;
 use multi_launcher::launcher::jump_mode::TargetKind;
+use super::source_picker::SourceKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PickerScope {
+    pub(super) kind: SourceKind,
+    pub(super) instance: u64,
+    pub(super) catalog: Option<u64>,
+    pub(super) inserting: bool,
+    pub(super) can_insert: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -11,6 +21,7 @@ pub(super) struct Scope {
     steps: usize,
     ready: bool,
     confirmation: Option<SequenceId>,
+    picker: Option<PickerScope>,
     blocked: bool,
 }
 
@@ -24,18 +35,26 @@ impl Scope {
             steps: view.draft.steps.len(),
             ready: matches!(view.preview, preview::DraftPreview::Ready { .. }),
             confirmation: view.remove_confirmation.as_ref().map(|c| c.id),
+            picker: view.picker.as_ref().map(|picker| picker.jump_scope(view.draft.steps.len() < MAX_STEPS_PER_SEQUENCE)),
             blocked: !view.open || view.suspended || view.rehosting || view.busy()
                 || view.reset_after_removal
-                || view.admission.is_fenced() || view.picker.is_some()
+                || view.admission.is_fenced()
                 || view.prompt.is_some() || view.preview.preparing(),
         }
     }
 
     pub(super) fn allows(self, name: &str) -> bool {
-        !self.blocked && if self.confirmation.is_some() {
+        !self.blocked && if let Some(picker) = self.picker {
+            match name {
+                "picker-search" => !picker.inserting,
+                "picker-insert" => picker.can_insert,
+                "picker-cancel" => true,
+                _ => !picker.inserting && name.starts_with("picker-row-"),
+            }
+        } else if self.confirmation.is_some() {
             matches!(name, "confirm-remove" | "keep")
         } else {
-            !matches!(name, "confirm-remove" | "keep")
+            !matches!(name, "confirm-remove" | "keep") && !name.starts_with("picker-")
         }
     }
 }
@@ -74,6 +93,9 @@ pub(super) fn saved_target(id: SequenceId) -> String {
 impl PasteSequencesView {
     fn jump_target_allowed(&self, name: &str, cx: &App) -> bool {
         if !Scope::new(self).allows(name) { return false; }
+        if name.starts_with("picker-") {
+            return self.picker.as_ref().is_some_and(|picker| picker.jump_target_allowed(name, cx));
+        }
         if let Some(id) = name.strip_prefix("saved-sequence-") {
             return id.parse::<u64>().ok().and_then(SequenceId::from_raw)
                 .is_some_and(|id| self.snapshot.as_ref().and_then(|s| s.sequence(id)).is_some());
@@ -155,12 +177,12 @@ impl PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
-    use super::{button_target, saved_target, EditorIntent, PlaybackMode, Scope, SequenceId};
+    use super::{button_target, saved_target, EditorIntent, PickerScope, PlaybackMode, Scope, SequenceId, SourceKind};
     #[test]
     fn nested_surfaces_and_confirmation_exclude_parent_targets() {
         let mut scope = Scope {
             revision: Some(1), selected: None, mode: PlaybackMode::Automatic,
-            selected_step: None, steps: 0, ready: false, confirmation: None, blocked: true,
+            selected_step: None, steps: 0, ready: false, confirmation: None, picker: None, blocked: true,
         };
         assert!(!scope.allows("new-sequence"));
         scope.blocked = false;
@@ -173,12 +195,43 @@ mod tests {
         assert!(button_target(EditorIntent::ChooseStep(1)).is_none());
     }
     #[test]
+    fn picker_scope_excludes_parent_and_expires_on_picker_or_catalog_change() {
+        let picker = PickerScope {
+            kind: SourceKind::Snippet, instance: 10, catalog: Some(11),
+            inserting: false, can_insert: false,
+        };
+        let scope = Scope {
+            revision: Some(1), selected: None, mode: PlaybackMode::Automatic,
+            selected_step: None, steps: 0, ready: false, confirmation: None,
+            picker: Some(picker), blocked: false,
+        };
+        assert!(scope.allows("picker-search"));
+        assert!(scope.allows("picker-row-11-4"));
+        assert!(scope.allows("picker-cancel"));
+        assert!(!scope.allows("picker-insert"));
+        assert!(!scope.allows("new-sequence"));
+        assert!(!scope.allows("keep"));
+        let inserting = Scope { picker: Some(PickerScope { inserting: true, ..picker }), ..scope };
+        assert!(!inserting.allows("picker-search"));
+        assert!(!inserting.allows("picker-row-11-4"));
+        assert!(inserting.allows("picker-cancel"));
+        assert!(Scope { picker: Some(PickerScope { can_insert: true, ..picker }), ..scope }.allows("picker-insert"));
+        for replacement in [
+            PickerScope { kind: SourceKind::History, ..picker },
+            PickerScope { instance: 12, ..picker },
+            PickerScope { catalog: Some(13), ..picker },
+        ] {
+            assert_ne!(scope, Scope { picker: Some(replacement), ..scope });
+        }
+        assert!(!Scope { blocked: true, ..scope }.allows("picker-cancel"));
+    }
+    #[test]
     fn saved_identity_survives_reordering_and_revision_changes_retire_scope() {
         let id = SequenceId::from_raw(42).unwrap();
         assert_eq!(saved_target(id), "saved-sequence-42");
         let before = Scope {
             revision: Some(1), selected: Some(id), mode: PlaybackMode::Automatic,
-            selected_step: None, steps: 0, ready: false, confirmation: None, blocked: false,
+            selected_step: None, steps: 0, ready: false, confirmation: None, picker: None, blocked: false,
         };
         assert_ne!(before, Scope { revision: Some(2), ..before });
         let confirmation = Scope { confirmation: Some(id), ..before };
