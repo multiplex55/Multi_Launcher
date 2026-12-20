@@ -120,6 +120,7 @@ pub(super) struct Runtime {
     work: Vec<Work>,
     lease: Lease,
     foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
+    keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
     external: HashMap<InvocationId, (MenuId, InteractionMode, u64)>,
 }
 
@@ -172,6 +173,7 @@ impl Runtime {
             work: Vec::new(),
             lease: Lease::default(),
             foreground: None,
+            keyboard_target: None,
             external: HashMap::new(),
         }
     }
@@ -272,10 +274,17 @@ impl Runtime {
     fn apply(
         &mut self,
         service: &LauncherInvocationService,
-        intents: Vec<InvocationIntent>,
+        mut intents: Vec<InvocationIntent>,
         turn: &invocation::Turn,
         visible: bool,
     ) -> Result<(), String> {
+        if designer_preview_exclusive() {
+            let before = intents.len();
+            intents.retain(|intent| !designer_preview_blocks_intent(intent));
+            if intents.len() != before {
+                service.cancel_lifecycle(LifecycleCancellation::PriorityPreempted)?;
+            }
+        }
         for intent in &intents {
             if let Some((id, menu, interaction, token)) =
                 crate::external_radial_lifecycle_metadata(intent, &self.document)
@@ -413,6 +422,8 @@ fn catalog_command(command: &Command) -> bool {
         Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(_))
         | Command::Clipboard(multi_launcher::commands::ClipboardCommand::Copy { .. })
         | Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(_))
+        | Command::Macro(multi_launcher::commands::MacroCommand::MkRun(_))
+        | Command::Note(multi_launcher::commands::NoteCommand::Open { .. })
     )
 }
 
@@ -421,7 +432,9 @@ fn catalog_receipt_matches(binding: &FrozenBinding) -> bool {
     matches!(binding,
         FrozenBinding::Runtime { target: ActionTarget::Window { .. }, identity: Some(Identity::WindowNativeSnapshot { .. }), .. }
         | FrozenBinding::Runtime { target: ActionTarget::ClipboardEntry { .. }, identity: Some(Identity::ClipboardSnapshot { .. }), .. }
-        | FrozenBinding::Runtime { target: ActionTarget::Snippet { .. }, identity: Some(Identity::SnippetSnapshot { .. }), .. })
+        | FrozenBinding::Runtime { target: ActionTarget::Snippet { .. }, identity: Some(Identity::SnippetSnapshot { .. }), .. }
+        | FrozenBinding::Runtime { target: ActionTarget::Note { .. }, identity: Some(Identity::Note { .. }), .. }
+        | FrozenBinding::Runtime { target: ActionTarget::MkMacro { .. }, identity: Some(Identity::MacroSnapshot { .. }), .. })
 }
 
 fn supported(command: &Command) -> bool {
@@ -530,7 +543,7 @@ fn prepare(
                             ) {
                                 Ok(item) if operation(item.action.operation.clone()).is_some_and(|(_, command)|
                                     !catalog_command(&command) || catalog_receipt_matches(binding)) => {
-                                    entry.requirement = item.requirement
+                                    entry.requirement = super::radial_saved_actions::requirement(binding, item.requirement)
                                 }
                                 _ => {
                                     entry.availability = FrozenAvailability::Unavailable {
@@ -760,7 +773,7 @@ fn dispatch_command(
         .resolve_frozen(&request.binding, &request.context, &request.history_query)
         .and_then(|item| item.ensure_available())
         .ok()?;
-    if resolved.requirement != request.requirement {
+    if super::radial_saved_actions::requirement(&request.binding, resolved.requirement) != request.requirement {
         return None;
     }
     let result = operation(resolved.action.operation)?;
@@ -783,6 +796,15 @@ impl Runtime {
 }
 
 impl RootWindow {
+    pub(super) fn deliver_radial_saved_action(
+        &mut self, reveal: &super::radial_saved_actions::Reveal, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.radial_runtime.document.revision == reveal.config
+            && (reveal.current)() && self.radial_identity_current(&reveal.binding),
+            "The radial saved target changed before the launcher opened.");
+        self.dispatch_radial_saved_action(&reveal.binding, &reveal.command, reveal.keyboard_target, reveal.current.clone(), window, cx)
+    }
+
     fn dispatch_radial_catalog_action(
         &mut self, binding: &FrozenBinding, action: Action, command: Command, query: String,
         source: multi_launcher::commands::ActivationSource, permit: super::EffectPermit,
@@ -970,7 +992,7 @@ impl RootWindow {
     ) {
         use std::sync::atomic::Ordering;
         for work in std::mem::take(&mut self.radial_runtime.work) {
-            if !turn.current() || !self.radial_runtime.available {
+            if !turn.current() || !self.radial_runtime.available || designer_preview_exclusive() {
                 break;
             }
             match work {
@@ -988,6 +1010,9 @@ impl RootWindow {
                     self.radial_runtime.foreground = request.context.foreground.as_ref().and_then(|window| {
                         multi_launcher::window_catalog::native_window_identity(window.hwnd)
                             .filter(|native| native.pid == window.pid)
+                    });
+                    self.radial_runtime.keyboard_target = self.radial_runtime.foreground.and_then(|native| {
+                        multi_launcher::active_window::ExternalKeyboardTarget::capture(native.hwnd, native.pid, native.tid)
                     });
                     request.invocation_query = self.query.read(cx).value().to_string();
                     let (catalog, snapshots) =
@@ -1083,7 +1108,24 @@ impl RootWindow {
                         request.identity.preparation_generation.0,
                     );
                     let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+                    if request.after_action == AfterActionPolicy::KeepOpen
+                        && request.requirement != InteractionRequirement::None {
+                        self.launcher_search_error = Some("KeepOpen is incompatible with this radial action.".into());
+                        continue;
+                    }
                     match dispatch_command(&request, &resolver) {
+                        Some((_, command)) if matches!(&request.binding, FrozenBinding::Runtime {
+                            target: ActionTarget::MkMacro { .. } | ActionTarget::Note { .. }, ..
+                        }) => {
+                            let turn = turn.clone();
+                            let admission = self.restart_admission.clone();
+                            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                                turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced());
+                            if let Err(error) = self.queue_radial_saved_action(
+                                request.binding, command, current, permit, self.radial_runtime.foreground,
+                                self.radial_runtime.keyboard_target, self.radial_runtime.document.revision, window, cx,
+                            ) { self.launcher_search_error = Some(error.to_string()); cx.notify(); }
+                        }
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
                             target: ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }, ..
                         }) => {
@@ -1219,6 +1261,9 @@ impl RadialCommandHost for Runtime {
     }
 
     fn request_radial_control(&mut self, request: RadialControlRequest) -> Result<(), String> {
+        if designer_preview_exclusive() {
+            return Err("Stop the Radial Designer preview before opening a production menu.".into());
+        }
         if !self.available {
             return Err("Radial runtime is unavailable.".into());
         }
@@ -1268,9 +1313,35 @@ impl RadialCommandHost for Runtime {
     }
 }
 
+fn designer_preview_exclusive() -> bool {
+    use multi_launcher::hotkey::launcher_invocation::{ExclusiveOwner, exclusive_owners};
+    exclusive_owners() & ExclusiveOwner::RadialDesignerPreview as u32 != 0
+}
+
+fn designer_preview_blocks_intent(intent: &InvocationIntent) -> bool {
+    matches!(intent, InvocationIntent::OpenRadial { .. } | InvocationIntent::OpenExternalRadial { .. }
+        | InvocationIntent::ToggleDirectMenu { .. } | InvocationIntent::ActivateItem { .. }
+        | InvocationIntent::Navigate { .. } | InvocationIntent::ToggleLegacyLauncher { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn designer_preview_blocks_open_but_drains_release_and_cancel() {
+        let id = InvocationId(42);
+        assert!(designer_preview_blocks_intent(&InvocationIntent::OpenExternalRadial {
+            id, menu_id: RadialDocument::starter().default_menu_id,
+            context_token: 42, interaction: InteractionMode::default(), trigger_still_down: true,
+        }));
+        assert!(designer_preview_blocks_intent(&InvocationIntent::ToggleLegacyLauncher { id }));
+        assert!(!designer_preview_blocks_intent(&InvocationIntent::TriggerReleased { id }));
+        assert!(!designer_preview_blocks_intent(&InvocationIntent::CancelRadialLifecycle {
+            id, reason: LifecycleCancellation::PriorityPreempted,
+        }));
+        assert!(!designer_preview_blocks_intent(&InvocationIntent::CloseRadial { session_id: None }));
+    }
 
     #[::core::prelude::v1::test]
     fn catalog_actions_require_a_matching_runtime_receipt() {
@@ -1471,6 +1542,7 @@ mod tests {
             work: Vec::new(),
             lease: Lease::default(),
             foreground: None,
+            keyboard_target: None,
             external: HashMap::new(),
         };
         runtime.command(&RadialCommand::ShowDefault).unwrap();

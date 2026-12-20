@@ -138,7 +138,33 @@ pub(super) struct KeyboardRun {
     native: NativeWindow,
 }
 
+fn radial_keyboard_reveal(
+    revision: u64, target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
+) -> anyhow::Result<MacroKeyboardReveal> {
+    let target = target.ok_or_else(|| anyhow::anyhow!("The radial invocation has no checked external keyboard target."))?;
+    Ok(MacroKeyboardReveal { revision, target })
+}
+
 impl KeyboardRun {
+    pub(super) fn capture_radial(
+        root: &RootWindow, mount: &utility_mount::MountReceipt, native: Option<NativeWindow>,
+        focus: &FocusHandle, window: &Window, target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
+    ) -> anyhow::Result<Self> {
+        let native = native.filter(|native| native_window_is_valid(*native)
+            && current_foreground_identity() == Some(native.identity)
+            && checked_native_window(window) == Ok(Some(*native)))
+            .ok_or_else(|| anyhow::anyhow!("The macro launcher is not the current window."))?;
+        anyhow::ensure!(mount.is_current() && window.is_window_active() && focus.is_focused(window)
+            && !root.restart_admission.is_fenced(), "The macro keyboard target changed before Run.");
+        let receipt = Self {
+            reveal: radial_keyboard_reveal(root.root_visibility.request_revision.load(Ordering::Acquire), target)?,
+            visibility: root.root_visibility.clone(), admission: root.restart_admission.clone(),
+            invocation: root.invocation.clone(), mount: mount.clone(), host: window.window_handle(), native,
+        };
+        anyhow::ensure!(receipt.current(), "The macro keyboard target changed before Run.");
+        Ok(receipt)
+    }
+
     pub(super) fn capture(
         root: &RootWindow,
         mount: &utility_mount::MountReceipt,
@@ -1560,6 +1586,11 @@ impl RootWindow {
 mod marker_preflight_tests {
     use super::*;
     use multi_launcher::mkmacro::{MkCondition, MkStep};
+
+    #[::core::prelude::v1::test]
+    fn radial_keyboard_run_requires_its_own_origin() {
+        assert!(radial_keyboard_reveal(7, None).is_err());
+    }
 
     fn step(id: u64, action: MkAction) -> MkStep {
         MkStep {

@@ -73,8 +73,9 @@ fn clipboard_candidate(entry: &ResolvedActionTarget, index: usize, stamp: (u64, 
 
 fn retain_runtime_binding(candidate: &mut DynamicCandidate, entry: &ResolvedActionTarget) {
     if candidate.runtime_action.is_none() {
-        candidate.action = None;
-        candidate.runtime_action = Some((entry.target.clone(), entry.selected_action.clone(), action_ids::RESULT_EXECUTE));
+        let action_id = candidate.action.take().map(|action| action.action_id)
+            .unwrap_or(action_ids::RESULT_EXECUTE);
+        candidate.runtime_action = Some((entry.target.clone(), entry.selected_action.clone(), action_id));
     }
 }
 
@@ -118,7 +119,18 @@ impl RootWindow {
                         && snapshot.entries.iter().any(|entry| entry.alias == *alias)
                 })
             }
-            (ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. } | ActionTarget::Todo { .. }, _) => false,
+            (ActionTarget::Note { slug }, Some(RuntimeTargetIdentity::Note { catalog_version })) => {
+                multi_launcher::plugins::note::note_cache_snapshot_with_version().ok().is_some_and(|(version, notes)| {
+                    version == *catalog_version && notes.iter().filter(|note| note.slug == *slug).count() == 1
+                })
+            }
+            (ActionTarget::MkMacro { id }, Some(RuntimeTargetIdentity::MacroSnapshot { document })) => {
+                self.mkmacro_search_enabled() && self.mkmacro_playback.lifetime.source.snapshot().is_some_and(|snapshot| {
+                    document.matches(&snapshot) && snapshot.macros.iter().filter(|item| item.id == *id).count() == 1
+                })
+            }
+            (ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }
+                | ActionTarget::Todo { .. } | ActionTarget::Note { .. } | ActionTarget::MkMacro { .. }, _) => false,
             (_, identity) => identity.is_none(),
         }
     }
@@ -223,17 +235,27 @@ impl RootWindow {
             snapshots.snippets.push(unavailable("Snippets", "The snippet catalog has not loaded"));
         }
         if self.search_catalog.providers.notes_owner().lock().ok().is_some_and(|owner| owner.is_some())
-            && let Ok((_, notes)) = multi_launcher::plugins::note::note_cache_snapshot_with_version()
+            && let Ok((version, notes)) = multi_launcher::plugins::note::note_cache_snapshot_with_version()
         {
             snapshots.notes = notes.iter().map(|note| {
-                add(entry(ActionTarget::Note { slug: note.slug.clone() }, note.title.clone(), "Note", format!("note:open:{}", note.slug)))
+                let item = entry(ActionTarget::Note { slug: note.slug.clone() }, note.title.clone(), "Note", format!("note:open:{}", note.slug));
+                let mut candidate = add(item.clone());
+                retain_runtime_binding(&mut candidate, &item);
+                candidate.runtime_identity = Some(RuntimeTargetIdentity::Note { catalog_version: version });
+                candidate
             }).collect();
         } else {
             snapshots.notes.push(unavailable("Notes", "The note catalog has not loaded"));
         }
-        if let Some(document) = self.mkmacro_playback.lifetime.source.snapshot() {
+        if let Some(document) = self.mkmacro_playback.lifetime.source.snapshot().filter(|_| self.mkmacro_search_enabled()) {
             snapshots.macros = document.macros.iter().filter(|value| value.id != 0).map(|value| {
-                add(entry(ActionTarget::MkMacro { id: value.id }, value.name.clone(), "Mouse/keyboard macro", format!("mkmacro:run:{}", value.id)))
+                let item = entry(ActionTarget::MkMacro { id: value.id }, value.name.clone(), "Mouse/keyboard macro", format!("mkmacro:run:{}", value.id));
+                let mut candidate = add(item.clone());
+                retain_runtime_binding(&mut candidate, &item);
+                candidate.runtime_identity = Some(RuntimeTargetIdentity::MacroSnapshot {
+                    document: multi_launcher::radial::dynamic::MacroDocumentSnapshot::new(document.clone()),
+                });
+                candidate
             }).collect();
         } else {
             snapshots.macros.push(unavailable("Macros", "The macro catalog has not loaded"));

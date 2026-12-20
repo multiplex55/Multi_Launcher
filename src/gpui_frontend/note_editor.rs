@@ -502,6 +502,14 @@ fn same_source(left: &Note, right: &Note) -> bool {
     same_note(left, right) && left.content == right.content
 }
 
+fn radial_note_source(observed: u64, expected: u64, notes: Vec<Note>, slug: &str) -> Option<Note> {
+    if observed != expected { return None; }
+    let mut matches = notes.into_iter().filter(|note| note.slug == slug);
+    let note = matches.next()?;
+    if matches.next().is_some() { return None; }
+    Some(note)
+}
+
 fn existing_identity(note: &Note) -> Identity {
     Identity::Existing(note.slug.clone())
 }
@@ -7333,6 +7341,60 @@ impl RootWindow {
         .detach();
     }
 
+    /// Open the exact note observed by a radial frame without creating a search row.
+    pub(in crate::gpui_frontend) fn open_radial_saved_note(
+        &mut self, slug: String, version: u64, current: Arc<dyn Fn() -> bool + Send + Sync>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !current() || self.restart_admission.is_fenced() || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let Ok((observed, notes)) = note::note_cache_snapshot_with_version() else { return; };
+        let Some(expected) = radial_note_source(observed, version, notes, &slug) else { return; };
+        let (Some(native), Some(focus)) = (self.native_window, window.focused(cx)) else { return; };
+        if checked_native_window(window) != Ok(Some(native)) || current_foreground_identity() != Some(native.identity) { return; }
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let epoch = self.note_open_epoch.clone();
+        let attempt = epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let blurred = Rc::new(Cell::new(false));
+        let lost = blurred.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| lost.set(true));
+        cx.spawn_in(window, async move |root, cx| {
+            let worker = expected.clone();
+            let worker_epoch = epoch.clone();
+            let worker_current = current.clone();
+            let result = cx.background_executor().spawn(async move {
+                note::read_note_exact_if(&worker.slug, Some(&worker.path), || {
+                    worker_current() && open_attempt_current(&worker_epoch, attempt)
+                        && note::note_version() == version && !admission.is_fenced()
+                        && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                        && current_foreground_identity() == Some(native.identity)
+                })
+            }).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if blurred.get() || !current() || !open_attempt_current(&epoch, attempt)
+                    || note::note_version() != version || root.restart_admission.is_fenced()
+                    || root.native_window != Some(native) || !focus.is_focused(window)
+                    || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+                    || current_foreground_identity() != Some(native.identity)
+                    || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                    || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+                match result {
+                    Ok(Some(note)) if same_source(&note, &expected) => {
+                        root.mount_note_destination(Destination::existing(note), native, window, cx, None, None, None);
+                    }
+                    _ => root.launcher_search_error = Some("That note changed or is unavailable. Try again.".into()),
+                }
+                cx.notify();
+            });
+            drop(blur);
+            drop(permit);
+        }).detach();
+    }
+
     pub(super) fn open_checked_note(
         &mut self,
         expected: Note,
@@ -7707,6 +7769,15 @@ mod tests {
             aliases: vec![],
             entity_refs: vec![],
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_note_requires_exact_version_and_unique_slug() {
+        let expected = note("alpha", "alpha.md");
+        assert!(super::radial_note_source(4, 4, vec![expected.clone()], "alpha").is_some());
+        assert!(super::radial_note_source(5, 4, vec![expected.clone()], "alpha").is_none());
+        assert!(super::radial_note_source(4, 4, vec![expected.clone()], "Alpha").is_none());
+        assert!(super::radial_note_source(4, 4, vec![expected, note("alpha", "other.md")], "alpha").is_none());
     }
 
     #[test]

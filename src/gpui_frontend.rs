@@ -152,6 +152,7 @@ mod gesture_query;
 mod invocation;
 #[cfg(windows)]
 mod radial_runtime;
+mod radial_saved_actions;
 #[cfg(windows)]
 mod invocation_reconfigure;
 mod tempfile_search;
@@ -21538,6 +21539,7 @@ struct MacroKeyboardReveal {
 }
 
 enum RootVisibilityRequest {
+    RadialSaved(radial_saved_actions::Reveal),
     GestureQuery(gesture_query::Request),
     GestureToggle(gesture_query::Request),
     DockHash(hash_dock::Reveal),
@@ -22090,6 +22092,7 @@ impl RootVisibilityRequest {
 
     fn is_current(&self, revision: u64, visible: bool, newer_pending: bool) -> bool {
         match self {
+            Self::RadialSaved(reveal) => reveal.current(revision) && !newer_pending,
             Self::GestureQuery(request) | Self::GestureToggle(request) => request.revision == revision && request.owner.is_current(&request.release) && !newer_pending,
             Self::DockHash(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::DockUtility(_, reveal) => reveal.gesture.visibility_revision == revision && reveal.mount.is_current() && !newer_pending,
@@ -22112,7 +22115,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -22388,6 +22391,10 @@ impl RootVisibility {
             return None;
         }
         let visible = match request {
+            RootVisibilityRequest::RadialSaved(reveal) => {
+                if !reveal.current(self.request_revision.load(Ordering::Acquire)) { return None; }
+                true
+            }
             RootVisibilityRequest::GestureQuery(request) => {
                 if !request.current(request.root, current_foreground_identity(), self.request_revision.load(Ordering::Acquire), false) { return None; }
                 true
@@ -24720,6 +24727,10 @@ pub(crate) fn run_foundation_window(
 
                     let hotkey_for_conditional = requested_visible.as_ref()
                         .is_some_and(|request| request.superseded_by_hotkey(|| turn.take()));
+                    // Separate the owned radial request before borrowing any dock requests.
+                    let radial_saved_candidate = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::RadialSaved(_))) {
+                        requested_visible.take()
+                    } else { None };
                     let quick_notes_template_candidate = requested_visible.as_ref().and_then(|request| match request {
                         RootVisibilityRequest::QuickNotesTemplateQuery(reveal) => Some(reveal.clone()),
                         _ => None,
@@ -24859,8 +24870,16 @@ pub(crate) fn run_foundation_window(
                     let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current || !quick_notes_template_source_current {
                         None
                     } else {
-                        requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
+                        requested_visible.as_ref().or(radial_saved_candidate.as_ref())
+                            .and_then(|request| visibility.accept_requested_visible(request))
                     };
+                    // Keep the admitted action and its restart permit through native activation.
+                    let radial_saved_reveal = if accepted_visible.is_some() {
+                        match radial_saved_candidate {
+                            Some(RootVisibilityRequest::RadialSaved(reveal)) => Some(reveal),
+                            _ => None,
+                        }
+                    } else { None };
                     let dock_reveal = accepted_visible.is_some().then_some(dock_reveal).flatten();
                     dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
                     dock_calculation_pad_reveal = accepted_visible.is_some().then_some(dock_calculation_pad_reveal).flatten();
@@ -24907,7 +24926,9 @@ pub(crate) fn run_foundation_window(
                     let quick_notes_template_prior_state = quick_notes_template_reveal
                         .as_ref()
                         .and_then(|_| gesture_query::prior_window_state(native_window));
-                    let (foreground, snippet_origin) = if let Some(request) = &gesture_request {
+                    let (foreground, snippet_origin) = if let Some(reveal) = &radial_saved_reveal {
+                        (Some(reveal.foreground), None)
+                    } else if let Some(request) = &gesture_request {
                         let source = Some(request.source());
                         (source, (gesture_toggle && desired_visible).then(|| capture_snippet_origin(source)).flatten())
                     } else if let Some(reveal) = &dock_note_reveal {
@@ -25087,7 +25108,12 @@ pub(crate) fn run_foundation_window(
                             continue;
                         }
                     }
-                    let reveal_current = || turn.current() && gesture_still_current() && (!checked_hotkey_reveal || (
+                    let reveal_current = || turn.current() && gesture_still_current()
+                        && radial_saved_reveal.as_ref().is_none_or(|reveal| (reveal.current)()
+                            && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                            && current_foreground_identity() == Some(reveal.foreground)
+                            && native_window_is_valid(NativeWindow { identity: reveal.foreground }))
+                        && (!checked_hotkey_reveal || (
                         reveal_edge_is_current(visibility.is_current(revision, true), turn.pending())
                             && !restart_admission_for_hotkey.is_fenced() && native_window_is_valid(native_window)
                             && foreground.is_none_or(|expected| current_foreground_identity() == Some(expected)
@@ -26154,6 +26180,23 @@ pub(crate) fn run_foundation_window(
                                 )
                             })
                             .await;
+                    }
+                    if let Some(reveal) = radial_saved_reveal.as_ref() {
+                        if desired_visible && root_activation_accepted
+                            && foreground_before_transition == Some(reveal.foreground)
+                            && current_foreground_identity() == Some(native_window.identity)
+                            && visibility.is_current_visible_revision(revision, native_window)
+                            && !visibility.has_current_established_request()
+                            && turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                            && (reveal.current)()
+                        {
+                            let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                                if let Err(error) = root.deliver_radial_saved_action(reveal, window, cx) {
+                                    root.launcher_search_error = Some(error.to_string());
+                                    cx.notify();
+                                }
+                            });
+                        }
                     }
                     if checked_quick_notes_template_reveal && !root_activation_accepted {
                         settle_failed_quick_notes_template();

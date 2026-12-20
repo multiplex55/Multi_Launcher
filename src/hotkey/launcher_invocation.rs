@@ -24,6 +24,7 @@ pub enum ExclusiveOwner {
     MacroPlayback = 4,
     MacroRecorder = 8,
     CoordinatePick = 16,
+    RadialDesignerPreview = 32,
 }
 
 static EXCLUSIVE_OWNERS: AtomicU32 = AtomicU32::new(0);

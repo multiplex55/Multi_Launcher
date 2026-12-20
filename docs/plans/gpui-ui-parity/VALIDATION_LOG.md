@@ -5604,3 +5604,21 @@ Four fixture corrections used the actual !id grammar for Missing, snippet and cl
     cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(missing_query_and_capability_require_exact_route) | test(retained_composition_preserves_canonical_saved_identity) | test(clipboard_provider_projects_cold_custom_catalog_and_effective_filtered_query) | test(snippets_projection_keeps_stock_filters_and_distinguishes_typed_and_named_edits)'
 
 Focused rerun d0d57af9-c875-494a-8a35-2c2f7638cdf4 passed 4/4, 11,550 skipped. Build 1m36s, tests 0.327s. Exit 0 with explicit marker in gpui-radial-package-retained-query-verification-corrected.log. The broad filter was not rerun. Native, visual and formal acceptance remain pending.
+
+### Committed broad rerun
+
+The original broad command above passed 214/214 on clean HEAD `914fb37381318d446cd13109e03372310b5c80e4`, with 11,340 skipped. Build 4m53s, tests 15.707s. Run `7291ebfb-2d9b-4e91-9630-8a6497cf9ecc` exited 0 with an explicit marker in `gpui-radial-package-retained-query-verification-committed.log`. The initial failure and focused fixture rerun remain recorded above.
+
+## Radial draft preview and saved actions
+
+Combined focused verification is running. Result, candidate identity, timing and log receipt await the coordinator's actual result.
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(radial_saved_actions) | test(radial_runtime) | test(radial::dynamic) | test(mkmacro::named) | test(note_editor) | test(gpui_frontend::invocation) | test(hotkey::launcher_invocation)'
+
+Static re-review cleared exact native lease retirement on early update failure and radial keyboard target ownership. Native focus, visual and formal acceptance remain pending.
+
+Initial combined run 155508f-45a9-4bb3-9eb5-b0799c3bdfa7 passed 355/357 with 11,206 skipped. Build 13m35s, tests 27.579s, exit 100. Log gpui-radial-preview-saved-action-verification-final.log. The unchanged Note Editor test overflowed its stack and PDF rename returned an invalid handle in the sandbox. Isolated repeat 97cd2c91-aad5-4acd-aa96-2b76c801051c passed 0/2 with the same errors. Log gpui-radial-preview-saved-action-verification-unrelated-rerun.log.
+
+The isolated PDF test passed 1/1 outside the sandbox in dd313ac2-1e2f-44a6-9701-f2d4ca65f5bb with unchanged PDF source. The Note Editor test reused the boxed fixture. Targeted run 5c231b0a-488b-4b6c-bc0b-9630ac22abaa passed 1/1 with 11,562 skipped, build 8m03s, tests 1.809s, exit 0. Log gpui-radial-preview-note-stack-verification.log. The detached filter matched no tests.
+
+The original combined command outside the sandbox passed 357/357 with 11,206 skipped. Run 2e2b909d-a010-45cb-8316-416098e46002, build 1.45s, tests 24.653s, exit 0. Log gpui-radial-preview-saved-action-verification-repaired.log. Native, visual and formal acceptance remain pending.

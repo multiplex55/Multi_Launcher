@@ -76090,6 +76090,21 @@ mod tests {
         (workspace, app)
     }
 
+    // Keep the large app construction temporaries off the stack during nested editor frames.
+    #[inline(never)]
+    fn boxed_focus_app(
+        ctx: &egui::Context,
+        query: &str,
+    ) -> (
+        crate::performance::workloads::IsolatedWorkspace,
+        Box<LauncherApp>,
+    ) {
+        let workspace = crate::performance::workloads::IsolatedWorkspace::new();
+        let mut app = Box::new(root_list_app_at(ctx, two_results(), workspace.root()));
+        configure_launcher_show_focus_test_app(&mut app, query);
+        (workspace, app)
+    }
+
     fn configure_launcher_show_focus_test_app(app: &mut LauncherApp, query: &str) {
         app.query = query.to_owned();
         app.last_search_query = app.query.clone();
@@ -76672,7 +76687,7 @@ mod tests {
         let screen_size = egui::vec2(1600.0, 1200.0);
         for active_find in [false, true] {
             let ctx = egui::Context::default();
-            let (_workspace, mut app) = launcher_show_focus_test_app(&ctx, "must remain unchanged");
+            let (_workspace, mut app) = boxed_focus_app(&ctx, "must remain unchanged");
             app.set_jump_mode_enabled(true);
             let mut panel = launcher_show_owner_note(if active_find {
                 "active-find"
@@ -77103,19 +77118,6 @@ mod tests {
     fn studio_usability_query_focus_detached_tools_leave_root_query_usable() {
         use crate::gui::Panel;
 
-        #[inline(never)]
-        fn boxed_focus_app(
-            ctx: &egui::Context,
-        ) -> (
-            crate::performance::workloads::IsolatedWorkspace,
-            Box<LauncherApp>,
-        ) {
-            let workspace = crate::performance::workloads::IsolatedWorkspace::new();
-            let mut app = Box::new(root_list_app_at(ctx, two_results(), workspace.root()));
-            configure_launcher_show_focus_test_app(&mut app, "root query");
-            (workspace, app)
-        }
-
         let screen = egui::vec2(1600.0, 1200.0);
         let query_id = egui::Id::new("query_input");
         for jump in [false, true] {
@@ -77127,7 +77129,7 @@ mod tests {
                 Panel::DiagramStudioDialog,
             ] {
                 let ctx = egui::Context::default();
-                let (_workspace, mut app) = boxed_focus_app(&ctx);
+                let (_workspace, mut app) = boxed_focus_app(&ctx, "root query");
                 app.set_jump_mode_enabled(jump);
                 app.focus_panel(panel);
                 match panel {

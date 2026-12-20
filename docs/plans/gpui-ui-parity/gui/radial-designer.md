@@ -12,7 +12,7 @@ Select `designer_viewport_identity_and_duplicate_open_reuse_one_draft`, `closed_
 
 ## GPUI foundation
 
-Edit and Skins open the retained Designer host using the shared authoring session. The tree, scaled canvas and menu, ring and cell controls support stable-ID edits, guarded deletion and Apply/Save/revert/conflict handling. Selection and generation fence text and property buffers after history or document changes. Full skin editing, resource and action pickers, native preview and visual acceptance remain pending. Focused verification is running.
+Edit and Skins open the retained Designer host using the shared authoring session. The tree, scaled canvas and menu, ring and cell controls support stable-ID edits, guarded deletion and Apply/Save/revert/conflict handling. Selection and generation fence text and property buffers after history or document changes. Full skin editing, resource and action pickers, native preview and visual acceptance remain pending. Focused verification is recorded in the validation log.
 
 ## GPUI skin authoring
 
@@ -20,4 +20,8 @@ The retained Designer supports skin creation, duplication, rename, reference-che
 
 ## GPUI packages and sound
 
-The retained Designer previews .mlradial and legacy Radify/RM4 imports without publication. Reviewed create-new and backup-confirmed replacement use the shared authoring path. Export requires a clean persisted draft and supports all menus, the selected menu or selected skin. Session, selection, generation and baseline receipts reject stale delivery. Sound audition is explicit and can be stopped; lifecycle cleanup retires it. Embedded/native preview and native, visual and formal acceptance remain pending. Focused verification is running.
+The retained Designer previews .mlradial and legacy Radify/RM4 imports without publication. Reviewed create-new and backup-confirmed replacement use the shared authoring path. Export requires a clean persisted draft and supports all menus, the selected menu or selected skin. Session, selection, generation and baseline receipts reject stale delivery. Sound audition is explicit and can be stopped; lifecycle cleanup retires it. Embedded/native preview and native, visual and formal acceptance remain pending. Focused verification is recorded in the validation log.
+
+## GPUI draft preview
+
+The Designer embeds a static preview of its current draft and owns the native preview lease. Production invocation is suppressed while the native preview owns the lease. An early update failure retires only the exact live lease with a strictly newer sequence before releasing frontend exclusivity. Static re-review cleared the lease correction. Interactive embedded cascades, animation and live refresh remain pending, along with native focus and visual evidence and formal acceptance. [Verification](../VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)

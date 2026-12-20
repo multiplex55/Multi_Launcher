@@ -20,6 +20,20 @@ pub(in crate::gpui_frontend) struct StoreSource {
 }
 
 impl StoreSource {
+    pub(in crate::gpui_frontend) fn prepare_radial(
+        &self, document: &multi_launcher::radial::dynamic::MacroDocumentSnapshot, id: u64,
+    ) -> anyhow::Result<PreparedExplicitRun> {
+        let store = self.store.get().ok_or_else(|| anyhow::anyhow!("The macro store is unavailable."))?;
+        anyhow::ensure!(document.matches(&store.snapshot()), "The saved macro document changed.");
+        let baseline = store.authoring_baseline()?;
+        anyhow::ensure!(baseline.document() == &store.snapshot() && document.matches(&store.snapshot()),
+            "The saved macro document changed.");
+        let prepared = PreparedExplicitRun::compile(&baseline, id)?;
+        anyhow::ensure!(store.authoring_baseline_is_current(&baseline)? && document.matches(&store.snapshot()),
+            "The saved macro document changed before Run.");
+        Ok(prepared)
+    }
+
     pub(in crate::gpui_frontend) fn snapshot(&self) -> Option<Arc<MkMacroDocument>> {
         self.store.get().map(|store| store.snapshot())
     }
@@ -61,6 +75,13 @@ impl StoreSource {
             Ok::<_, anyhow::Error>(store)
         }).cloned()
     }
+}
+
+fn radial_macro_source_current(
+    enabled: bool, document: &multi_launcher::radial::dynamic::MacroDocumentSnapshot,
+    snapshot: Option<Arc<MkMacroDocument>>,
+) -> bool {
+    enabled && snapshot.is_some_and(|snapshot| document.matches(&snapshot))
 }
 
 pub(in crate::gpui_frontend) fn is_named_query(query: &str) -> bool {
@@ -140,6 +161,67 @@ impl multi_launcher::plugin::Plugin for Provider {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn start_radial_saved_macro(
+        &mut self, document: multi_launcher::radial::dynamic::MacroDocumentSnapshot, id: u64,
+        keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !radial_macro_source_current(self.mkmacro_search_enabled(), &document,
+            self.mkmacro_playback.lifetime.source.snapshot()) { return; }
+        let (Some(native), Some(focus)) = (self.native_window, window.focused(cx)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !current() || !self.named_mkmacro_host_current(native, revision, &focus, window, cx) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let lifetime = self.mkmacro_playback.lifetime.clone();
+        let blurred = Rc::new(Cell::new(false));
+        let lost = blurred.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| lost.set(true));
+        cx.spawn_in(window, async move |root, cx| {
+            let worker_document = document.clone();
+            let prepared = cx.background_executor().spawn(async move {
+                let prepared = lifetime.source.prepare_radial(&worker_document, id)?;
+                let store = lifetime.source.store.get().ok_or_else(|| anyhow::anyhow!("The macro store is unavailable."))?.clone();
+                let pair = playback::runtime_for_store(&lifetime, store.clone());
+                anyhow::ensure!(Arc::ptr_eq(pair.store(), &store), "The saved macro store changed.");
+                Ok::<_, anyhow::Error>(prepared)
+            }).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if blurred.get() || !current() || !radial_macro_source_current(root.mkmacro_search_enabled(), &document,
+                    root.mkmacro_playback.lifetime.source.snapshot())
+                    || !root.named_mkmacro_host_current(native, revision, &focus, window, cx) { return; }
+                let result = prepared.and_then(|prepared| {
+                    anyhow::ensure!(root.mkmacro_playback.active_id().is_none(), "A macro is already running.");
+                    if let Some(view) = root.mkmacro.as_ref().map(|manager| manager.read(cx)) && view.open {
+                        anyhow::ensure!(!view.busy() && !view.close_prompt && view.authoring_confirmation.is_none()
+                            && view.folder_operation.is_none(), "Finish the current macro operation before Run.");
+                        if let Some(reason) = view.recording_review_block_reason() { anyhow::bail!(reason); }
+                    }
+                    if let Some(reason) = playback::shutdown_block_reason(&root.mkmacro_playback.lifetime)
+                        .map_err(anyhow::Error::msg)? { anyhow::bail!(reason); }
+                    anyhow::ensure!(matches!(prepared.kind(), ExplicitRunKind::NoInput | ExplicitRunKind::Keyboard),
+                        "This macro requires the macro editor's input surface.");
+                    let keyboard = if prepared.kind() == ExplicitRunKind::Keyboard {
+                        let mount = root.mkmacro_playback.search_mount.attach();
+                        let receipt = playback::KeyboardRun::capture_radial(root, &mount, Some(native), &focus, window, keyboard_target)?;
+                        anyhow::ensure!(receipt.hand_back(), "The original macro keyboard target changed.");
+                        Some(receipt)
+                    } else { None };
+                    root.mkmacro_playback.start(prepared, keyboard)
+                });
+                match result {
+                    Ok(id) => {
+                        root.poll_mkmacro_run(id, cx);
+                        if let Some(manager) = &root.mkmacro { manager.update(cx, |_, cx| cx.notify()); }
+                    }
+                    Err(error) => root.launcher_search_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+            drop(blur);
+            drop(permit);
+        }).detach();
+    }
+
     pub(in crate::gpui_frontend) fn mkmacro_search_enabled(&self) -> bool {
         self.search_catalog.providers.mkmacro.settings.enabled
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == KEY)
@@ -215,7 +297,7 @@ impl RootWindow {
         }
     }
 
-    fn named_mkmacro_host_current(
+    pub(in crate::gpui_frontend) fn named_mkmacro_host_current(
         &self, native: NativeWindow, revision: u64, focus: &FocusHandle,
         window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
@@ -390,6 +472,24 @@ mod tests {
         let lifetime = playback::Lifetime::default();
         let store = lifetime.source.open(directory.path().to_owned()).unwrap();
         (directory, lifetime, store)
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_macro_requires_the_published_and_persisted_document() {
+        let (directory, lifetime, store) = fixture();
+        let snapshot = store.snapshot();
+        let identity = multi_launcher::radial::dynamic::MacroDocumentSnapshot::new(snapshot.clone());
+        assert!(radial_macro_source_current(true, &identity, Some(snapshot.clone())));
+        assert!(!radial_macro_source_current(false, &identity, Some(snapshot.clone())));
+        assert!(!radial_macro_source_current(true, &identity, None));
+        let id = snapshot.macros[0].id;
+        assert_eq!(lifetime.source.prepare_radial(&identity, id).unwrap().kind(), ExplicitRunKind::NoInput);
+        let mut changed = snapshot.as_ref().clone();
+        changed.macros[0].name = "Changed".into();
+        std::fs::write(directory.path().join(MKMACROS_FILE), serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        assert!(lifetime.source.prepare_radial(&identity, id).is_err());
+        store.save(changed).unwrap();
+        assert!(lifetime.source.prepare_radial(&identity, id).is_err());
     }
 
     #[::core::prelude::v1::test]

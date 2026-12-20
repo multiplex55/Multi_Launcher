@@ -5,6 +5,26 @@ use crate::commands::Command;
 use crate::universal_actions::{ActionId, ActionTarget, PersistedUniversalActionRef};
 use std::collections::BTreeMap;
 
+/// The published macro document observed when a radial frame was built.
+/// Pointer identity also distinguishes a replacement with identical contents.
+#[derive(Clone, Debug)]
+pub struct MacroDocumentSnapshot(std::sync::Arc<crate::mkmacro::model::MkMacroDocument>);
+
+impl MacroDocumentSnapshot {
+    pub fn new(document: std::sync::Arc<crate::mkmacro::model::MkMacroDocument>) -> Self {
+        Self(document)
+    }
+
+    pub fn matches(&self, document: &std::sync::Arc<crate::mkmacro::model::MkMacroDocument>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, document)
+    }
+}
+
+impl PartialEq for MacroDocumentSnapshot {
+    fn eq(&self, other: &Self) -> bool { self.matches(&other.0) }
+}
+impl Eq for MacroDocumentSnapshot {}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FrozenEntryId(pub String);
 
@@ -177,6 +197,7 @@ pub enum RuntimeTargetIdentity {
     Note {
         catalog_version: u64,
     },
+    MacroSnapshot { document: MacroDocumentSnapshot },
 }
 
 /// Versions for mutable catalogs whose rows can otherwise be rebound to a
@@ -478,6 +499,14 @@ mod tests {
     use super::*;
     use crate::actions::Action;
     use crate::universal_actions::{PersistableActionTargetRef, action_ids};
+
+    #[test]
+    fn macro_snapshot_rejects_identical_republication() {
+        let document = std::sync::Arc::new(crate::mkmacro::model::MkMacroDocument::default());
+        let receipt = MacroDocumentSnapshot::new(document.clone());
+        assert!(receipt.matches(&document));
+        assert!(!receipt.matches(&std::sync::Arc::new(document.as_ref().clone())));
+    }
 
     fn candidate(id: &str) -> DynamicCandidate {
         DynamicCandidate {

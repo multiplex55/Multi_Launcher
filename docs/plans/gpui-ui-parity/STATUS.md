@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Radial draft preview and saved actions
+
+G20 adds embedded static draft preview and a guarded native preview lease. An early native update failure retires only the exact live lease with a strictly newer sequence before failure clears frontend exclusivity. Production invocation is suppressed during native preview. Checked dynamic macro and note reveal uses source identity, with macro enablement checked through preparation and dispatch. Saved macro execution carries the exact external keyboard target captured at radial preparation through reveal or direct dispatch; missing targets are rejected. Static re-review cleared both corrections.
+
+Combined focused Nextest passed 357/357 after a test-only boxed Note Editor fixture correction and an elevated PDF filesystem check. Interactive embedded cascades, animation and live refresh, prompted snippets, remaining active asynchronous query owners, native focus and visual evidence, and formal acceptance remain pending. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)
+
 ## Radial runtime R1 and MkMacro visual conditions
 
 G20 R1 connects the persisted radial document and routes to a single active invocation. Hook admission preserves passive playback, and legacy polling uses only the authoritative shared route. Controller wake, session, notice, feedback, Show/Close and failure fallback are wired. Preparation is refused and retired until the R2 GPUI preparation, deferred and dispatch bridge is available. Startup uses one validated document and sequence snapshot with disabled and invalid safeguards. R2, Designer, native evidence and formal acceptance remain pending.
@@ -283,14 +289,14 @@ G20 projects retained dynamic catalogs including dashboard status rows. Clipboar
 
 ## Radial checked dispatch and Designer foundation
 
-G20 adds checked window switching, clipboard copying and plain or automatic snippet copying using original invocation foreground identity, source receipts and shared completion bookkeeping. The retained Designer opens through Edit and Skins and uses the shared authoring session, stable-ID editing, guarded deletion and persistence. Static re-review cleared dispatch identity, completion and stale property buffer findings. Focused verification is running. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview, visual and formal acceptance remain pending.
+G20 adds checked window switching, clipboard copying and plain or automatic snippet copying using original invocation foreground identity, source receipts and shared completion bookkeeping. The retained Designer opens through Edit and Skins and uses the shared authoring session, stable-ID editing, guarded deletion and persistence. Static re-review cleared dispatch identity, completion and stale property buffer findings. Focused verification is recorded in the validation log. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview, visual and formal acceptance remain pending.
 Focused Nextest passed 205/205 after correcting Designer rename_menu argument and view.update return types. Native acceptance remains pending. [Receipt](VALIDATION_LOG.md#radial-designer-and-checked-dispatch)
 
 ## Skin authoring and automatic query resolution
 
 G20 shares skin editing operations with the legacy editor. GPUI supports skin creation, duplication, guarded deletion, assignment, inherited style editing and managed asset import. Picker ownership guards closure and commit. Static review cleared parent-style resolution and picker lifetime findings.
 
-ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
+ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is recorded in the validation log. Native, visual and formal acceptance remain pending.
 
 Focused Nextest passed 277/277 after compilation corrections. [Receipt](VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native, visual and formal acceptance remain pending.
 
@@ -301,3 +307,7 @@ The GPUI Designer exposes checked package and legacy import previews, reviewed c
 ExecuteFirst uses retained provider projections and foreground publication gates where owner receipts are available. History uses an isolated checked projection. Stateful terminal owners requiring their own receipts still fall back to manual search. Focused verification is running; no new test receipt or acceptance decision is recorded. Prompted snippet, macro and note dispatch, embedded/native preview, native and visual evidence, and formal acceptance remain pending. See the [Designer](gui/radial-designer.md), [runtime](gui/radial-runtime.md) and [G20](goals/G20-radial-interfaces.md) records.
 
 G20 verification update — initial broad run passed 210/214 with four fixture failures. Reviewed corrections passed the four-test focused rerun 4/4. The broad filter was not rerun. See the [actual receipts](VALIDATION_LOG.md#radial-package-and-retained-query-verification). Remaining gates are unchanged.
+
+G20 committed broad rerun passed 214/214 on clean `914fb37381318d446cd13109e03372310b5c80e4`. The prior broad rerun gap is closed. See [verification receipts](VALIDATION_LOG.md#radial-package-and-retained-query-verification). Native, visual and formal acceptance and the remaining implementation gates are pending.
+
+G20 draft preview and checked macro/note dispatch passed 357/357 focused tests with elevated filesystem access. The initial run exposed a Note Editor test stack overflow and a sandbox PDF rename error. The test-only fixture was boxed and the PDF test passed outside the sandbox without source changes. [Receipt](VALIDATION_LOG.md#radial-draft-preview-and-saved-actions). Interactive embedded preview, prompted snippets, remaining asynchronous owners, native and visual evidence, and formal acceptance remain pending.

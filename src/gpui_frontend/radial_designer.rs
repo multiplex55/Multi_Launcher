@@ -8,6 +8,7 @@ use multi_launcher::radial::model::{ActionBinding, CellContent, Control, Dynamic
 
 mod appearance;
 mod packages;
+mod preview;
 
 pub(super) struct Designer {
     root: WeakEntity<RootWindow>,
@@ -28,6 +29,7 @@ pub(super) struct Designer {
     style_field: Option<appearance::FieldSelection>,
     style_picker: Option<Arc<()>>,
     packages: packages::PackageControls,
+    preview: preview::Preview,
     admission: Arc<crate::gpui_restart::RestartAdmission>,
 }
 
@@ -45,13 +47,13 @@ impl Designer {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
         let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), admission }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
         match request {
             Ok(request) => {
-                let pending = self.session.pending_request;
+                let pending = self.session.pending_request.or(self.session.pending_native_preview);
                 if let Err(error) = self.client.send(request) {
                     if let Some(pending) = pending {
                         self.session.reconcile_request_delivery_failure(pending, format!("{error:?}"));
@@ -82,7 +84,9 @@ impl Designer {
             if accepted { self.finish_package_reply(receipt, cx); }
         }
         if changed { cx.notify(); }
-        !self.session.is_closed() || self.style_picker.is_some()
+        self.poll_preview(cx);
+        self.poll_native_preview(cx);
+        !self.retired && (!self.session.is_closed() || self.style_picker.is_some() || self.native_preview_active())
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
@@ -99,6 +103,11 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_preview_active() {
+            self.close_after_native_preview(cx);
+            self.status = Some("Stopping native preview before closing.".into());
+            return;
+        }
         if self.style_picker.is_some() {
             self.status = Some("Wait for the media picker to finish.".into());
             cx.notify();
@@ -114,7 +123,7 @@ impl Designer {
     }
 
     fn discard_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.pending_request.is_some() || self.style_picker.is_some() { return; }
+        if self.session.pending_request.is_some() || self.style_picker.is_some() || self.native_preview_active() { return; }
         match self.session.request_commit(CommitDisposition::RevertAppliedAndClose) {
             Err(authoring::AuthoringError::NothingToRevert) => {
                 self.retire(cx);
@@ -180,6 +189,11 @@ impl Designer {
     }
 
     fn commit(&mut self, disposition: CommitDisposition, cx: &mut Context<Self>) {
+        if self.native_preview_active() {
+            self.stop_native_preview(cx);
+            self.status = Some("Stop the native preview before applying or saving.".into());
+            return;
+        }
         if self.style_picker.is_some() {
             self.status = Some("Wait for the media picker to finish.".into());
             cx.notify();
@@ -279,7 +293,7 @@ impl Render for Designer {
         if self.property_receipt != self.session.selection.clone().map(|selection| (selection, self.session.generation)) {
             self.refresh_property_fields(window, cx);
         }
-        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && !self.admission.is_fenced();
+        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
@@ -523,6 +537,7 @@ impl Render for Designer {
             })));
         }
         if ready { panel = panel.child(self.package_panel(cx)); }
+        panel = panel.child(self.preview_panel(ready, cx));
         if self.package_review_pending() {
             panel = panel.child(Button::new("cancel-package-review").label("Cancel import preview")
                 .on_click(cx.listener(|view, _, _, cx| view.cancel_package_review(cx))));

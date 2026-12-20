@@ -103,7 +103,7 @@ Focused Nextest passed 205/205 after Designer compilation corrections. Native ac
 
 G20 shares skin editing operations with the legacy editor. GPUI supports skin creation, duplication, guarded deletion, assignment, inherited style editing and managed asset import. Picker ownership guards closure and commit. Static review cleared parent-style resolution and picker lifetime findings.
 
-ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
+ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is recorded in the validation log. Native, visual and formal acceptance remain pending.
 
 Focused Nextest passed 277/277 after compilation corrections. [Receipt](../VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native acceptance and full provider coverage remain pending.
 
@@ -111,6 +111,16 @@ Focused Nextest passed 277/277 after compilation corrections. [Receipt](../VALID
 
 Designer package controls support checked .mlradial and Radify/RM4 previews, reviewed create-new or backup-confirmed replacement, persisted menu and skin export, and explicit sound audition and stop. Session, selection, generation and baseline receipts fence asynchronous delivery. Preview alone leaves the draft unchanged.
 
-ExecuteFirst uses retained provider projections, isolated history and foreground publication gates before ranking. Stateful owners without a usable receipt still require manual search. Active stateful terminal adapters, prompted snippet, macro and note dispatch, embedded/native preview, native and visual verification, and formal acceptance remain pending. Focused verification is running.
+ExecuteFirst uses retained provider projections, isolated history and foreground publication gates before ranking. Stateful owners without a usable receipt still require manual search. Active stateful terminal adapters, prompted snippet, macro and note dispatch, embedded/native preview, native and visual verification, and formal acceptance remain pending. Focused verification is recorded in the validation log.
 
 Verification recorded 210/214 on the initial broad run and 4/4 on the focused rerun after reviewed fixture corrections. The broad filter was not rerun. See the [receipts](../VALIDATION_LOG.md#radial-package-and-retained-query-verification). Native, visual and formal acceptance remain pending.
+
+The committed broad rerun passed 214/214 on clean `914fb37381318d446cd13109e03372310b5c80e4`. See the [verification receipts](../VALIDATION_LOG.md#radial-package-and-retained-query-verification). Native, visual and formal acceptance remain pending.
+
+## Draft preview and saved actions
+
+The Designer embeds a static draft preview and owns a native preview lease. Production invocation is suppressed during native preview. An early native update failure retires the exact live lease with a strictly newer sequence before frontend exclusivity is cleared. Static re-review cleared the correction covered by `stale_baseline_update_retires_only_the_exact_live_lease`.
+
+Dynamic macro and note reveal checks source identity. Macro enablement is checked during projection, identity validation, dispatch and before and after preparation. Saved macro execution carries the external keyboard target captured at radial preparation through Reveal or direct execution. `KeyboardRun::capture_radial` rejects a missing target and does not consult an unrelated global reveal origin. Static re-review cleared the correction.
+
+Combined focused Nextest passed 357/357 after a test-only boxed Note Editor fixture correction and an elevated PDF filesystem check. Interactive embedded cascades, animation and live refresh, prompted snippets, remaining active asynchronous query owners, native focus and visual evidence, and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)

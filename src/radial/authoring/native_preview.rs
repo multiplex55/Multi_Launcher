@@ -608,6 +608,26 @@ impl NativePreviewCoordinator {
         }
     }
 
+    /// An update failure is terminal for the caller's previous lease. Retire
+    /// that exact host before returning a failure that clears the editor's
+    /// lease and permits competing production invocation. A delayed failure
+    /// must never retire a newer preview or another editor's host.
+    pub fn retire_failed_update(
+        &mut self,
+        previous: &NativePreviewLease,
+        generation: DraftGeneration,
+        request_id: AuthoringRequestId,
+    ) {
+        let sequence = (generation, request_id);
+        if self.active_lease().as_ref() != Some(previous)
+            || self.newest.get(&previous.editor_session).is_some_and(|newest| sequence <= *newest)
+        {
+            return;
+        }
+        self.stop(previous.editor_session, generation, request_id);
+        self.cancel_all();
+    }
+
     pub fn cancel_all(&mut self) {
         self.stop_active(CloseReason::SettingsReload);
         let _ = self.sync_tooltip_deadline();
@@ -2632,6 +2652,31 @@ mod tests {
                 crate::radial::render::VectorPrimitive::Tooltip { .. }
             )
         }));
+    }
+
+    #[test]
+    fn stale_baseline_update_retires_only_the_exact_live_lease() {
+        let (mut coordinator, commands, _) = coordinator();
+        let document = Arc::new(RadialDocument::starter());
+        let menu = document.default_menu_id.clone();
+        let previous = coordinator.start(
+            AuthoringSessionId(1), DraftGeneration(1), AuthoringRequestId(1),
+            document.clone(), menu.clone(), false,
+        ).unwrap().lease;
+
+        // The main service rejects a stale baseline before entering update;
+        // its terminal error must still close the exact previously live host.
+        coordinator.retire_failed_update(&previous, DraftGeneration(1), AuthoringRequestId(2));
+        assert!(coordinator.active_lease().is_none());
+        assert!(commands.lock().unwrap().iter().any(|command| matches!(command, NativeCommand::Close { .. })));
+
+        let newer = coordinator.start(
+            AuthoringSessionId(1), DraftGeneration(1), AuthoringRequestId(3),
+            document, menu, false,
+        ).unwrap().lease;
+        coordinator.retire_failed_update(&previous, DraftGeneration(1), AuthoringRequestId(4));
+        coordinator.retire_failed_update(&newer, DraftGeneration(1), AuthoringRequestId(2));
+        assert_eq!(coordinator.active_lease(), Some(newer));
     }
 
     #[test]

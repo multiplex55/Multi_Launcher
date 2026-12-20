@@ -6805,11 +6805,14 @@ fn main() -> anyhow::Result<()> {
                         sampled_context: result.sampled_context,
                         diagnostics: result.diagnostics,
                     })
-                    .unwrap_or_else(|message| AuthoringReply::Failed {
-                        id: request_id,
-                        generation: request_generation,
-                        editor_session,
-                        message,
+                    .unwrap_or_else(|message| {
+                        native_preview.retire_failed_update(&previous, request_generation, request_id);
+                        AuthoringReply::Failed {
+                            id: request_id,
+                            generation: request_generation,
+                            editor_session,
+                            message,
+                        }
                     }),
                 AuthoringRequest::StopNativePreview { editor_session, .. } => {
                     native_preview.stop(editor_session, request_generation, request_id);
