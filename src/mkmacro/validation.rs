@@ -949,7 +949,7 @@ fn analyze_document_with_context(
                     if p.consecutive_changed_frames.unwrap_or(1) == 0
                         || (p.timeout_ms > 0
                             && u64::from(p.consecutive_changed_frames.unwrap_or(1))
-                                > p.timeout_ms / p.poll_interval_ms.max(1) + 1)
+                                > (p.timeout_ms / p.poll_interval_ms.max(1)).saturating_add(1))
                     {
                         push(
                             &mut out,

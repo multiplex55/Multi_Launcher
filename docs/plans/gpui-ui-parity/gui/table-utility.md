@@ -13,6 +13,8 @@ Select `csv_command_is_typed_and_reserved_routes_fail_closed`, `table_dialog_ope
 
 The canonical session accepts a frontend-neutral wake callback. The worker retains its initial callback across close and reopen, publishes before notifying, and lets the same session owner drain progress and completion through `poll()`. GPUI Search opens distinct Table and CSV profiles in one retained attached view. Paired Windows verified explicit parsing, diagnostic feedback, filtering, sort order, row/column selection and retained profile switching. File input, clipboard, JSON, compact geometry and native hosting remain open. [Wake verification](../VALIDATION_LOG.md#p301-p302-table-session-worker-wake) · [Paired captures](../evidence/visual/table-utility/README.md#paired-windows-typed-workflow)
 
+Small and large file opening use guarded picker and parse receipts. File-backed navigation retains actual page boundaries. Save JSON binds the reviewed export and requires explicit overwrite confirmation. Both frontends share the stock atomic writer and source protection. Stale intents retire on changed basis or mount. The stock writer retains a filesystem race limitation between validation and publication. Native verification remains pending.
+
 ### Clipboard actions
 
 Explicit Paste Text updates the source. Copy Selected supports CSV, TSV and JSON with header and JSON shape controls. Copy Previous Valid CSV retains its explicit prior-basis eligibility. Completion rechecks mount, basis and restart admission. Automatic JSON fallback reports its reason. File Open/Save remains pending. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)

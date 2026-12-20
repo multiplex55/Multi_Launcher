@@ -14,6 +14,8 @@ Select `macro_hotkey_picker_inherits_retained_parent_and_rejects_retired_origin`
 
 The checked picker supplies typed matcher fields to WindowActivate, WindowClose and WindowWait drafts. Shared validation covers regex and wait values with redacted diagnostics. Native picker interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
 
+Visual action matcher requests bind the exact window or client-area region mode alongside the current field receipt. Changing mode retires the request.
+
 ### Move and state drafts
 
 The checked picker also serves move/resize and window-state drafts. Delivery checks the current action kind, field shape and retained mount. Native interaction remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)

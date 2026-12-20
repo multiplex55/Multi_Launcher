@@ -2580,6 +2580,84 @@ impl Pane {
     }
 
     #[inline(never)]
+    fn visual_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let enabled = self.interactive(cx);
+        let draft = editor.comment.entity_id();
+        let field = |index: usize, label: &'static str| {
+            div().id(("mkmacro-visual-field", index as u64)).flex().flex_col().gap_1()
+                .child(Label::new(label).id("label"))
+                .child(div().w(px(280.)).max_w_full().child(
+                    Input::new(&editor.fields[index]).aria_label(label).disabled(!enabled)))
+        };
+        let choice = |index: usize, label: &'static str, choices: &'static [&'static str], cx: &mut Context<Self>| {
+            let current = editor.fields[index].read(cx).value().to_string();
+            div().id(("mkmacro-visual-choice", index as u64)).flex().flex_col().gap_1()
+                .child(Label::new(label).id("label"))
+                .child(div().flex().flex_wrap().gap_1().children(choices.iter().enumerate().map(|(option, &value)| {
+                    Button::new(("option", option as u64)).label(value).small()
+                        .disabled(!enabled || current == value)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if !pane.interactive(cx) { return; }
+                            let Some(editor) = pane.editor.as_ref().filter(|e| e.comment.entity_id() == draft) else { return; };
+                            editor.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
+                            pane.region_capture_error = None;
+                            cx.notify();
+                        }))
+                })))
+        };
+        let region = editor.fields[4].read(cx).value().to_string();
+        let mut form = div().id("mkmacro-visual-action").flex().flex_col().items_start().gap_2()
+            .child(choice(4, "Search region", &["Desktop", "Monitor", "Rectangle", "Window", "Client Area"], cx));
+        match region.as_str() {
+            "Monitor" => {
+                form = form.child(field(5, "Monitor index"))
+                    .child(Button::new("mkmacro-visual-preview-monitor").label("Preview Region").small().disabled(!enabled)
+                        .on_click(cx.listener(|pane, _, window, cx| pane.begin_region(false, window, cx))));
+            }
+            "Rectangle" => {
+                form = form.children(["X", "Y", "Width", "Height"].into_iter().enumerate().map(|(i, label)| field(i, label)))
+                    .child(div().flex().gap_2().children(
+                        [("select", "Select Region", true), ("preview", "Preview Region", false)].map(|(id, label, select)| {
+                            Button::new(id).label(label).small().disabled(!enabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| pane.begin_region(select, window, cx)))
+                        })));
+            }
+            "Window" | "Client Area" => {
+                let kind = if matches!(editor.payload, action_draft::Payload::Screenshot(_)) {
+                    action_draft::Kind::CaptureScreenshot
+                } else {
+                    action_draft::Kind::WaitForVisualChange
+                };
+                form = form.child(self.visual_window_picker_trigger(kind, region == "Client Area", enabled, cx));
+                form = form.children(["Executable", "Title contains", "Title regex", "Class"]
+                    .into_iter().enumerate().map(|(i, label)| field(i + 6, label)));
+            }
+            _ => {}
+        }
+        match &editor.payload {
+            action_draft::Payload::Screenshot(_) => {
+                form = form.child(choice(10, "Destination", &["File", "Clipboard", "Both"], cx));
+                if editor.fields[10].read(cx).value().as_str() != "Clipboard" {
+                    form = form.child(field(11, "File path")).child(choice(12, "Format", &["PNG", "JPEG", "BMP"], cx))
+                        .child(choice(13, "Existing file", &["Error", "Overwrite", "Unique"], cx))
+                        .child(field(14, "Path output variable (optional)"));
+                }
+            }
+            action_draft::Payload::VisualWait(_) => {
+                form = form.child(field(15, "Timeout (ms, 0 = unlimited)"))
+                    .child(field(16, "Poll interval (ms)")).child(field(17, "Change threshold (%)"))
+                    .child(field(18, "Pixel tolerance (optional)")).child(field(19, "Consecutive changed frames (optional)"));
+            }
+            _ => return Empty.into_any_element(),
+        }
+        if let Some(error) = self.region_capture_error.as_deref() {
+            form = form.child(Label::new(error.to_owned()).id("visual-capture-error"));
+        }
+        form.into_any_element()
+    }
+
+    #[inline(never)]
     fn clipboard_prompt_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return Empty.into_any_element(); };
         let enabled = self.interactive(cx);
@@ -2901,6 +2979,8 @@ impl Pane {
                     self.mouse_move_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
                     self.mouse_drag_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)) {
+                    self.visual_action_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)
                 } else if matches!(delay.payload, action_draft::Payload::DesktopGoTo(_)) {

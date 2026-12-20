@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Table files and MkMacro visual actions
+
+G16 opens small and file-backed tables with actual page boundaries. Guarded native pickers, parse and save receipts retire when stale. Save JSON shares the stock atomic writer and source protection with explicit overwrite confirmation.
+
+G19 adds typed CaptureScreenshot and WaitForVisualChange drafts, all region variants, stock numeric bounds, safe settling calculations and guarded window, client and rectangle pickers. Indexed monitor preview is available. Monitor list refresh and nonrectangle previews remain pending.
+
+Focused Nextest passed 179/179. Native, visual and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#table-files-and-mkmacro-visual-actions)
+
 ## Table Utility clipboard and MkMacro virtual desktops
 
 G16 Table Utility supports explicit Paste Text, Copy Selected CSV/TSV/JSON and Copy Previous Valid CSV. Export receipts guard current or prior basis, mount and restart admission. Header and JSON shape controls and automatic JSON fallback feedback are available. File Open/Save remains pending.

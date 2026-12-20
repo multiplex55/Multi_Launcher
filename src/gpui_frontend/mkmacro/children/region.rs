@@ -10,6 +10,7 @@ pub(super) struct RegionPick {
     native: NativeWindow,
     draft: gpui::EntityId,
     fields: [(Entity<InputState>, String); 4],
+    visual_monitor: Option<(Entity<InputState>, String)>,
     operation: RegionOverlayOperation,
     selecting: bool,
 }
@@ -39,7 +40,15 @@ impl RegionPick {
             })
             && pane.editor.as_ref().is_some_and(|editor| {
                 editor.comment.entity_id() == self.draft
-                    && matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_))
+                    && (matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_))
+                        || (matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_))
+                            && if let Some((field, value)) = &self.visual_monitor {
+                                editor.fields[4].read(cx).value().as_str() == "Monitor"
+                                    && editor.fields.get(5) == Some(field)
+                                    && field.read(cx).value().as_str() == value.as_str()
+                            } else {
+                                editor.fields[4].read(cx).value().as_str() == "Rectangle"
+                            }))
                     && self
                         .fields
                         .iter()
@@ -84,7 +93,7 @@ impl Pane {
         true
     }
 
-    fn begin_region(&mut self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_region(&mut self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(cx)
             || !self.in_host(window)
             || !self.mount.is_current()
@@ -120,7 +129,10 @@ impl Pane {
         let Some(editor) = self
             .editor
             .as_ref()
-            .filter(|editor| matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_)))
+            .filter(|editor| matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_))
+                || (matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_))
+                    && (editor.fields[4].read(cx).value().as_str() == "Rectangle"
+                        || (!select && editor.fields[4].read(cx).value().as_str() == "Monitor"))))
         else {
             return;
         };
@@ -136,7 +148,23 @@ impl Pane {
             return;
         }
         self.region_capture_error = None;
-        let rect = if select {
+        let visual_monitor = if matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_))
+            && editor.fields[4].read(cx).value().as_str() == "Monitor"
+        {
+            let field = editor.fields[5].clone();
+            let value = field.read(cx).value().to_string();
+            Some((field, value))
+        } else { None };
+        let rect = if let Some((_, index)) = &visual_monitor {
+            let index = index.parse::<usize>().ok();
+            match multi_launcher::mkmacro::monitor_descriptors() {
+                Ok(monitors) => match monitors.into_iter().find(|monitor| Some(monitor.index) == index) {
+                    Some(monitor) => Some(monitor.bounds),
+                    None => { self.region_error("Selected monitor is unavailable.".into(), cx); return; }
+                },
+                Err(_) => { self.region_error("Monitor information is unavailable.".into(), cx); return; }
+            }
+        } else if select {
             None
         } else {
             match action_draft::compose_region_rect(std::array::from_fn(|index| {
@@ -186,6 +214,7 @@ impl Pane {
             native,
             draft,
             fields,
+            visual_monitor,
             operation,
             selecting: select,
         };

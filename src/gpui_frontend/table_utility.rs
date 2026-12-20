@@ -4,7 +4,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::select::SelectItem;
 use multi_launcher::table_utility::{
     DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
-    TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
+    TableFileParseOptions, TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
     TableSortDirection, TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
 };
 use multi_launcher::table_utility_session::{
@@ -38,6 +38,14 @@ pub(super) struct TableUtilityView {
     diagnostics: bool,
     clipboard: Arc<dyn ClipboardBackend>,
     pending_copy: Option<(TableExportOperation, Basis)>,
+    picker: Option<(u64, Basis)>,
+    pending_save: Option<(TableExportOperation, Basis, std::path::PathBuf)>,
+    pending_overwrite: Option<(Basis, std::path::PathBuf, multi_launcher::table_utility_session::TableExportReceipt)>,
+    saving: bool,
+    next_picker: u64,
+    active_picker: Option<u64>,
+    file_history: Vec<u64>,
+    file_history_basis: Option<(TableSourceRevision, TableViewRevision)>,
     include_headers: bool,
     json_shape: TableJsonShape,
 }
@@ -45,6 +53,7 @@ pub(super) struct TableUtilityView {
 struct Editors {
     receipt: MountReceipt,
     host: WindowId,
+    display_revision: u64,
     source: Entity<TextareaState>,
     filter: Entity<InputState>,
     delimiter: Entity<SelectState<Vec<Setting>>>,
@@ -138,7 +147,12 @@ enum Action {
     Sort(usize),
     Column(usize, bool),
     Row(TableRowId, bool),
+    FilePage(u64),
+    FileRow(multi_launcher::table_utility::TableFileRowId, bool),
     Paste,
+    OpenFile(bool),
+    SaveJson,
+    ConfirmOverwrite(bool),
     Copy(TableExportKind),
     CopyPreviousCsv,
     Headers(bool),
@@ -164,7 +178,9 @@ impl TableUtilityView {
                     .update(cx, |view, cx| {
                         if view.is_open() {
                             view.session.poll();
+                            view.retire_stale_file_intents();
                             view.finish_copy();
+                            view.finish_save(cx);
                             cx.notify();
                         }
                     })
@@ -188,6 +204,14 @@ impl TableUtilityView {
             diagnostics: false,
             clipboard: Arc::new(ArboardClipboardBackend),
             pending_copy: None,
+            picker: None,
+            pending_save: None,
+            pending_overwrite: None,
+            saving: false,
+            next_picker: 0,
+            active_picker: None,
+            file_history: Vec::new(),
+            file_history_basis: None,
             include_headers: false,
             json_shape: TableJsonShape::Auto,
         }
@@ -212,12 +236,16 @@ impl TableUtilityView {
             .open_with_wake(Arc::new(move || signal.notify()))?;
         let receipt = self.owner.attach();
         self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        self.retire_stale_file_intents();
         cx.notify();
         Ok(receipt)
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.pending_copy = None;
+        self.picker = None;
+        self.pending_save = None;
+        self.pending_overwrite = None;
         self.owner.retire();
         self.editors = None;
         self.session.close();
@@ -253,7 +281,7 @@ impl TableUtilityView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.admission.is_fenced()
+        if self.admission.is_fenced() || self.saving
             || !self.editors.as_ref().is_some_and(|e| {
                 e.host == window.window_handle().window_id() && presentation.current(&e.receipt)
             })
@@ -422,6 +450,7 @@ impl TableUtilityView {
         Editors {
             receipt,
             host: window.window_handle().window_id(),
+            display_revision: self.session.snapshot().source_display_revision,
             source,
             filter,
             delimiter,
@@ -440,6 +469,15 @@ impl TableUtilityView {
             return;
         }
         match action {
+            Action::OpenFile(large) => self.choose_file(basis, Some(large), window, cx),
+            Action::SaveJson => self.choose_file(basis, None, window, cx),
+            Action::ConfirmOverwrite(confirm) => {
+                if let Some((captured, target, receipt)) = self.pending_overwrite.take() {
+                    if confirm && captured == basis && self.session.export_receipt_is_current(&receipt) {
+                        self.publish_json(captured, target, receipt, true, cx);
+                    } else { self.session.set_message("JSON replacement cancelled or table changed."); }
+                }
+            },
             Action::Paste => match paste_source(&mut self.session, self.clipboard.as_ref()) {
                 Ok(()) => {
                     let source = if self.session.snapshot().source_is_editable() {
@@ -497,6 +535,24 @@ impl TableUtilityView {
             Action::Diagnostics => self.diagnostics = !self.diagnostics,
             Action::Column(index, selected) => self.session.set_column_selected(index, selected),
             Action::Row(id, selected) => self.session.set_row_selected(id, selected),
+            Action::FileRow(id, selected) => self.session.set_file_row_selected(id, selected),
+            Action::FilePage(start) => {
+                let snapshot = self.session.snapshot();
+                if let Some(page) = snapshot.file_page.as_ref() {
+                    let previous = self.file_history.last().copied();
+                    let current = page.start_row();
+                    if !snapshot.file_page_pending && (start == page.next_row() || previous == Some(start)) {
+                        match self.session.request_file_page(start) {
+                            Ok(()) => {
+                                record_file_page_navigation(&mut self.file_history, current, start);
+                                let snapshot = self.session.snapshot();
+                                self.file_history_basis = Some((snapshot.source_revision, snapshot.view_revision));
+                            },
+                            Err(message) => self.session.set_message(message),
+                        }
+                    }
+                }
+            },
             Action::Sort(column) => {
                 let descending = self.session.view_options().sort.is_some_and(|sort| {
                     sort.column == column && sort.direction == TableSortDirection::Ascending
@@ -515,6 +571,151 @@ impl TableUtilityView {
         cx.notify();
     }
 
+    fn retire_stale_file_intents(&mut self) {
+        let snapshot = self.session.snapshot();
+        let mount = self.editors.as_ref().map(|editors| &editors.receipt);
+        let fenced = self.admission.is_fenced();
+        if self.picker.as_ref().is_some_and(|(_, basis)| !copy_basis_current(*basis, &snapshot, mount, fenced)) {
+            self.picker = None;
+        }
+        if self.pending_save.as_ref().is_some_and(|(_, basis, _)| !copy_basis_current(*basis, &snapshot, mount, fenced)) {
+            self.pending_save = None;
+        }
+        if self.pending_overwrite.as_ref().is_some_and(|(basis, _, receipt)| !copy_basis_current(*basis, &snapshot, mount, fenced)
+            || !self.session.export_receipt_is_current(receipt)) {
+            self.pending_overwrite = None;
+            self.session.set_message("The table changed; the captured JSON export was discarded.");
+        }
+        let history_basis = (snapshot.source_revision, snapshot.view_revision);
+        if self.file_history_basis != Some(history_basis) {
+            self.file_history.clear();
+            self.file_history_basis = Some(history_basis);
+        }
+    }
+
+    fn choose_file(&mut self, basis: Basis, large: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() || self.pending_overwrite.is_some() || self.saving {
+            return;
+        }
+        let Some(native) = checked_active_dialog_owner(window).ok().flatten() else { return };
+        let Some(permit) = self.admission.admit() else { return };
+        let Some(editors) = &self.editors else { return };
+        let receipt = editors.receipt.clone();
+        let worker_receipt = receipt.clone();
+        let host = window.window_handle();
+        let admission = self.admission.clone();
+        self.next_picker = self.next_picker.wrapping_add(1);
+        let attempt = self.next_picker;
+        self.picker = Some((attempt, basis));
+        self.active_picker = Some(attempt);
+        let picker = rfd::FileDialog::new().set_parent(&*window);
+        let shape = self.json_shape;
+        let task = cx.background_executor().spawn(async move {
+            if !worker_receipt.is_current() || admission.is_fenced()
+                || !native_window_is_valid(native)
+                || current_foreground_identity() != Some(native.identity) {
+                return None;
+            }
+            if large.is_some() {
+                picker.add_filter("Delimited text", &["csv", "tsv", "txt"]).pick_file()
+            } else { picker.add_filter("JSON", &["json"]).save_file() }
+        });
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let selected = task.await;
+            let Some(entity) = weak.upgrade() else { return };
+            let delivered = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                if view.active_picker == Some(attempt) { view.active_picker = None; }
+                if view.picker != Some((attempt, basis)) { return; }
+                view.picker = None;
+                if checked_native_window(window).ok().flatten() == Some(native)
+                    && view.editors.as_ref().is_some_and(|editors| editors.host == window.window_handle().window_id())
+                    && copy_basis_current(basis, &view.session.snapshot(),
+                        view.editors.as_ref().map(|editors| &editors.receipt), view.admission.is_fenced())
+                    && let Some(path) = selected {
+                    if let Some(large) = large {
+                        if let Err(message) = request_open_file(&mut view.session, view.profile, path, large) {
+                            view.session.set_message(message);
+                        }
+                    } else if view.json_shape == shape {
+                        match view.session.request_export(TableExportKind::Json(shape), false) {
+                            Ok(operation) => view.pending_save = Some((operation, basis, path)),
+                            Err(message) => view.session.set_message(message),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if delivered.is_err() {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.active_picker == Some(attempt) { view.active_picker = None; }
+                    if view.picker == Some((attempt, basis)) { view.picker = None; }
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+    fn finish_save(&mut self, cx: &mut Context<Self>) {
+        let Some((operation, basis, target)) = self.pending_save.take() else { return; };
+        if let Some(receipt) = self.session.take_export_receipt(operation) {
+            if copy_basis_current(basis, &self.session.snapshot(),
+                self.editors.as_ref().map(|editors| &editors.receipt), self.admission.is_fenced())
+                && self.session.export_receipt_is_current(&receipt) {
+                self.publish_json(basis, target, receipt, false, cx);
+            } else {
+                self.session.set_message("The selected table changed before it could be saved.");
+            }
+        } else if self.session.snapshot().export_pending == Some(operation) {
+            self.pending_save = Some((operation, basis, target));
+        }
+    }
+
+    fn publish_json(&mut self, basis: Basis, target: std::path::PathBuf,
+        receipt: multi_launcher::table_utility_session::TableExportReceipt,
+        overwrite: bool, cx: &mut Context<Self>) {
+        use multi_launcher::table_utility::publication::{SaveOutcome, resolve_target, save_export_target};
+        if self.saving || !copy_basis_current(basis, &self.session.snapshot(),
+            self.editors.as_ref().map(|editors| &editors.receipt), self.admission.is_fenced())
+            || !self.session.export_receipt_is_current(&receipt) { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let mount = self.editors.as_ref().unwrap().receipt.clone();
+        let worker_mount = mount.clone();
+        let source = self.session.snapshot().source_path;
+        let admission = self.admission.clone();
+        let output = receipt.clone();
+        self.saving = true;
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            if !worker_mount.is_current() || admission.is_fenced() {
+                return Err("The table mount retired before saving.".to_owned());
+            }
+            let target = resolve_target(&target)?;
+            let TableExportPayload::Json(json) = output.payload.as_ref() else {
+                return Err("The selected output is not JSON.".into());
+            };
+            let outcome = save_export_target(source.as_deref(), &target, json.text.as_bytes(), overwrite)?;
+            Ok((outcome, target))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.saving = false;
+                if copy_basis_current(basis, &view.session.snapshot(),
+                    view.editors.as_ref().map(|editors| &editors.receipt), view.admission.is_fenced()) {
+                    match result {
+                        Ok((SaveOutcome::Saved, _)) => view.session.set_message("Saved the selected table as JSON."),
+                        Ok((SaveOutcome::OverwriteRequired, target)) => {
+                            view.pending_overwrite = Some((basis, target, receipt));
+                            view.session.set_message("The file exists. Confirm replacement to continue.");
+                        }
+                        Err(message) => view.session.set_message(message),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
     fn finish_copy(&mut self) {
         let Some((operation, basis)) = self.pending_copy else {
             return;
@@ -560,9 +761,9 @@ impl TableUtilityView {
         basis: Basis,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ready = snapshot.can_export() && self.pending_copy.is_none();
+        let ready = snapshot.can_export() && self.active_picker.is_none() && self.pending_copy.is_none() && self.pending_save.is_none() && !self.saving && self.pending_overwrite.is_none() && self.picker.is_none();
         let mut controls = div().flex().flex_wrap().items_center().gap_2();
-        let mut button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
+        let button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
             Button::new(id)
                 .small()
                 .label(label)
@@ -571,7 +772,9 @@ impl TableUtilityView {
                     view.apply(basis, action, window, cx);
                 }))
         };
-        controls = controls.child(button("table-paste", "Paste Text", true, Action::Paste));
+        controls = controls.child(button("table-paste", "Paste Text", true, Action::Paste))
+            .child(button("table-open-file", "Open File", self.active_picker.is_none() && self.picker.is_none(), Action::OpenFile(false)))
+            .child(button("table-open-large", "Open Large File", self.active_picker.is_none() && self.picker.is_none(), Action::OpenFile(true)));
         if self.profile.is_csv() {
             if let Some(document) = &snapshot.document {
                 controls = controls.child(button(
@@ -638,7 +841,13 @@ impl TableUtilityView {
                 Action::JsonShape(shape),
             ));
         }
+        if self.pending_overwrite.is_some() {
+            controls = controls.child("Destination exists. Replace?")
+                .child(button("table-replace-json", "Replace JSON", true, Action::ConfirmOverwrite(true)))
+                .child(button("table-cancel-json", "Cancel", true, Action::ConfirmOverwrite(false)));
+        }
         controls
+            .child(button("table-save-json", "Save JSON As", ready && (self.json_shape != TableJsonShape::Objects || objects_available), Action::SaveJson))
             .child(button(
                 "table-copy-json",
                 "Copy JSON",
@@ -649,6 +858,34 @@ impl TableUtilityView {
     }
 }
 
+fn record_file_page_navigation(history: &mut Vec<u64>, current: u64, requested: u64) {
+    if history.last().copied() == Some(requested) {
+        history.pop();
+    } else {
+        history.push(current);
+    }
+}
+
+fn request_open_file(session: &mut TableUtilitySession, profile: TableUtilityProfile, path: std::path::PathBuf, large: bool) -> Result<(), String> {
+    let options = session.parse_options();
+    let detected = path.extension().and_then(|ext| ext.to_str()).and_then(|ext| {
+        if ext.eq_ignore_ascii_case("csv") { Some(TableDelimiter::Comma) }
+        else if ext.eq_ignore_ascii_case("tsv") { Some(TableDelimiter::Tab) }
+        else { None }
+    });
+    let delimiter = if profile.is_csv() {
+        detected.map(DelimiterChoice::Explicit).unwrap_or(options.delimiter)
+    } else { options.delimiter };
+    if large {
+        session.request_file_backed_source(path, TableFileParseOptions {
+            profile, delimiter, has_header: options.has_header,
+            strict_width: options.row_width == RowWidthPolicy::Strict,
+        })
+    } else {
+        if delimiter != options.delimiter { session.set_delimiter(delimiter); }
+        session.request_file_read(path)
+    }
+}
 fn copy_basis_current(
     basis: Basis,
     snapshot: &TableSessionSnapshot,
@@ -899,6 +1136,35 @@ impl TableUtilityView {
 
     #[inline(never)]
     fn grid(&self, s: &TableSessionSnapshot, basis: Basis, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(source) = s.accepted_source.as_ref().and_then(|source| source.file_source()) {
+            let mut body = div().flex().flex_col().gap_1().child(format!("{} rows · {} columns", source.row_count(), source.column_count()));
+            let Some(page) = s.file_page.as_ref() else { return body.child("Loading file page…").into_any_element(); };
+            let start = page.start_row();
+            let next = page.next_row();
+            let previous = self.file_history.last().copied();
+            let navigation = div().flex().gap_2()
+                .child(Button::new("table-file-prev").small().label("Previous").disabled(previous.is_none() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| if let Some(previous) = previous { view.apply(basis, Action::FilePage(previous), window, cx) })))
+                .child(Button::new("table-file-next").small().label("Next").disabled(next >= source.row_count() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| view.apply(basis, Action::FilePage(next), window, cx))));
+            body = body.child(navigation);
+            let mut columns = div().id("table-file-columns").max_h(px(80.)).overflow_scroll().flex().gap_2();
+            for column in 0..source.column_count() {
+                let label = source.headers().and_then(|h| h.get(column)).and_then(Option::as_deref).unwrap_or("Column");
+                columns = columns.child(check(cx.entity().downgrade(), basis, format!("table-file-column-{column}"), format!("{label} {}", column + 1), s.selected_columns.contains(&column), move |selected| Action::Column(column, selected)));
+            }
+            body = body.child(columns);
+            let mut rows = div().id("table-file-page").max_h(px(350.)).overflow_scroll();
+            for (index, row) in page.rows().iter().enumerate() {
+                let id = row.id();
+                let mut cells = div().flex().gap_2().child(check(cx.entity().downgrade(), basis, format!("table-file-row-{}", start + index as u64), format!("Row {}", start + index as u64 + 1), s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)), move |selected| Action::FileRow(id, selected)));
+                for column in page.source_columns().iter().copied() {
+                    if let Some(cell) = row.cell_for_source_column(page, column) {
+                        cells = cells.child(div().w(px(160.)).overflow_hidden().child(bounded_cell_preview(cell, 128)));
+                    }
+                }
+                rows = rows.child(cells);
+            }
+            return body.child(rows).into_any_element();
+        }
         let (Some(doc), Some(projection)) = (&s.document, &s.projection) else {
             return div()
                 .child(if s.document.is_some() {
@@ -1022,6 +1288,17 @@ impl TableUtilityView {
 
 impl Render for TableUtilityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_stale_file_intents();
+        let display_revision = self.session.snapshot().source_display_revision;
+        if let Some(e) = &mut self.editors {
+            if e.display_revision != display_revision {
+                e.display_revision = display_revision;
+                let source = if self.session.snapshot().source_is_editable() { self.session.source().to_owned() } else { String::new() };
+                e.source.update(cx, |editor, cx| editor.set_value(source, window, cx));
+                let delimiter = Setting::Delimiter(self.session.parse_options().delimiter);
+                e.delimiter.update(cx, |editor, cx| editor.set_selected_value(&delimiter, window, cx));
+            }
+        }
         let Some(e) = &self.editors else {
             return div().into_any_element();
         };
@@ -1567,6 +1844,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_file_previous_navigation_tracks_partial_pages() {
+        let mut history = Vec::new();
+        super::record_file_page_navigation(&mut history, 0, 9);
+        super::record_file_page_navigation(&mut history, 9, 15);
+        assert_eq!(history.last(), Some(&9));
+        super::record_file_page_navigation(&mut history, 15, 9);
+        assert_eq!(history.last(), Some(&0));
+        super::record_file_page_navigation(&mut history, 9, 0);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn table_file_open_and_json_publication() {
+        use multi_launcher::table_utility::publication::{save_export_target, SaveOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.tsv");
+        std::fs::write(&path, "name	value
+Alpha	2
+").unwrap();
+        let target = dir.path().join("export.json");
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        session.open_with_wake(Arc::new(move || { let _ = sender.try_send(()); })).unwrap();
+        super::request_open_file(&mut session, TableUtilityProfile::Csv, path.clone(), false).unwrap();
+        for _ in 0..20 {
+            if session.snapshot().can_export() { break; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        }
+        assert!(session.snapshot().can_export());
+        let operation = session.request_export(TableExportKind::Json(TableJsonShape::Arrays), false).unwrap();
+        let receipt = loop {
+            if let Some(receipt) = session.take_export_receipt(operation) { break receipt; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        };
+        let multi_launcher::table_utility_session::TableExportPayload::Json(json) = receipt.payload.as_ref() else { panic!("expected JSON"); };
+        let source = session.snapshot().source_path.unwrap();
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let captured_basis = Basis::capture(&session.snapshot(), &mount);
+        assert!(copy_basis_current(captured_basis, &session.snapshot(), Some(&mount), false));
+        assert!(!copy_basis_current(captured_basis, &session.snapshot(), Some(&mount), true));
+        let replacement = owner.attach();
+        assert!(!copy_basis_current(captured_basis, &session.snapshot(), Some(&replacement), false));
+        assert!(save_export_target(Some(&source), &path, json.text.as_bytes(), true).is_err());
+        std::fs::write(&target, "old").unwrap();
+        assert_eq!(save_export_target(Some(&source), &target, json.text.as_bytes(), false).unwrap(), SaveOutcome::OverwriteRequired);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(save_export_target(Some(&source), &target, json.text.as_bytes(), true).unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), json.text);
+        super::request_open_file(&mut session, TableUtilityProfile::Csv, path, true).unwrap();
+        for _ in 0..20 {
+            if session.snapshot().accepted_source.as_ref().and_then(|source| source.file_source()).is_some() { break; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        }
+        assert!(session.snapshot().accepted_source.as_ref().and_then(|source| source.file_source()).is_some());
+        assert!(!session.export_receipt_is_current(&receipt));
+        assert!(!copy_basis_current(captured_basis, &session.snapshot(), Some(&replacement), false));
+    }
     #[test]
     fn table_clipboard_uses_explicit_current_selection_export() {
         let (sender, receiver) = mpsc::sync_channel(1);

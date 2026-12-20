@@ -86,6 +86,8 @@ mod window_action_tests {
     }
 }
 use multi_launcher::mkmacro::{
+    MkScreenshotPayload, MkScreenshotDestination, MkScreenshotFormat, MkFileCollisionPolicy,
+    SearchRegion, WaitForVisualChange,
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
     MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload, MkPromptInputPayload,
@@ -99,6 +101,149 @@ use multi_launcher::mkmacro::{
 fn window_matcher_values(matcher: &MkWindowMatcher) -> Vec<String> {
     vec![matcher.process.clone().unwrap_or_default(), matcher.title.clone().unwrap_or_default(),
         matcher.title_regex.clone().unwrap_or_default(), matcher.class.clone().unwrap_or_default()]
+}
+
+fn preserve_optional(original: &Option<String>, value: &str) -> Option<String> {
+    if original.as_deref().unwrap_or_default() == value {
+        original.clone()
+    } else if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn parse_optional_number<T: std::str::FromStr>(value: &str) -> Result<Option<T>, &'static str> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        value.trim().parse().map(Some).map_err(|_| "Enter a supported whole number or leave the field blank.")
+    }
+}
+
+fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>, wait: Option<&WaitForVisualChange>) -> Vec<String> {
+    let rect = match region {
+        SearchRegion::Rectangle { rect } => *rect,
+        _ => ScreenRect::new(0, 0, 100, 100),
+    };
+    let (region_name, monitor, matcher) = match region {
+        SearchRegion::Desktop => ("Desktop", 0, MkWindowMatcher::default()),
+        SearchRegion::Monitor { index } => ("Monitor", *index, MkWindowMatcher::default()),
+        SearchRegion::Window { matcher } => ("Window", 0, matcher.clone()),
+        SearchRegion::ClientArea { matcher } => ("Client Area", 0, matcher.clone()),
+        SearchRegion::Rectangle { .. } => ("Rectangle", 0, MkWindowMatcher::default()),
+    };
+    let mut values = vec![
+        rect.x.to_string(), rect.y.to_string(), rect.width.to_string(), rect.height.to_string(),
+        region_name.into(), monitor.to_string(),
+    ];
+    values.extend(window_matcher_values(&matcher));
+    if let Some(p) = screenshot {
+        values.extend([
+            match p.destination { MkScreenshotDestination::File => "File", MkScreenshotDestination::Clipboard => "Clipboard", MkScreenshotDestination::Both => "Both" }.into(),
+            p.path.clone().unwrap_or_default(),
+            match p.format { MkScreenshotFormat::Png => "PNG", MkScreenshotFormat::Jpeg => "JPEG", MkScreenshotFormat::Bmp => "BMP" }.into(),
+            match p.collision { MkFileCollisionPolicy::Error => "Error", MkFileCollisionPolicy::Overwrite => "Overwrite", MkFileCollisionPolicy::Unique => "Unique" }.into(),
+            p.path_output.clone().unwrap_or_default(),
+        ]);
+        values.extend((0..5).map(|_| String::new()));
+    }
+    if let Some(p) = wait {
+        values.extend((0..5).map(|_| String::new()));
+        values.extend([
+            p.timeout_ms.to_string(), p.poll_interval_ms.to_string(), p.change_threshold_percent.to_string(),
+            p.per_pixel_tolerance.map(|v| v.to_string()).unwrap_or_default(),
+            p.consecutive_changed_frames.map(|v| v.to_string()).unwrap_or_default(),
+        ]);
+    }
+    values
+}
+
+fn compose_visual_region(original: &SearchRegion, fields: &[&str]) -> Result<SearchRegion, &'static str> {
+    if fields.len() != 20 { return Err("Visual action fields changed."); }
+    match fields[4].trim() {
+        "Desktop" => Ok(SearchRegion::Desktop),
+        "Monitor" => Ok(SearchRegion::Monitor { index: fields[5].trim().parse().map_err(|_| "Enter a monitor index.")? }),
+        "Rectangle" => Ok(SearchRegion::Rectangle { rect: compose_region_rect([fields[0], fields[1], fields[2], fields[3]])? }),
+        "Window" | "Client Area" => {
+            let matcher = match original {
+                SearchRegion::Window { matcher } | SearchRegion::ClientArea { matcher } => matcher.clone(),
+                _ => MkWindowMatcher::default(),
+            };
+            let matcher = compose_window_matcher(&matcher, &fields[6..10])?;
+            if fields[4].trim() == "Window" { Ok(SearchRegion::Window { matcher }) }
+            else { Ok(SearchRegion::ClientArea { matcher }) }
+        }
+        _ => Err("Region must be Desktop, Monitor, Rectangle, Window or Client Area."),
+    }
+}
+
+#[cfg(test)]
+mod visual_action_tests {
+    use super::{Kind, Payload};
+    use multi_launcher::mkmacro::{MkAction, MkWindowMatcher, ScreenRect, SearchRegion};
+
+    #[::core::prelude::v1::test]
+    fn visual_action_catalog_and_regions_roundtrip() {
+        let matcher = MkWindowMatcher { title: Some("Example".into()), ..Default::default() };
+        for region in [
+            SearchRegion::Desktop,
+            SearchRegion::Monitor { index: 2 },
+            SearchRegion::Rectangle { rect: ScreenRect::new(-100, 20, 200, 150) },
+            SearchRegion::Window { matcher: matcher.clone() },
+            SearchRegion::ClientArea { matcher },
+        ] {
+            for kind in [Kind::CaptureScreenshot, Kind::WaitForVisualChange] {
+                assert!(Kind::ALL.contains(&kind));
+                let mut action = kind.default_action();
+                match &mut action {
+                    MkAction::CaptureScreenshot(p) => p.region = region.clone(),
+                    MkAction::WaitForVisualChange(p) => p.region = region.clone(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(Kind::of(&action), Some(kind));
+                let draft = Payload::from_action(action.clone()).unwrap();
+                let fields = draft.values();
+                assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_action_rejects_invalid_edits_and_preserves_other_fields() {
+        let draft = Payload::from_action(Kind::CaptureScreenshot.default_action()).unwrap();
+        let mut fields = draft.values();
+        fields[10] = "Clipboard".into();
+        let edited = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert!(matches!(edited, MkAction::CaptureScreenshot(p) if p.path.is_none() && p.path_output.is_none()));
+        fields[10] = "File".into();
+        fields[11].clear();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[4] = "Rectangle".into();
+        fields[2] = "0".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+
+        let draft = Payload::from_action(Kind::WaitForVisualChange.default_action()).unwrap();
+        let mut fields = draft.values();
+        fields[17] = "NaN".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[17] = "5".into();
+        fields[16] = "0".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[16] = "100".into();
+        fields[15] = "86400001".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[15] = "10000".into();
+        fields[17] = "0.001".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[17] = "5".into();
+        fields[19] = "1001".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[18].clear();
+        fields[19].clear();
+        assert!(matches!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()),
+            Ok(MkAction::WaitForVisualChange(p)) if p.per_pixel_tolerance.is_none() && p.consecutive_changed_frames.is_none()));
+    }
 }
 
 fn compose_window_matcher(original: &MkWindowMatcher, fields: &[&str]) -> Result<MkWindowMatcher, &'static str> {
@@ -197,6 +342,8 @@ pub(super) enum Kind {
     DesktopRight,
     DesktopClose,
     DesktopGoTo,
+    CaptureScreenshot,
+    WaitForVisualChange,
     Notify,
     PlaySound,
     Process,
@@ -248,7 +395,7 @@ impl Kind {
         matches!(self, Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose)
     }
 
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 46] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -293,6 +440,8 @@ impl Kind {
         Self::DesktopRight,
         Self::DesktopClose,
         Self::DesktopGoTo,
+        Self::CaptureScreenshot,
+        Self::WaitForVisualChange,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -340,11 +489,15 @@ impl Kind {
             Self::DesktopRight => 41,
             Self::DesktopClose => 42,
             Self::DesktopGoTo => 43,
+            Self::CaptureScreenshot => 44,
+            Self::WaitForVisualChange => 45,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Delay => "Delay",
+            Self::CaptureScreenshot => "Capture Screenshot",
+            Self::WaitForVisualChange => "Wait for Visual Change",
             Self::Press => "Key Press",
             Self::Down => "Key Down",
             Self::Up => "Key Up",
@@ -392,6 +545,8 @@ impl Kind {
     }
     pub fn of(action: &MkAction) -> Option<Self> {
         match action {
+            MkAction::CaptureScreenshot(_) => Some(Self::CaptureScreenshot),
+            MkAction::WaitForVisualChange(_) => Some(Self::WaitForVisualChange),
             MkAction::Delay(_) => Some(Self::Delay),
             MkAction::KeyPress(_) => Some(Self::Press),
             MkAction::KeyDown(_) => Some(Self::Down),
@@ -450,6 +605,12 @@ impl Kind {
             Self::DesktopRight => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::SwitchRight),
             Self::DesktopClose => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::CloseCurrent),
             Self::DesktopGoTo => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::GoTo { desktop: 1 }),
+            Self::CaptureScreenshot => MkAction::CaptureScreenshot(MkScreenshotPayload {
+                region: SearchRegion::Desktop, destination: MkScreenshotDestination::File,
+                path: Some("screenshots/screenshot.png".into()), format: MkScreenshotFormat::Png,
+                collision: MkFileCollisionPolicy::Unique, path_output: None,
+            }),
+            Self::WaitForVisualChange => MkAction::WaitForVisualChange(WaitForVisualChange::default()),
             Self::WindowActivate | Self::WindowClose | Self::WindowWait => {
                 let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
                 let payload = MkWindowPayload {
@@ -560,6 +721,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
+            Self::CaptureScreenshot | Self::WaitForVisualChange => "Visual",
             Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore | Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose | Self::DesktopGoTo => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
@@ -578,6 +740,8 @@ impl Kind {
             || (self == Self::DesktopClose && "close".contains(query))
             || (self == Self::DesktopGoTo && ["go", "goto", "number"].iter().any(|term| term.contains(query)))
             || self.category().to_ascii_lowercase().contains(query)
+            || (self == Self::CaptureScreenshot && ["screenshot", "capture", "clipboard", "image"].iter().any(|term| term.contains(query)))
+            || (self == Self::WaitForVisualChange && ["wait", "change", "screen", "visual"].iter().any(|term| term.contains(query)))
             || (self == Self::Break && "exit a loop".contains(query))
             || (self == Self::Continue && "continue a loop".contains(query))
             || (self == Self::Return && RETURN_DESCRIPTION.to_ascii_lowercase().contains(query))
@@ -1028,6 +1192,8 @@ impl MouseDragDraft {
 }
 
 pub(super) enum Payload {
+    Screenshot(MkScreenshotPayload),
+    VisualWait(WaitForVisualChange),
     /// Kept byte-for-byte for annotation editing when the action editor has no
     /// supported editor for the saved action (including Else / End If rows).
     Legacy(MkAction),
@@ -1167,6 +1333,8 @@ impl Payload {
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
             MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
             MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
+            MkAction::CaptureScreenshot(payload) => Self::Screenshot(payload),
+            MkAction::WaitForVisualChange(payload) => Self::VisualWait(payload),
             MkAction::RepeatStart { count } => Self::Repeat(count),
             MkAction::If(condition) => Self::If(condition),
             MkAction::WhileStart { condition } => Self::While(condition),
@@ -1269,6 +1437,8 @@ impl Payload {
                 payload.clicks.to_string(),
                 payload.edge_padding_px.to_string(),
             ].into(),
+            Self::Screenshot(payload) => visual_values(&payload.region, Some(payload), None),
+            Self::VisualWait(payload) => visual_values(&payload.region, None, Some(payload)),
             Self::MouseButton { .. } => Vec::new(),
             Self::SetVariable { name, value } => {
                 let (value, x, y) = match value {
@@ -1447,6 +1617,7 @@ impl Payload {
                     | Kind::Break
                     | Kind::Continue
                     | Kind::DesktopCreate | Kind::DesktopLeft | Kind::DesktopRight | Kind::DesktopClose | Kind::DesktopGoTo
+                    | Kind::CaptureScreenshot | Kind::WaitForVisualChange
                     | Kind::WaitUntil
                     | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
@@ -1578,6 +1749,71 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::Screenshot(original) => compose_visual_region(&original.region, fields).and_then(|region| {
+                let mut payload = original.clone();
+                payload.region = region;
+                payload.destination = match fields[10].trim() {
+                    "File" => MkScreenshotDestination::File,
+                    "Clipboard" => MkScreenshotDestination::Clipboard,
+                    "Both" => MkScreenshotDestination::Both,
+                    _ => return Err("Destination must be File, Clipboard or Both."),
+                };
+                payload.format = match fields[12].trim() {
+                    "PNG" => MkScreenshotFormat::Png, "JPEG" => MkScreenshotFormat::Jpeg,
+                    "BMP" => MkScreenshotFormat::Bmp,
+                    _ => return Err("Format must be PNG, JPEG or BMP."),
+                };
+                payload.collision = match fields[13].trim() {
+                    "Error" => MkFileCollisionPolicy::Error, "Overwrite" => MkFileCollisionPolicy::Overwrite,
+                    "Unique" => MkFileCollisionPolicy::Unique,
+                    _ => return Err("Collision must be Error, Overwrite or Unique."),
+                };
+                if payload.destination.produces_file() {
+                    if fields[11].trim().is_empty() { return Err("File destination requires a path."); }
+                    payload.path = preserve_optional(&original.path, fields[11]);
+                    payload.path_output = preserve_optional(&original.path_output, fields[14]);
+                    if let Some(name) = &payload.path_output {
+                        validate_variable_name(name).map_err(|_| "Enter a valid output variable name.")?;
+                    }
+                } else {
+                    payload.path = None;
+                    payload.path_output = None;
+                }
+                Ok(MkAction::CaptureScreenshot(payload))
+            }),
+            Self::VisualWait(original) => compose_visual_region(&original.region, fields).and_then(|region| {
+                let mut payload = original.clone();
+                payload.region = region;
+                payload.timeout_ms = fields[15].trim().parse().map_err(|_| "Enter a whole timeout in milliseconds.")?;
+                payload.poll_interval_ms = fields[16].trim().parse().map_err(|_| "Enter a whole polling interval.")?;
+                payload.change_threshold_percent = fields[17].trim().parse().map_err(|_| "Enter a percentage.")?;
+                payload.per_pixel_tolerance = parse_optional_number(fields[18])?;
+                payload.consecutive_changed_frames = parse_optional_number(fields[19])?;
+                if fields[15] != original.timeout_ms.to_string() && payload.timeout_ms > 86_400_000 {
+                    return Err("Timeout must be from 0 to 86400000 milliseconds.");
+                }
+                if fields[16] != original.poll_interval_ms.to_string() && payload.poll_interval_ms > 86_400_000 {
+                    return Err("Polling must be at most 86400000 milliseconds.");
+                }
+                if fields[17] != original.change_threshold_percent.to_string() && payload.change_threshold_percent < 0.01 {
+                    return Err("Threshold must be from 0.01 to 100 percent.");
+                }
+                if payload.consecutive_changed_frames != original.consecutive_changed_frames
+                    && payload.consecutive_changed_frames.is_some_and(|frames| frames > 1000) {
+                    return Err("Consecutive frames must be from 1 to 1000.");
+                }
+                if !payload.change_threshold_percent.is_finite() || !(0.0 < payload.change_threshold_percent && payload.change_threshold_percent <= 100.0) {
+                    return Err("Threshold must be greater than 0 and at most 100 percent.");
+                }
+                if payload.poll_interval_ms == 0 || (payload.timeout_ms > 0 && payload.poll_interval_ms > payload.timeout_ms) {
+                    return Err("Polling must be positive and fit within a finite timeout.");
+                }
+                let frames = payload.consecutive_changed_frames.unwrap_or(1);
+                if frames == 0 || (payload.timeout_ms > 0 && u64::from(frames) > (payload.timeout_ms / payload.poll_interval_ms).saturating_add(1)) {
+                    return Err("The requested settling frames cannot fit within the timeout.");
+                }
+                Ok(MkAction::WaitForVisualChange(payload))
+            }),
             Self::WindowMoveResize(original) => {
                 if fields.len() != 8 { return Err("Window move fields changed."); }
                 let matcher = compose_window_matcher(&original.matcher, &fields[..4])?;
@@ -2826,6 +3062,8 @@ mod tests {
                 | Kind::DesktopRight
                 | Kind::DesktopClose
                 | Kind::DesktopGoTo
+                | Kind::CaptureScreenshot
+                | Kind::WaitForVisualChange
                 | Kind::WaitUntil
                 | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                 | Kind::SetVariable

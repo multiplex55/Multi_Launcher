@@ -41,6 +41,7 @@ enum Slot {
     Condition(condition::WindowTarget),
     Launcher(launcher::Source),
     Window(action_draft::Kind),
+    Visual(action_draft::Kind, bool),
 }
 
 enum Selection {
@@ -52,9 +53,27 @@ fn window_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
     payload.window_picker_shape() == Some((kind, count))
 }
 
+fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload, client_area: bool, mode: &str) -> bool {
+    let actual = match payload {
+        action_draft::Payload::Screenshot(_) => action_draft::Kind::CaptureScreenshot,
+        action_draft::Payload::VisualWait(_) => action_draft::Kind::WaitForVisualChange,
+        _ => return false,
+    };
+    actual == kind && mode == if client_area { "Client Area" } else { "Window" }
+}
+
 impl Slot {
     fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>]> {
         match self {
+            Self::Visual(kind, client_area) => {
+                let editor = pane.editor.as_ref()?;
+                if !visual_slot_matches(*kind, &editor.payload, *client_area, editor.fields[4].read(app).value().as_str()) {
+                    return None;
+                }
+                let fields = editor.fields.get(6..10)?;
+                if fields.iter().any(|field| field.read(app).has_active_composition()) { return None; }
+                Some(fields)
+            }
             Self::Window(kind) => {
                 let editor = pane.editor.as_ref()?;
                 if !window_slot_matches(*kind, &editor.payload, editor.payload_field_count) {
@@ -118,7 +137,16 @@ impl Slot {
 
 #[cfg(test)]
 mod window_slot_tests {
-    use super::{action_draft::{Kind, Payload}, window_slot_matches};
+    use super::{action_draft::{Kind, Payload}, visual_slot_matches, window_slot_matches};
+
+    #[::core::prelude::v1::test]
+    fn visual_picker_rejects_changed_region_or_action() {
+        let draft = Payload::from_action(Kind::CaptureScreenshot.default_action()).unwrap();
+        assert!(visual_slot_matches(Kind::CaptureScreenshot, &draft, false, "Window"));
+        assert!(!visual_slot_matches(Kind::CaptureScreenshot, &draft, false, "Client Area"));
+        assert!(!visual_slot_matches(Kind::CaptureScreenshot, &draft, false, "Rectangle"));
+        assert!(!visual_slot_matches(Kind::WaitForVisualChange, &draft, false, "Window"));
+    }
 
     #[::core::prelude::v1::test]
     fn picker_rejects_retired_and_rehosted_native_mounts() {
@@ -235,6 +263,10 @@ pub(super) struct Picker {
 }
 
 impl Pane {
+    pub(super) fn visual_window_picker_trigger(&self, kind: action_draft::Kind, client_area: bool, enabled: bool, cx: &mut Context<Self>) -> Button {
+        Button::new("mkmacro-visual-choose-window").label("Choose Window…").disabled(!enabled)
+            .on_click(cx.listener(move |pane, _, window, cx| pane.open_window_picker(Slot::Visual(kind, client_area), window, cx)))
+    }
     pub(super) fn window_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(Editor { payload, fields, .. }) = &self.editor else {
             return Empty.into_any_element();
@@ -482,7 +514,7 @@ impl Picker {
                 }
             }),
         ];
-        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_) | Slot::Window(_))
+        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_) | Slot::Window(_) | Slot::Visual(..))
             && let Some(manager) = manager.upgrade()
         {
             self.parent_observers.push(cx.observe(&manager, |view, _, cx| {

@@ -1,5 +1,13 @@
 # Validation log
 
+## Table files and MkMacro visual actions
+
+Static review cleared after lifecycle, navigation, numeric bounds and picker corrections. The first compilation exited 101 on a mutable context borrow in the choice closure. The corrected run exited 0 with 179/179 passed across 3 binaries and 11279 skipped. Build took 12m49s and tests 38.118s. Run `23c0d0b5-4ba5-4d48-ac56-7553651f81cd` logged to `gpui-table-visual-verification-final.log`.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(table_utility) | test(mkmacro::action_draft) | test(visual_action) | test(window_picker) | test(mkmacro::children::region) | test(mkmacro::validation)'`
+
+PID 28184 was confirmed at the stable executable before this batch and preserved. No native build, picker, capture or clipboard effect ran. Native and visual verification and formal acceptance remain pending. The shared stock writer retains its filesystem race limitation between validation and publication.
+
 ## Table Utility clipboard and MkMacro virtual desktops
 
 Reviews cleared after restart fencing, legacy draft and test-match corrections. `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(table_utility) | test(mkmacro::action_draft) | test(mkmacro_virtual_desktop) | test(repeat_authoring) | test(mkmacro::validation)'` exited 0 with 140/140 passed across 3 binaries and 11313 skipped. Build took 1m08s and tests 36.591s. Run `b44794af-d88d-4c5b-b684-e1d2bb0c7e32` logged to `gpui-table-virtual-verification.log`.
