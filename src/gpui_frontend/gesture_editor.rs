@@ -769,6 +769,10 @@ impl GestureEditor {
             Some(GestureEdit::DeleteBinding { binding, .. }) => Some(*binding),
             _ => None,
         };
+        let moved_binding = match &edit {
+            Some(GestureEdit::MoveBinding { binding, destination, .. }) => Some((*binding, *destination)),
+            _ => None,
+        };
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let mode_changed = matches!(edit, Some(GestureEdit::DirectionMode { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
@@ -871,6 +875,15 @@ impl GestureEditor {
                                     Some(RowProjection::Selection)
                                 } else if let Some(removed) = removed_binding {
                                     view.adjust_binding_selection_after_removal(removed)
+                                } else if let Some((source, destination)) = moved_binding {
+                                    let moved = |slot: usize| {
+                                        if slot == source { destination }
+                                        else if slot == destination { source }
+                                        else { slot }
+                                    };
+                                    view.selected_query = view.selected_query.map(moved);
+                                    view.selected_execute = view.selected_execute.map(moved);
+                                    Some(RowProjection::Bindings)
                                 } else if mode_changed {
                                     view.recording_preview = None;
                                     Some(RowProjection::Directions)
@@ -1184,6 +1197,36 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         panel = panel.child(self.render_direction_mode(index, &row, busy, cx));
+        if !row.bindings.is_empty() {
+            panel = panel.child(Label::new("Binding order"));
+        }
+        for (slot, binding) in row.bindings.iter().enumerate() {
+            let mut line = div().flex().items_center().gap_2().child(Label::new(binding.label.clone()));
+            for (label, destination) in [
+                ("Up", slot.checked_sub(1)),
+                ("Down", slot.checked_add(1).filter(|next| *next < row.bindings.len())),
+            ] {
+                let expected = row.clone();
+                let mount = self.mount.clone();
+                let button = Button::new(SharedString::from(format!("gesture-move-{index}-{slot}-{label}")))
+                    .label(label)
+                    .accessibility_label(format!("Move {} {label}", binding.label))
+                    .disabled(busy || self.dirty(cx) || destination.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let Some(destination) = destination else { return; };
+                        if mount.is_current() && mount.matches(&view.mount) && !view.busy
+                            && !view.dirty(cx) && view.current(window, cx)
+                            && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+                        {
+                            view.run(Some(GestureEdit::MoveBinding {
+                                index, expected: expected.clone(), binding: slot, destination,
+                            }), window, cx);
+                        }
+                    }));
+                line = line.child(button);
+            }
+            panel = panel.child(line);
+        }
         for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !editable_query(binding) && !editable_executable(binding)) {
             let edit = self.render_existing_binding_edit(index, &row, binding_index, busy, cx);
             let label = if edit.is_some() { binding.label.clone() } else { format!("{} (read-only)", binding.label) };

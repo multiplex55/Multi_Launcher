@@ -19,3 +19,8 @@ Stock `mg edit` opens the retained catalog. Checked Add, Rename, Four-direction 
 Checked direction-mode authoring supports 4-way and 8-way selection, manual tokens and captured strokes. A mode-only edit preserves existing tokens, samples, enabled state and bindings. Attached and native Windows replay verified the selected mode, exact numeric hint, recording and Dock. [Matched eight-way evidence](../evidence/visual/mouse-gestures/README.md#gpui-eight-way-direction-authoring)
 
 The selected row Enabled control now works in both direction modes. Windows matched stock exact eight-way enablement, then verified native Disable and Dock preserved the same row and database. [Eight-way enablement replay](../evidence/visual/mouse-gestures/README.md#gpui-eight-way-enabled-replay)
+
+
+## Binding ordering
+
+Up and Down move complete adjacent entries through checked persistence. Selection follows the moved slot. Mount, snapshot, dirty and busy guards protect the controls. Native interaction and failed persistence remain unverified.

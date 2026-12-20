@@ -96,3 +96,8 @@ G21-A1 passed the locked build, three focused library cases and a Windows replay
 Existing targets include `mouse_gestures_db`, `mouse_gestures_service`, and `mouse_gestures_ui`. Exact tests include `paste_settings_toolbar_opens_main_section_without_losing_an_open_draft`, `paste_sequence_editor_third_mode_preserves_delay_and_run_once_stays_prompted_memory_only`, `hosted_picker_checks_session_epoch_and_current_ignore_basis`, `gesture_delete_is_queued_until_confirmed`, `hotfolder_editor_popup_and_path_ticket_are_bound`, and `m10e_test_rule_reads_sample_metadata_without_live_runtime_effects`. Discover current compiled targets and select affected tests; add GPUI cases for changed behavior boundaries.
 
 Finish only when all editors, runtime displays, nested pickers, and settings are verified. Commit coherent checkpoints, update the ledger, and continue the next ready goal. Keep blocked native evidence explicit. Do not run full nextest for each automation form or revive historical broad acceptance procedures.
+
+
+## Gesture binding ordering
+
+The editor supports checked adjacent moves of complete binding entries. Selection follows the moved slot, and mount, current snapshot, dirty and busy guards protect the controls. Native interaction and failed persistence remain unverified. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)

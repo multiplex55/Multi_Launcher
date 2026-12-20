@@ -5697,3 +5697,14 @@ Review cleared the stale dispatch fail-open correction. The absent-authority tes
 Run 2dd88cc7-537c-4d14-9430-36df7b299175 passed 230/238, skipped 11,396, build 9m35s, tests 18.936s, exit 100. Seven Windows path-case failures occurred under sandbox access and a Settings section index needed updating. Log gpui-radial-temp-browser-verification.log.
 
 Expanded access run 61b635d5-dc82-4420-9355-17b8588b47b9 passed 238/238 across three binaries, skipped 11,396, build 36.44s, tests 16.710s, VERIFY_EXIT=0. Log gpui-radial-temp-browser-verification-elevated.log. Reviews cleared corrections.
+
+
+## Designer Test and gesture ordering
+
+The focused Nextest run passed 204/204 with 11433 skipped across 3 binaries. Run 3e4cc9c3-f0ee-4ca7-913d-da1e20ca1e2d took 7m47s to build and 15.186s to test. Exit 0, gpui-radial-authoring-gesture-verification.log.
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(gesture_editor) | test(mouse_gestures::editor) | test(mouse_gestures_db) | test(mouse_gestures_ui)'
+```
+
+Independent source reviews cleared corrections. Native focus, interaction, visual and formal acceptance remain pending.

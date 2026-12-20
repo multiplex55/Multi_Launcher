@@ -78,6 +78,7 @@ pub enum GestureEdit {
     Add,
     Delete { index: usize, expected: GestureEntry },
     DeleteBinding { index: usize, expected: GestureEntry, binding: usize },
+    MoveBinding { index: usize, expected: GestureEntry, binding: usize, destination: usize },
     Rename { index: usize, expected: GestureEntry, label: String },
     DirectionMode { index: usize, expected: GestureEntry, mode: DirMode },
     Tokens { index: usize, expected: GestureEntry, tokens: String },
@@ -126,7 +127,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::DirectionMode { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::MoveBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::DirectionMode { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
@@ -136,6 +137,12 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             let bindings = &mut db.gestures[index].bindings;
             anyhow::ensure!(binding < bindings.len(), "Binding changed; reload before saving");
             bindings.remove(binding);
+        }
+        GestureEdit::MoveBinding { binding, destination, .. } => {
+            let bindings = &mut db.gestures[index].bindings;
+            anyhow::ensure!(binding < bindings.len() && destination < bindings.len()
+                && binding.abs_diff(destination) == 1, "Choose an adjacent binding");
+            bindings.swap(binding, destination);
         }
         GestureEdit::Rename { label, .. } => {
             anyhow::ensure!(!label.trim().is_empty(), "Gesture name cannot be empty");
@@ -480,6 +487,31 @@ mod tests {
         assert!(db.gestures[0].stroke.is_empty());
         assert_eq!(db.gestures[0].tokens, "R");
         assert_eq!(db.gestures[0].label, "Gesture R");
+    }
+
+    #[test]
+    fn checked_binding_move_preserves_entries_and_rejects_stale_or_nonadjacent_moves() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let binding = BindingEntry { label: "Find".into(), kind: BindingKind::SetQuery, action: "hash".into(), args: None, enabled: true };
+        db.gestures[0].bindings = vec![
+            binding.clone(),
+            BindingEntry { label: "Other".into(), enabled: false, args: Some("retained".into()), ..binding.clone() },
+            binding,
+        ];
+        let expected = db.gestures[0].clone();
+        let edit = |binding, destination| GestureEdit::MoveBinding {
+            index: 0, expected: expected.clone(), binding, destination,
+        };
+        assert!(apply_edit(&mut db, edit(0, 3)).is_err());
+        assert!(apply_edit(&mut db, edit(0, 2)).is_err());
+        assert!(apply_edit(&mut db, edit(0, 0)).is_err());
+        assert!(apply_edit(&mut db, edit(3, 2)).is_err());
+        apply_edit(&mut db, edit(1, 0)).unwrap();
+        assert_eq!(db.gestures[0].bindings, vec![
+            expected.bindings[1].clone(), expected.bindings[0].clone(), expected.bindings[2].clone(),
+        ]);
+        assert!(apply_edit(&mut db, edit(1, 0)).is_err());
     }
 
     #[test]

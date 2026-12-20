@@ -179,3 +179,8 @@ An independent asynchronous projection binds unique custom saved external or sho
 ## Temporary Files terminal queries
 
 Checked radial projection binds stock rows to invocation and provider authority. Open, create, remove and alias use checked operations. Clear uses the existing Cancel-first review with admission failure propagated. Independent review cleared fail-closed dispatch and clear admission corrections. Focused verification passed 238/238 with expanded access. Native modal, effect/history, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)
+
+
+## Designer Test utility actions
+
+Explicit Test supports target-free Query Set with the launcher visible, HashOpen and Help. Single-use rendered receipts bind session, generation, selection, candidate and picker. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher routes remain open. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)

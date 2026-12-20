@@ -365,3 +365,10 @@ G20 projects Missing Items asynchronously and opens the existing editor only for
 ## Temporary Files and Browser Tabs settings
 
 G20 adds checked radial Temporary Files projection and execution, including the existing clear review. G24-C wires Browser Tabs settings through scoped persistence and canonical live configuration adoption. Combined focused verification passed 238/238 with expanded access. Native modal, effect/history, Browser switching and live UI, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)
+
+
+## Designer Test and gesture ordering
+
+G20 supports explicit testing of target-free Query Set with the launcher visible, HashOpen and Help. Rendered receipts bind session, generation, selection, candidate and picker for single-use dispatch. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher tests remain open.
+
+G21 adds checked adjacent binding moves with full entry and selected-slot preservation. Up and Down controls respect current mount, dirty and busy guards. Native interaction and failed persistence remain unverified. Focused Nextest passed 204/204. [Verification](VALIDATION_LOG.md#designer-test-and-gesture-ordering)

@@ -58,3 +58,8 @@ The Designer retains color and opacity and provides typed scalar, offset, alpha 
 The Designer restores client size and outer position using checked native geometry and destination scale. Presentation preferences retain pane visibility, expanded sections, mode and preview zoom and pan independently of draft edits. Active modal and owner state guards layout and singleton switching. Hidden resources suspend gallery demand and retire proposal previews while preserving ordinary previews.
 
 Geometry capture suppresses restoration events and debounces settings-only writes. Failed writes retain dirty state, with bounded automatic retries and a final close-time attempt. Focused pure tests cover geometry, ownership predicates and gallery suspension. Native integration, interaction and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)
+
+
+## Explicit Test actions
+
+Target-free Query Set with the launcher visible, HashOpen and Help use existing utility dispatch. Rendered single-use receipts bind the session, generation, selection, candidate and picker. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher testing remain pending. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)
