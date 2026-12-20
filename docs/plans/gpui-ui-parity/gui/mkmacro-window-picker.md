@@ -19,3 +19,5 @@ Visual action matcher requests bind the exact window or client-area region mode 
 ### Move and state drafts
 
 The checked picker also serves move/resize and window-state drafts. Delivery checks the current action kind, field shape and retained mount. Native interaction remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
+
+Visual previews retain separate window and client overlay modes. Monitor selection binds the displayed descriptor and refresh generation. Native preview verification remains pending.

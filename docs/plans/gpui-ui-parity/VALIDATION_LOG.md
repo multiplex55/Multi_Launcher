@@ -1,5 +1,14 @@
 # Validation log
 
+## Clipboard row actions and MkMacro visual previews
+
+Static review cleared after receipt and overlay corrections. Initial compilation exited 101 for missing ContextMenuExt. Corrected run exited 0 with 106/106 passed across 3 binaries and 11357 skipped. Build took 2m39s and tests 6.540s. Run 3adb7456-edb7-4e5d-95c6-6f372437b6eb logged to gpui-preview-clipboard-verification-final.log.
+
+The command was cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(clipboard_history) | test(visual_preview) | test(visual_action) | test(monitor_selection) | test(mkmacro::children::region) | test(window_picker) | test(mkmacro::action_draft)'.
+
+No native build, real effects or visual verification ran. Formal acceptance remains pending.
+
+
 ## Table files and MkMacro visual actions
 
 Static review cleared after lifecycle, navigation, numeric bounds and picker corrections. The first compilation exited 101 on a mutable context borrow in the choice closure. The corrected run exited 0 with 179/179 passed across 3 binaries and 11279 skipped. Build took 12m49s and tests 38.118s. Run `23c0d0b5-4ba5-4d48-ac56-7553651f81cd` logged to `gpui-table-visual-verification-final.log`.

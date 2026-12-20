@@ -37,3 +37,5 @@ Existing Break and Continue steps retain checked editing. Direct catalog inserti
 ### Virtual desktop actions
 
 Go To uses a typed desktop number, defaulting to 1. Legacy zero displays as 1 in the draft while the source remains unchanged until Apply. The four other virtual desktop actions insert directly through checked catalog offers. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)
+
+CaptureScreenshot and WaitForVisualChange initialize monitor descriptors for existing drafts. Refresh retires prior selections. Preview uses the stock desktop, monitor, window and client overlay modes. Native visual verification remains pending.

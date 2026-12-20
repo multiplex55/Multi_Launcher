@@ -159,7 +159,7 @@ fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>
     values
 }
 
-fn compose_visual_region(original: &SearchRegion, fields: &[&str]) -> Result<SearchRegion, &'static str> {
+pub(super) fn compose_visual_region(original: &SearchRegion, fields: &[&str]) -> Result<SearchRegion, &'static str> {
     if fields.len() != 20 { return Err("Visual action fields changed."); }
     match fields[4].trim() {
         "Desktop" => Ok(SearchRegion::Desktop),

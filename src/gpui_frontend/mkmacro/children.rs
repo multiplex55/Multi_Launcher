@@ -258,6 +258,8 @@ pub(in crate::gpui_frontend) struct Pane {
     position_picker: Option<position_picker::PositionPicker>,
     region_pick: Option<region::RegionPick>,
     region_capture_error: Option<String>,
+    visual_monitors: Option<Vec<multi_launcher::mkmacro::MonitorDescriptor>>,
+    visual_monitor_generation: Rc<()>,
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     folder_picker: Option<Arc<()>>,
@@ -396,6 +398,8 @@ impl Pane {
             position_picker: None,
             region_pick: None,
             region_capture_error: None,
+            visual_monitors: None,
+            visual_monitor_generation: Rc::new(()),
             position_capture_error: None,
             window_picker: None,
             folder_picker: None,
@@ -521,6 +525,12 @@ impl Pane {
             settings,
             error: None,
         });
+        if pane.editor.as_ref().is_some_and(|editor| {
+            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_))
+                && matches!(editor.fields[4].read(cx).value().as_str(), "Monitor" | "Desktop")
+        }) {
+            pane.refresh_visual_monitors(cx);
+        }
         pane.observe_click_matcher(window, cx);
         pane.observe_launcher_query(window, cx);
         pane.observe_process_arguments(window, cx);
@@ -2602,6 +2612,9 @@ impl Pane {
                             let Some(editor) = pane.editor.as_ref().filter(|e| e.comment.entity_id() == draft) else { return; };
                             editor.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
                             pane.region_capture_error = None;
+                            if index == 4 && matches!(value, "Monitor" | "Desktop") {
+                                pane.refresh_visual_monitors(cx);
+                            }
                             cx.notify();
                         }))
                 })))
@@ -2612,6 +2625,33 @@ impl Pane {
         match region.as_str() {
             "Monitor" => {
                 form = form.child(field(5, "Monitor index"))
+                    .child(Button::new("mkmacro-refresh-monitors").label("Refresh Monitors").small().disabled(!enabled)
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            if pane.interactive(cx) { pane.refresh_visual_monitors(cx); }
+                        })))
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        self.visual_monitors.iter().flatten().map(|monitor| {
+                            let index = monitor.index;
+                            let selected = monitor.clone();
+                            let generation = self.visual_monitor_generation.clone();
+                            let mount = self.mount.clone();
+                            Button::new(("mkmacro-monitor", index as u64)).label(monitor.label()).small().disabled(!enabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    if !pane.interactive(cx) || !mount.is_current() || !mount.matches(&pane.mount)
+                                        || !region::monitor_selection_current(
+                                            &generation,
+                                            &pane.visual_monitor_generation,
+                                            pane.visual_monitors.as_deref(),
+                                            &selected,
+                                        ) { return; }
+                                    let Some(editor) = pane.editor.as_ref().filter(|e| e.comment.entity_id() == draft) else { return; };
+                                    if editor.fields[4].read(cx).value().as_str() != "Monitor" { return; }
+                                    editor.fields[5].update(cx, |input, cx| input.set_value(index.to_string(), window, cx));
+                                    pane.region_capture_error = None;
+                                    cx.notify();
+                                }))
+                        })
+                    ))
                     .child(Button::new("mkmacro-visual-preview-monitor").label("Preview Region").small().disabled(!enabled)
                         .on_click(cx.listener(|pane, _, window, cx| pane.begin_region(false, window, cx))));
             }
@@ -2631,7 +2671,21 @@ impl Pane {
                 };
                 form = form.child(self.visual_window_picker_trigger(kind, region == "Client Area", enabled, cx));
                 form = form.children(["Executable", "Title contains", "Title regex", "Class"]
-                    .into_iter().enumerate().map(|(i, label)| field(i + 6, label)));
+                    .into_iter().enumerate().map(|(i, label)| field(i + 6, label)))
+                    .child(Button::new("mkmacro-visual-preview-window").label("Preview Region").small().disabled(!enabled)
+                        .on_click(cx.listener(|pane, _, window, cx| pane.begin_region(false, window, cx))));
+            }
+            "Desktop" => {
+                form = form.child(Button::new("mkmacro-visual-preview-desktop").label("Preview Region").small().disabled(!enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if !pane.interactive(cx) || !pane.editor.as_ref().is_some_and(|editor| {
+                            editor.comment.entity_id() == draft && editor.fields[4].read(cx).value().as_str() == "Desktop"
+                        }) { return; }
+                        pane.refresh_visual_monitors(cx);
+                        if pane.visual_monitors.is_some() {
+                            pane.begin_region(false, window, cx);
+                        }
+                    })));
             }
             _ => {}
         }

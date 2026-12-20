@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Clipboard row actions and MkMacro visual previews
+
+G13 adds direct row Edit Entry and Remove Entry with exact occurrence, mount and version receipts and removal confirmation. G19 adds monitor refresh and selection, guarded descriptor and generation receipts, and stock desktop, monitor, window and client preview overlays. Existing drafts load monitor descriptors on admission.
+
+Focused Nextest passed 106/106. Native and visual verification and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#clipboard-row-actions-and-mkmacro-visual-previews)
+
 ## Table files and MkMacro visual actions
 
 G16 opens small and file-backed tables with actual page boundaries. Guarded native pickers, parse and save receipts retire when stale. Save JSON shares the stock atomic writer and source protection with explicit overwrite confirmation.

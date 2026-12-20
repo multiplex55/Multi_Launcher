@@ -1,6 +1,7 @@
 //! Retained read-only Clipboard History browser and cancellable edit draft.
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::menu::ContextMenuExt;
 use multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend;
 use multi_launcher::common::persistence::{LoadState, PersistenceError};
 use multi_launcher::plugins::clipboard::{
@@ -74,6 +75,10 @@ struct EditReceipt {
     instance: u64,
 }
 impl EditReceipt {
+    fn belongs_to(&self, instance: u64) -> bool {
+        self.instance == instance
+    }
+
     fn current(
         &self,
         version: Option<u64>,
@@ -436,7 +441,7 @@ impl ClipboardHistory {
         self.busy
     }
     fn valid(&self, receipt: &EditReceipt) -> bool {
-        receipt.instance == self.instance
+        receipt.belongs_to(self.instance)
             && receipt.current(
                 self.version,
                 clipboard_version(),
@@ -445,6 +450,44 @@ impl ClipboardHistory {
                 self.loading,
                 self.diagnostic.is_some(),
             )
+    }
+    fn row_command(
+        &mut self,
+        item: &EditReceipt,
+        mount: &utility_mount::MountReceipt,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_event(mount, window)
+            || window.has_active_dialog(cx)
+            || self.busy
+            || self.admission.is_fenced()
+            || self.edit.is_some()
+            || self.decision.is_some()
+            || !self.valid(item)
+        {
+            return;
+        }
+        let Some(entry) = self.rows.get(item.index).cloned() else {
+            return;
+        };
+        let editor = if edit { self.editor.clone() } else { None };
+        if edit && editor.is_none() {
+            return;
+        }
+        self.instance = self.instance.wrapping_add(1);
+        let mut target = item.clone();
+        target.instance = self.instance;
+        if let Some(editor) = editor {
+            self.edit = Some(target);
+            editor.update(cx, |input, cx| input.set_value(entry, window, cx));
+            editor.focus_handle(cx).focus(window, cx);
+        } else {
+            self.decision = Some(target);
+            self.decision_focus.focus(window, cx);
+        }
+        cx.notify();
     }
     fn effect(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx)
@@ -875,6 +918,7 @@ impl Render for ClipboardHistory {
             let rows = self.rows.clone();
             let generation = self.generation;
             let version = self.version;
+            let instance = self.instance;
             let ready = !self.loading
                 && !self.busy
                 && self.diagnostic.is_none()
@@ -894,6 +938,15 @@ impl Render for ClipboardHistory {
                             let edit_receipt = row_receipt.clone();
                             let selected_rows = rows.clone();
                             let edit_rows = rows.clone();
+                            let menu_owner = owner.clone();
+                            let menu_mount = row_receipt.clone();
+                            let menu_item = version.map(|version| EditReceipt {
+                                version,
+                                generation,
+                                index,
+                                rows: rows.clone(),
+                                instance,
+                            });
                             let row_live =
                                 move |view: &ClipboardHistory,
                                       receipt: &utility_mount::MountReceipt,
@@ -998,6 +1051,23 @@ impl Render for ClipboardHistory {
                                             },
                                         ),
                                     )
+                                    .context_menu(move |mut menu, _, _| {
+                                        if ready {
+                                            if let Some(item) = &menu_item {
+                                                for (label, edit) in [("Edit Entry", true), ("Remove Entry", false)] {
+                                                    let owner = menu_owner.clone();
+                                                    let mount = menu_mount.clone();
+                                                    let item = item.clone();
+                                                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                                                        let _ = owner.update(app, |view, cx| {
+                                                            view.row_command(&item, &mount, edit, window, cx);
+                                                        });
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                        menu
+                                    })
                                     .into_any_element(),
                             )
                         })
@@ -1245,6 +1315,38 @@ mod tests {
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    #[test]
+    fn row_menu_receipt_requires_current_nonzero_instance() {
+        let rows = Arc::new(vec!["entry".into()]);
+        let item = EditReceipt {
+            version: 4,
+            generation: 9,
+            index: 0,
+            rows: rows.clone(),
+            instance: 7,
+        };
+        let admitted = |instance| {
+            item.belongs_to(instance) && item.current(Some(4), 4, 9, &rows, false, false)
+        };
+        assert!(admitted(7));
+        assert!(!admitted(8));
+    }
+    #[test]
+    fn row_menu_receipt_rejects_reordered_duplicate_occurrences() {
+        let rows = Arc::new(vec!["same".into(), "other".into(), "same".into()]);
+        let item = EditReceipt {
+            version: 4,
+            generation: 9,
+            index: 2,
+            rows: rows.clone(),
+            instance: 0,
+        };
+        assert!(item.current(Some(4), 4, 9, &rows, false, false));
+        let reordered = Arc::new(vec!["same".into(), "same".into(), "other".into()]);
+        assert!(!item.current(Some(4), 4, 9, &reordered, false, false));
+        assert!(!item.current(Some(4), 5, 9, &rows, false, false));
+        assert!(!item.current(Some(4), 4, 10, &rows, false, false));
+    }
     #[test]
     fn restart_snapshot_detects_exact_draft_and_review_changes() {
         let rows = Arc::new(vec!["duplicate".to_owned(), "duplicate".to_owned()]);

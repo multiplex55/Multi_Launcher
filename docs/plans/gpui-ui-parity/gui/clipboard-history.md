@@ -22,3 +22,5 @@ Save, Copy and Remove bind the active mount and exact ordered snapshot. Save and
 ## GPUI retained host
 
 The checked host restores remembered Dock or Pop Out, retains the complete draft and current removal review, and saves native popup geometry only through current ownership. Focused host tests passed. Paired Windows replay, pins, legacy docked sizing and Jump remain pending. [Checkpoint](../CHECKPOINTS.md#g13-retained-clipboard-history-host)
+
+Row context menus open Edit Entry or Remove Entry directly. The rendered occurrence, mount and version must still match. Removal uses the existing confirmation. Focused tests cover reordered duplicates and retired instances.

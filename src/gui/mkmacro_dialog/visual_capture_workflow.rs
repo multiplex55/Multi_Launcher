@@ -101,6 +101,26 @@ impl RegionAuthoringOverlay {
         let id = self.0.preview_rectangle(rect);
         RegionOverlayOperation { overlay: self.0.clone(), id }
     }
+
+    pub fn preview_desktop(&self, monitors: Vec<crate::mkmacro::MonitorDescriptor>) -> RegionOverlayOperation {
+        let id = self.0.preview_desktop(monitors);
+        RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+
+    pub fn preview_monitor(&self, monitor: crate::mkmacro::MonitorDescriptor) -> RegionOverlayOperation {
+        let id = self.0.highlight_monitor(monitor);
+        RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+
+    pub fn preview_window(&self, rect: ScreenRect, client: bool) -> RegionOverlayOperation {
+        let kind = if client {
+            super::visual_overlay::WindowAreaKind::ClientArea
+        } else {
+            super::visual_overlay::WindowAreaKind::WholeWindow
+        };
+        let id = self.0.highlight_window(rect, kind);
+        RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
 }
 
 /// The exact selector lease survives native close, readback and restoration.
