@@ -429,6 +429,11 @@ impl Pane {
             ) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }
+            if matches!(&delay.payload, action_draft::Payload::PromptInput(_)) {
+                self._filter_observer = Some(cx.observe(&delay.fields[3], |_, _, cx| cx.notify()));
+            } else if matches!(&delay.payload, action_draft::Payload::ReadClipboardText { .. }) {
+                self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
+            }
         }
         self.field_host = window.window_handle().window_id();
         self.transfer = None;

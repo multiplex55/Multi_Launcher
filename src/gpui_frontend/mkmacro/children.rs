@@ -208,6 +208,17 @@ impl Editor {
         matches!(self.payload, action_draft::Payload::Notify(_))
             && self.fields[0].read(cx).value().trim().is_empty()
     }
+
+    fn clipboard_prompt_destination_invalid(&self, cx: &App) -> bool {
+        let index = match self.payload {
+            action_draft::Payload::PromptInput(_) => 3,
+            action_draft::Payload::ReadClipboardText { .. } => 0,
+            _ => return false,
+        };
+        multi_launcher::mkmacro::variables::validate_variable_name(
+            self.fields[index].read(cx).value().as_str(),
+        ).is_err()
+    }
 }
 
 pub(in crate::gpui_frontend) struct Pane {
@@ -437,6 +448,7 @@ impl Pane {
         let text = match &payload {
             action_draft::Payload::Text(original) => Some((8, &original.text)),
             action_draft::Payload::Notify(original) => Some((4, &original.description)),
+            action_draft::Payload::PromptInput(original) => Some((4, &original.prompt)),
             _ => None,
         }.map(|(rows, value)| cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -472,6 +484,11 @@ impl Pane {
                 | action_draft::Payload::OpenFolder(_)
                 | action_draft::Payload::OpenUrl(_)
         ) {
+            pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
+        }
+        if let action_draft::Payload::PromptInput(_) = &payload {
+            pane._filter_observer = Some(cx.observe(&fields[3], |_, _, cx| cx.notify()));
+        } else if let action_draft::Payload::ReadClipboardText { .. } = &payload {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
         if matches!(payload, action_draft::Payload::CallMacro(_)) {
@@ -1305,6 +1322,11 @@ impl Pane {
         } else if let (action_draft::Payload::Notify(_), Some(description)) = (&editor.payload, &editor.text) {
             editor.payload.compose([values[0].as_str(), description.read(cx).value().as_str()])
                 .map_err(str::to_owned)
+        } else if let (action_draft::Payload::PromptInput(_), Some(prompt)) = (&editor.payload, &editor.text) {
+            editor.payload.compose([
+                values[0].as_str(), prompt.read(cx).value().as_str(),
+                values[2].as_str(), values[3].as_str(),
+            ]).map_err(str::to_owned)
         } else if let Some(text) = &editor.text {
             editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
@@ -1435,6 +1457,12 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::UnsetVariable, |button| {
                                     button.tooltip(action_draft::UNSET_VARIABLE_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::PromptInput, |button| {
+                                    button.tooltip(action_draft::PROMPT_INPUT_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::ReadClipboardText, |button| {
+                                    button.tooltip(action_draft::READ_CLIPBOARD_DESCRIPTION)
                                 })
                                 .when(kind == action_draft::Kind::LauncherCommand, |button| {
                                     button.tooltip(action_draft::LAUNCHER_COMMAND_DESCRIPTION)
@@ -2439,6 +2467,86 @@ impl Pane {
     }
 
     #[inline(never)]
+    fn prompt_copy_field(&self, expected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let enabled = self.interactive(cx);
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = editor.comment.entity_id();
+        let theme = cx.theme();
+        let indicator = CheckboxIndicator::new()
+            .checked(expected).size(px(16.)).rounded(px(3.)).border_1()
+            .border_color(theme.input)
+            .when(expected, |square| square.bg(theme.accent).text_color(theme.accent_foreground))
+            .items_center().justify_center().child(if expected { "✓" } else { "" });
+        Checkbox::new("mkmacro-prompt-copy")
+            .checked(expected).disabled(!enabled)
+            .accessibility_label("Copy result to clipboard")
+            .on_change(move |state, _, window, app| {
+                let selected = state == CheckboxState::Checked;
+                let _ = owner.update(app, |pane, cx| {
+                    if pane.receipt != receipt || !mount.matches(&pane.mount)
+                        || !pane.in_host(window) || !pane.interactive(cx) { return; }
+                    if let Some(editor) = pane.editor.as_mut()
+                        && editor.comment.entity_id() == draft
+                        && editor.payload.select_prompt_copy_to_clipboard(expected, selected)
+                    {
+                        editor.error = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(div().flex().items_center().gap_1().child(indicator)
+                .child(Label::new("Copy result to clipboard").id("mkmacro-prompt-copy-label")))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn clipboard_prompt_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let enabled = self.interactive(cx);
+        let field = |index: usize, label: &'static str| {
+            div().id(("mkmacro-clipboard-prompt-field", index as u64)).flex().flex_col().gap_1()
+                .child(Label::new(label).id("mkmacro-clipboard-prompt-label"))
+                .child(div().w(px(280.)).max_w_full()
+                    .child(Input::new(&editor.fields[index]).aria_label(label).disabled(!enabled)))
+        };
+        let variable_index = match &editor.payload {
+            action_draft::Payload::PromptInput(_) => 3,
+            action_draft::Payload::ReadClipboardText { .. } => 0,
+            _ => return Empty.into_any_element(),
+        };
+        let mut form = div().id("mkmacro-clipboard-prompt").flex().flex_col().items_start().gap_2();
+        match &editor.payload {
+            action_draft::Payload::PromptInput(payload) => {
+                form = form.child(Label::new("Prompt for Input").id("mkmacro-prompt-heading").text_size(px(18.)))
+                    .child(field(0, "Dialog title"));
+                if let Some(prompt) = &editor.text {
+                    form = form.child(Label::new("Prompt text").id("mkmacro-prompt-text-label"))
+                        .child(div().w_full().child(Textarea::new(prompt).aria_label("Prompt text").disabled(!enabled)));
+                }
+                form = form.child(field(2, "Default value")).child(field(3, "Destination variable"))
+                    .child(self.prompt_copy_field(payload.copy_to_clipboard, cx))
+                    .child(Label::new("During playback, Cancel or closing the prompt stops the macro.")
+                        .id("mkmacro-prompt-help").text_size(px(13.)));
+            }
+            action_draft::Payload::ReadClipboardText { .. } => {
+                form = form.child(Label::new("Read Clipboard Text").id("mkmacro-read-clipboard-heading").text_size(px(18.)))
+                    .child(field(0, "Destination variable"))
+                    .child(Label::new("Reads plain text when this step runs; the value is stored as a String.")
+                        .id("mkmacro-read-clipboard-help").text_size(px(13.)));
+            }
+            _ => {}
+        }
+        let variable = editor.fields[variable_index].read(cx).value();
+        if let Err(reason) = multi_launcher::mkmacro::variables::validate_variable_name(variable.as_str()) {
+            form = form.child(Label::new(reason).id("mkmacro-clipboard-prompt-error"));
+        }
+        form.into_any_element()
+    }
+
+    #[inline(never)]
     fn variable_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
@@ -2690,6 +2798,8 @@ impl Pane {
                     self.play_sound_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_)) {
                     self.binding_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::PromptInput(_) | action_draft::Payload::ReadClipboardText { .. }) {
+                    self.clipboard_prompt_fields(cx)
                 } else if matches!(
                     delay.payload,
                     action_draft::Payload::SetVariable { .. }
@@ -2783,13 +2893,13 @@ impl Pane {
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if let Some(editor) = &self.editor {
             let shown = shown.clone();
-            let invalid_title = editor.notify_title_empty(cx);
+            let invalid = editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx);
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")
                     .when(compact, |button| button.small().h(px(28.)))
-                    .disabled(disabled || invalid_title)
-                    .tab_stop(!invalid_title)
+                    .disabled(disabled || invalid)
+                    .tab_stop(!invalid)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if pane.mount.matches(&shown) && pane.in_host(window) && pane.interactive(cx) {
                             pane.apply(None, window, cx);

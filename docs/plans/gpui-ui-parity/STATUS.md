@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## File Operations recovery and MkMacro clipboard/prompt drafts
+
+Base `6c15f5e52` matched GitLab. File Operations Center retains durable history summaries and details in pages of 50. Recovery checks the exact receipt, node and eligibility. Retry and Undo show a read-only preview with explicit Queue or Cancel, fresh approval and enqueue, and a separate Start. The global response drain survives close and rehost, retaining the exact enqueuing ticket through terminal response. Preparation alone is cancellable. Receipt IDs remain stable and unique.
+
+Disposable real jobs and receipt recovery cover Undo and Retry, no writes before Start, wrong or stale identities, duplicate decisions, mutation and cancellation. MkMacro adds typed ReadClipboardText and PromptInput drafts with stock defaults and fields, including multiline and copy settings. Shared variable-name validation, redacted errors, checked Apply and transfer observation are covered. Tests did not access the clipboard. Reviews cleared.
+
+The focused union passed 58/59 before a queue assertion was corrected to track the exact later job before and after the first terminal result. The final queue selection passed 2/2. A GPUI attribute recursion compile error was corrected. Stable executable PID 28184 remained running at the confirmed exact path under elevated inspection. Ownership was unknown, so it was preserved. Native receipt recovery and prompt UI remain pending. Interrupted preview and Discard remain separate. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts)
+
 ## File Operations Center queue and MkMacro direct-open authoring
 
 Base `ee5b6b8cd` matched GitLab. File Operations Center retains root-owned TransferJobs and receipts. Exact review generation, ticket and choices govern approval, including blocked-row Skip. Group choices require compatible selections and retire when selection changes. Queue explicitly approves and enqueues without starting work. A separate Start acts on the current queue, with later additions unarmed. Queue, active and history controls retain exact job identity and support pause, resume, cancel and reorder. Restart and shutdown retain ownership.

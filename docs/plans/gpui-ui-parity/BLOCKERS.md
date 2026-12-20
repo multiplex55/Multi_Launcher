@@ -38,3 +38,7 @@ These gates keep their original scope. Continue the next eligible implementation
 When a real blocker occurs, record ID, goal/checkpoint/criteria, expected vs observed behavior, proof of cause vs hypotheses, attempts and new information, affected dependencies, safe independent work, smallest recovery action, required external capability/decision, partial-work location and linked AGENTS stall report.
 
 Do not classify normal compiler errors or one failing migration test as a final blocker. Do not repeat identical attempts without new evidence. Preserve local commits after push failure and continue. Mandatory native checks stay unverified if the necessary Windows environment is unavailable.
+
+### File Operations recovery and MkMacro prompt readback
+
+Elevated inspection confirmed PID 28184 still running the exact stable executable. Ownership remains unknown and the process was preserved. No native rebuild or replay was attempted. Native receipt recovery and prompt UI remain pending. Establish ownership or obtain an available stable executable slot before native verification. Interrupted preview and Discard remain separate implementation work. [Validation receipts](VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts).

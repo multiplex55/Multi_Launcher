@@ -27,3 +27,9 @@ G11 owns `file-operations-center`. The built-in `file_operations` plugin matches
 `G11-EGUI-FILE-OPS-DUPLICATE-REVIEW` records native File Search toolbar delivery of the exact result and a reviewed Duplicate target with Start disabled. `G11-EGUI-OWNED-DUPLICATE-RECEIPT` records separate Queue and Start, exact source and output byte identity, the completed receipt, and refresh and reopen in a new process. [Validation log](../VALIDATION_LOG.md)
 
 Use `file_operations_center_file_search_handoff_is_exact_and_stale_safe`, `file_operations_center_picker_requires_current_owner`, `file_operations_center_stale_picker_and_close_preserve_draft`, and `file_operations_center_async_review_queue_and_start_are_separate` for the affected seam. Use disposable fixtures for conflict, interruption and recovery checks. GPUI and remaining native work are pending.
+
+### Receipt recovery implementation
+
+History summaries and details use pages of 50 and retain exact receipt, node and eligibility. Retry and Undo require a checked read-only preview and explicit Queue or Cancel. Queue obtains fresh approval and enqueues without starting. Start remains separate. The global response drain survives close and rehost and retains the exact enqueuing ticket through terminal response. Only preparation is cancellable. Receipt IDs are stable and unique.
+
+Disposable job and receipt tests cover recovery and admission, including stale or wrong identities, duplicate decisions, mutation, cancellation and no writes before Start. [Validation receipts](../VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts). Native receipt recovery remains pending. Interrupted preview and explicit Discard remain separate work.

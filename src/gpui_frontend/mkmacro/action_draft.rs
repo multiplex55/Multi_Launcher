@@ -2,7 +2,7 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
-    MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload,
+    MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload, MkPromptInputPayload,
     MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
     MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
@@ -87,6 +87,8 @@ pub(super) enum Kind {
     WaitUntil,
     SetVariable,
     UnsetVariable,
+    PromptInput,
+    ReadClipboardText,
     CallMacro,
     Return,
 }
@@ -106,9 +108,11 @@ pub(super) const PLAY_SOUND_DESCRIPTION: &str = "Start sound playback and contin
 pub(super) const WAIT_UNTIL_DESCRIPTION: &str = "Wait for a condition";
 pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
 pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
+pub(super) const PROMPT_INPUT_DESCRIPTION: &str = "Ask for text and store it in a variable";
+pub(super) const READ_CLIPBOARD_DESCRIPTION: &str = "Read the current clipboard text into a String variable";
 
 impl Kind {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -136,6 +140,8 @@ impl Kind {
         Self::LauncherCommand,
         Self::OpenFolder,
         Self::OpenUrl,
+        Self::PromptInput,
+        Self::ReadClipboardText,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -166,6 +172,8 @@ impl Kind {
             Self::Process => 24,
             Self::OpenFolder => 25,
             Self::OpenUrl => 26,
+            Self::PromptInput => 27,
+            Self::ReadClipboardText => 28,
         }
     }
     pub fn name(self) -> &'static str {
@@ -197,6 +205,8 @@ impl Kind {
             Self::LauncherCommand => "Launcher Command",
             Self::OpenFolder => "Open Folder",
             Self::OpenUrl => "Open URL",
+            Self::PromptInput => "Prompt for Input",
+            Self::ReadClipboardText => "Read Clipboard Text",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -222,6 +232,8 @@ impl Kind {
             MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
             MkAction::SetVariable { .. } => Some(Self::SetVariable),
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
+            MkAction::PromptInput(_) => Some(Self::PromptInput),
+            MkAction::ReadClipboardText { .. } => Some(Self::ReadClipboardText),
             MkAction::Return(_) => Some(Self::Return),
             MkAction::CallMacro(_) => Some(Self::CallMacro),
             MkAction::Process(_) => Some(Self::Process),
@@ -305,6 +317,10 @@ impl Kind {
             Self::UnsetVariable => MkAction::UnsetVariable {
                 name: "value".into(),
             },
+            Self::PromptInput => MkAction::PromptInput(MkPromptInputPayload::default()),
+            Self::ReadClipboardText => MkAction::ReadClipboardText {
+                variable: "clipboard_text".into(),
+            },
         }
     }
     pub fn category(self) -> &'static str {
@@ -312,7 +328,7 @@ impl Kind {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
-            Self::SetVariable | Self::UnsetVariable => "Variables",
+            Self::SetVariable | Self::UnsetVariable | Self::PromptInput | Self::ReadClipboardText => "Variables",
             Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
@@ -337,6 +353,12 @@ impl Kind {
                 && SET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
             || (self == Self::UnsetVariable
                 && UNSET_VARIABLE_DESCRIPTION.to_ascii_lowercase().contains(query))
+            || (self == Self::PromptInput
+                && (PROMPT_INPUT_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["prompt", "input", "ask", "variable", "clipboard"].iter().any(|term| term.contains(query))))
+            || (self == Self::ReadClipboardText
+                && (READ_CLIPBOARD_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["clipboard", "read", "text", "variable"].iter().any(|term| term.contains(query))))
             || (self == Self::Process
                 && (RUN_PROGRAM_DESCRIPTION.to_ascii_lowercase().contains(query)
                     || ["run", "launch"].iter().any(|term| term.contains(query))))
@@ -813,6 +835,8 @@ pub(super) enum Payload {
     },
     SetVariable { name: String, value: MkValue },
     UnsetVariable { name: String },
+    PromptInput(MkPromptInputPayload),
+    ReadClipboardText { variable: String },
 }
 
 // Keep two input slots per source so changing its type never shifts another
@@ -898,6 +922,8 @@ impl Payload {
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             MkAction::SetVariable { name, value } => Self::SetVariable { name, value },
             MkAction::UnsetVariable { name } => Self::UnsetVariable { name },
+            MkAction::PromptInput(payload) => Self::PromptInput(payload),
+            MkAction::ReadClipboardText { variable } => Self::ReadClipboardText { variable },
             _ => return None,
         })
     }
@@ -971,6 +997,11 @@ impl Payload {
                 vec![name.clone(), value, x, y]
             }
             Self::UnsetVariable { name } => vec![name.clone()],
+            Self::PromptInput(payload) => vec![
+                payload.title.clone(), payload.prompt.clone(),
+                payload.default_value.clone(), payload.variable.clone(),
+            ],
+            Self::ReadClipboardText { variable } => vec![variable.clone()],
         }
     }
 
@@ -1004,6 +1035,13 @@ impl Payload {
             return false;
         }
         *current = selected;
+        true
+    }
+
+    pub fn select_prompt_copy_to_clipboard(&mut self, expected: bool, selected: bool) -> bool {
+        let Self::PromptInput(payload) = self else { return false; };
+        if payload.copy_to_clipboard != expected { return false; }
+        payload.copy_to_clipboard = selected;
         true
     }
 
@@ -1071,6 +1109,8 @@ impl Payload {
                     | Kind::WaitUntil
                     | Kind::SetVariable
                     | Kind::UnsetVariable
+                    | Kind::PromptInput
+                    | Kind::ReadClipboardText
                     | Kind::MouseMove
                     | Kind::MouseDrag => {
                         return Err("The action type changed.");
@@ -1275,6 +1315,26 @@ impl Payload {
                     name: (*name).to_owned(),
                 })
             }
+            Self::PromptInput(payload) => {
+                let [title, prompt, default_value, variable] = fields else {
+                    return Err("Prompt for Input fields changed.");
+                };
+                validate_variable_name(variable)?;
+                Ok(MkAction::PromptInput(MkPromptInputPayload {
+                    title: (*title).to_owned(),
+                    prompt: (*prompt).to_owned(),
+                    default_value: (*default_value).to_owned(),
+                    variable: (*variable).to_owned(),
+                    copy_to_clipboard: payload.copy_to_clipboard,
+                }))
+            }
+            Self::ReadClipboardText { .. } => {
+                let [variable] = fields else {
+                    return Err("Read Clipboard Text fields changed.");
+                };
+                validate_variable_name(variable)?;
+                Ok(MkAction::ReadClipboardText { variable: (*variable).to_owned() })
+            }
         }
     }
 
@@ -1384,6 +1444,69 @@ fn mkmacro_annotation_editor_roundtrips_else_and_end_if_payloads_exactly() {
         assert_eq!(draft.compose(&[] as &[&str]), Ok(action));
         assert!(draft.compose(["unexpected"]).is_err());
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn clipboard_read_and_prompt_are_typed_drafts_with_stock_defaults() {
+    let read = MkAction::ReadClipboardText { variable: "clipboard_text".into() };
+    let prompt = MkAction::PromptInput(MkPromptInputPayload::default());
+    for (kind, action, fields) in [
+        (Kind::ReadClipboardText, read, vec!["clipboard_text"]),
+        (Kind::PromptInput, prompt, vec!["Input Required", "", "", "input"]),
+    ] {
+        assert_eq!(kind.category(), "Variables");
+        assert_eq!(kind.default_action(), action);
+        assert_eq!(Kind::of(&action), Some(kind));
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert!(!matches!(draft, Payload::Legacy(_)));
+        assert_eq!(draft.values(), fields);
+        assert_eq!(draft.compose(&fields), Ok(action));
+    }
+    assert!(Kind::PromptInput.matches_query("ask for text"));
+    assert!(Kind::ReadClipboardText.matches_query("clipboard"));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn prompt_and_clipboard_edits_preserve_fields_and_reject_invalid_destinations() {
+    let original = MkAction::PromptInput(MkPromptInputPayload {
+        title: "  Title ${name}  ".into(),
+        prompt: "first\nsecond ${name}".into(),
+        default_value: "  raw value  ".into(),
+        variable: "invalid name".into(),
+        copy_to_clipboard: true,
+    });
+    let mut draft = Payload::from_action(original.clone()).unwrap();
+    let fields = draft.values();
+    assert_eq!(fields, ["  Title ${name}  ", "first\nsecond ${name}", "  raw value  ", "invalid name"]);
+    let error = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err();
+    assert!(!error.contains("invalid name"));
+    assert!(draft.select_prompt_copy_to_clipboard(true, false));
+    assert!(!draft.select_prompt_copy_to_clipboard(true, true));
+    let edited = draft.compose(["  edited  ", "one\ntwo", "  ${raw}  ", "answer"]).unwrap();
+    assert_eq!(edited, MkAction::PromptInput(MkPromptInputPayload {
+        title: "  edited  ".into(),
+        prompt: "one\ntwo".into(),
+        default_value: "  ${raw}  ".into(),
+        variable: "answer".into(),
+        copy_to_clipboard: false,
+    }));
+    assert!(action_edit_matches(&original, &edited));
+    let reopened = Payload::from_action(edited.clone()).unwrap();
+    assert_eq!(reopened.compose(reopened.values().iter().map(String::as_str).collect::<Vec<_>>()), Ok(edited));
+    assert!(draft.compose(["title", "prompt", "default"]).is_err());
+
+    let read = MkAction::ReadClipboardText { variable: "bad name".into() };
+    let draft = Payload::from_action(read.clone()).unwrap();
+    assert_eq!(draft.values(), ["bad name"]);
+    assert!(draft.compose(["bad name"]).is_err());
+    assert!(draft.compose(["last_action_success"]).is_err());
+    let edited = draft.compose(["result"]).unwrap();
+    assert_eq!(edited, MkAction::ReadClipboardText { variable: "result".into() });
+    assert!(action_edit_matches(&read, &edited));
+    assert!(!action_edit_matches(&original, &edited));
+    assert!(draft.compose(["result", "extra"]).is_err());
 }
 
 #[cfg(test)]
@@ -2214,6 +2337,8 @@ mod tests {
                 | Kind::WaitUntil
                 | Kind::SetVariable
                 | Kind::UnsetVariable
+                | Kind::PromptInput
+                | Kind::ReadClipboardText
                 | Kind::MouseMove
                     | Kind::MouseDrag => {
                     unreachable!()
@@ -2428,7 +2553,7 @@ mod tests {
                 .into_iter()
                 .filter(|kind| kind.category() == "Variables")
                 .collect::<Vec<_>>(),
-            [set, unset],
+            [set, unset, Kind::PromptInput, Kind::ReadClipboardText],
         );
         assert!(set.matches_query("set variable"));
         assert!(unset.matches_query("unset variable"));

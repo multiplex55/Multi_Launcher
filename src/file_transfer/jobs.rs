@@ -1005,6 +1005,10 @@ impl TransferJobs {
     pub fn take_history_response(&self) -> Option<TransferHistoryResponse> {
         self.shared.lock().history_response.take()
     }
+    /// Whether the worker has been asked to stop. Pending history may no longer run.
+    pub fn is_closing(&self) -> bool {
+        self.shared.lock().closing
+    }
 
     pub fn shutdown(&mut self) {
         {
