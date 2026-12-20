@@ -572,7 +572,7 @@ fn macro_configuration_fingerprint(
     .map_err(|_| "macro dependency configuration could not be serialized")
 }
 
-pub(crate) fn is_registered_process_target(command: &ExternalCommand) -> bool {
+pub fn is_registered_process_target(command: &ExternalCommand) -> bool {
     if command.namespace.is_some() {
         return false;
     }

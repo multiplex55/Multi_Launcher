@@ -1,5 +1,9 @@
 # Paste Sequences
 
+## Parameter prompt Jump
+
+The shared editor and named parameter prompt support Jump bound to token, stage, mount and host. Current eligibility governs focus of fields, Submit and Cancel without activation. Stage changes, close and rehost retire requests. Held controller input transfers through parent, child and return, then shuts down at the root. The existing interceptor consumes owned repeats without synthetic hooks. Native and visual checks remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-process-targets-and-paste-sequences-prompt-jump)
+
 Nested source Jump checks picker kind, open state and catalog generation, then resolves the exact visible source ID and insertion eligibility. Search, rows, Insert and Cancel receive focus only. Parent scope retirement, rehosting and close are guarded. Parameter prompts remain separate. Native picker key and visual checks remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-saved-launcher-and-paste-sequences-nested-jump)
 
 G21 owns `paste-sequences`. The `paste_sequence` plugin exposes `paste`, `paste open` and `paste:open` for the editor. A named saved result carries stable `paste:run:<id>`. The editor owns the draft and picker state. `SequencePlayback` owns the active run and eligible target.

@@ -220,8 +220,32 @@ pub(super) fn dispatch(
     window: &mut Window,
     app: &mut App,
 ) -> bool {
+    // Retired utility hosts can return held keys to the root after closing.
+    // Consume repeats before routing to the newly focused surface.
+    if root.update(app, |root, _| consume_owned_held(&mut root.search_jump_mode, receipt))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
+    if context_stack_has_primary(contexts, "PasteParameterPrompt") {
+        let mut editor = None;
+        let handled = root.update(app, |root, cx| {
+            if let Some(handled) = root.handle_named_prompt_jump(receipt, window, cx) {
+                return handled;
+            }
+            if let Some(view) = root.paste_sequences.clone()
+                && exact_host(root, root.paste_sequences_popup.as_ref(), view.read(cx).popout, receipt, window)
+            {
+                editor = Some(view);
+            }
+            false
+        }).unwrap_or(false);
+        return editor.map_or(handled, |view| {
+            view.update(app, |view, cx| view.handle_prompt_jump(receipt, window, cx))
+        });
+    }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
     if popup && !dialog && context_stack_has_primary(contexts, "DashboardTodoFilter") {
         return root.update(app, |root, cx| {

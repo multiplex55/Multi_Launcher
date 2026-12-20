@@ -184,6 +184,22 @@ impl NamedRun {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn handle_named_prompt_jump(
+        &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let run = self.named_paste.as_ref()?;
+        let host = run.host.as_ref().filter(|host| window.window_handle() == host.window)?;
+        let prompt = run.prompt.as_ref()?;
+        if !Arc::ptr_eq(&prompt.token, &host.token) || !window.is_window_active()
+            || !self.named_host_current(host, cx)
+            || !super::super::scoped_jump::host_matches(Some(host.native), true, true, true, receipt)
+        {
+            prompt.reset_jump();
+            return Some(false);
+        }
+        Some(prompt.handle_jump(receipt, window, cx))
+    }
+
     pub(in crate::gpui_frontend) fn activate_saved_hotkey(
         &mut self, notice: PlaybackShortcutNotice, bridge: Arc<PlaybackShortcutBridge>,
         window: &mut Window, cx: &mut Context<Self>,
@@ -573,6 +589,9 @@ impl RootWindow {
             if let Some(cold) = self.named_paste.as_ref().and_then(|run| run.cold.as_ref()) {
                 cold.schedule_temporary_reveal_cleanup(cx);
             }
+            if let Some(prompt) = self.named_paste.as_mut().and_then(|run| run.prompt.take()) {
+                self.search_jump_mode = prompt.take_jump();
+            }
             self.named_paste = None;
             cx.notify();
             return true;
@@ -644,7 +663,8 @@ impl RootWindow {
         match preflight {
             ReferencePreview::Ready(content) => self.submit_named_ready(content, host, cx),
             ReferencePreview::Prompt(flow) => {
-                run.prompt = Some(PromptView::new(token.clone(), None, flow, Some(host.focus.clone()), window, cx));
+                run.prompt = Some(PromptView::new(token.clone(), None, flow, Some(host.focus.clone()),
+                    prompt_view::take_jump_controller(&mut self.search_jump_mode), window, cx));
                 let owner = cx.weak_entity();
                 let first = std::cell::Cell::new(true);
                 window.open_dialog(cx, move |dialog, window, app| {
@@ -662,7 +682,15 @@ impl RootWindow {
                         let stage = prompt.stage.clone();
                         let owner = owner.clone();
                         let host = host.clone();
-                        render_prompt(prompt, app, move |action, window, app| {
+                        let current_host = host.clone();
+                        let current_stage = stage.clone();
+                        render_prompt(prompt, app, owner.clone(), move |root, app, window| {
+                            window.window_handle() == current_host.window
+                                && root.named_host_current(&current_host, app)
+                                && root.named_paste.as_ref().and_then(|run| run.prompt.as_ref())
+                                    .is_some_and(|prompt| Arc::ptr_eq(&prompt.token, &current_host.token)
+                                        && Arc::ptr_eq(&prompt.stage, &current_stage))
+                        }, move |action, window, app| {
                             let _ = owner.update(app, |root, cx| root.named_prompt_action(&host, &stage, action, window, cx));
                         })
                     });
@@ -690,7 +718,9 @@ impl RootWindow {
         if matches!(action, PromptAction::Cancel) || stale_cold {
             run.revoke_cold();
             if let Some(cold) = &run.cold { cold.schedule_temporary_reveal_cleanup(cx); }
-            run.prompt = None;
+            if let Some(prompt) = run.prompt.take() {
+                self.search_jump_mode = prompt.take_jump();
+            }
             run.status = Some("Cancelled");
             window.close_dialog(cx);
             if window.is_window_active() && current_foreground_identity() == Some(host.native.identity) {
@@ -703,6 +733,7 @@ impl RootWindow {
         if current_foreground_identity() != Some(host.native.identity) { return; }
         let values = prompt.values(cx);
         let Some(flow) = prompt.flow.take() else { return; };
+        prompt.reset_jump();
         prompt.error = None;
         let host = host.clone();
         let stage = stage.clone();
@@ -726,7 +757,9 @@ impl RootWindow {
                     let Some(prompt) = run.prompt.as_mut().filter(|prompt| Arc::ptr_eq(&prompt.stage, &stage)) else { return; };
                     match result {
                         Ok(ReferencePreview::Ready(content)) => {
-                            run.prompt = None;
+                            if let Some(prompt) = run.prompt.take() {
+                                root.search_jump_mode = prompt.take_jump();
+                            }
                             window.close_dialog(cx);
                             if window.is_window_active() && current_foreground_identity() == Some(host.native.identity) {
                                 host.focus.focus(window, cx);
@@ -738,7 +771,8 @@ impl RootWindow {
                             }
                         }
                         Ok(ReferencePreview::Prompt(flow)) => {
-                            let next = PromptView::new(host.token.clone(), None, flow, Some(host.focus.clone()), window, cx);
+                            let next = PromptView::new(host.token.clone(), None, flow, Some(host.focus.clone()),
+                                prompt.take_jump(), window, cx);
                             next.initial_focus(cx).focus(window, cx);
                             run.prompt = Some(next);
                         }
@@ -746,6 +780,7 @@ impl RootWindow {
                             prompt.description = error.prompt.describe();
                             prompt.flow = Some(error.prompt);
                             prompt.error = Some(error.message);
+                            prompt.reset_jump();
                         }
                     }
                     window.refresh();

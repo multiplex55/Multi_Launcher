@@ -1,6 +1,8 @@
 # Hot Folder Manager
 
-Saved CustomAction supports the local executable first launcher route. Canonical publication, alias precedence and live membership govern typed selection. Exact binding and fingerprint checks retain strong confirmation. The catalog read lease spans guarded spawn, and the shared root effect permit serializes cancellation and competing revocation with admission. Arguments are passed without interpolation. Macro support remains available. Scripts and other stock sources remain unsupported. Actual launch and native visual checks remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-saved-launcher-and-paste-sequences-nested-jump)
+Saved CustomAction supports ordinary drive-qualified local regular exe/com/bat/cmd/ps1/py/sh process targets through the stock registered predicate and unchanged direct/association helper. Exact arguments, publication lease, restart, fingerprint and file checks are retained. Relative/UNC and legacy/generic canonical stock sources remain open. Fake launch tests do not establish actual external launch or native acceptance. [Verification](../VALIDATION_LOG.md#hot-folder-process-targets-and-paste-sequences-prompt-jump)
+
+Saved CustomAction supports the local executable first launcher route. Canonical publication, alias precedence and live membership govern typed selection. Exact binding and fingerprint checks retain strong confirmation. The catalog read lease spans guarded spawn, and the shared root effect permit serializes cancellation and competing revocation with admission. Arguments are passed without interpolation. Macro support remains available. Actual launch and native visual checks remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-saved-launcher-and-paste-sequences-nested-jump)
 
 G21 owns `hot-folder-manager`. The typed `hotfolder:open` action opens or restores the root-layer manager. The rule store and application driver own effects, watcher state and runtime history.
 

@@ -403,7 +403,8 @@ impl PasteSequencesView {
         cx: &mut Context<Self>,
     ) {
         self.defer_retire_preparation(cx);
-        self.jump = scoped_jump::ScopedJump::new("paste-sequences", self.jump.controller.fresh());
+        let controller = prompt_view::take_jump_controller(&mut self.jump.controller);
+        self.jump = scoped_jump::ScopedJump::new("paste-sequences", controller);
         self.jump_scope = None;
         self.jump_draft = None;
         self.jump_focus.borrow_mut().clear();
@@ -427,7 +428,17 @@ impl PasteSequencesView {
         self.invocation.take();
         self.preview.clear();
         self.picker.take();
-        self.prompt.take();
+        if let Some(prompt) = self.prompt.take() {
+            let mut controller = prompt.take_jump();
+            self.jump.controller.held_owned_vkeys.extend(controller.held_owned_vkeys.drain());
+        }
+        let held = std::mem::take(&mut self.jump.controller.held_owned_vkeys);
+        if !held.is_empty() {
+            let root = self.root.clone();
+            cx.defer(move |app| {
+                let _ = root.update(app, |root, _| root.search_jump_mode.held_owned_vkeys.extend(held));
+            });
+        }
         self.draft_subscriptions.clear();
         self.owner.retire();
         self.jump.controller.retire();

@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Hot Folder process targets and Paste Sequences prompt Jump
+
+Base `3b2d1ad76` matched GitLab. Hot Folder saved CustomAction now supports ordinary drive-qualified local regular process targets with exe/com/bat/cmd/ps1/py/sh extensions. Selection shares the stock registered predicate and preserves exact arguments and the stock direct/association helper. Publication lease, restart, fingerprint and file checks guard dispatch. Relative/UNC targets and legacy/generic canonical stock sources remain open.
+
+Paste Sequences adds Jump to the shared editor and named parameter prompt. Requests bind token, stage, mount and host to current eligibility. Field, Submit and Cancel targets receive focus only. Stage changes, close and rehost retire requests. Held controller input transfers across parent, child and return, and shuts down at the root. The existing interceptor consumes owned repeats without synthetic hooks.
+
+Review corrections cleared. Focused verification passed 77/77 after a compile correction. Launch tests use a fake launcher. Native and visual checks and actual external launch remain pending. Coordinator acceptance remains pending. [Receipt](VALIDATION_LOG.md#hot-folder-process-targets-and-paste-sequences-prompt-jump)
+
 ## Hot Folder saved launcher and Paste Sequences nested Jump
 
 Base `1fbcff393` matched GitLab. Hot Folder saved CustomAction supports the local executable first launcher route with canonical publication, alias precedence and live membership. Typed binding checks the exact target and fingerprint and retains strong confirmation. Guarded spawn preserves arguments without interpolation. Macro support remains intact. Scripts and other stock sources remain unsupported.

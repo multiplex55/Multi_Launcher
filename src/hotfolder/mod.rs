@@ -16,7 +16,8 @@ pub use capability::{
     bind_mkmacro_action, bind_registered_launcher_action, evaluate_action_capability,
     validate_unattended_mkmacro, resolve_registered_launcher_action,
 };
-pub(crate) use capability::{bind_mkmacro_action_with_dependencies, is_registered_process_target};
+pub(crate) use capability::bind_mkmacro_action_with_dependencies;
+pub use capability::is_registered_process_target;
 pub use execution::{
     HotFolderExecutionAction, HotFolderExecutionControl, HotFolderExecutionEngine,
     HotFolderExecutionError, HotFolderExecutionPhase, HotFolderExecutionProgress,

@@ -318,10 +318,20 @@ impl LauncherPublication {
 }
 
 fn saved_application(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
-    let command = super::external_launch::saved_local_application(action)?;
-    std::path::Path::new(&command.target).extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-        .then_some(command)
+    #[cfg(windows)]
+    {
+        let multi_launcher::commands::Command::External(command) =
+            multi_launcher::commands::parse_action(action).ok()? else { return None; };
+        (command.target == action.action
+            && command.args == action.args
+            && multi_launcher::hotfolder::is_registered_process_target(&command)
+            && multi_launcher::actions::exec::ordinary_local_path_is_admissible(
+                std::path::Path::new(&command.target),
+            ))
+            .then_some(command)
+    }
+    #[cfg(not(windows))]
+    { let _ = action; None }
 }
 
 fn launch_registered_application(
@@ -407,7 +417,12 @@ impl HotFolderExternalActionAdapter for MacroActions {
                     multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).map_err(|e| e.to_string())?;
                     Ok(())
                 }, |command, current| {
-                    multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), current)
+                    multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
+                        if !current() { return false; }
+                        #[cfg(windows)]
+                        if multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).is_err() { return false; }
+                        current()
+                    })
                         .map(|_| ()).map_err(|e| e.to_string())
                 });
             return match result {
@@ -1874,6 +1889,45 @@ fn build_frame(
 mod tests {
     #[cfg(windows)]
     #[test]
+    fn registered_process_types_preserve_exact_saved_arguments_and_launch_errors() {
+        use super::*;
+        let publication = LauncherPublication::default();
+        let admission = Arc::new(RestartAdmission::default());
+        let empty = HashMap::new();
+        for extension in ["exe", "COM", "bat", "cmd", "ps1", "py", "sh"] {
+            for args in [None, Some(""), Some("  "), Some(r#"--open "two words""#)] {
+                let row = Action { label: "Tool".into(), desc: "Application".into(),
+                    action: format!(r"C:\Tools\tool.{extension}"), args: args.map(str::to_owned) };
+                assert!(saved_application(&row).is_some(), "{extension} {args:?}");
+                publication.publish(&[row.clone()], &empty, &empty);
+                let snapshot = publication.snapshot().unwrap();
+                let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } =
+                    multi_launcher::hotfolder::bind_registered_launcher_action(&snapshot[0]).unwrap() else { panic!("expected launcher binding") };
+                let result = launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint,
+                    &|| false, |command| {
+                        assert_eq!(command.target, row.action);
+                        assert_eq!(command.args, row.args);
+                        Ok(())
+                    }, |_, current| {
+                        assert!(current());
+                        Err("stock launch failed".into())
+                    });
+                assert_eq!(result, Err("stock launch failed".into()));
+            }
+        }
+        for target in [r"tool.py", r"\\server\share\tool.py", r"C:\Tools\tool.lnk", "https://example.com/tool.py", "C:\\Tools\\bad\n.py"] {
+            let row = Action { label: "Tool".into(), desc: "Application".into(), action: target.into(), args: None };
+            assert!(saved_application(&row).is_none(), "{target:?}");
+        }
+        for args in ["bad\nargument".to_owned(), "x".repeat(4097)] {
+            let row = Action { label: "Tool".into(), desc: "Application".into(),
+                action: r"C:\Tools\tool.py".into(), args: Some(args) };
+            assert!(saved_application(&row).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn saved_application_dispatch_requires_current_unique_catalog_and_exact_arguments() {
         use super::*;
         use std::cell::Cell;
@@ -1924,6 +1978,15 @@ mod tests {
             publication.revoke(); Ok(())
         }, |_, _| panic!("revoked before spawn")).is_err());
         assert!(!publication.current(&snapshot));
+        publication.publish(&[row.clone()], &empty, &empty);
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false, |_| {
+            Err("file unavailable".into())
+        }, |_, _| panic!("missing file launch")).is_err());
+        let mut inconsistent = publication.snapshot().unwrap().to_vec();
+        inconsistent[0].selected_action.args = Some("--changed".into());
+        *publication.0.write().unwrap() = Some(inconsistent.into());
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false,
+            |_| panic!("stale fingerprint preparation"), |_, _| panic!("stale fingerprint launch")).is_err());
         let mut changed = row.clone();
         changed.args = Some("--different".into());
         publication.publish(&[changed], &empty, &empty);
