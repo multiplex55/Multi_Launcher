@@ -653,6 +653,7 @@ mod tests {
             condition: None,
             fields,
             text: None,
+            clipboard_literal_initial: None,
             comment,
             settings,
             error: None,

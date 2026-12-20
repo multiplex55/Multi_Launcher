@@ -1668,7 +1668,8 @@ impl Manager {
             return;
         };
         let binding_context = match &payload {
-            action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_) =>
+            action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_)
+                | action_draft::Payload::WriteClipboardText(_) =>
                 Some(children::BindingContext::capture(self, item, step, &payload)),
             _ => None,
         };
@@ -1713,7 +1714,7 @@ impl Manager {
         if !preview.matches(self.selected, self.child) {
             return Err("The selected macro or editor changed.".into());
         }
-        if matches!(payload, MkAction::Return(_) | MkAction::CallMacro(_)) {
+        if matches!(payload, MkAction::Return(_) | MkAction::CallMacro(_) | MkAction::WriteClipboardText(_)) {
             let context = self.action_editor.as_ref()
                 .and_then(|pane| pane.read(cx).binding_context())
                 .ok_or("Binding context changed. Cancel and reopen the editor.")?;

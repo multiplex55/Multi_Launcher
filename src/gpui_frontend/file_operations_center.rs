@@ -11,7 +11,7 @@ use multi_launcher::{
         inspect_picked_source_tree, inspect_source_tree, recheck_source_metadata, review_transfer,
         PreparedReceiptRetry, PreparedReceiptUndo, ReceiptDetail, ReceiptEntryDetail,
         ReceiptEntryStatus, ReceiptEvidenceRole, ReceiptHealth, ReceiptObservation, ReceiptSummary,
-        ReceiptTarget, TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferReceiptId,
+        InterruptedTransfer, ReceiptTarget, TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferReceiptId,
     },
     plugin::Plugin,
     plugins::file_operations::FileOperationsPlugin,
@@ -87,18 +87,22 @@ enum RecoveryVerb { Retry, Undo }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryIntent {
+    Interrupted,
     Summaries,
     Detail(TransferReceiptId),
     Recover(TransferReceiptId, u32, RecoveryVerb),
+    Discard(TransferReceiptId),
 }
 
 impl HistoryIntent {
     fn query(self) -> TransferHistoryQuery {
         match self {
+            Self::Interrupted => TransferHistoryQuery::Interrupted,
             Self::Summaries => TransferHistoryQuery::Summaries,
             Self::Detail(id) => TransferHistoryQuery::Detail(id),
             Self::Recover(id, node, RecoveryVerb::Retry) => TransferHistoryQuery::Retry(id, node),
             Self::Recover(id, node, RecoveryVerb::Undo) => TransferHistoryQuery::Undo(id, node),
+            Self::Discard(id) => TransferHistoryQuery::Discard(id),
         }
     }
 }
@@ -148,22 +152,33 @@ struct HistoryTicket {
     intent: HistoryIntent,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InterruptedPreview {
+    mount: MountIdentity,
+    token: u64,
+    row: InterruptedTransfer,
+}
+
 #[derive(Default)]
 struct HistoryState {
     initialized: bool,
     request: Option<HistoryTicket>,
+    interrupted: Vec<InterruptedTransfer>,
+    interrupted_preview: Option<InterruptedPreview>,
+    next_preview: u64,
     summaries: Vec<ReceiptSummary>,
     detail: Option<Arc<ReceiptDetail>>,
     page: usize,
     preview: Option<(HistoryTicket, PreparedRecovery)>,
     approving: Option<(HistoryTicket, ScanCancellation)>,
     enqueuing: Option<HistoryTicket>,
+    discarding: Option<HistoryTicket>,
     notice: Option<String>,
 }
 
 impl HistoryState {
     fn busy(&self) -> bool {
-        self.request.is_some() || self.approving.is_some() || self.enqueuing.is_some()
+        self.request.is_some() || self.approving.is_some() || self.enqueuing.is_some() || self.discarding.is_some()
     }
     fn finish_enqueue(&mut self, ticket: HistoryTicket) -> bool {
         if self.enqueuing != Some(ticket) { return false; }
@@ -174,6 +189,32 @@ impl HistoryState {
         if let Some((_, cancel)) = self.approving.take() { cancel.cancel(); }
         self.request = None;
         self.preview = None;
+        self.interrupted_preview = None;
+    }
+    fn preview_interrupted(&mut self, mount: MountIdentity, row: &InterruptedTransfer) -> bool {
+        if !self.initialized || self.busy() || !self.interrupted.contains(row) { return false; }
+        let Some(token) = self.next_preview.checked_add(1) else { return false; };
+        self.next_preview = token;
+        self.preview = None;
+        self.interrupted_preview = Some(InterruptedPreview { mount, token, row: row.clone() });
+        true
+    }
+    fn take_interrupted(&mut self, mount: MountIdentity, preview: &InterruptedPreview) -> bool {
+        if self.busy() || preview.mount != mount || self.interrupted_preview.as_ref() != Some(preview)
+            || !self.interrupted.contains(&preview.row) { return false; }
+        self.interrupted_preview = None;
+        true
+    }
+    fn cancel_interrupted(&mut self, mount: MountIdentity, preview: &InterruptedPreview) -> bool {
+        if preview.mount != mount || self.interrupted_preview.as_ref() != Some(preview) { return false; }
+        self.interrupted_preview = None;
+        true
+    }
+    fn finish_discard(&mut self, ticket: HistoryTicket) -> bool {
+        if self.discarding != Some(ticket) { return false; }
+        self.discarding = None;
+        if self.request == Some(ticket) { self.request = None; }
+        true
     }
     fn accepts(&self, ticket: HistoryTicket, mount: MountIdentity, request: u64) -> bool {
         self.request == Some(ticket) && ticket.mount == mount && ticket.request == request
@@ -439,7 +480,8 @@ impl FileOperationsCenterView {
     pub(super) fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
         self.history.retire();
         let enqueuing = self.history.enqueuing.take();
-        self.history = HistoryState { enqueuing, ..HistoryState::default() };
+        let discarding = self.history.discarding.take();
+        self.history = HistoryState { enqueuing, discarding, ..HistoryState::default() };
         self.host = host;
         self.native = native;
         self.receipt = self.owner.attach();
@@ -776,13 +818,16 @@ impl FileOperationsCenterView {
     }
 
     fn ensure_history(&mut self, cx: &mut Context<Self>) {
-        if !self.history.initialized && self.current(self.draft.ticket(self.mount), cx) {
-            self.history_query(HistoryIntent::Summaries, cx);
+        if !self.history.initialized && !self.history.busy() && self.current(self.draft.ticket(self.mount), cx) {
+            self.history_query(HistoryIntent::Interrupted, cx);
         }
     }
 
     fn history_action(&mut self, mount: MountIdentity, intent: HistoryIntent, cx: &mut Context<Self>) {
-        if self.mount == mount { self.history_query(intent, cx); }
+        if self.mount == mount && !matches!(intent, HistoryIntent::Discard(_)) {
+            self.history.notice = None;
+            self.history_query(intent, cx);
+        }
     }
 
     fn history_query(&mut self, intent: HistoryIntent, cx: &mut Context<Self>) {
@@ -794,6 +839,7 @@ impl FileOperationsCenterView {
             _ => {}
         }
         self.history.retire();
+        if matches!(intent, HistoryIntent::Interrupted) { self.history.initialized = false; }
         let Some(root) = self.root.upgrade() else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let jobs = root.read(cx).transfer_jobs.clone();
@@ -812,14 +858,16 @@ impl FileOperationsCenterView {
                 return;
             }
         };
-        self.history.initialized = true;
-        self.history.notice = None;
         if matches!(intent, HistoryIntent::Summaries | HistoryIntent::Detail(_)) {
             self.history.detail = None;
             self.history.page = 0;
         }
         let ticket = HistoryTicket { mount: self.mount, request, intent };
         self.history.request = Some(ticket);
+        if matches!(intent, HistoryIntent::Discard(_)) {
+            // A committed mutation remains owned through rehosting and closing.
+            self.history.discarding = Some(ticket);
+        }
         // The detached task owns the drain even if the view closes or changes host.
         let executor = cx.background_executor().clone();
         let task = cx.background_executor().spawn(async move {
@@ -827,7 +875,6 @@ impl FileOperationsCenterView {
                 {
                     let jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(response) = jobs.take_history_response() { return Some(response); }
-                    if jobs.is_closing() { return None; }
                 }
                 executor.timer(std::time::Duration::from_millis(50)).await;
             }
@@ -836,6 +883,21 @@ impl FileOperationsCenterView {
             let _permit = permit;
             let response = task.await;
             let _ = weak.update(cx, |view, cx| {
+                if view.history.finish_discard(ticket) {
+                    if view.mount == ticket.mount && view.current(view.draft.ticket(view.mount), cx) {
+                        view.history.notice = Some(match response.filter(|r| r.request == ticket.request).map(|r| r.result) {
+                            Some(Ok(TransferHistoryValue::Discarded(true))) => "Interrupted entry discarded. No files were changed.".into(),
+                            Some(Ok(TransferHistoryValue::Discarded(false))) => "Interrupted entry was already absent. Refreshing history.".into(),
+                            Some(Err(TransferHistoryError::Refused)) => "Discard refused. The entry is live or has receipt evidence.".into(),
+                            Some(Err(error)) => format!("Discard unavailable · {error:?}"),
+                            _ => "Discard stopped or returned unexpected evidence.".into(),
+                        });
+                    }
+                    view.history.initialized = false;
+                    view.ensure_history(cx);
+                    cx.notify();
+                    return;
+                }
                 if !view.history.accepts(ticket, view.mount, response.as_ref().map_or(request, |r| r.request)) { return; }
                 view.history.request = None;
                 if !view.current(view.draft.ticket(view.mount), cx) {
@@ -844,7 +906,14 @@ impl FileOperationsCenterView {
                 }
                 let result = response.map(|r| r.result);
                 match (intent, result) {
-                    (HistoryIntent::Summaries, Some(Ok(TransferHistoryValue::Summaries(rows)))) => view.history.summaries = rows,
+                    (HistoryIntent::Interrupted, Some(Ok(TransferHistoryValue::Interrupted(rows)))) => {
+                        view.history.interrupted = rows;
+                        view.history_query(HistoryIntent::Summaries, cx);
+                    }
+                    (HistoryIntent::Summaries, Some(Ok(TransferHistoryValue::Summaries(rows)))) => {
+                        view.history.summaries = rows;
+                        view.history.initialized = true;
+                    }
                     (HistoryIntent::Detail(id), Some(Ok(TransferHistoryValue::Detail(detail)))) if detail.summary.id == Some(id) => {
                         view.history.detail = Some(Arc::new(detail));
                     }
@@ -854,10 +923,18 @@ impl FileOperationsCenterView {
                     (HistoryIntent::Recover(_, _, RecoveryVerb::Undo), Some(Ok(TransferHistoryValue::Undo(p)))) => {
                         view.history.preview = Some((ticket, PreparedRecovery::Undo(p)));
                     }
-                    (_, Some(Err(TransferHistoryError::Refused))) => view.history.notice =
-                        Some("Recovery was refused. Receipt evidence may have changed or the entry may be ineligible. Refresh history.".into()),
-                    (_, Some(Err(error))) => view.history.notice = Some(format!("History request unavailable · {error:?}")),
-                    _ => view.history.notice = Some("History request stopped or returned unexpected evidence.".into()),
+                    (_, Some(Err(TransferHistoryError::Refused))) => {
+                        view.history.initialized = true;
+                        view.history.notice = Some("Recovery was refused. Receipt evidence may have changed or the entry may be ineligible. Refresh history.".into());
+                    }
+                    (_, Some(Err(error))) => {
+                        view.history.initialized = true;
+                        view.history.notice = Some(format!("History request unavailable · {error:?}"));
+                    }
+                    _ => {
+                        view.history.initialized = true;
+                        view.history.notice = Some("History request stopped or returned unexpected evidence.".into());
+                    }
                 }
                 cx.notify();
             });
@@ -872,6 +949,29 @@ impl FileOperationsCenterView {
             self.history.notice = Some("Recovery cancelled.".into());
             cx.notify();
         }
+    }
+
+    fn preview_interrupted(&mut self, mount: MountIdentity, row: &InterruptedTransfer, cx: &mut Context<Self>) {
+        if self.mount == mount && self.current(self.draft.ticket(self.mount), cx)
+            && self.history.preview_interrupted(mount, row) {
+            self.history.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn cancel_interrupted(&mut self, preview: &InterruptedPreview, cx: &mut Context<Self>) {
+        if self.history.cancel_interrupted(self.mount, preview) {
+            self.history.notice = Some("Discard cancelled.".into());
+            cx.notify();
+        }
+    }
+
+    fn confirm_discard(&mut self, preview: &InterruptedPreview, cx: &mut Context<Self>) {
+        if !self.current(self.draft.ticket(self.mount), cx)
+            || !self.history.take_interrupted(self.mount, preview) { return; }
+        self.history.notice = None;
+        self.history_query(HistoryIntent::Discard(preview.row.receipt_id), cx);
+        cx.notify();
     }
 
     fn history_page(&mut self, mount: MountIdentity, id: TransferReceiptId, page: usize, cx: &mut Context<Self>) {
@@ -1204,10 +1304,38 @@ impl Render for FileOperationsCenterView {
         let history_mount = self.mount;
         body = body.child(Label::new("Durable receipt history"))
             .child(Button::new("receipt-history-refresh").label("Refresh history").disabled(history_busy)
-                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Summaries, cx))));
+                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Interrupted, cx))));
         if history_busy { body = body.child(Label::new("Reading or reviewing receipt evidence…")); }
         if let Some(message) = &self.history.notice {
             body = body.child(Label::new(message.clone()).id("receipt-history-notice").whitespace_normal());
+        }
+        body = body.child(Label::new("Interrupted transfers"));
+        for row in &self.history.interrupted {
+            let id = row.receipt_id;
+            let selected = row.clone();
+            body = body.child(Label::new(format!("{id} · {:?} · {} items", row.action, row.item_count))
+                .id(format!("interrupted-transfer-{id}")))
+                .child(Button::new(format!("interrupted-preview-{id}")).label("Preview discard").disabled(history_busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.preview_interrupted(history_mount, &selected, cx))));
+        }
+        if let Some(preview) = &self.history.interrupted_preview {
+            let row = &preview.row;
+            let id = row.receipt_id;
+            let confirm = preview.clone();
+            let cancel = preview.clone();
+            body = body.child(Label::new(format!("Discard preview · {id}")).id(format!("interrupted-detail-{id}")))
+                .child(Label::new(format!("Action: {:?} · Items: {} · Verify requested: {} · Truncated: {}",
+                    row.action, row.item_count, row.verify_requested, row.truncated)))
+                .child(Label::new(format!("Source: {}", row.source)).id(format!("interrupted-source-{id}")).whitespace_normal())
+                .child(Label::new(format!("Destination: {}", row.destination)).id(format!("interrupted-destination-{id}")).whitespace_normal())
+                .child(Label::new("Discard removes this interrupted queue entry. Files are unchanged."))
+                .child(Button::new(format!("interrupted-confirm-{id}")).label("Confirm Discard").disabled(history_busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.confirm_discard(&confirm, cx))))
+                .child(Button::new(format!("interrupted-cancel-{id}")).label("Cancel")
+                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_interrupted(&cancel, cx))));
+        }
+        if self.history.discarding.is_some() {
+            body = body.child(Label::new("Discarding interrupted entry…").id("interrupted-discarding"));
         }
         for (summary_index, summary) in self.history.summaries.iter().enumerate() {
             let Some(id) = summary.id else {
@@ -1683,16 +1811,20 @@ fn build_frame(
 mod tests {
     use super::{HistoryIntent, HistoryState, HistoryTicket, PreparedRecovery, RecoveryVerb, recovery_eligible};
     use multi_launcher::file_operations::ScanCancellation;
-    use multi_launcher::file_transfer::{TransferHistoryQuery, TransferHistoryValue, TransferJobs};
+    use multi_launcher::file_transfer::{TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferJobs};
 
     fn history_query(jobs: &mut TransferJobs, query: TransferHistoryQuery) -> TransferHistoryValue {
+        history_result(jobs, query).unwrap()
+    }
+
+    fn history_result(jobs: &mut TransferJobs, query: TransferHistoryQuery) -> Result<TransferHistoryValue, TransferHistoryError> {
         use std::time::{Duration, Instant};
         let request = jobs.request_history(query).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(response) = jobs.take_history_response() {
                 assert_eq!(response.request, request);
-                return response.result.unwrap();
+                return response.result;
             }
             assert!(Instant::now() < deadline, "history timed out");
             std::thread::sleep(Duration::from_millis(5));
@@ -1706,6 +1838,101 @@ mod tests {
             assert!(Instant::now() < deadline, "transfer timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn interrupted_preview_requires_current_exact_confirmation_and_persists_only_discard() {
+        use multi_launcher::{
+            activity::ActivityCenter,
+            file_transfer::{inspect_source_tree, review_transfer, TransferAction, TransferDraft},
+            platform::app_data::AppDataRoot,
+        };
+        use std::{fs, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let sources = [dir.path().join("a"), dir.path().join("b")];
+        let cancel = ScanCancellation::new();
+        let mut jobs = TransferJobs::with_data_root(ActivityCenter::new(), root.clone());
+        for source in &sources {
+            fs::write(source, b"original").unwrap();
+            let tree = Arc::new(inspect_source_tree(&[source.clone()], &cancel).unwrap());
+            let review = review_transfer(tree, TransferDraft {
+                action: TransferAction::CopyTo(out.clone()), verify: true,
+            }, &cancel).unwrap();
+            jobs.enqueue(review.approve(review.generation(), &cancel).unwrap()).unwrap();
+        }
+        let live = jobs.snapshot().queued[0].receipt_id.unwrap();
+        assert!(matches!(history_result(&mut jobs, TransferHistoryQuery::Discard(live)),
+            Err(TransferHistoryError::Refused)));
+        drop(jobs);
+
+        let mut restored = TransferJobs::with_data_root(ActivityCenter::new(), root.clone());
+        let TransferHistoryValue::Interrupted(rows) = history_query(&mut restored, TransferHistoryQuery::Interrupted)
+            else { panic!("interrupted") };
+        assert_eq!(rows.len(), 2);
+        let selected = rows[0].clone();
+        let mut state = HistoryState { initialized: true, interrupted: rows, ..HistoryState::default() };
+        assert!(state.preview_interrupted(mount(1), &selected));
+        let cancelled = state.interrupted_preview.clone().unwrap();
+        assert!(!state.cancel_interrupted(mount(2), &cancelled));
+        assert!(state.cancel_interrupted(mount(1), &cancelled));
+        assert!(!state.take_interrupted(mount(1), &cancelled));
+        assert!(state.preview_interrupted(mount(1), &selected));
+        let preview = state.interrupted_preview.clone().unwrap();
+        assert_ne!(preview.token, cancelled.token);
+        assert!(!state.take_interrupted(mount(2), &preview));
+        assert!(!state.take_interrupted(mount(1), &cancelled));
+        let mut changed = selected.clone();
+        changed.destination.push_str("-changed");
+        state.interrupted[0] = changed;
+        assert!(!state.take_interrupted(mount(1), &preview));
+        state.interrupted[0] = selected.clone();
+        drop(restored);
+
+        let mut restored = TransferJobs::with_data_root(ActivityCenter::new(), root.clone());
+        let TransferHistoryValue::Interrupted(rows) = history_query(&mut restored, TransferHistoryQuery::Interrupted)
+            else { panic!("interrupted") };
+        assert_eq!(rows, state.interrupted);
+        let receipt_dir = dir.path().join("transfers").join("receipts");
+        fs::create_dir_all(&receipt_dir).unwrap();
+        let receipt = receipt_dir.join(format!("{}.receipt", selected.receipt_id));
+        fs::write(&receipt, b"retained evidence").unwrap();
+        assert!(matches!(history_result(&mut restored, TransferHistoryQuery::Discard(selected.receipt_id)),
+            Err(TransferHistoryError::Refused)));
+        assert_eq!(fs::read(&receipt).unwrap(), b"retained evidence");
+        fs::remove_file(&receipt).unwrap();
+
+        assert!(state.take_interrupted(mount(1), &preview));
+        assert!(!state.take_interrupted(mount(1), &preview));
+        let request = restored.request_history(TransferHistoryQuery::Discard(selected.receipt_id)).unwrap();
+        let ticket = HistoryTicket { mount: mount(1), request, intent: HistoryIntent::Discard(selected.receipt_id) };
+        state.discarding = Some(ticket);
+        state.retire();
+        assert!(state.busy());
+        assert!(!state.finish_discard(HistoryTicket { mount: mount(2), ..ticket }));
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let response = loop {
+            if let Some(response) = restored.take_history_response() { break response; }
+            assert!(Instant::now() < deadline, "discard timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(response.request, request);
+        assert!(matches!(response.result, Ok(TransferHistoryValue::Discarded(true))));
+        assert!(state.finish_discard(ticket));
+        assert!(!state.finish_discard(ticket));
+        drop(restored);
+
+        let mut restarted = TransferJobs::with_data_root(ActivityCenter::new(), root);
+        let TransferHistoryValue::Interrupted(rows) = history_query(&mut restarted, TransferHistoryQuery::Interrupted)
+            else { panic!("interrupted") };
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0].receipt_id, selected.receipt_id);
+        assert!(!out.join("a").exists() && !out.join("b").exists());
+        for source in sources { assert_eq!(fs::read(source).unwrap(), b"original"); }
     }
 
     #[test]

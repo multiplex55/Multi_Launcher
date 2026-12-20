@@ -169,7 +169,7 @@ pub struct VariableCatalog {
 /// for an explicit clipboard-text source. GUI drafts use this boundary so a
 /// conditionally produced wrong-type value remains a warning instead of
 /// becoming an editor-only fatal error.
-pub(crate) fn clipboard_text_source_diagnostics(
+pub fn clipboard_text_source_diagnostics(
     source: &MkValueSource,
     catalog: &VariableCatalog,
     owner_id: u64,

@@ -67,6 +67,10 @@ impl OpenTarget {
 }
 
 impl BindingContext {
+    pub(super) fn variables(&self) -> &VariableCatalog {
+        &self.variables
+    }
+
     pub(in crate::gpui_frontend::mkmacro) fn capture(
         manager: &Manager,
         owner: &MkMacro,

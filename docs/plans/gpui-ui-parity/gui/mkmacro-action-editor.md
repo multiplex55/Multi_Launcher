@@ -17,3 +17,7 @@ Select `configurable_catalog_selection_is_transactional_and_keeps_catalog_state`
 ### Clipboard read and input prompt drafts
 
 ReadClipboardText and PromptInput use typed drafts with stock defaults and fields, including multiline and copy settings. Shared variable-name validation and redacted errors govern checked Apply. Transfer observation remains attached to the accepted draft. Focused tests did not access the clipboard. Native prompt UI remains pending. [Validation receipts](../VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts).
+
+### Clipboard write drafts
+
+WriteClipboardText retains typed literal and reference values. The actual prior binding catalog and current revision govern reference selection, with shared safe diagnostics. Focused tests cover untouched values, mode switching, Apply/Cancel and multiline observer transfer without executing the clipboard effect. Native and visual acceptance remains pending. [Validation receipt](../VALIDATION_LOG.md#interrupted-file-operations-and-mkmacro-clipboard-write)

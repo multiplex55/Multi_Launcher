@@ -13,6 +13,7 @@ mod process;
 mod play_sound;
 mod direct_open;
 mod binding_form;
+mod clipboard_write;
 pub(super) use binding_form::BindingContext;
 mod repeat_form;
 mod position_picker;
@@ -160,6 +161,7 @@ struct Editor {
     condition: Option<condition::Tree>,
     fields: Vec<Entity<InputState>>,
     text: Option<Entity<TextareaState>>,
+    clipboard_literal_initial: Option<String>,
     comment: Entity<TextareaState>,
     settings: action_draft::StepSettings,
     error: Option<String>,
@@ -455,6 +457,16 @@ impl Pane {
                 .auto_grow(rows, 10)
                 .default_value(value.clone())
         }));
+        let text = if let action_draft::Payload::WriteClipboardText(payload) = &payload {
+            let value = match &payload.source {
+                multi_launcher::mkmacro::MkValueSource::Literal(MkValue::String(value)) => value.clone(),
+                _ => String::new(),
+            };
+            Some(cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 10).default_value(value)))
+        } else { text };
+        let clipboard_literal_initial = if matches!(payload, action_draft::Payload::WriteClipboardText(_)) {
+            text.as_ref().map(|text| text.read(cx).value().to_string())
+        } else { None };
         let condition = match &payload {
             action_draft::Payload::If(condition)
             | action_draft::Payload::While(condition)
@@ -486,10 +498,8 @@ impl Pane {
         ) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
-        if let action_draft::Payload::PromptInput(_) = &payload {
-            pane._filter_observer = Some(cx.observe(&fields[3], |_, _, cx| cx.notify()));
-        } else if let action_draft::Payload::ReadClipboardText { .. } = &payload {
-            pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
+        if let Some(index) = payload.clipboard_observed_field() {
+            pane._filter_observer = Some(cx.observe(&fields[index], |_, _, cx| cx.notify()));
         }
         if matches!(payload, action_draft::Payload::CallMacro(_)) {
             let filter = cx.new(|cx| InputState::new(window, cx));
@@ -505,6 +515,7 @@ impl Pane {
             condition,
             fields,
             text,
+            clipboard_literal_initial,
             comment,
             settings,
             error: None,
@@ -1327,6 +1338,18 @@ impl Pane {
                 values[0].as_str(), prompt.read(cx).value().as_str(),
                 values[2].as_str(), values[3].as_str(),
             ]).map_err(str::to_owned)
+        } else if let (action_draft::Payload::WriteClipboardText(_), Some(text)) = (&editor.payload, &editor.text) {
+            let literal = text.read(cx).value().to_string();
+            let value = match &editor.payload {
+                action_draft::Payload::WriteClipboardText(payload) => match &payload.source {
+                    multi_launcher::mkmacro::MkValueSource::Variable { .. } => values[0].as_str(),
+                    multi_launcher::mkmacro::MkValueSource::Literal(MkValue::String(original))
+                        if editor.clipboard_literal_initial.as_deref() == Some(literal.as_str()) => original.as_str(),
+                    _ => literal.as_str(),
+                },
+                _ => literal.as_str(),
+            };
+            editor.payload.compose([value]).map_err(str::to_owned)
         } else if let Some(text) = &editor.text {
             editor.payload.compose_text(text.read(cx).value().as_str()).map_err(str::to_owned)
         } else {
@@ -1460,6 +1483,9 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::PromptInput, |button| {
                                     button.tooltip(action_draft::PROMPT_INPUT_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::WriteClipboardText, |button| {
+                                    button.tooltip(action_draft::WRITE_CLIPBOARD_DESCRIPTION)
                                 })
                                 .when(kind == action_draft::Kind::ReadClipboardText, |button| {
                                     button.tooltip(action_draft::READ_CLIPBOARD_DESCRIPTION)
@@ -2798,6 +2824,8 @@ impl Pane {
                     self.play_sound_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_)) {
                     self.binding_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::WriteClipboardText(_)) {
+                    self.clipboard_write_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PromptInput(_) | action_draft::Payload::ReadClipboardText { .. }) {
                     self.clipboard_prompt_fields(cx)
                 } else if matches!(
@@ -2893,7 +2921,8 @@ impl Pane {
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if let Some(editor) = &self.editor {
             let shown = shown.clone();
-            let invalid = editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx);
+            let invalid = editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx)
+                || editor.clipboard_write_diagnostic(cx).is_some_and(|(severity, _)| severity == multi_launcher::mkmacro::DiagnosticSeverity::Fatal);
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")

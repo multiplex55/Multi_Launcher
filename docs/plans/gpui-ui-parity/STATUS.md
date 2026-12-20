@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Interrupted File Operations and MkMacro clipboard write
+
+Base `c2a734ccd` matched GitLab. Interrupted history loads lazily through the persisted queue. Preview and explicit Discard bind full row equality, exact mount and token. The response drain and Busy state preserve confirmed irreversible discard through rehost, shutdown and terminal response. Unstarted queries settle as Unavailable on shutdown, and actual terminal responses are retained. No Start, approval or filesystem mutation is introduced.
+
+MkMacro WriteClipboardText uses typed literal and reference drafts, the actual prior binding catalog and current revision, and shared safe diagnostics. Untouched values and mode switching, Apply/Cancel and multiline observer transfer have focused coverage. Tests did not execute the clipboard effect. Reviews cleared.
+
+Focused verification passed 62/62 after a test attribute recursion correction and narrow public shared diagnostics. PID 28184 still held the confirmed exact stable executable; ownership remained unknown and the process was preserved. No native rebuild ran. Native and visual GUI acceptance remains pending, as does coordinator acceptance. [Receipts](VALIDATION_LOG.md#interrupted-file-operations-and-mkmacro-clipboard-write)
+
 ## File Operations recovery and MkMacro clipboard/prompt drafts
 
 Base `6c15f5e52` matched GitLab. File Operations Center retains durable history summaries and details in pages of 50. Recovery checks the exact receipt, node and eligibility. Retry and Undo show a read-only preview with explicit Queue or Cancel, fresh approval and enqueue, and a separate Start. The global response drain survives close and rehost, retaining the exact enqueuing ticket through terminal response. Preparation alone is cancellable. Receipt IDs remain stable and unique.

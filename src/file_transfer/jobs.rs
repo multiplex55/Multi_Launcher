@@ -315,7 +315,7 @@ pub struct TransferQueueSnapshot {
     pub newer_snapshot_incomplete: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterruptedTransfer {
     pub receipt_id: TransferReceiptId,
     pub action: InterruptedAction,
@@ -1019,6 +1019,14 @@ impl TransferJobs {
                 .unwrap_or_else(|e| e.into_inner());
             let mut state = self.shared.lock();
             state.closing = true;
+            // A caller may still own the response drain for a request that
+            // has not started. Running requests publish their own result.
+            if let Some((request, _)) = state.history_request.take() {
+                state.history_response = Some(TransferHistoryResponse {
+                    request,
+                    result: Err(TransferHistoryError::Unavailable),
+                });
+            }
             while let Some(job) = state.queued.pop_front() {
                 retain_terminal(
                     &mut state,
@@ -1817,6 +1825,19 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    #[test]
+    fn shutdown_settles_unstarted_history_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::platform::app_data::AppDataRoot::from_path(temp.path());
+        let mut jobs = TransferJobs::with_data_root(ActivityCenter::new(), root);
+        jobs.shared.lock().history_request = Some((7, TransferHistoryQuery::Discard(TransferReceiptId([1; 16]))));
+        jobs.shutdown();
+        let response = jobs.take_history_response().unwrap();
+        assert_eq!(response.request, 7);
+        assert!(matches!(response.result, Err(TransferHistoryError::Unavailable)));
+        assert!(jobs.take_history_response().is_none());
+    }
+
     #[test]
     fn transfer_jobs_durable_order_restart_and_explicit_discard() {
         let temp = tempfile::tempdir().unwrap();

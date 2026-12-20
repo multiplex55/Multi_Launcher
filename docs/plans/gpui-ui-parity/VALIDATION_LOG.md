@@ -1,5 +1,11 @@
 # Validation log
 
+## Interrupted File Operations and MkMacro clipboard write
+
+Base `c2a734ccd` matched GitLab. Reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(file_operations_center) | test(transfer_jobs_durable_order_restart_and_explicit_discard) | test(shutdown_settles_unstarted_history_request) | test(mkmacro::action_draft) | test(clipboard_write)'` passed 62/62, exit 0, run `63b7d12f-775c-4569-a8a5-0b62d2414656`. Build 14m19s, execution 3.796s. Initial test attribute recursion was corrected and shared diagnostics narrowly exposed.
+
+Disposable tests cover persisted restart, preview cancellation, exact and stale rows, live jobs, receipt refusal and shutdown. MkMacro tests cover typed clipboard literals and references, binding revision, safe diagnostics, Apply/Cancel and multiline observer transfer without clipboard execution. PID 28184 remained running at the confirmed exact stable executable under read-only inspection. Ownership was unknown and the process was preserved. No native rebuild or GUI replay ran. Native and visual acceptance remains pending.
+
 ## File Operations queue and MkMacro direct-open authoring
 
 Base `ee5b6b8cd` matched GitLab. Reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(file_operations_center) | test(mkmacro::action_draft) | test(mkmacro::children::direct_open) | test(direct_open) | test(mkmacro_folder_picker)'` initially encountered E0061, E0277 and E0282, corrected before the successful run. Run `67234d2e-24e3-4843-ab18-24f7fb64daf4` passed 82/82, exit 0, build 13m49s, execution 5.001s. Warning cleanup and final queue selection passed 3/3, exit 0, run `a3fd6e14-b0f3-49c1-a453-25f4d645f3b4`, build 26.04s, execution 0.492s.
