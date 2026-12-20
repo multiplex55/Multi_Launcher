@@ -104,6 +104,18 @@ fn operation_rows_from_windows_if_current(
         .collect()
 }
 
+fn terminal_operation_rows(
+    snapshot: &crate::window_catalog::WindowCatalogSnapshot,
+    filter: &str,
+    current: impl FnMut(usize) -> Option<(WindowDescriptor, crate::window_catalog::WindowSwitchIdentity)>,
+    is_current: impl Fn() -> bool,
+    live_generation: impl Fn() -> u64,
+) -> Result<(u64, Vec<WindowOperationRow>), &'static str> {
+    let rows = operation_rows_from_windows_if_current(&snapshot.windows, filter, current, &is_current);
+    if !is_current() || live_generation() != snapshot.generation { return Err("Window query snapshot changed"); }
+    Ok((snapshot.generation, rows))
+}
+
 /// Retained stock Windows catalog for a frontend's Search owner.
 pub struct WindowSwitchCatalog {
     catalog: Arc<WindowCatalog>,
@@ -139,6 +151,14 @@ impl WindowSwitchCatalog {
         let windows = self.catalog.snapshot_and_refresh();
         let filter = rest.trim().to_lowercase();
         switch_rows_from_windows_if_current(&windows, &filter, crate::window_catalog::current_switch_window, is_current)
+    }
+
+    /// Wait for a fresh terminal discovery snapshot before enriching radial query rows.
+    pub fn resolve_operations_if_current(&self, query: &str, is_current: impl Fn() -> bool) -> Result<(u64, Vec<WindowOperationRow>), &'static str> {
+        if !is_current() { return Err("Window query was cancelled"); }
+        let Some(rest) = crate::common::strip_prefix_ci(query.trim(), "win") else { return Ok((self.catalog.generation(), Vec::new())); };
+        let snapshot = self.catalog.refresh_and_wait(std::time::Duration::from_secs(2))?;
+        terminal_operation_rows(&snapshot, &rest.trim().to_lowercase(), crate::window_catalog::current_switch_window, is_current, || self.catalog.generation())
     }
 
     /// Enrich each target once, then project its stock Switch and Close actions.
@@ -299,5 +319,21 @@ mod tests {
         assert!(operation_rows_from_windows_if_current(std::slice::from_ref(&window), "", |_| Some((window.clone(), wrong.clone())), || true).is_empty());
         let mut wrong = identity; wrong.native.tid = 0;
         assert!(operation_rows_from_windows_if_current(std::slice::from_ref(&window), "", |_| Some((window.clone(), wrong.clone())), || true).is_empty());
+    }
+
+    #[test]
+    fn terminal_radial_projection_discards_cancelled_and_superseded_rows() {
+        use crate::window_catalog::{WindowCatalogSnapshot, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        use std::cell::Cell;
+        let window = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None };
+        let snapshot = WindowCatalogSnapshot { windows: Arc::new(vec![window.clone()]), desktop_ids: Default::default(), desktop_ids_ready: false, generation: 8 };
+        let current = || (window.clone(), WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 9 }, descriptor: WindowTargetIdentity::from_descriptor(&window) });
+        let (generation, rows) = terminal_operation_rows(&snapshot, "editor", |_| Some(current()), || true, || 8).unwrap();
+        assert_eq!(generation, 8);
+        assert_eq!(rows.len(), 2);
+        assert!(terminal_operation_rows(&snapshot, "other", |_| Some(current()), || true, || 8).unwrap().1.is_empty());
+        let admitted = Cell::new(true);
+        assert!(terminal_operation_rows(&snapshot, "editor", |_| { admitted.set(false); Some(current()) }, || admitted.get(), || 8).is_err());
+        assert!(terminal_operation_rows(&snapshot, "editor", |_| Some(current()), || true, || 9).is_err());
     }
 }

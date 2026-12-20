@@ -4,10 +4,11 @@ use multi_launcher::radial::dynamic::MutableResultCatalogVersions;
 use multi_launcher::radial::model::QueryRunMode;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Only rank once every routed provider can supply a terminal projection.
 /// Returning an error leaves the original launcher and its provider receipts intact.
-fn terminal_provider_rows(root: &RootWindow, query: &str) -> Result<TerminalRows, String> {
+fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>) -> Result<TerminalRows, String> {
     if query.trim().is_empty() {
         return Ok(TerminalRows { rows: Vec::new(), history: None });
     }
@@ -18,18 +19,23 @@ fn terminal_provider_rows(root: &RootWindow, query: &str) -> Result<TerminalRows
         query, root.enabled_plugins.as_ref(), effective.as_deref(),
         root.enabled_capabilities.as_ref(), root.mkmacro_search_enabled(),
     ) {
-        return Err(format!("{owner} requires its launcher owner receipt"));
+        if owner != "Windows" || windows.is_none() { return Err(format!("{owner} requires its launcher owner receipt")); }
     }
     project_terminal_rows(root.search_catalog.providers.plugins(), query,
         effective.as_deref(), root.enabled_capabilities.as_ref(),
         root.plugin_membership_pending.map(|plugin| plugin.id()),
-        |plugin, effective| root.search_catalog.providers.retained_projection(plugin, effective))
+        |plugin, effective| {
+            if plugin.name() == "windows" {
+                if let Some(windows) = windows { return Ok(windows.rows.iter().map(|row| row.action.clone()).collect()); }
+            }
+            root.search_catalog.providers.retained_projection(plugin, effective)
+        })
 }
 
 /// Foreground Search can append rows after the metadata provider pass or
 /// suspend publication for an owner. These routes cannot be ranked from
 /// metadata alone, including when the current owner has no rows.
-fn pending_owner(
+pub(super) fn pending_owner(
     query: &str, configured: Option<&HashSet<String>>, effective: Option<&HashSet<String>>,
     caps: Option<&HashMap<String, Vec<String>>>, named_macros: bool,
 ) -> Option<&'static str> {
@@ -67,6 +73,77 @@ fn pending_owner(
         return Some("Calculator");
     }
     None
+}
+
+pub(super) struct WindowProjection {
+    pub generation: u64,
+    pub rows: Vec<multi_launcher::plugins::windows::WindowOperationRow>,
+}
+
+impl WindowProjection {
+    fn selected(&self, row: &LauncherSearchResult) -> Option<&multi_launcher::plugins::windows::WindowOperationRow> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "windows") { return None; }
+        self.rows.iter().find(|candidate| super::super::window_search::row_matches_action(candidate, &row.action))
+    }
+}
+
+fn query_action_id(close_window: bool) -> multi_launcher::universal_actions::ActionId {
+    if close_window { action_ids::WINDOW_CLOSE } else { action_ids::RESULT_EXECUTE }
+}
+
+fn query_requirement(close_window: bool, confirmation_required: bool, action: &multi_launcher::universal_actions::UniversalAction) -> InteractionRequirement {
+    if close_window && confirmation_required { InteractionRequirement::Confirmation }
+    else { multi_launcher::radial::handoff::interaction_requirement(action) }
+}
+
+pub(super) struct QueryReceipt {
+    pub identity: RadialDispatchIdentity,
+    pub query: String,
+    pub revision: u64,
+    pub versions: MutableResultCatalogVersions,
+    pub enabled: Option<HashSet<String>>,
+    pub caps: Option<HashMap<String, Vec<String>>>,
+    pub membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+    pub require_confirmation: bool,
+    pub configuration: QueryConfigurationWitness,
+    pub window: WindowProjection,
+}
+
+#[derive(Clone)]
+pub(super) struct QueryConfigurationWitness {
+    configuration: Arc<AtomicU64>,
+    expected_configuration: u64,
+    canonical: Arc<AtomicU64>,
+    expected_canonical: u64,
+    versions: MutableResultCatalogVersions,
+}
+
+impl QueryConfigurationWitness {
+    pub(super) fn capture(root: &RootWindow) -> Self {
+        let configuration = root.radial_runtime.query_configuration_epoch.clone();
+        let expected_configuration = configuration.load(Ordering::Acquire);
+        Self { configuration, expected_configuration, canonical: root.search_catalog.canonical_epoch.clone(),
+            expected_canonical: root.search_catalog.canonical_revision, versions: MutableResultCatalogVersions::current() }
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.configuration.load(Ordering::Acquire) == self.expected_configuration
+            && self.canonical.load(Ordering::Acquire) == self.expected_canonical
+            && self.versions == MutableResultCatalogVersions::current()
+    }
+}
+
+impl QueryReceipt {
+    pub(super) fn current(&self, root: &RootWindow, identity: &RadialDispatchIdentity, query: &str) -> bool {
+        &self.identity == identity && self.query == query
+            && self.configuration.current()
+            && self.revision == root.search_catalog.canonical_revision
+            && self.versions == MutableResultCatalogVersions::current()
+            && self.enabled == root.enabled_plugins && self.caps == root.enabled_capabilities
+            && self.membership_pending == root.plugin_membership_pending
+            && self.require_confirmation == root.require_confirm_destructive
+            && !root.restart_admission.is_fenced()
+    }
 }
 
 struct TerminalRows {
@@ -192,12 +269,12 @@ fn publication_allowed(
 }
 
 impl RootWindow {
-    pub(super) fn radial_terminal_first(&self, query: &str) -> Result<LauncherSearchResult, String> {
-        let projected = terminal_provider_rows(self, query)?;
+    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>) -> Result<LauncherSearchResult, String> {
+        let projected = terminal_provider_rows(self, query, windows)?;
         let empty = projected.rows.is_empty();
         let mut rows = Vec::new();
         for (provider, action) in projected.rows {
-            if publication_allowed(self, query, &provider, &action)? {
+            if (provider == "windows" && windows.is_some()) || publication_allowed(self, query, &provider, &action)? {
                 rows.push((provider, action));
             }
         }
@@ -212,13 +289,21 @@ impl RootWindow {
     }
 
     pub(super) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+        self.freeze_radial_projected_first(query, None)
+    }
+
+    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         let revision = self.search_catalog.canonical_revision;
         let versions = MutableResultCatalogVersions::current();
-        let row = self.radial_terminal_first(query)?;
+        let row = self.radial_terminal_first(query, windows)?;
+        let selected_window = windows.and_then(|projection| projection.selected(&row).map(|candidate| (projection.generation, candidate)));
+        if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "windows") && selected_window.is_none() {
+            return Err("Window query operation receipt changed".into());
+        }
         let command = parse_action(&row.action).map_err(|error| error.to_string())?;
         let association = super::super::external_launch::provider_association(&row.origin, &row.action);
         let executable = supported(&command) || association.is_some() || row.saved_url().is_some();
-        if !executable || catalog_command(&command) {
+        if (!executable || catalog_command(&command)) && selected_window.is_none() {
             return Err("The first launcher result has no checked radial execution route".into());
         }
         let catalog = &self.search_catalog;
@@ -227,16 +312,18 @@ impl RootWindow {
         let resolved = ActionTargetResolver.resolve(&row.action, &context);
         let context = multi_launcher::universal_actions::ActionResolutionContext::new(
             multi_launcher::universal_actions::ActionSurface::RadialMenu, query);
+        let close_window = selected_window.is_some_and(|(_, row)| row.operation == multi_launcher::plugins::windows::WindowOperation::Close);
+        let action_id = query_action_id(close_window);
         let primary = UniversalActionRegistry.resolve(&resolved, &context).into_iter()
-            .find(|action| action.id == action_ids::RESULT_EXECUTE && action.is_available())
+            .find(|action| action.id == action_id && action.is_available())
             .ok_or_else(|| "The first launcher result has no available primary action".to_owned())?;
-        let requirement = multi_launcher::radial::handoff::interaction_requirement(&primary);
+        let requirement = query_requirement(close_window, self.require_confirm_destructive, &primary);
         if revision != catalog.canonical_revision || versions != MutableResultCatalogVersions::current() {
             return Err("Launcher catalogs changed during read-only search".into());
         }
         let selection = ResolvedDeferredSelection {
             binding: FrozenBinding::Runtime { target: resolved.target, selected_action: row.action.clone(),
-                action_id: primary.id, identity: None },
+                action_id: primary.id, identity: selected_window.map(|(generation, row)| RuntimeTargetIdentity::WindowNativeSnapshot { target: row.identity.descriptor.clone(), native: row.identity.native, catalog_generation: generation }) },
             requirement,
             origin: DeferredDispatchOrigin::Query { query: query.to_owned(), mode: QueryRunMode::ExecuteFirst,
                 selected_action: Some(row.action.clone()), provider_revision: Some(query_revision(revision, &row.origin)),
@@ -249,6 +336,69 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{Action, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn issued_configuration_witness_cannot_reacquire_later_policy_or_catalog_revision() {
+        use super::{Arc, AtomicU64, MutableResultCatalogVersions, Ordering, QueryConfigurationWitness};
+        let configuration = Arc::new(AtomicU64::new(1));
+        let canonical = Arc::new(AtomicU64::new(2));
+        let issued = QueryConfigurationWitness { configuration: configuration.clone(), expected_configuration: 1,
+            canonical: canonical.clone(), expected_canonical: 2, versions: MutableResultCatalogVersions::current() };
+        assert!(issued.current());
+        let confirmed = issued.clone();
+        configuration.fetch_add(1, Ordering::AcqRel);
+        assert!(!issued.current());
+        assert!(!confirmed.current());
+        let new_request = QueryConfigurationWitness { expected_configuration: 2, ..issued.clone() };
+        assert!(new_request.current());
+        canonical.fetch_add(1, Ordering::AcqRel);
+        assert!(!new_request.current());
+        assert!(!issued.current());
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_receipt_rejects_wrong_origin_or_operation() {
+        use super::{LauncherResultOrigin, LauncherSearchResult, WindowProjection};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let native = WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 };
+        let action = Action { label: "Window".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None };
+        let identity = WindowSwitchIdentity {
+            native,
+            descriptor: WindowTargetIdentity { hwnd: 42, pid: 7, executable: Some("app.exe".into()), process_path: None, class_name: Some("fixture".into()) },
+        };
+        let row = WindowOperationRow { operation: WindowOperation::Switch, action: action.clone(), identity, published_title: "Window".into() };
+        let mut projected = WindowProjection { generation: 1, rows: vec![row] };
+        let mut result = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
+        assert!(projected.selected(&result).is_some());
+        result.origin = LauncherResultOrigin::Saved;
+        assert!(projected.selected(&result).is_none());
+        result.origin = LauncherResultOrigin::Provider("windows".into());
+        projected.rows[0].operation = WindowOperation::Close;
+        assert!(projected.selected(&result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn filtered_window_close_selects_the_destructive_action_and_confirmation_policy() {
+        use multi_launcher::universal_actions::{ActionResolutionContext, ActionSafety, ActionSurface, ActionTarget, ResolvedActionTarget, UniversalActionRegistry, action_ids};
+        use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters, split_action_filters};
+        let query = "win id:window:close:42";
+        let (filtered, filters) = split_action_filters(query);
+        assert_eq!(filtered, "win");
+        let switch = Action { label: "Switch Window".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None };
+        let close = Action { label: "Close Window".into(), desc: "Windows".into(), action: "window:close:42".into(), args: None };
+        assert!(!action_matches_filters(&ActionFilterMetadata::from_action(&switch), &filters));
+        assert!(action_matches_filters(&ActionFilterMetadata::from_action(&close), &filters));
+        let selected = ResolvedActionTarget { target: ActionTarget::Window { hwnd: 42 }, custom_action_index: None,
+            selected_action: close };
+        let context = ActionResolutionContext::new(ActionSurface::RadialMenu, query);
+        let primary = UniversalActionRegistry.resolve(&selected, &context).into_iter().find(|action| action.id == super::query_action_id(true)).unwrap();
+        assert_eq!(primary.id, action_ids::WINDOW_CLOSE);
+        assert_eq!(primary.safety, ActionSafety::Destructive);
+        assert_eq!(super::query_requirement(true, true, &primary), super::InteractionRequirement::Confirmation);
+        assert_eq!(super::query_requirement(true, false, &primary), super::InteractionRequirement::None);
+        assert_eq!(super::query_action_id(false), action_ids::RESULT_EXECUTE);
+    }
     struct Unfinished;
     impl multi_launcher::plugin::Plugin for Unfinished {
         fn name(&self) -> &str { "unfinished" }

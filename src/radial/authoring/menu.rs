@@ -88,6 +88,105 @@ pub enum ActionInsertDestination {
     Append,
 }
 
+/// An action slot within a selected menu or cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuActionSlot {
+    Center,
+    CenterSecondary,
+    Background,
+    BackgroundSecondary,
+}
+
+/// Replace one menu action and its conflicting control as a single validated edit.
+pub fn set_menu_action(
+    session: &mut RadialAuthoringSession,
+    menu_id: &MenuId,
+    slot: MenuActionSlot,
+    binding: crate::radial::model::ActionBinding,
+    confirm_close_tree: bool,
+) -> Result<(), MenuEditError> {
+    let mut document = (*session.draft).clone();
+    let index = document.menus.iter().position(|menu| &menu.id == menu_id)
+        .ok_or(MenuEditError::MissingEntity)?;
+    let menu = &document.menus[index];
+    let policy = match slot {
+        MenuActionSlot::Center => menu.center_primary_after_action,
+        MenuActionSlot::CenterSecondary => menu.center_secondary_after_action,
+        MenuActionSlot::Background => menu.background_primary_after_action,
+        MenuActionSlot::BackgroundSecondary => menu.background_secondary_after_action,
+    };
+    let policy = action_insert_after_action_policy(&document, menu, policy, &binding, confirm_close_tree)
+        .map_err(MenuEditError::KeepOpenIncompatible)?;
+    let menu = &mut document.menus[index];
+    match slot {
+        MenuActionSlot::Center => {
+            menu.center_action = Some(binding);
+            menu.center_control = None;
+            menu.center_primary_after_action = policy;
+        }
+        MenuActionSlot::CenterSecondary => {
+            menu.center_secondary_action = Some(binding);
+            menu.center_secondary_control = None;
+            menu.center_secondary_after_action = policy;
+        }
+        MenuActionSlot::Background => {
+            menu.background_action = Some(binding);
+            menu.background_control = None;
+            menu.background_primary_after_action = policy;
+        }
+        MenuActionSlot::BackgroundSecondary => {
+            menu.background_secondary_action = Some(binding);
+            menu.background_secondary_control = None;
+            menu.background_secondary_after_action = policy;
+        }
+    }
+    validate_candidate(&document)?;
+    session.replace_document_atomic(document)
+        .map_err(|error| MenuEditError::InvalidGeometry(format!("{error:?}")))
+}
+
+/// Replace one gesture binding while preserving the remaining cell properties.
+pub fn set_cell_gesture_action(
+    session: &mut RadialAuthoringSession,
+    menu_id: &MenuId,
+    ring_id: &RingId,
+    cell_id: &CellId,
+    gesture: crate::radial::model::ClickGesture,
+    binding: crate::radial::model::ActionBinding,
+    confirm_close_tree: bool,
+) -> Result<(), MenuEditError> {
+    if gesture == crate::radial::model::ClickGesture::Primary {
+        return Err(MenuEditError::InvalidGeometry("Use the primary action editor".into()));
+    }
+    let mut document = (*session.draft).clone();
+    let menu = document.menus.iter().find(|menu| &menu.id == menu_id)
+        .ok_or(MenuEditError::MissingEntity)?;
+    let cell = find_ring(&document, menu_id, ring_id)?.cells.iter()
+        .find(|cell| &cell.id == cell_id).ok_or(MenuEditError::MissingEntity)?;
+    if !matches!(cell.content, CellContent::Action { .. }) {
+        return Err(MenuEditError::InvalidDestination);
+    }
+    let stored_policy = cell.alternate_clicks.iter().find(|entry| entry.gesture == gesture)
+        .map_or(AfterActionPolicy::Inherit, |entry| entry.after_action);
+    let effective_policy = if gesture == crate::radial::model::ClickGesture::Secondary
+        && stored_policy == AfterActionPolicy::Inherit {
+        cell.secondary_after_action
+    } else {
+        stored_policy
+    };
+    let policy = action_insert_after_action_policy(&document, menu, effective_policy, &binding, confirm_close_tree)
+        .map_err(MenuEditError::KeepOpenIncompatible)?;
+    let stored_policy = if policy == effective_policy { stored_policy } else { policy };
+    let cell = find_ring_mut(&mut document, menu_id, ring_id)?.cells.iter_mut()
+        .find(|cell| &cell.id == cell_id).ok_or(MenuEditError::MissingEntity)?;
+    cell.alternate_clicks.retain(|entry| entry.gesture != gesture);
+    cell.alternate_controls.retain(|entry| entry.gesture != gesture);
+    cell.alternate_clicks.push(crate::radial::model::ClickBinding { gesture, action: binding, after_action: stored_policy });
+    validate_candidate(&document)?;
+    session.replace_document_atomic(document)
+        .map_err(|error| MenuEditError::InvalidGeometry(format!("{error:?}")))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEditError {
     MissingEntity,
@@ -1802,6 +1901,98 @@ fn find_ring_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_and_gesture_actions_are_atomic_and_preserve_arguments() {
+        use crate::radial::model::{ActionBinding, ClickGesture};
+        let mut session = session();
+        let mut document = (*session.draft).clone();
+        document.menus[0].rings[0].cells[0].content = CellContent::Action {
+            binding: ActionBinding::ExactCommand { command: "legacy-wire-command".into(), args: None },
+        };
+        document.menus[0].rings[0].cells[0].after_action = AfterActionPolicy::CloseTree;
+        session.draft = std::sync::Arc::new(document);
+        let original = session.draft.clone();
+        let menu_id = original.menus[0].id.clone();
+        let ring_id = original.menus[0].rings[0].id.clone();
+        let cell_id = original.menus[0].rings[0].cells[0].id.clone();
+        let binding = ActionBinding::ExactCommand {
+            command: "legacy-wire-command".into(),
+            args: Some("--raw value".into()),
+        };
+        set_menu_action(&mut session, &menu_id, MenuActionSlot::Center, binding.clone(), true).unwrap();
+        assert_eq!(session.draft.menus[0].center_action.as_ref(), Some(&binding));
+        assert!(session.undo());
+        assert_eq!(*session.draft, *original);
+        set_cell_gesture_action(&mut session, &menu_id, &ring_id, &cell_id,
+            ClickGesture::Secondary, binding.clone(), true).unwrap();
+        assert_eq!(session.draft.menus[0].rings[0].cells[0].alternate_clicks
+            .iter().find(|entry| entry.gesture == ClickGesture::Secondary).unwrap().action, binding);
+        assert!(session.undo());
+        assert_eq!(*session.draft, *original);
+        assert!(!session.undo());
+    }
+
+    #[test]
+    fn gesture_assignment_rejects_non_actions_and_preserves_secondary_policy() {
+        use crate::radial::model::{ActionBinding, ClickBinding, ClickGesture};
+        let mut session = session();
+        let mut document = (*session.draft).clone();
+        let menu_id = document.menus[0].id.clone();
+        let ring_id = document.menus[0].rings[0].id.clone();
+        let cell_id = document.menus[0].rings[0].cells[0].id.clone();
+        let binding = ActionBinding::LauncherQuery {
+            query: "example".into(), mode: crate::radial::model::QueryRunMode::OpenLauncher,
+        };
+        for content in [
+            CellContent::Spacer,
+            CellContent::Submenu { menu_id: menu_id.clone() },
+            CellContent::Dynamic { source: crate::radial::model::DynamicSource::Favorites },
+            CellContent::Control { control: crate::radial::model::Control::Back },
+        ] {
+            document.menus[0].rings[0].cells[0].content = content;
+            session.draft = std::sync::Arc::new(document.clone());
+            let original = session.draft.clone();
+            assert_eq!(set_cell_gesture_action(&mut session, &menu_id, &ring_id, &cell_id,
+                ClickGesture::Secondary, binding.clone(), false), Err(MenuEditError::InvalidDestination));
+            assert_eq!(*session.draft, *original);
+            assert!(!session.undo());
+        }
+
+        let mut document = (*session.draft).clone();
+        let cell = &mut document.menus[0].rings[0].cells[0];
+        cell.content = CellContent::Action { binding: binding.clone() };
+        cell.after_action = AfterActionPolicy::CloseTree;
+        cell.secondary_after_action = AfterActionPolicy::CloseCurrentMenu;
+        cell.alternate_clicks.retain(|entry| entry.gesture != ClickGesture::Secondary);
+        cell.alternate_controls.retain(|entry| entry.gesture != ClickGesture::Secondary);
+        cell.alternate_clicks.push(ClickBinding {
+            gesture: ClickGesture::Secondary, action: binding.clone(),
+            after_action: AfterActionPolicy::CloseTree,
+        });
+        session.draft = std::sync::Arc::new(document);
+        set_cell_gesture_action(&mut session, &menu_id, &ring_id, &cell_id,
+            ClickGesture::Secondary, binding, false).unwrap();
+        let cell = &session.draft.menus[0].rings[0].cells[0];
+        assert_eq!(cell.secondary_after_action, AfterActionPolicy::CloseCurrentMenu);
+        assert_eq!(cell.alternate_clicks[0].after_action, AfterActionPolicy::CloseTree);
+
+        let mut document = (*session.draft).clone();
+        document.menus[0].rings[0].cells[0].alternate_clicks[0].after_action = AfterActionPolicy::KeepOpen;
+        session.draft = std::sync::Arc::new(document);
+        let before = session.draft.clone();
+        let binding = ActionBinding::LauncherQuery {
+            query: "example".into(), mode: crate::radial::model::QueryRunMode::OpenLauncher,
+        };
+        assert!(matches!(set_cell_gesture_action(&mut session, &menu_id, &ring_id, &cell_id,
+            ClickGesture::Secondary, binding.clone(), false), Err(MenuEditError::KeepOpenIncompatible(_))));
+        assert_eq!(*session.draft, *before);
+        set_cell_gesture_action(&mut session, &menu_id, &ring_id, &cell_id,
+            ClickGesture::Secondary, binding, true).unwrap();
+        let cell = &session.draft.menus[0].rings[0].cells[0];
+        assert_eq!(cell.secondary_after_action, AfterActionPolicy::CloseCurrentMenu);
+        assert_eq!(cell.alternate_clicks[0].after_action, AfterActionPolicy::CloseTree);
+    }
 
     #[test]
     fn new_menu_uses_feature_interaction_and_submenu_defaults() {

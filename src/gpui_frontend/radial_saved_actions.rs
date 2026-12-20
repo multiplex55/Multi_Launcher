@@ -13,8 +13,22 @@ pub(super) struct Reveal {
     pub(super) binding: FrozenBinding,
     pub(super) command: Command,
     pub(super) snippet: Option<SnippetReveal>,
+    pub(super) window_close: Option<WindowCloseReveal>,
     pub(super) current: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(super) _permit: EffectPermit,
+}
+
+#[derive(Clone)]
+pub(super) struct WindowCloseReveal {
+    pub(super) row: multi_launcher::plugins::windows::WindowOperationRow,
+    pub(super) generation: u64,
+    pub(super) query: String,
+    pub(super) source: multi_launcher::commands::ActivationSource,
+    pub(super) catalog_revision: u64,
+    pub(super) versions: multi_launcher::radial::dynamic::MutableResultCatalogVersions,
+    pub(super) enabled: Option<HashSet<String>>,
+    pub(super) caps: Option<HashMap<String, Vec<String>>>,
+    pub(super) membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
 }
 
 pub(super) struct SnippetReveal {
@@ -76,7 +90,145 @@ fn host_admitted(visible: bool, active: bool, native_matches: bool, owner_curren
     visible && active && native_matches && owner_current
 }
 
+fn claim_close_review(live: &AtomicBool, admitted: bool) -> bool {
+    admitted && live.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+impl WindowCloseReveal {
+    fn current(&self, root: &RootWindow, current: &dyn Fn() -> bool) -> bool {
+        use multi_launcher::plugins::windows::WindowOperation;
+        current() && root.require_confirm_destructive && !root.restart_admission.is_fenced()
+            && self.catalog_revision == root.search_catalog.canonical_revision
+            && self.versions == multi_launcher::radial::dynamic::MutableResultCatalogVersions::current()
+            && self.enabled == root.enabled_plugins && self.caps == root.enabled_capabilities && self.membership_pending == root.plugin_membership_pending
+            && super::window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && self.row.operation == WindowOperation::Close && super::window_search::row_matches_action(&self.row, &self.row.action)
+    }
+}
+
 impl RootWindow {
+    pub(super) fn queue_radial_window_close_review(&mut self, binding: FrozenBinding, command: Command, close: WindowCloseReveal,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
+        foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
+        window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(close.current(self, current.as_ref()), "The radial close request changed.");
+        if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) && window.is_window_active() {
+            return self.show_radial_window_close_review(close, current, window, cx);
+        }
+        let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
+        let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            window_close: Some(close), current, _permit: permit };
+        anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial close review.");
+        Ok(())
+    }
+
+    pub(super) fn show_radial_window_close_review(&mut self, close: WindowCloseReveal,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let native = self.native_window.ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        anyhow::ensure!(close.current(self, current.as_ref()) && window.is_window_active()
+            && self.root_window == Some(window.window_handle()) && checked_native_window(window) == Ok(Some(native))
+            && json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity) && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx), "The launcher cannot accept the radial close review.");
+        let root = cx.entity().downgrade();
+        let review_focus = cx.focus_handle();
+        let cancel_focus = cx.focus_handle();
+        let first = std::cell::Cell::new(true);
+        let live = Arc::new(AtomicBool::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) { cancel_focus.focus(window, cx); }
+            let valid = live.load(Ordering::Acquire) && root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                close.current(root, current.as_ref()) && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                    && current_foreground_identity() == Some(native.identity) && window.is_window_active()
+            });
+            let dismiss = {
+                let live = live.clone();
+                let focus = review_focus.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    if claim_close_review(&live, focus.contains_focused(window, cx) && window.has_active_dialog(cx)
+                        && !context_stack_has_primary(&window.context_stack(), "PopupMenu") && !context_stack_has_primary(&window.context_stack(), "AlertDialog")) { window.close_dialog(cx); }
+                }
+            };
+            let escape = dismiss.clone();
+            let key_dismiss = dismiss.clone();
+            let title_close = dismiss.clone();
+            let key_focus = review_focus.clone();
+            let panel = div().id("radial-window-close-review").track_focus(&review_focus)
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if !key_focus.contains_focused(window, cx) { return; }
+                    let key = event.keystroke.key.as_str();
+                    let escape = key == "escape" && event.keystroke.modifiers == Modifiers::default();
+                    if escape || event.is_held && matches!(key, "enter" | "space") {
+                        window.prevent_default(); cx.stop_propagation();
+                        if escape { key_dismiss(window, cx); }
+                    }
+                })
+                .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| { cx.stop_propagation(); escape(window, cx); });
+            let accept = root.clone();
+            let close_request = close.clone();
+            let effect_current = current.clone();
+            let claim = live.clone();
+            let focus = review_focus.clone();
+            let confirm = Button::new("radial-window-close-confirm").on_click(move |_, window, cx| {
+                let _ = accept.update(cx, |root, cx| {
+                    let admitted = close_request.current(root, effect_current.as_ref()) && window.is_window_active()
+                        && current_foreground_identity() == Some(native.identity) && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                        && window.has_active_dialog(cx) && focus.contains_focused(window, cx)
+                        && !context_stack_has_primary(&window.context_stack(), "PopupMenu") && !context_stack_has_primary(&window.context_stack(), "AlertDialog");
+                    if !claim_close_review(&claim, admitted) { return; }
+                    window.close_dialog(cx);
+                    let weak = cx.entity().downgrade();
+                    let close = close_request.clone();
+                    let current = effect_current.clone();
+                    window.defer(cx, move |window, cx| { let _ = weak.update(cx, |root, cx| root.finish_radial_window_close_review(close, current, native, revision, window, cx)); });
+                });
+            });
+            super::destructive_review::Review {
+                kind: multi_launcher::gui::DestructiveAction::CloseWindow, source: close.source,
+                stale: (!valid).then_some("The radial window target changed. Cancel and open it again."), confirm,
+                cancel: Button::new("radial-window-close-cancel").track_focus(&cancel_focus).on_click(move |_, window, cx| dismiss(window, cx)),
+                close: Button::new("radial-window-close-dismiss").on_click(move |_, window, cx| title_close(window, cx)),
+            }.render_with_target(dialog, panel, Some(&close.row.published_title), cx)
+        });
+        Ok(())
+    }
+
+    fn finish_radial_window_close_review(&mut self, close: WindowCloseReveal, current: Arc<dyn Fn() -> bool + Send + Sync>,
+        native: NativeWindow, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !close.current(self, current.as_ref()) || window.has_active_dialog(cx) || window.has_active_prompt() || !window.is_window_active()
+            || current_foreground_identity() != Some(native.identity) || !json_utility::native_host_current(&self.root_visibility, revision, Some(native), false) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let catalog = self.shared_window_catalog();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let preferences = self.external_launch_preferences.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let generation = close.generation;
+            let is_current = Arc::new(move || current() && !admission.is_fenced() && catalog.window_catalog().generation() == generation
+                && visibility.request_revision.load(Ordering::Acquire) == revision);
+            let initiating = multi_launcher::window_catalog::WindowNativeIdentity { hwnd: native.identity.hwnd, pid: native.identity.process_id, tid: native.identity.thread_id };
+            let selected = close.row.identity.native.hwnd as isize;
+            let action = close.row.action;
+            let result = multi_launcher::window_close::post_checked_window_close(multi_launcher::window_close::CheckedWindowClose {
+                initiating, selected: close.row.identity, published_title: close.row.published_title, is_current,
+            }).map_err(anyhow::Error::new);
+            let outcome = multi_launcher::commands::CommandBus.complete_checked_window_close(selected, &action, close.source, result,
+                multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
+                    hide_after_run: preferences.hide_after_run, refocus: false });
+            Self::bookkeep_radial_outcome(outcome, action, close.query, close.source, preferences.history_limit)
+        });
+        cx.spawn(async move |root, cx| { if let Err(error) = task.await { let _ = root.update(cx, |root, cx| {
+            root.launcher_search_error = Some(error); cx.notify();
+        }); } }).detach();
+    }
+
     pub(super) fn queue_radial_saved_action(
         &mut self, binding: FrozenBinding, command: Command, current: Arc<dyn Fn() -> bool + Send + Sync>,
         permit: EffectPermit, foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
@@ -102,7 +254,7 @@ impl RootWindow {
         let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, current, _permit: permit };
+        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial destination.");
         Ok(())
@@ -145,6 +297,14 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn close_review_cancellation_and_confirmation_are_single_use() {
+        let live = AtomicBool::new(true);
+        assert!(!claim_close_review(&live, false));
+        assert!(claim_close_review(&live, true));
+        assert!(!claim_close_review(&live, true), "cancelled or confirmed review cannot execute again");
+    }
 
     #[::core::prelude::v1::test]
     fn snippet_requirement_checks_primary_alias_arguments_and_mode() {

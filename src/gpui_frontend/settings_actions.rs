@@ -1642,6 +1642,7 @@ impl ActionsSettings {
                     {
                         if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
                             if root.require_confirm_destructive != value {
+                                root.radial_runtime.invalidate_query_configuration();
                                 root.recycle_clean.retire();
                             }
                             root.require_confirm_destructive = value;

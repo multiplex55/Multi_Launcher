@@ -124,6 +124,9 @@ pub(super) struct Runtime {
     keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
     external: HashMap<InvocationId, (MenuId, InteractionMode, u64)>,
     saved_invocation_epoch: Arc<std::sync::atomic::AtomicU64>,
+    query_active: bool,
+    query_receipt: Option<query::QueryReceipt>,
+    query_configuration_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Runtime {
@@ -178,12 +181,19 @@ impl Runtime {
             keyboard_target: None,
             external: HashMap::new(),
             saved_invocation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            query_active: false,
+            query_receipt: None,
+            query_configuration_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     /// Retire any saved destination from an earlier radial invocation.
     pub(super) fn invalidate_saved_invocation(&self) {
         self.saved_invocation_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(super) fn invalidate_query_configuration(&self) {
+        self.query_configuration_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     fn saved_invocation_current(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
@@ -443,6 +453,7 @@ impl Runtime {
 fn catalog_command(command: &Command) -> bool {
     matches!(command,
         Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(_))
+        | Command::System(multi_launcher::commands::SystemCommand::WindowClose(_))
         | Command::Clipboard(multi_launcher::commands::ClipboardCommand::Copy { .. })
         | Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(_))
         | Command::Macro(multi_launcher::commands::MacroCommand::MkRun(_))
@@ -458,6 +469,14 @@ fn catalog_receipt_matches(binding: &FrozenBinding) -> bool {
         | FrozenBinding::Runtime { target: ActionTarget::Snippet { .. }, identity: Some(Identity::SnippetSnapshot { .. }), .. }
         | FrozenBinding::Runtime { target: ActionTarget::Note { .. }, identity: Some(Identity::Note { .. }), .. }
         | FrozenBinding::Runtime { target: ActionTarget::MkMacro { .. }, identity: Some(Identity::MacroSnapshot { .. }), .. })
+}
+
+fn window_command_receipt_matches(binding: &FrozenBinding, command: &Command) -> bool {
+    use multi_launcher::commands::SystemCommand;
+    let Command::System(SystemCommand::WindowSwitch(selected) | SystemCommand::WindowClose(selected)) = command else { return false; };
+    let FrozenBinding::Runtime { target: ActionTarget::Window { hwnd }, identity: Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, .. }), .. } = binding else { return false; };
+    *hwnd == *selected && usize::try_from(*hwnd).ok() == Some(native.hwnd)
+        && target.hwnd == native.hwnd && target.pid == native.pid && native.tid != 0
 }
 
 fn supported(command: &Command) -> bool {
@@ -781,7 +800,7 @@ fn dispatch_command(
         else {
             return None;
         };
-        if *action_id != action_ids::RESULT_EXECUTE {
+        if *action_id != action_ids::RESULT_EXECUTE && *action_id != action_ids::WINDOW_CLOSE {
             return None;
         }
         let command = match origin {
@@ -808,6 +827,13 @@ fn dispatch_command(
             } if action == selected => parse_action(action).ok()?,
             _ => return None,
         };
+        if matches!(command, Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(_) | multi_launcher::commands::SystemCommand::WindowClose(_))) {
+            let correct_action = if matches!(command, Command::System(multi_launcher::commands::SystemCommand::WindowClose(_))) {
+                *action_id == action_ids::WINDOW_CLOSE && matches!(request.requirement, InteractionRequirement::None | InteractionRequirement::Confirmation)
+            } else { *action_id == action_ids::RESULT_EXECUTE };
+            return (correct_action && matches!(origin, DeferredDispatchOrigin::Query { selected_action: Some(_), .. }) && window_command_receipt_matches(&request.binding, &command)).then(|| (action.clone(), command));
+        }
+        if *action_id != action_ids::RESULT_EXECUTE { return None; }
         return (supported(&command) || super::external_launch::url_external(action, &command).is_some())
             .then(|| (action.clone(), command));
     }
@@ -838,12 +864,74 @@ impl Runtime {
 }
 
 impl RootWindow {
+    fn start_radial_window_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, turn: &invocation::Turn, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.radial_runtime.query_active {
+            if envelope.reply.send(DeferredResolutionReply { identity: envelope.identity, attempt: envelope.attempt,
+                result: DeferredResolutionResult::Pending { provider_revision: envelope.last_provider_revision.unwrap_or(0), wait_for_change: false } }).is_ok() { let _ = envelope.wake.send(()); }
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.radial_runtime.query_active = true;
+        self.radial_runtime.query_receipt = None;
+        let revision = self.search_catalog.canonical_revision;
+        let versions = multi_launcher::radial::dynamic::MutableResultCatalogVersions::current();
+        let enabled = self.enabled_plugins.clone();
+        let caps = self.enabled_capabilities.clone();
+        let membership_pending = self.plugin_membership_pending;
+        let require_confirmation = self.require_confirm_destructive;
+        let configuration = query::QueryConfigurationWitness::capture(self);
+        let worker_configuration = configuration.clone();
+        let catalog = self.shared_window_catalog();
+        let worker_catalog = catalog.clone();
+        let epoch_owner = self.radial_runtime.saved_invocation_epoch.clone();
+        let invocation = self.radial_runtime.saved_invocation_current();
+        let worker_invocation = invocation.clone();
+        let cancellation = envelope.cancellation.clone();
+        let admission = self.restart_admission.clone();
+        let turn = turn.clone();
+        let worker_turn = turn.clone();
+        let worker_query = query.clone();
+        let task = cx.background_executor().spawn(async move {
+            let (filtered, _) = multi_launcher::common::query::split_action_filters(&worker_query);
+            let result = worker_catalog.resolve_operations_if_current(&filtered, || worker_configuration.current() && worker_invocation() && worker_turn.current()
+                && !admission.is_fenced() && !cancellation.load(Ordering::Acquire))
+                .map(|(generation, rows)| query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() });
+            (result, permit)
+        });
+        let owner = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (projection, _permit) = task.await;
+            let _ = owner.update(cx, |root, cx| {
+                if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
+                root.radial_runtime.query_active = false;
+                if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
+                let result = projection.map_err(str::to_owned).and_then(|window| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window };
+                    if !receipt.current(root, &envelope.identity, &query) || catalog.window_catalog().generation() != receipt.window.generation { return Err("Launcher query catalogs changed".into()); }
+                    let (selection, _) = root.freeze_radial_projected_first(&query, Some(&receipt.window))?;
+                    root.radial_runtime.query_receipt = Some(receipt);
+                    Ok(selection)
+                });
+                let result = match result {
+                    Ok(selection) => DeferredResolutionResult::Ready(selection),
+                    Err(reason) => { envelope.force_open_query = Some(reason); deferred(&envelope) }
+                };
+                if envelope.reply.send(DeferredResolutionReply { identity: envelope.identity, attempt: envelope.attempt, result }).is_ok() { let _ = envelope.wake.send(()); }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn deliver_radial_saved_action(
         &mut self, reveal: &super::radial_saved_actions::Reveal, window: &mut Window, cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.radial_runtime.document.revision == reveal.config
             && (reveal.current)() && self.radial_identity_current(&reveal.binding),
             "The radial saved target changed before the launcher opened.");
+        if let Some(close) = &reveal.window_close {
+            return self.show_radial_window_close_review(close.clone(), reveal.current.clone(), window, cx);
+        }
         if let Some(snippet) = &reveal.snippet {
             return self.start_radial_snippet_run(&reveal.binding, &reveal.command, snippet, reveal.current.clone(), window, cx);
         }
@@ -853,6 +941,7 @@ impl RootWindow {
     fn dispatch_radial_catalog_action(
         &mut self, binding: &FrozenBinding, action: Action, command: Command, query: String,
         source: multi_launcher::commands::ActivationSource, permit: super::EffectPermit,
+        window_close_row: Option<multi_launcher::plugins::windows::WindowOperationRow>, query_configuration: Option<query::QueryConfigurationWitness>,
         turn: &invocation::Turn, invocation_current: Arc<dyn Fn() -> bool + Send + Sync>, cx: &mut Context<Self>,
     ) {
         use multi_launcher::commands::{ClipboardCommand, StorageCommand, SystemCommand};
@@ -861,7 +950,8 @@ impl RootWindow {
         let foreground = self.radial_runtime.foreground;
         let admission = self.restart_admission.clone();
         let turn = turn.clone();
-        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !admission.is_fenced());
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !admission.is_fenced()
+            && query_configuration.as_ref().is_none_or(query::QueryConfigurationWitness::current));
         let preferences = self.external_launch_preferences.clone();
         let effect: Box<dyn FnOnce() -> Result<(), String> + Send> = match (target, identity, command) {
             (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }), Command::System(SystemCommand::WindowSwitch(selected)))
@@ -881,6 +971,29 @@ impl RootWindow {
                     ).map_err(anyhow::Error::new);
                     let outcome = multi_launcher::commands::CommandBus.complete_checked_window_switch(
                         selected.native.hwnd as isize, &action, source, result,
+                        multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
+                            hide_after_run: preferences.hide_after_run, refocus: false },
+                    );
+                    Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                })
+            }
+            (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }), Command::System(SystemCommand::WindowClose(selected)))
+                if *hwnd == selected && usize::try_from(*hwnd).ok() == Some(target.hwnd) => {
+                if self.require_confirm_destructive { self.launcher_search_error = Some("Window close requires confirmation.".into()); return; }
+                use multi_launcher::plugins::windows::WindowOperation;
+                let Some(row) = window_close_row.filter(|row| row.operation == WindowOperation::Close && row.action == action && row.identity.native == *native && row.identity.descriptor == *target) else {
+                    self.launcher_search_error = Some("The radial close receipt is unavailable.".into()); return;
+                };
+                let Some(initiating) = foreground else { self.launcher_search_error = Some("The radial invocation has no external window target.".into()); return; };
+                let catalog = self.shared_window_catalog();
+                let generation = *catalog_generation;
+                Box::new(move || {
+                    let is_current = Arc::new(move || current() && catalog.window_catalog().generation() == generation);
+                    let result = multi_launcher::window_close::post_checked_window_close(multi_launcher::window_close::CheckedWindowClose {
+                        initiating, selected: row.identity, published_title: row.published_title, is_current,
+                    }).map_err(anyhow::Error::new);
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_window_close(
+                        selected, &action, source, result,
                         multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
                             hide_after_run: preferences.hide_after_run, refocus: false },
                     );
@@ -955,7 +1068,7 @@ impl RootWindow {
         }).detach();
     }
 
-    fn bookkeep_radial_outcome(
+    pub(super) fn bookkeep_radial_outcome(
         outcome: Result<multi_launcher::commands::CommandOutcome, multi_launcher::commands::CommandError>,
         action: Action, query: String, source: multi_launcher::commands::ActivationSource, limit: usize,
     ) -> Result<(), String> {
@@ -969,7 +1082,7 @@ impl RootWindow {
         receipt.outcome.map(|_| ()).map_err(|error| error.to_string())
     }
 
-    fn radial_catalog(
+    pub(super) fn radial_catalog(
         &mut self,
         query: &str,
         generation: u64,
@@ -1087,6 +1200,11 @@ impl RootWindow {
                         }, .. } = &envelope.binding
                             && envelope.force_open_query.is_none()
                         {
+                            if super::window_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::window_search::query_is_windows(query) {
+                                let query = query.clone();
+                                self.start_radial_window_query(envelope, query, turn, cx);
+                                continue;
+                            }
                             match self.freeze_radial_first(query) {
                                 Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
                                 Err(reason) => {
@@ -1114,9 +1232,20 @@ impl RootWindow {
                 Work::Dispatch(mut request, invocation_current) => {
                     if !invocation_current() { continue; }
                     let mut query_row = None;
+                    let mut window_close_row = None;
+                    let mut query_configuration = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
-                        let current = self.freeze_radial_first(&query).ok().filter(|(selection, _)| {
+                        let receipt = self.radial_runtime.query_receipt.take();
+                        let current = if let Some(receipt) = receipt.as_ref().filter(|receipt| receipt.current(self, &request.identity, &query)) {
+                            if self.shared_window_catalog().window_catalog().generation() == receipt.window.generation {
+                                query_configuration = Some(receipt.configuration.clone());
+                                if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
+                                    window_close_row = receipt.window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action)).cloned();
+                                }
+                                self.freeze_radial_projected_first(&query, Some(&receipt.window)).ok()
+                            } else { None }
+                        } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
                                 && selection.requirement == request.requirement
                         });
@@ -1138,7 +1267,8 @@ impl RootWindow {
                             query_row = None;
                         }
                     }
-                    if !self.radial_identity_current(&request.binding) {
+                    let checked_query_window = query_row.as_ref().is_some_and(|row| matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "windows")) && window_close_row.is_some();
+                    if !checked_query_window && !self.radial_identity_current(&request.binding) {
                         self.launcher_search_error = Some("The radial target is no longer available.".into());
                         continue;
                     }
@@ -1160,6 +1290,25 @@ impl RootWindow {
                         continue;
                     }
                     match dispatch_command(&request, &resolver) {
+                        Some((_, command @ Command::System(multi_launcher::commands::SystemCommand::WindowClose(_))))
+                            if request.requirement == InteractionRequirement::Confirmation => {
+                            let Some(row) = window_close_row else { continue; };
+                            let FrozenBinding::Runtime { identity: Some(RuntimeTargetIdentity::WindowNativeSnapshot { catalog_generation, .. }), .. } = &request.binding else { continue; };
+                            let turn = turn.clone();
+                            let admission = self.restart_admission.clone();
+                            let catalog = self.shared_window_catalog();
+                            let generation = *catalog_generation;
+                            let Some(configuration) = query_configuration else { continue; };
+                            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current()
+                                && !turn.pending() && !turn.help_pending() && !admission.is_fenced() && configuration.current() && catalog.window_catalog().generation() == generation);
+                            let close = super::radial_saved_actions::WindowCloseReveal { row, generation, query: request.history_query, source: request.source,
+                                catalog_revision: self.search_catalog.canonical_revision, versions: multi_launcher::radial::dynamic::MutableResultCatalogVersions::current(),
+                                enabled: self.enabled_plugins.clone(), caps: self.enabled_capabilities.clone(), membership_pending: self.plugin_membership_pending };
+                            if let Err(error) = self.queue_radial_window_close_review(request.binding, command, close, current, permit,
+                                self.radial_runtime.foreground, self.radial_runtime.document.revision, window, cx) {
+                                self.launcher_search_error = Some(error.to_string()); cx.notify();
+                            }
+                        }
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
                             target: ActionTarget::MkMacro { .. } | ActionTarget::Note { .. }, ..
                         } | FrozenBinding::Runtime {
@@ -1179,7 +1328,7 @@ impl RootWindow {
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
                             target: ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }, ..
                         }) => {
-                            self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, turn, invocation_current, cx);
+                            self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, window_close_row, query_configuration, turn, invocation_current, cx);
                         }
                         Some((action, Command::External(command))) => {
                             let root_policy = external_root_policy(&request);
@@ -1410,6 +1559,32 @@ mod tests {
         assert!(!catalog_receipt_matches(&FrozenBinding::Informational));
     }
 
+    #[::core::prelude::v1::test]
+    fn deferred_window_dispatch_requires_exact_native_operation_receipt() {
+        use multi_launcher::commands::SystemCommand;
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowTargetIdentity};
+        let catalog = PersistedActionCatalog::new(Vec::new());
+        let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+        for (operation, expected) in [("switch", SystemCommand::WindowSwitch(42)), ("close", SystemCommand::WindowClose(42))] {
+            let action = Action { label: "Window".into(), desc: "Windows".into(), action: format!("window:{operation}:42"), args: None };
+            let mut request = dispatch();
+            request.deferred_origin = Some(DeferredDispatchOrigin::Query { query: "win".into(), mode: multi_launcher::radial::model::QueryRunMode::ExecuteFirst,
+                selected_action: Some(action.clone()), provider_revision: Some(1), result_catalog_versions: None, explanation: None });
+            request.binding = FrozenBinding::Runtime { target: ActionTarget::Window { hwnd: 42 }, selected_action: action,
+                action_id: if operation == "close" { action_ids::WINDOW_CLOSE } else { action_ids::RESULT_EXECUTE }, identity: None };
+            assert!(dispatch_command(&request, &resolver).is_none());
+            if let FrozenBinding::Runtime { identity, .. } = &mut request.binding {
+                *identity = Some(RuntimeTargetIdentity::WindowNativeSnapshot {
+                    target: WindowTargetIdentity { hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None },
+                    native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 }, catalog_generation: 1,
+                });
+            }
+            assert!(matches!(dispatch_command(&request, &resolver), Some((_, Command::System(command))) if command == expected));
+            if let FrozenBinding::Runtime { target, .. } = &mut request.binding { *target = ActionTarget::Window { hwnd: 43 }; }
+            assert!(dispatch_command(&request, &resolver).is_none());
+        }
+    }
+
     fn dispatch() -> RadialDispatchRequest {
         RadialDispatchRequest {
             identity: RadialDispatchIdentity {
@@ -1596,6 +1771,9 @@ mod tests {
             keyboard_target: None,
             external: HashMap::new(),
             saved_invocation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            query_active: false,
+            query_receipt: None,
+            query_configuration_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         let old_invocation = runtime.saved_invocation_current();
         assert!(old_invocation());

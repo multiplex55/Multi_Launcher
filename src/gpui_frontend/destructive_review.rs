@@ -14,6 +14,10 @@ pub(super) struct Review {
 
 impl Review {
     pub(super) fn render(self, dialog: Dialog, panel: Stateful<Div>, cx: &App) -> Dialog {
+        self.render_with_target(dialog, panel, None, cx)
+    }
+
+    pub(super) fn render_with_target(self, dialog: Dialog, panel: Stateful<Div>, target: Option<&str>, cx: &App) -> Dialog {
         let theme = appearance::current(cx);
         let metrics = theme.metrics;
         let palette = theme.palette;
@@ -46,6 +50,7 @@ impl Review {
                     .text_size(px(metrics.body_text_size))
                     .line_height(px(metrics.line_height)),
             )
+            .children(target.map(|target| Label::new(target.to_owned()).text_size(px(metrics.body_text_size))))
             .child(
                 Label::new(format!("Triggered by {}", self.source.label()))
                     .text_size(px(metrics.small_text_size))

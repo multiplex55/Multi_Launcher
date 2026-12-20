@@ -770,6 +770,7 @@ impl PluginEditorView {
             if plugin.id() == "layout" {
                 root.search_catalog.providers.layout.retire();
             }
+            root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
             root.revoke_data_health(cx);
             root.renew_plugin_membership_projection(cx);
@@ -822,12 +823,12 @@ impl PluginEditorView {
                     || !current() {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
-                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.plugin_membership_pending = None; root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
+                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.plugin_membership_pending = None; root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let task = cx.background_executor().spawn(async move { receiver.recv() });
                 cx.spawn(async move |weak, cx| {
@@ -867,6 +868,7 @@ impl PluginEditorView {
                             if let Ok(Some(enabled)) = &disposition && !enabled.contains("layout") {
                                 root.search_catalog.providers.layout.retire();
                             }
+                            root.radial_runtime.invalidate_query_configuration();
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             root.sync_hotfolder_runtime(was_hotfolder_enabled, cx);
                             root.revoke_data_health(cx);
@@ -1154,6 +1156,7 @@ impl PluginEditorView {
                     if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "layout") {
                         root.search_catalog.providers.layout.retire();
                     }
+                    if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
                     root.enabled_capabilities = map;
                     root.revoke_data_health(cx);
                     root.sync_playback_shortcut_scope();

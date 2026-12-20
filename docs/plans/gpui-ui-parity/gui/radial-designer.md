@@ -29,3 +29,8 @@ The Designer embeds a static preview of its current draft and owns the native pr
 ## Interactive embedded preview
 
 The embedded preview navigates shared cascade and back controls without dispatching production actions. Animated raster updates preserve presses only across unchanged interaction geometry. Stale paint handlers and invalid or outside releases retire input. Draft refresh and preview admission use current ownership receipts. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)
+
+
+## Action catalog picker
+
+The picker offers searchable persisted and contextual actions and typed query and command bindings. Primary, alternate action-cell, center and background edits validate atomically. Explicit close-policy changes preserve gesture-specific policy. Stale selection, close and conflict states retire the picker. Native and visual acceptance remain pending.

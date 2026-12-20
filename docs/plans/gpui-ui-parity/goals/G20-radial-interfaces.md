@@ -130,3 +130,8 @@ Combined focused Nextest passed 357/357 after a test-only boxed Note Editor fixt
 Embedded preview uses shared navigation and composition for cascades, animation and live draft refresh. Paint receipts reject stale handlers and stable geometry preserves clicks across animation frames. Invalid and outside releases retire presses. Native preview and restart admission fence embedded input.
 
 Prompted and system-only snippets retain checked alias, command and snapshot identity through reveal and submission. The original external context and ordinary launcher state are preserved. Invocation receipts fence queued dispatch and copying through supersession, restart and native preview takeover. Independent review cleared corrections. The corrected combined rerun passed 483/483. Active asynchronous providers and native, visual and formal acceptance remain open. [Verification](../VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)
+
+
+## Windows queries and action selection
+
+Asynchronous Windows results retain invocation, configuration, catalog, membership and native target identity. Checked close honors destructive confirmation settings and uses a single-use target-labelled review. The Designer supports catalog and contextual actions and typed query and command bindings in atomic primary, alternate, center and background edits. Selection and lifecycle guards protect edits. Independent review cleared corrections. Focused verification passed 247/247 with expanded filesystem access. Native acceptance remains pending. File Search, Calculator, relationship, Todo and other query owners and bulk/tree workflows remain open.

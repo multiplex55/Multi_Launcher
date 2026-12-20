@@ -1,5 +1,9 @@
 # GPUI parity continuation status
 
+## Radial Windows queries and action picker
+
+G20 adds asynchronous Windows terminal discovery and checked switch/close dispatch. Configuration, catalog, membership, invocation and restart witnesses guard results and effects. Window Close uses the destructive action and existing confirmation setting, with a single-use review showing the target title. The Designer adds searchable persisted and contextual actions and typed queries and commands across primary, alternate, center and background slots. Atomic edits preserve close policy and reject stale or conflicting selections. Independent reviews cleared the corrections. The elevated focused suite passed 247/247. File Search, Calculator, relationship and Todo providers, other query owners, bulk editing, tree navigation, native, visual and formal acceptance remain pending. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-windows-queries-and-action-picker)
+
 ## Interactive radial preview and prompted snippets
 
 G20 implements embedded cascade navigation, animated media and live draft refresh using the shared reducer and compositor. Paint receipts fence stale handlers while stable interaction geometry permits clicks across animation frames. Admission and mouse release handling retire stale input. Prompted and system-only snippets use checked identity and the original external context. Invocation receipts guard queued dispatch, prompt submission and copying through restart and native preview takeover.

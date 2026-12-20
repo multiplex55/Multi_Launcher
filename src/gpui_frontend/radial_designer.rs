@@ -7,6 +7,7 @@ use multi_launcher::radial::authoring::{
 use multi_launcher::radial::model::{ActionBinding, CellContent, Control, DynamicSource, InteractionMode, LayoutKind, QueryRunMode, RadialDocument, SubmenuPresentation};
 
 mod appearance;
+mod actions;
 mod packages;
 mod preview;
 
@@ -30,6 +31,7 @@ pub(super) struct Designer {
     style_picker: Option<Arc<()>>,
     packages: packages::PackageControls,
     preview: preview::Preview,
+    action_picker: Option<actions::ActionPicker>,
     admission: Arc<crate::gpui_restart::RestartAdmission>,
 }
 
@@ -47,7 +49,7 @@ impl Designer {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
         let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), admission }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -83,6 +85,7 @@ impl Designer {
             changed |= accepted;
             if accepted { self.finish_package_reply(receipt, cx); }
         }
+        changed |= self.retire_stale_action_picker();
         if changed { cx.notify(); }
         self.poll_preview(cx);
         self.poll_native_preview(cx);
@@ -92,6 +95,7 @@ impl Designer {
     fn retire(&mut self, cx: &mut Context<Self>) {
         if self.retired { return; }
         self.retire_embedded_preview();
+        self.action_picker = None;
         self.retired = true;
         self.stop_package_audition();
         self.client.release_resources(self.session.editor_session());
@@ -104,6 +108,7 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.action_picker = None;
         if self.native_preview_active() {
             self.close_after_native_preview(cx);
             self.status = Some("Stopping native preview before closing.".into());
@@ -295,7 +300,7 @@ impl Render for Designer {
         if self.property_receipt != self.session.selection.clone().map(|selection| (selection, self.session.generation)) {
             self.refresh_property_fields(window, cx);
         }
-        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
+        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
@@ -539,6 +544,7 @@ impl Render for Designer {
             })));
         }
         if ready { panel = panel.child(self.package_panel(cx)); }
+        panel = panel.child(self.action_picker_panel(ready, cx));
         panel = panel.child(self.preview_panel(ready, cx));
         if self.package_review_pending() {
             panel = panel.child(Button::new("cancel-package-review").label("Cancel import preview")

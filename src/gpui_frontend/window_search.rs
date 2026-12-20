@@ -113,7 +113,7 @@ pub(super) fn action_is_operation(name: &str, action: &Action) -> bool {
             | multi_launcher::commands::SystemCommand::WindowClose(_)
         )))
 }
-fn row_matches_action(row: &WindowOperationRow, action: &Action) -> bool {
+pub(super) fn row_matches_action(row: &WindowOperationRow, action: &Action) -> bool {
     if row.action != *action || !action_is_operation("windows", action) { return false; }
     match (row.operation, parse_action(action)) {
         (WindowOperation::Switch, Ok(Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(hwnd))))
