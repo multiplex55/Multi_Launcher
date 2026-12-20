@@ -64605,6 +64605,15 @@ mod tests {
 
     #[test]
     fn jump_mode_file_search_form_background_owner_refuses_focused_field_and_button() {
+        // The advanced extension field must be visible for Jump registration.
+        let actual_query_input = |focused| {
+            let mut input = actual_query_input(focused);
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1800.0),
+            ));
+            input
+        };
         let ctx = egui::Context::default();
         let (workspace, mut app) = root_list_test_app(&ctx, two_results());
         app.set_jump_mode_enabled(true);

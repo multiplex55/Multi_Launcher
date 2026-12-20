@@ -5297,3 +5297,11 @@ An owned witness window was used for activation. GPUI accessibility reported Sea
 GPUI FileOps moved from attached to a distinct Pop Out host. Native Choose files opened and Escape canceled with Sources 0. Dock returned to attached, and Close/reopen worked. The root capture was 402 × 252 and cropped with Duplicate offscreen. Populated GPUI rehosting remains unverified.
 
 In egui, detached Duplicate selected exact `rehost-sample.txt`. Review showed `(copy).txt — Ready`. Dock removed the native host and the root tree retained Sources 1 and Duplicate Ready. No transfer began. Fixture hashes remained `63F56DE25239CE1D4AD979C507E3987E103C99526745E7A5E86CD7A2223BC15C`. Hidden-root/tray rollback and singleton checks remain pending. All owned processes were closed.
+
+## Batch Rename rules and File Search fixture
+
+The egui File Search fixture uses a 1600 × 1800 viewport with its focus assertions retained. Standard-stack targeted Nextest passed 1/1 in run `d31af427-635a-4ede-8b77-d7c57ade9124`, with 7m09s compilation and 1.024s test execution.
+
+GPUI Batch Rename implements all seven stock typed rules with ordered Add/Remove/Move and editing. Padding is bounded to 0..32. Case toggling preserves rule identity and order. Edits invalidate preview; the shared engine computes read-only results. Independent re-review cleared the slice.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(batch_rename)'` passed 57/57, with 4m12s compilation and 6.741s test execution. No run UUID was supplied. Native verification and guarded Apply/Undo/Recovery remain pending. No rename or transfer was performed.

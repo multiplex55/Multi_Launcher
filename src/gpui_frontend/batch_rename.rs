@@ -4,7 +4,7 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     batch_rename::{
-        EntryInclusion, ExplicitDirectoryRoot, ExtensionPolicy, PreviewReadiness, PreviewRowStatus,
+        CaseConversion, EntryInclusion, ExplicitDirectoryRoot, ExtensionPolicy, PreviewReadiness, PreviewRowStatus,
         RenameRule, RenameRuleSet, RulesRevision, SnapshotEntryKind, SnapshotEntryRef,
         SnapshotError,
     },
@@ -51,6 +51,79 @@ pub(super) fn provider_is_current(
 }
 
 type EntryUpdate = (SnapshotEntryRef, Option<bool>, Option<EntryInclusion>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleKind {
+    Prefix,
+    Suffix,
+    Number,
+    LiteralReplace,
+    RegexReplace,
+    Lowercase,
+    Uppercase,
+}
+
+impl RuleKind {
+    const ALL: [Self; 7] = [
+        Self::Prefix, Self::Suffix, Self::Number, Self::LiteralReplace,
+        Self::RegexReplace, Self::Lowercase, Self::Uppercase,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prefix => "Prefix",
+            Self::Suffix => "Suffix",
+            Self::Number => "Number",
+            Self::LiteralReplace => "Literal replace",
+            Self::RegexReplace => "Regex replace",
+            Self::Lowercase => "Lowercase",
+            Self::Uppercase => "Uppercase",
+        }
+    }
+
+    fn fields(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Prefix => &[("Prefix", "")],
+            Self::Suffix => &[("Suffix", "")],
+            Self::Number => &[("Start", "1"), ("Step", "1"), ("Padding", "2")],
+            Self::LiteralReplace => &[("Find", ""), ("Replace with", "")],
+            Self::RegexReplace => &[("Pattern", ""), ("Replacement, e.g. $1", "")],
+            Self::Lowercase | Self::Uppercase => &[],
+        }
+    }
+
+    fn build(self, fields: &[String]) -> Result<RenameRule, String> {
+        let value = |index: usize| fields.get(index).cloned().unwrap_or_default();
+        Ok(match self {
+            Self::Prefix => RenameRule::Prefix(value(0)),
+            Self::Suffix => RenameRule::Suffix(value(0)),
+            Self::Number => {
+                let start = value(0).parse().map_err(|_| "Enter a valid number start.")?;
+                let step = value(1).parse().map_err(|_| "Enter a valid number step.")?;
+                let padding = value(2).parse().map_err(|_| "Enter valid number padding.")?;
+                if padding > 32 {
+                    return Err("Number padding must be between 0 and 32.".into());
+                }
+                RenameRule::Number { start, step, padding }
+            }
+            Self::LiteralReplace => RenameRule::LiteralReplace {
+                find: value(0), replace_with: value(1),
+            },
+            Self::RegexReplace => RenameRule::RegexReplace {
+                pattern: value(0), replace_with: value(1),
+            },
+            Self::Lowercase => RenameRule::Case(CaseConversion::Lowercase),
+            Self::Uppercase => RenameRule::Case(CaseConversion::Uppercase),
+        })
+    }
+}
+
+struct RuleDraft {
+    id: u64,
+    kind: RuleKind,
+    fields: Vec<Entity<InputState>>,
+    _subscriptions: Vec<Subscription>,
+}
 
 struct Review {
     snapshot: Arc<VerifiedRenameSnapshot>,
@@ -237,10 +310,12 @@ pub(super) struct BatchRenameView {
     root_path: Option<ExplicitDirectoryRoot>,
     recursive: bool,
     protect: bool,
-    has_prefix: bool,
-    prefix: Entity<InputState>,
+    rules: Vec<RuleDraft>,
+    next_rule_id: u64,
+    adding_rule: bool,
+    rule_error: Option<String>,
     filter: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 1],
     scroll: UniformListScrollHandle,
     picker: Option<Arc<AtomicBool>>,
     worker: Option<RenameScanCoordinator>,
@@ -260,15 +335,9 @@ impl BatchRenameView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prefix = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix"));
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Name, path, or extension"));
         let subscriptions = [
-            cx.subscribe(&prefix, |view: &mut Self, _, event: &InputEvent, cx| {
-                if view.open && view.has_prefix && matches!(event, InputEvent::Change) {
-                    view.request_preview(cx);
-                }
-            }),
             cx.subscribe(&filter, |view: &mut Self, _, event: &InputEvent, cx| {
                 if view.open && matches!(event, InputEvent::Change) {
                     view.refilter(cx);
@@ -299,8 +368,10 @@ impl BatchRenameView {
             root_path: None,
             recursive: false,
             protect: true,
-            has_prefix: false,
-            prefix,
+            rules: Vec::new(),
+            next_rule_id: 0,
+            adding_rule: false,
+            rule_error: None,
             filter,
             _subscriptions: subscriptions,
             scroll: Default::default(),
@@ -559,6 +630,34 @@ impl BatchRenameView {
         cx.notify();
     }
 
+    fn add_rule(&mut self, kind: RuleKind, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_rule_id;
+        self.next_rule_id = self.next_rule_id.checked_add(1).expect("rule identity exhausted");
+        let mut fields = Vec::new();
+        let mut subscriptions = Vec::new();
+        for &(label, initial) in kind.fields() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(label).default_value(initial));
+            subscriptions.push(cx.subscribe(&input, move |view: &mut Self, _, event: &InputEvent, cx| {
+                if view.open && matches!(event, InputEvent::Change)
+                    && view.rules.iter().any(|rule| rule.id == id)
+                {
+                    view.request_preview(cx);
+                }
+            }));
+            fields.push(input);
+        }
+        self.rules.push(RuleDraft { id, kind, fields, _subscriptions: subscriptions });
+        self.adding_rule = false;
+        self.request_preview(cx);
+    }
+
+    fn build_rules(&self, cx: &App) -> Result<Vec<RenameRule>, String> {
+        self.rules.iter().map(|rule| {
+            let fields = rule.fields.iter().map(|input| input.read(cx).value().to_string()).collect::<Vec<_>>();
+            rule.kind.build(&fields)
+        }).collect()
+    }
+
     fn launch_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview_running {
             return;
@@ -568,6 +667,16 @@ impl BatchRenameView {
         };
         let Some(review) = &self.review else {
             return;
+        };
+        let rules = match self.build_rules(cx) {
+            Ok(rules) => {
+                self.rule_error = None;
+                rules
+            }
+            Err(error) => {
+                self.rule_error = Some(error);
+                return;
+            }
         };
         let Some(permit) = self.admission.admit() else {
             return;
@@ -580,10 +689,7 @@ impl BatchRenameView {
             } else {
                 ExtensionPolicy::Edit
             },
-            self.has_prefix
-                .then(|| RenameRule::Prefix(self.prefix.read(cx).value().to_string()))
-                .into_iter()
-                .collect(),
+            rules,
         )
         .with_revision(RulesRevision(receipt.revision));
         self.preview_running = true;
@@ -779,7 +885,7 @@ impl BatchRenameView {
     fn rules(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount;
         let weak = cx.weak_entity();
-        div()
+        let mut body = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -792,68 +898,123 @@ impl BatchRenameView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        checkbox(
-                            "rename-protect",
-                            "Protect extension (default)",
-                            self.protect,
-                            cx,
-                        )
-                        .on_change(move |state, _, _, app| {
-                            let _ = weak.update(app, |view, cx| {
-                                if view.current(mount) {
-                                    view.protect = state == CheckboxState::Checked;
-                                    view.request_preview(cx);
-                                }
-                            });
-                        }),
+                        checkbox("rename-protect", "Protect extension (default)", self.protect, cx)
+                            .on_change(move |state, _, _, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    if view.current(mount) {
+                                        view.protect = state == CheckboxState::Checked;
+                                        view.request_preview(cx);
+                                    }
+                                });
+                            }),
                     )
-                    .child(Label::new("Prefix").id("rename-rule-kind"))
                     .child(
                         Button::new("rename-add")
                             .label("Add rule")
-                            .disabled(self.has_prefix)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.current(mount) && !view.has_prefix {
-                                    view.has_prefix = true;
-                                    view.prefix.focus_handle(cx).focus(window, cx);
-                                    view.request_preview(cx);
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.current(mount) {
+                                    view.adding_rule = !view.adding_rule;
+                                    cx.notify();
                                 }
                             })),
                     ),
-            )
-            .when(self.has_prefix, |rules| {
-                rules.child(
-                    div()
-                        .id("rename-prefix-rule")
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Label::new("1. Prefix").id("rename-rule-name"))
-                        .child(
-                            Button::new("rename-remove")
-                                .label("×")
-                                .accessibility_label("Remove Prefix rule")
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.current(mount) && view.has_prefix {
-                                        view.has_prefix = false;
-                                        view.prefix.update(cx, |input, cx| {
-                                            input.set_value(String::new(), window, cx)
-                                        });
-                                        view.request_preview(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(350.))
-                                .max_w_full()
-                                .child(Input::new(&self.prefix).aria_label("Prefix")),
-                        ),
-                )
-            })
-            .into_any_element()
+            );
+        if self.adding_rule {
+            let mut choices = div().flex().flex_wrap().gap_2();
+            for (index, kind) in RuleKind::ALL.into_iter().enumerate() {
+                choices = choices.child(
+                    Button::new(("rename-kind", index))
+                        .label(kind.label())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.current(mount) {
+                                view.add_rule(kind, window, cx);
+                            }
+                        })),
+                );
+            }
+            body = body.child(choices);
+        }
+        if let Some(error) = &self.rule_error {
+            body = body.child(Label::new(error.clone()));
+        }
+        for (index, rule) in self.rules.iter().enumerate() {
+            let id = rule.id;
+            let mut row = div()
+                .id(("rename-rule", id))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(Label::new(format!("{}. {}", index + 1, rule.kind.label())));
+            for (field_index, (label, _)) in rule.kind.fields().iter().enumerate() {
+                row = row
+                    .child(Label::new(*label))
+                    .child(
+                        div()
+                            .w(px(if rule.kind == RuleKind::Number { 75. } else { 180. }))
+                            .max_w_full()
+                            .child(Input::new(&rule.fields[field_index]).aria_label(*label)),
+                    );
+            }
+            if matches!(rule.kind, RuleKind::Lowercase | RuleKind::Uppercase) {
+                for kind in [RuleKind::Lowercase, RuleKind::Uppercase] {
+                    row = row.child(
+                        Button::new((if kind == RuleKind::Lowercase { "rename-lowercase" } else { "rename-uppercase" }, id))
+                            .label(kind.label())
+                            .disabled(rule.kind == kind)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if !view.current(mount) {
+                                    return;
+                                }
+                                if let Some(rule) = view.rules.iter_mut().find(|rule| rule.id == id)
+                                    && matches!(rule.kind, RuleKind::Lowercase | RuleKind::Uppercase)
+                                {
+                                    rule.kind = kind;
+                                    view.request_preview(cx);
+                                }
+                            })),
+                    );
+                }
+            }
+            for (direction, label) in [(-1isize, "Up"), (1, "Down")] {
+                let destination = index.checked_add_signed(direction)
+                    .filter(|&position| position < self.rules.len());
+                row = row.child(
+                    Button::new((if direction < 0 { "rename-up" } else { "rename-down" }, id))
+                        .label(label)
+                        .disabled(destination.is_none())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !view.current(mount) {
+                                return;
+                            }
+                            let Some(position) = view.rules.iter().position(|rule| rule.id == id) else {
+                                return;
+                            };
+                            if let Some(target) = position.checked_add_signed(direction)
+                                .filter(|&target| target < view.rules.len())
+                            {
+                                view.rules.swap(position, target);
+                                view.request_preview(cx);
+                            }
+                        })),
+                );
+            }
+            row = row.child(
+                Button::new(("rename-remove", id))
+                    .label("Remove")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.current(mount) {
+                            if let Some(position) = view.rules.iter().position(|rule| rule.id == id) {
+                                view.rules.remove(position);
+                                view.request_preview(cx);
+                            }
+                        }
+                    })),
+            );
+            body = body.child(row);
+        }
+        body.into_any_element()
     }
-
     #[inline(never)]
     fn results(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(receipt) = self.receipt() else {
@@ -902,6 +1063,11 @@ impl BatchRenameView {
                 ),
         );
         let Some(projection) = review.projection.clone() else {
+            if self.rule_error.is_some() {
+                return body
+                    .child(Label::new("Correct the rule fields to build a preview."))
+                    .into_any_element();
+            }
             return body
                 .child(Label::new("Building preview…"))
                 .into_any_element();
@@ -1373,6 +1539,37 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    use super::RuleKind;
+    use multi_launcher::batch_rename::{CaseConversion, RenameRule};
+
+    #[test]
+    fn batch_rename_rule_fields_build_stock_defaults_and_preserve_order() {
+        let rules = [
+            RuleKind::Prefix.build(&["pre-".into()]).unwrap(),
+            RuleKind::Number.build(&["1".into(), "1".into(), "2".into()]).unwrap(),
+            RuleKind::Suffix.build(&["-end".into()]).unwrap(),
+            RuleKind::Lowercase.build(&[]).unwrap(),
+            RuleKind::Uppercase.build(&[]).unwrap(),
+        ];
+        assert_eq!(rules, [
+            RenameRule::Prefix("pre-".into()),
+            RenameRule::Number { start: 1, step: 1, padding: 2 },
+            RenameRule::Suffix("-end".into()),
+            RenameRule::Case(CaseConversion::Lowercase),
+            RenameRule::Case(CaseConversion::Uppercase),
+        ]);
+        assert!(RuleKind::Number.build(&["invalid".into(), "1".into(), "2".into()]).is_err());
+        for padding in ["0", "32"] {
+            assert!(RuleKind::Number.build(&["1".into(), "1".into(), padding.into()]).is_ok());
+        }
+        for padding in ["-1", "33", "invalid"] {
+            assert!(RuleKind::Number.build(&["1".into(), "1".into(), padding.into()]).is_err());
+        }
+        assert_eq!(RuleKind::LiteralReplace.build(&["a".into(), "b".into()]).unwrap(),
+            RenameRule::LiteralReplace { find: "a".into(), replace_with: "b".into() });
+        assert_eq!(RuleKind::RegexReplace.build(&["(".into(), "$1".into()]).unwrap(),
+            RenameRule::RegexReplace { pattern: "(".into(), replace_with: "$1".into() });
+    }
     use super::{
         MountIdentity, RenameScanGeneration, ScanReceipt, provider_is_current, search_providers,
     };
@@ -1500,6 +1697,23 @@ mod tests {
             review.update(&updates).unwrap();
             let ready = Projection::build(&review.snapshot, &review.files, &rules);
             assert_eq!(ready.preview.preview().readiness(), PreviewReadiness::Ready);
+            let ordered = RenameRuleSet::new(
+                ExtensionPolicy::Preserve,
+                vec![RenameRule::Prefix("pre-".into()), RenameRule::Suffix("-end".into())],
+            ).with_revision(super::RulesRevision(2));
+            let ordered_preview = Projection::build(&review.snapshot, &review.files, &ordered);
+            for action in ordered_preview.preview.preview().plan().unwrap().actions() {
+                let source = action.source_path();
+                let stem = source.file_stem().unwrap().to_string_lossy();
+                assert_eq!(action.target_path(), source.with_file_name(format!("pre-{stem}-end.txt")));
+            }
+            let invalid = RenameRuleSet::new(
+                ExtensionPolicy::Preserve,
+                vec![RenameRule::RegexReplace { pattern: "(".into(), replace_with: "".into() }],
+            ).with_revision(super::RulesRevision(3));
+            let invalid_preview = Projection::build(&review.snapshot, &review.files, &invalid);
+            assert!(!invalid_preview.preview.preview().rule_errors().is_empty());
+            assert_ne!(invalid_preview.preview.preview().readiness(), PreviewReadiness::Ready);
             let actions = ready.preview.preview().plan().unwrap().actions();
             assert_eq!(actions.len(), count);
             for action in actions {
