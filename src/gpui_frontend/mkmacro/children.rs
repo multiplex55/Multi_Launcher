@@ -1182,7 +1182,7 @@ impl Pane {
                     Action::InsertLoop(kind, intent, _, _) => {
                         let before = manager.draft.revision().clone();
                         let source = CatalogSource { entity, mount: mount.clone() };
-                        manager.apply_loop_control(receipt, intent, kind, cx);
+                        manager.apply_catalog_direct(receipt, intent, kind, cx);
                         if !Arc::ptr_eq(&before, manager.draft.revision()) {
                             manager.rebase_catalog(source, cx);
                         }
@@ -1498,9 +1498,9 @@ impl Pane {
                         let mut entries: Vec<_> = actions.into_iter().map(|kind| {
                             let offer = self.catalog_offer.clone();
                             let mount = self.mount.clone();
-                            let is_loop = matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue);
+                            let is_loop = matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) || kind.is_direct_desktop();
                             let loop_intent = if is_loop {
-                                self.manager.upgrade().and_then(|owner| owner.read(cx).loop_control_intent(kind))
+                                self.manager.upgrade().and_then(|owner| owner.read(cx).direct_catalog_intent(kind))
                             } else { None };
                             let loop_available = loop_intent.is_some();
                             Button::new(("mkmacro-catalog-action", kind.index() as u64))
@@ -2903,6 +2903,13 @@ impl Pane {
                     self.mouse_drag_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)
+                } else if matches!(delay.payload, action_draft::Payload::DesktopGoTo(_)) {
+                    div().id("mkmacro-desktop-number").flex().flex_col().gap_1()
+                        .child(field(0, "Desktop number", cx))
+                        .child(Label::new("Desktop numbers start at 1. The desktop must exist when the macro runs.").id("mkmacro-desktop-help"))
+                        .into_any_element()
+                } else if matches!(delay.payload, action_draft::Payload::DesktopDirect(_)) {
+                    div().id("mkmacro-desktop-direct").into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::Repeat(_)) {
                     let digits = delay.fields[0].read(cx).value().as_str().chars().take(7).count();
                     div().id("mkmacro-repeat-count").flex().items_center().gap_1()

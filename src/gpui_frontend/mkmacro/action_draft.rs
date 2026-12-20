@@ -192,6 +192,11 @@ pub(super) enum Kind {
     While,
     Break,
     Continue,
+    DesktopCreate,
+    DesktopLeft,
+    DesktopRight,
+    DesktopClose,
+    DesktopGoTo,
     Notify,
     PlaySound,
     Process,
@@ -235,7 +240,15 @@ pub(super) const WRITE_CLIPBOARD_DESCRIPTION: &str = "Write literal text or a St
 pub(super) const READ_CLIPBOARD_DESCRIPTION: &str = "Read the current clipboard text into a String variable";
 
 impl Kind {
-    pub const ALL: [Self; 39] = [
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose | Self::DesktopGoTo)
+    }
+
+    pub fn is_direct_desktop(self) -> bool {
+        matches!(self, Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose)
+    }
+
+    pub const ALL: [Self; 44] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -275,6 +288,11 @@ impl Kind {
         Self::WindowRestore,
         Self::Break,
         Self::Continue,
+        Self::DesktopCreate,
+        Self::DesktopLeft,
+        Self::DesktopRight,
+        Self::DesktopClose,
+        Self::DesktopGoTo,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -317,6 +335,11 @@ impl Kind {
             Self::WindowRestore => 36,
             Self::Break => 37,
             Self::Continue => 38,
+            Self::DesktopCreate => 39,
+            Self::DesktopLeft => 40,
+            Self::DesktopRight => 41,
+            Self::DesktopClose => 42,
+            Self::DesktopGoTo => 43,
         }
     }
     pub fn name(self) -> &'static str {
@@ -339,6 +362,11 @@ impl Kind {
             Self::While => "While",
             Self::Break => "Break",
             Self::Continue => "Continue",
+            Self::DesktopCreate => "Create Virtual Desktop",
+            Self::DesktopLeft => "Switch Virtual Desktop Left",
+            Self::DesktopRight => "Switch Virtual Desktop Right",
+            Self::DesktopClose => "Close Current Virtual Desktop",
+            Self::DesktopGoTo => "Go To Virtual Desktop",
             Self::Notify => "Notify",
             Self::PlaySound => "Play Sound",
             Self::WaitUntil => "Wait Until",
@@ -382,6 +410,13 @@ impl Kind {
             MkAction::WhileStart { .. } => Some(Self::While),
             MkAction::Break => Some(Self::Break),
             MkAction::Continue => Some(Self::Continue),
+            MkAction::VirtualDesktop(action) => Some(match action {
+                multi_launcher::mkmacro::MkVirtualDesktopAction::Create => Self::DesktopCreate,
+                multi_launcher::mkmacro::MkVirtualDesktopAction::SwitchLeft => Self::DesktopLeft,
+                multi_launcher::mkmacro::MkVirtualDesktopAction::SwitchRight => Self::DesktopRight,
+                multi_launcher::mkmacro::MkVirtualDesktopAction::CloseCurrent => Self::DesktopClose,
+                multi_launcher::mkmacro::MkVirtualDesktopAction::GoTo { .. } => Self::DesktopGoTo,
+            }),
             MkAction::Notify(_) => Some(Self::Notify),
             MkAction::PlaySound(_) => Some(Self::PlaySound),
             MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
@@ -410,6 +445,11 @@ impl Kind {
     }
     pub fn default_action(self) -> MkAction {
         match self {
+            Self::DesktopCreate => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::Create),
+            Self::DesktopLeft => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::SwitchLeft),
+            Self::DesktopRight => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::SwitchRight),
+            Self::DesktopClose => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::CloseCurrent),
+            Self::DesktopGoTo => MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::GoTo { desktop: 1 }),
             Self::WindowActivate | Self::WindowClose | Self::WindowWait => {
                 let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
                 let payload = MkWindowPayload {
@@ -520,7 +560,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
-            Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore => "Windows",
+            Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore | Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose | Self::DesktopGoTo => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable | Self::PromptInput | Self::ReadClipboardText | Self::WriteClipboardText => "Variables",
@@ -531,6 +571,12 @@ impl Kind {
     }
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
+            || (self.is_desktop() && ["desktop", "workspace"].iter().any(|term| term.contains(query)))
+            || (self == Self::DesktopCreate && ["create", "new"].iter().any(|term| term.contains(query)))
+            || (self == Self::DesktopLeft && ["left", "previous"].iter().any(|term| term.contains(query)))
+            || (self == Self::DesktopRight && ["right", "next"].iter().any(|term| term.contains(query)))
+            || (self == Self::DesktopClose && "close".contains(query))
+            || (self == Self::DesktopGoTo && ["go", "goto", "number"].iter().any(|term| term.contains(query)))
             || self.category().to_ascii_lowercase().contains(query)
             || (self == Self::Break && "exit a loop".contains(query))
             || (self == Self::Continue && "continue a loop".contains(query))
@@ -1029,6 +1075,8 @@ pub(super) enum Payload {
     If(multi_launcher::mkmacro::MkCondition),
     While(multi_launcher::mkmacro::MkCondition),
     LoopControl(Kind),
+    DesktopGoTo(u32),
+    DesktopDirect(Kind),
     WaitUntil { condition: MkCondition, wait: MkWaitOptions },
     Window { kind: Kind, matcher: MkWindowMatcher, wait: Option<MkWaitOptions> },
     WindowMoveResize(MkWindowMoveResizePayload),
@@ -1123,6 +1171,8 @@ impl Payload {
             MkAction::If(condition) => Self::If(condition),
             MkAction::WhileStart { condition } => Self::While(condition),
             MkAction::Break | MkAction::Continue => Self::LoopControl(kind),
+            MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::GoTo { desktop }) => Self::DesktopGoTo(desktop.max(1)),
+            MkAction::VirtualDesktop(_) => Self::DesktopDirect(kind),
             MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
             MkAction::WindowActivate(payload) | MkAction::WindowWait(payload) => Self::Window {
                 kind, matcher: payload.matcher, wait: payload.wait,
@@ -1182,7 +1232,8 @@ impl Payload {
             Self::MouseMove(draft) => draft.values(),
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
-            Self::If(_) | Self::While(_) | Self::LoopControl(_) => Vec::new(),
+            Self::If(_) | Self::While(_) | Self::LoopControl(_) | Self::DesktopDirect(_) => Vec::new(),
+            Self::DesktopGoTo(desktop) => vec![desktop.to_string()],
             Self::WindowMoveResize(payload) => {
                 let mut values = window_matcher_values(&payload.matcher);
                 values.extend([
@@ -1395,6 +1446,7 @@ impl Payload {
                     | Kind::While
                     | Kind::Break
                     | Kind::Continue
+                    | Kind::DesktopCreate | Kind::DesktopLeft | Kind::DesktopRight | Kind::DesktopClose | Kind::DesktopGoTo
                     | Kind::WaitUntil
                     | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
@@ -1584,6 +1636,14 @@ impl Payload {
                 _ => Err("The loop control action changed."),
             },
             Self::LoopControl(_) => Err("Loop control fields changed."),
+            Self::DesktopDirect(kind) if fields.is_empty() && kind.is_direct_desktop() => Ok(kind.default_action()),
+            Self::DesktopDirect(_) => Err("Virtual desktop action changed."),
+            Self::DesktopGoTo(_) => {
+                let [desktop] = fields else { return Err("Virtual desktop fields changed."); };
+                let desktop = desktop.trim().parse::<u32>().ok().filter(|number| *number >= 1)
+                    .ok_or("Virtual desktop number must be at least 1 and fit in an unsigned 32-bit number.")?;
+                Ok(MkAction::VirtualDesktop(multi_launcher::mkmacro::MkVirtualDesktopAction::GoTo { desktop }))
+            }
             Self::Repeat(_) => {
                 let [count] = fields else {
                     return Err("Repeat count field changed.");
@@ -1774,6 +1834,54 @@ pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<Sc
     let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
     rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
     Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_virtual_desktop_catalog_and_drafts() {
+    use multi_launcher::mkmacro::MkVirtualDesktopAction as Desktop;
+    for (kind, operation) in [
+        (Kind::DesktopCreate, Desktop::Create),
+        (Kind::DesktopLeft, Desktop::SwitchLeft),
+        (Kind::DesktopRight, Desktop::SwitchRight),
+        (Kind::DesktopClose, Desktop::CloseCurrent),
+    ] {
+        let action = MkAction::VirtualDesktop(operation);
+        assert!(Kind::ALL.contains(&kind));
+        assert!(kind.is_direct_desktop());
+        assert!(kind.matches_query("workspace"));
+        assert_eq!(kind.category(), "Windows");
+        assert_eq!(kind.default_action(), action);
+        assert_eq!(Kind::of(&action), Some(kind));
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert_eq!(draft.compose([]), Ok(action));
+        assert!(draft.compose(["unexpected"]).is_err());
+    }
+    let default = MkAction::VirtualDesktop(Desktop::GoTo { desktop: 1 });
+    assert_eq!(Kind::DesktopGoTo.default_action(), default);
+    assert!(!Kind::DesktopGoTo.is_direct_desktop());
+    for (kind, alias) in [
+        (Kind::DesktopCreate, "new"),
+        (Kind::DesktopLeft, "previous"),
+        (Kind::DesktopRight, "next"),
+        (Kind::DesktopGoTo, "goto"),
+        (Kind::DesktopGoTo, "number"),
+    ] {
+        assert!(kind.matches_query(alias));
+    }
+    let legacy = MkAction::VirtualDesktop(Desktop::GoTo { desktop: 0 });
+    let clamped = Payload::from_action(legacy.clone()).unwrap();
+    assert_eq!(clamped.values(), ["1"]);
+    assert_eq!(legacy, MkAction::VirtualDesktop(Desktop::GoTo { desktop: 0 }));
+    assert_eq!(clamped.compose(["1"]), Ok(MkAction::VirtualDesktop(Desktop::GoTo { desktop: 1 })));
+    let existing = MkAction::VirtualDesktop(Desktop::GoTo { desktop: 42 });
+    let draft = Payload::from_action(existing.clone()).unwrap();
+    assert_eq!(draft.values(), ["42"]);
+    assert_eq!(draft.compose(["42"]), Ok(existing));
+    assert_eq!(draft.compose(["4294967295"]), Ok(MkAction::VirtualDesktop(Desktop::GoTo { desktop: u32::MAX })));
+    for invalid in ["", "0", "-1", "4294967296", "1.5"] {
+        assert!(draft.compose([invalid]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2713,6 +2821,11 @@ mod tests {
                 | Kind::While
                 | Kind::Break
                 | Kind::Continue
+                | Kind::DesktopCreate
+                | Kind::DesktopLeft
+                | Kind::DesktopRight
+                | Kind::DesktopClose
+                | Kind::DesktopGoTo
                 | Kind::WaitUntil
                 | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                 | Kind::SetVariable

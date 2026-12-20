@@ -4,16 +4,20 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::select::SelectItem;
 use multi_launcher::table_utility::{
     DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
-    TableResourceError, TableResourcePolicy, TableRowId, TableSort, TableSortDirection,
-    TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
+    TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
+    TableSortDirection, TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
 };
 use multi_launcher::table_utility_session::{
-    TableParseState, TableProjectionState, TableSelectionRevision, TableSessionLifetime,
-    TableSessionSnapshot, TableSourceRevision, TableUtilitySession, TableViewRevision,
+    TableExportKind, TableExportOperation, TableExportPayload, TableParseState,
+    TableProjectionState, TableSelectionRevision, TableSessionLifetime, TableSessionSnapshot,
+    TableSourceRevision, TableUtilitySession, TableViewRevision,
 };
 
 use super::floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use super::utility_mount::{MountOwner, MountReceipt};
+use multi_launcher::clipboard_modify::clipboard::{
+    ArboardClipboardBackend, ClipboardBackend, ClipboardError,
+};
 use multi_launcher::commands::TableUtilityCommand;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::{csv::CsvPlugin, table_utility::TableUtilityPlugin};
@@ -32,6 +36,10 @@ pub(super) struct TableUtilityView {
     profile: TableUtilityProfile,
     editors: Option<Editors>,
     diagnostics: bool,
+    clipboard: Arc<dyn ClipboardBackend>,
+    pending_copy: Option<(TableExportOperation, Basis)>,
+    include_headers: bool,
+    json_shape: TableJsonShape,
 }
 
 struct Editors {
@@ -130,6 +138,11 @@ enum Action {
     Sort(usize),
     Column(usize, bool),
     Row(TableRowId, bool),
+    Paste,
+    Copy(TableExportKind),
+    CopyPreviousCsv,
+    Headers(bool),
+    JsonShape(TableJsonShape),
 }
 
 impl TableUtilityView {
@@ -151,6 +164,7 @@ impl TableUtilityView {
                     .update(cx, |view, cx| {
                         if view.is_open() {
                             view.session.poll();
+                            view.finish_copy();
                             cx.notify();
                         }
                     })
@@ -172,6 +186,10 @@ impl TableUtilityView {
             profile: TableUtilityProfile::Table,
             editors: None,
             diagnostics: false,
+            clipboard: Arc::new(ArboardClipboardBackend),
+            pending_copy: None,
+            include_headers: false,
+            json_shape: TableJsonShape::Auto,
         }
     }
 
@@ -199,6 +217,7 @@ impl TableUtilityView {
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.pending_copy = None;
         self.owner.retire();
         self.editors = None;
         self.session.close();
@@ -271,9 +290,14 @@ impl TableUtilityView {
         cx: &mut Context<Self>,
     ) -> Editors {
         let presentation = Presentation::capture(&receipt);
+        let source_value = if self.session.snapshot().source_is_editable() {
+            self.session.source().to_owned()
+        } else {
+            String::new()
+        };
         let source = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .default_value(self.session.source().to_owned())
+                .default_value(source_value)
                 .auto_grow(5, 5)
         });
         let filter = cx.new(|cx| {
@@ -288,6 +312,7 @@ impl TableUtilityView {
                 move |view, editor, event: &InputEvent, window, cx| {
                     if !matches!(event, InputEvent::Change)
                         || !view.editors.as_ref().is_some_and(|e| e.source == *editor)
+                        || !view.session.snapshot().source_is_editable()
                     {
                         return;
                     }
@@ -415,6 +440,58 @@ impl TableUtilityView {
             return;
         }
         match action {
+            Action::Paste => match paste_source(&mut self.session, self.clipboard.as_ref()) {
+                Ok(()) => {
+                    let source = if self.session.snapshot().source_is_editable() {
+                        self.session.source().to_owned()
+                    } else {
+                        String::new()
+                    };
+                    if let Some(editors) = &self.editors {
+                        editors
+                            .source
+                            .update(cx, |editor, cx| editor.set_value(source, window, cx));
+                    }
+                    self.session.set_message("Clipboard text loaded; parsing…");
+                }
+                Err(error) => self.session.set_message(error),
+            },
+            Action::Copy(kind) => {
+                let snapshot = self.session.snapshot();
+                if !snapshot.can_export() || self.pending_copy.is_some() {
+                    return;
+                }
+                let headers = match kind {
+                    TableExportKind::Delimited(_) => snapshot
+                        .document
+                        .as_ref()
+                        .is_some_and(|doc| doc.options().has_header),
+                    TableExportKind::Tsv => self.include_headers,
+                    TableExportKind::Json(_) => false,
+                };
+                match self.session.request_export(kind, headers) {
+                    Ok(operation) => self.pending_copy = Some((operation, basis)),
+                    Err(error) => self.session.set_message(error),
+                }
+            }
+            Action::CopyPreviousCsv => {
+                let snapshot = self.session.snapshot();
+                if self.profile.is_csv()
+                    && previous_csv_ready(&snapshot)
+                    && self.pending_copy.is_none()
+                    && let Some(document) = snapshot.document.as_ref()
+                {
+                    match self.session.request_export_previous_valid(
+                        TableExportKind::Delimited(document.delimiter()),
+                        document.options().has_header,
+                    ) {
+                        Ok(operation) => self.pending_copy = Some((operation, basis)),
+                        Err(error) => self.session.set_message(error),
+                    }
+                }
+            }
+            Action::Headers(value) => self.include_headers = value,
+            Action::JsonShape(value) => self.json_shape = value,
             Action::Header(value) => self.session.set_has_header(value),
             Action::Parse => self.session.request_parse(),
             Action::Diagnostics => self.diagnostics = !self.diagnostics,
@@ -436,6 +513,217 @@ impl TableUtilityView {
             }
         }
         cx.notify();
+    }
+
+    fn finish_copy(&mut self) {
+        let Some((operation, basis)) = self.pending_copy else {
+            return;
+        };
+        if let Some(receipt) = self.session.take_export_receipt(operation) {
+            self.pending_copy = None;
+            let current = copy_basis_current(
+                basis,
+                &self.session.snapshot(),
+                self.editors.as_ref().map(|editors| &editors.receipt),
+                self.admission.is_fenced(),
+            );
+            if !current || !self.session.export_receipt_is_current(&receipt) {
+                self.session
+                    .set_message("The selected table changed before the output could be used.");
+                return;
+            }
+            match write_copy(self.clipboard.as_ref(), &receipt) {
+                Ok(()) => {
+                    let message = match receipt.payload.as_ref() {
+                        TableExportPayload::Json(json)
+                            if let Some(reason) = json.fallback_reason =>
+                        {
+                            format!(
+                                "Copied JSON arrays because {}.",
+                                fallback_reason_text(reason)
+                            )
+                        }
+                        _ => "Copied the current table selection.".into(),
+                    };
+                    self.session.set_message(message);
+                }
+                Err(error) => self.session.set_message(clipboard_message(&error)),
+            }
+        } else if self.session.snapshot().export_pending != Some(operation) {
+            self.pending_copy = None;
+        }
+    }
+
+    fn output_controls(
+        &self,
+        snapshot: &TableSessionSnapshot,
+        basis: Basis,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ready = snapshot.can_export() && self.pending_copy.is_none();
+        let mut controls = div().flex().flex_wrap().items_center().gap_2();
+        let mut button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .disabled(!enabled || self.admission.is_fenced())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(basis, action, window, cx);
+                }))
+        };
+        controls = controls.child(button("table-paste", "Paste Text", true, Action::Paste));
+        if self.profile.is_csv() {
+            if let Some(document) = &snapshot.document {
+                controls = controls.child(button(
+                    "table-copy-csv",
+                    "Copy Selected CSV",
+                    ready,
+                    Action::Copy(TableExportKind::Delimited(document.delimiter())),
+                ));
+                controls = controls.child(button(
+                    "table-copy-previous-csv",
+                    "Copy Previous Valid CSV",
+                    previous_csv_ready(snapshot) && self.pending_copy.is_none(),
+                    Action::CopyPreviousCsv,
+                ));
+            }
+        } else {
+            controls = controls
+                .child(button(
+                    "table-headers",
+                    if self.include_headers {
+                        "Include TSV headers ✓"
+                    } else {
+                        "Include TSV headers"
+                    },
+                    true,
+                    Action::Headers(!self.include_headers),
+                ))
+                .child(button(
+                    "table-copy-tsv",
+                    "Copy Selected Columns",
+                    ready,
+                    Action::Copy(TableExportKind::Tsv),
+                ));
+        }
+        let objects_available = snapshot
+            .document
+            .as_deref()
+            .zip(snapshot.projection.as_deref())
+            .is_some_and(|(document, projection)| {
+                matches!(
+                    projection
+                        .json_objects_availability(document, &snapshot.selected_column_indices()),
+                    Ok(multi_launcher::table_utility::TableObjectShapeAvailability::Available)
+                )
+            });
+        for (id, label, shape) in [
+            ("table-json-auto", "Auto", TableJsonShape::Auto),
+            ("table-json-objects", "Objects", TableJsonShape::Objects),
+            ("table-json-arrays", "Arrays", TableJsonShape::Arrays),
+        ] {
+            let selected = self.json_shape == shape;
+            controls = controls.child(button(
+                id,
+                if selected {
+                    match shape {
+                        TableJsonShape::Auto => "Auto ✓",
+                        TableJsonShape::Objects => "Objects ✓",
+                        TableJsonShape::Arrays => "Arrays ✓",
+                    }
+                } else {
+                    label
+                },
+                shape != TableJsonShape::Objects || objects_available,
+                Action::JsonShape(shape),
+            ));
+        }
+        controls
+            .child(button(
+                "table-copy-json",
+                "Copy JSON",
+                ready && (self.json_shape != TableJsonShape::Objects || objects_available),
+                Action::Copy(TableExportKind::Json(self.json_shape)),
+            ))
+            .into_any_element()
+    }
+}
+
+fn copy_basis_current(
+    basis: Basis,
+    snapshot: &TableSessionSnapshot,
+    receipt: Option<&MountReceipt>,
+    fenced: bool,
+) -> bool {
+    !fenced
+        && receipt.is_some_and(|receipt| {
+            basis.presentation.current(receipt) && Basis::capture(snapshot, receipt) == basis
+        })
+}
+
+fn previous_csv_ready(snapshot: &TableSessionSnapshot) -> bool {
+    let (Some(document), Some(projection)) =
+        (snapshot.document.as_deref(), snapshot.projection.as_deref())
+    else {
+        return false;
+    };
+    snapshot.has_previous_valid_data()
+        && !snapshot.reading_source
+        && !matches!(
+            snapshot.source_load_state,
+            multi_launcher::table_utility_session::TableSourceLoadState::Reading(_)
+        )
+        && !matches!(snapshot.parse_state, TableParseState::Pending(_))
+        && snapshot.projection_state == TableProjectionState::Ready(snapshot.view_revision)
+        && projection.document_id() == document.id()
+        && document.options().row_width == RowWidthPolicy::Strict
+        && document.options().limits
+            == multi_launcher::table_utility::TableResourceLimits::strict_csv_route()
+        && snapshot.selected_visible_row_count > 0
+        && !snapshot.selected_column_indices().is_empty()
+}
+
+fn fallback_reason_text(
+    reason: multi_launcher::table_utility::JsonShapeFallbackReason,
+) -> &'static str {
+    use multi_launcher::table_utility::JsonShapeFallbackReason;
+    match reason {
+        JsonShapeFallbackReason::HeadersDisabled => "headers are disabled",
+        JsonShapeFallbackReason::HeaderMissing => "one or more headers are missing",
+        JsonShapeFallbackReason::EmptyHeader => "a selected header is empty",
+        JsonShapeFallbackReason::DuplicateHeader => "selected headers are not unique",
+    }
+}
+
+fn paste_source(
+    session: &mut TableUtilitySession,
+    clipboard: &dyn ClipboardBackend,
+) -> Result<(), String> {
+    let text = clipboard
+        .read_text()
+        .map_err(|error| clipboard_message(&error).to_owned())?;
+    session.paste_source(text)
+}
+
+fn write_copy(
+    clipboard: &dyn ClipboardBackend,
+    receipt: &multi_launcher::table_utility_session::TableExportReceipt,
+) -> Result<(), ClipboardError> {
+    let text = match receipt.payload.as_ref() {
+        TableExportPayload::Tsv(text) | TableExportPayload::Delimited { text, .. } => text.as_str(),
+        TableExportPayload::Json(json) => &json.text,
+    };
+    clipboard.write_text(text)
+}
+
+fn clipboard_message(error: &ClipboardError) -> &'static str {
+    match error {
+        ClipboardError::NonText => "The clipboard does not contain text.",
+        ClipboardError::Busy(_) | ClipboardError::Transient(_) => {
+            "The clipboard is busy. Try the action again."
+        }
+        ClipboardError::InvalidContent(_) => "The clipboard text could not be read.",
+        _ => "The clipboard operation failed.",
     }
 }
 
@@ -764,6 +1052,7 @@ impl Render for TableUtilityView {
                 "Table profile · Auto delimiter · lenient rows"
             })
             .child(self.controls(e, &s, basis, cx))
+            .child(self.output_controls(&s, basis, cx))
             .child(self.summary(&s, basis, cx))
             .child(
                 div()
@@ -772,14 +1061,19 @@ impl Render for TableUtilityView {
                     .pt_1()
                     .child("Source (UTF-8; parsing is explicit)"),
             )
-            .child(
+            .child(if s.source_is_editable() {
                 div().w(px(280.)).max_w_full().h(px(106.)).child(
                     Textarea::new(&e.source)
                         .h_full()
                         .readonly(self.admission.is_fenced())
                         .aria_label("Source"),
-                ),
-            )
+                )
+            } else {
+                div().child(format!(
+                    "{} bytes retained. Use Paste Text to replace this source.",
+                    s.source.len()
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -1245,9 +1539,113 @@ pub(super) fn render_current_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{Basis, MountOwner, TableUtilityProfile, TableUtilitySession, switch_profile};
+    use super::{
+        Basis, ClipboardBackend, ClipboardError, MountOwner, TableExportKind, TableJsonShape,
+        TableUtilityProfile, TableUtilitySession, copy_basis_current, paste_source, switch_profile,
+        write_copy,
+    };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    struct ClipboardProbe {
+        input: Result<String, ClipboardError>,
+        writes: std::sync::Mutex<Vec<String>>,
+        fail_write: bool,
+    }
+
+    impl ClipboardBackend for ClipboardProbe {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            self.input.clone()
+        }
+
+        fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+            if self.fail_write {
+                return Err(ClipboardError::Busy("busy".into()));
+            }
+            self.writes.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn table_clipboard_uses_explicit_current_selection_export() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        session
+            .open_with_wake(Arc::new(move || {
+                let _ = sender.try_send(());
+            }))
+            .unwrap();
+        let probe = ClipboardProbe {
+            input: Ok("name,value\nAlpha,2\nBeta,5".into()),
+            writes: Default::default(),
+            fail_write: false,
+        };
+        assert!(session.source().is_empty());
+        paste_source(&mut session, &probe).unwrap();
+        assert_eq!(session.source(), "name,value\nAlpha,2\nBeta,5");
+        session.set_filter("beta".into());
+        for _ in 0..20 {
+            if session.snapshot().can_export() {
+                break;
+            }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        }
+        assert!(session.snapshot().can_export());
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let snapshot = session.snapshot();
+        let basis = Basis::capture(&snapshot, &mount);
+        assert!(copy_basis_current(basis, &snapshot, Some(&mount), false));
+        assert!(!copy_basis_current(basis, &snapshot, Some(&mount), true));
+        let replacement = owner.attach();
+        assert!(!copy_basis_current(basis, &snapshot, Some(&mount), false));
+        assert!(!copy_basis_current(
+            basis,
+            &snapshot,
+            Some(&replacement),
+            false
+        ));
+        let operation = session.request_export(TableExportKind::Tsv, false).unwrap();
+        let receipt = loop {
+            if let Some(receipt) = session.take_export_receipt(operation) {
+                break receipt;
+            }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        };
+        assert!(session.export_receipt_is_current(&receipt));
+        write_copy(&probe, &receipt).unwrap();
+        assert_eq!(*probe.writes.lock().unwrap(), vec!["Beta\t5\n"]);
+        let operation = session
+            .request_export(TableExportKind::Json(TableJsonShape::Arrays), false)
+            .unwrap();
+        let json = loop {
+            if let Some(receipt) = session.take_export_receipt(operation) {
+                break receipt;
+            }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        };
+        assert!(session.export_receipt_is_current(&json));
+        write_copy(&probe, &json).unwrap();
+        assert_eq!(
+            probe.writes.lock().unwrap().last().unwrap(),
+            "[[\"Beta\",\"5\"]]"
+        );
+        session.set_filter("alpha".into());
+        assert!(!session.export_receipt_is_current(&receipt));
+        let failed = ClipboardProbe {
+            input: Err(ClipboardError::NonText),
+            writes: Default::default(),
+            fail_write: true,
+        };
+        assert!(paste_source(&mut session, &failed).is_err());
+        assert_eq!(session.source(), "name,value\nAlpha,2\nBeta,5");
+        assert!(write_copy(&failed, &receipt).is_err());
+        session.shutdown();
+    }
 
     #[test]
     fn table_view_profile_switch_retains_filtered_csv_until_explicit_parse() {

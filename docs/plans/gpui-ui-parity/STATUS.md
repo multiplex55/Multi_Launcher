@@ -1,5 +1,14 @@
 # GPUI parity continuation status
 
+## Table Utility clipboard and MkMacro virtual desktops
+
+G16 Table Utility supports explicit Paste Text, Copy Selected CSV/TSV/JSON and Copy Previous Valid CSV. Export receipts guard current or prior basis, mount and restart admission. Header and JSON shape controls and automatic JSON fallback feedback are available. File Open/Save remains pending.
+
+G19 adds five stock VirtualDesktop actions. Create, Switch Left, Switch Right and Close Current insert directly through checked catalog offers. Go To uses a typed desktop number with default 1. Legacy zero is clamped in the draft only until Apply. Stock search aliases are included. Reviews cleared after corrections.
+
+Focused Nextest passed 140/140. Native and visual verification and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)
+
+
 ## OCR result actions and MkMacro loop control
 
 G22 OCR copies exact edited nonblank text and clears feedback on edit. Re-capture waits for prior history and worker ownership to retire, guarding publication, query and mount. Replacement sessions have no pending History ownership. G19 Break/Continue insert directly with stock defaults after the last selected row within an enclosing loop. Existing steps retain checked editing. Reviews cleared after corrections.

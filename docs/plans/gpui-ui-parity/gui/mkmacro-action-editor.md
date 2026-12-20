@@ -31,3 +31,7 @@ WindowActivate, WindowClose and WindowWait use typed drafts with stock defaults 
 Typed WindowMoveResize and distinct Minimize, Maximize and Restore drafts preserve optional fields. Shared validation governs Apply and the checked matcher picker. Native and visual verification remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
 
 Existing Break and Continue steps retain checked editing. Direct catalog insertion uses the enclosing loop context.
+
+### Virtual desktop actions
+
+Go To uses a typed desktop number, defaulting to 1. Legacy zero displays as 1 in the draft while the source remains unchanged until Apply. The four other virtual desktop actions insert directly through checked catalog offers. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)

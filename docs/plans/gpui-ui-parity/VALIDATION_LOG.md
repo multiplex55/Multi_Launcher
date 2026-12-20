@@ -1,5 +1,12 @@
 # Validation log
 
+## Table Utility clipboard and MkMacro virtual desktops
+
+Reviews cleared after restart fencing, legacy draft and test-match corrections. `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(table_utility) | test(mkmacro::action_draft) | test(mkmacro_virtual_desktop) | test(repeat_authoring) | test(mkmacro::validation)'` exited 0 with 140/140 passed across 3 binaries and 11313 skipped. Build took 1m08s and tests 36.591s. Run `b44794af-d88d-4c5b-b684-e1d2bb0c7e32` logged to `gpui-table-virtual-verification.log`.
+
+PID 28184 was confirmed read-only at the stable executable before this batch and preserved. No stable build, native launch, real clipboard or desktop effect ran. Native and visual verification and formal acceptance remain pending.
+
+
 ## OCR result actions and MkMacro loop control
 
 Reviews cleared after lifecycle and direct-insertion corrections. Two compilation attempts exited 101, first for mutable App and exhaustive test matching, then mutable Window. The corrected run exited 0.

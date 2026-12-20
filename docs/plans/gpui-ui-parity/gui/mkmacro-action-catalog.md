@@ -14,3 +14,5 @@ Select `configurable_catalog_selection_is_transactional_and_keeps_catalog_state`
 Minimize, Maximize and Restore open distinct typed drafts with stock defaults. WindowMoveResize uses the typed action editor. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
 
 G19 Break and Continue insert directly with stock defaults after the last selected row when an enclosing loop exists. Checked catalog offers reject stale selection and revision.
+
+Virtual Desktop includes Create, Switch Left, Switch Right, Close Current and Go To with stock search aliases. The first four use checked direct insertion. Go To opens the typed editor. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)

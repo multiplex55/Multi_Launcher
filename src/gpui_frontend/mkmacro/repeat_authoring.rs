@@ -64,9 +64,9 @@ fn has_enclosing_loop(prefix: &[MkStep]) -> bool {
     stack.into_iter().any(|is_loop| is_loop)
 }
 
-fn insert_loop_control(steps: &mut Vec<MkStep>, selected: &[u64], step: MkStep) -> Result<u64, String> {
+fn insert_catalog_direct(steps: &mut Vec<MkStep>, selected: &[u64], step: MkStep) -> Result<u64, String> {
     let kind = action_draft::Kind::of(&step.action).ok_or("The loop control action changed.")?;
-    if !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+    if !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) && !kind.is_direct_desktop() {
         return Err("The loop control action changed.".into());
     }
     let anchor = selected.last().copied().map_or(InsertionAnchor::End, InsertionAnchor::After);
@@ -74,7 +74,7 @@ fn insert_loop_control(steps: &mut Vec<MkStep>, selected: &[u64], step: MkStep) 
         Some(id) => steps.iter().position(|step| step.id == *id).ok_or("The selected step changed.")? + 1,
         None => steps.len(),
     };
-    if !has_enclosing_loop(&steps[..position]) {
+    if !kind.is_direct_desktop() && !has_enclosing_loop(&steps[..position]) {
         return Err(format!("{} is not valid at the current insertion position", kind.name()));
     }
     let receipt = insert_fragment(steps, &[step], anchor).map_err(|error| error.to_string())?;
@@ -106,18 +106,18 @@ impl Intent {
 }
 
 impl Manager {
-    pub(super) fn loop_control_intent(&self, kind: action_draft::Kind) -> Option<Intent> {
-        if self.child != Child::Catalog || !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+    pub(super) fn direct_catalog_intent(&self, kind: action_draft::Kind) -> Option<Intent> {
+        if self.child != Child::Catalog || (!matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) && !kind.is_direct_desktop()) {
             return None;
         }
         let item = self.selected()?;
         let selected = physical_selection(&item.steps, &self.step_selection.ids)?;
         let position = selected.last().and_then(|id| item.steps.iter().position(|step| step.id == *id))
             .map_or(item.steps.len(), |index| index + 1);
-        has_enclosing_loop(&item.steps[..position]).then(|| self.begin_block_intent(item, None, kind).ok()).flatten()
+        (kind.is_direct_desktop() || has_enclosing_loop(&item.steps[..position])).then(|| self.begin_block_intent(item, None, kind).ok()).flatten()
     }
 
-    pub(super) fn apply_loop_control(
+    pub(super) fn apply_catalog_direct(
         &mut self,
         preview: children::Receipt,
         intent: Intent,
@@ -126,7 +126,7 @@ impl Manager {
     ) {
         if !matches!(preview, children::Receipt::Manager { origin: Child::Catalog, .. })
             || !preview.matches(self.selected, self.child)
-            || !matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue)
+            || (!matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue) && !kind.is_direct_desktop())
             || intent.kind != kind
         {
             return;
@@ -219,10 +219,10 @@ impl Manager {
                     .selected
                     .ok_or("The block macro is no longer selected.")?;
                 let mut candidate = self.draft.clone();
-                if matches!(intent.kind, action_draft::Kind::Break | action_draft::Kind::Continue) {
+                if matches!(intent.kind, action_draft::Kind::Break | action_draft::Kind::Continue) || intent.kind.is_direct_desktop() {
                     let item = candidate.macros.iter_mut().find(|item| item.id == owner)
                         .ok_or("The selected macro no longer exists.")?;
-                    let id = insert_loop_control(&mut item.steps, &physical_ids, opener)?;
+                    let id = insert_catalog_direct(&mut item.steps, &physical_ids, opener)?;
                     self.draft.replace_preserving_step_instances(candidate);
                     self.step_selection.replace([id]);
                     self.step_selection_epoch = Arc::new(());
@@ -268,6 +268,31 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn mkmacro_virtual_desktop_direct_insertion_uses_current_offer() {
+        let step = |action| authored_step(action, step_fields::Common { repeat: 1, delay: 0 }, Default::default());
+        let mut rows = vec![step(MkAction::Break)];
+        rows[0].id = 1;
+        let revision = Arc::new(());
+        let epoch = Arc::new(());
+        let selected = BTreeSet::from([1]);
+        let offer = Intent {
+            kind: action_draft::Kind::DesktopCreate,
+            revision: revision.clone(),
+            target: Target::Insert { selection_epoch: epoch.clone(), physical_ids: vec![1] },
+        };
+        assert!(offer.current(&revision, None, &epoch, &selected));
+        assert!(!offer.current(&Arc::new(()), None, &epoch, &selected));
+        assert!(!offer.current(&revision, None, &Arc::new(()), &selected));
+        let action = action_draft::Kind::DesktopCreate.default_action();
+        let id = insert_catalog_direct(&mut rows, &[1], step(action.clone())).unwrap();
+        assert_eq!(rows[1].id, id);
+        assert_eq!(rows[1].action, action);
+        let before = rows.clone();
+        assert!(insert_catalog_direct(&mut rows, &[999], step(action)).is_err());
+        assert_eq!(rows, before);
+    }
+
+    #[::core::prelude::v1::test]
     fn mkmacro_loop_control_context_tracks_nested_blocks() {
         let step = |action| authored_step(action, step_fields::Common { repeat: 1, delay: 0 }, Default::default());
         let rows = [
@@ -310,14 +335,14 @@ mod tests {
         assert!(offer.current(&revision, None, &epoch, &selected));
         assert!(!offer.current(&Arc::new(()), None, &epoch, &selected));
         assert!(!offer.current(&revision, None, &Arc::new(()), &selected));
-        let id = insert_loop_control(&mut rows, &[2], step(MkAction::Break)).unwrap();
+        let id = insert_catalog_direct(&mut rows, &[2], step(MkAction::Break)).unwrap();
         assert_eq!(rows[2].id, id);
         assert_eq!(rows[2].action, MkAction::Break);
         let before = rows.clone();
-        assert!(insert_loop_control(&mut rows, &[4], step(MkAction::Continue)).is_err());
-        assert!(insert_loop_control(&mut rows, &[999], step(MkAction::Continue)).is_err());
+        assert!(insert_catalog_direct(&mut rows, &[4], step(MkAction::Continue)).is_err());
+        assert!(insert_catalog_direct(&mut rows, &[999], step(MkAction::Continue)).is_err());
         assert_eq!(rows, before);
-        let id = insert_loop_control(&mut rows, &[2], step(MkAction::Continue)).unwrap();
+        let id = insert_catalog_direct(&mut rows, &[2], step(MkAction::Continue)).unwrap();
         assert_eq!(rows[2].id, id);
         assert_eq!(rows[2].action, MkAction::Continue);
     }
