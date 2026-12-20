@@ -389,3 +389,9 @@ G21 adds checked adjacent binding moves with full entry and selected-slot preser
 ## Designer query and Stopwatch checkpoint
 
 G20 adds guarded Designer query reveal and immediate utility first-result testing. G23-B adds Stopwatch dashboard rows, checked controls and properties. Combined focused verification passed 367/367. Async query providers, contextual/destructive tests, native controls, visual and formal acceptance remain pending. See [receipt](VALIDATION_LOG.md#designer-query-and-dashboard-stopwatch).
+
+## Designer Windows and Dashboard Todo Focus
+
+G20 projects exact Windows identities and checks switch and close through native ownership and existing Cancel-first confirmation. Direct dispatch rechecks source, destination, modal and visibility authority after projection. Empty results retain the existing fallback. Existing native fake tests cover scoped behavior without establishing native acceptance.
+
+G23 Todo Focus preserves stock normalized selection and legacy configuration, checked shared Toggle/Open with query overrides, typed sparse Properties and action feedback. Source reviews cleared corrections. Focused Nextest passed 348/348 after two missing test imports were corrected. [Receipt](VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus). Other G20 routes and native, visual and formal acceptance remain pending. Coordinator acceptance remains pending.

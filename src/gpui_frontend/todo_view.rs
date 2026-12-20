@@ -1753,7 +1753,21 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let replacement_query = Some(format!("todo edit {}", basis.entry().text));
+        self.present_dashboard_todo_with_query(owner, snapshot, basis, permit, origin_current, None, window, cx);
+    }
+
+    pub(super) fn present_dashboard_todo_with_query(
+        &mut self,
+        owner: Arc<CheckedTodoOwner>,
+        snapshot: Arc<CheckedTodoSnapshot>,
+        basis: CheckedTodoEditBasis,
+        permit: EffectPermit,
+        origin_current: impl Fn(&RootWindow, bool, &App) -> bool + 'static,
+        query_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement_query = query_override.or_else(|| Some(format!("todo edit {}", basis.entry().text)));
         let entry = TodoEntryHandoff {
             owner, snapshot, basis, permit, origin_current: std::rc::Rc::new(origin_current),
             replacement_query,

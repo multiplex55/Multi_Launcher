@@ -6,14 +6,19 @@ use std::cell::RefCell;
 mod chooser;
 pub(super) use chooser::TodoChooser;
 use chooser::{Choices, MenuHandles};
-use multi_launcher::dashboard::checked_editor::TodoProperty;
+use multi_launcher::dashboard::checked_editor::{TodoProperty, TodoFocusProperty};
 use multi_launcher::dashboard::widgets::{
-    TodoSort, TodoStatusFilter, TodoWidgetConfig, WidgetSettingsContext, todo_query_suggestions,
+    TodoSort, TodoStatusFilter, TodoWidgetConfig, TodoFocusConfig, TodoFocusWidget,
+    TodoFocusStatusFilter, parse_todo_focus_tags, WidgetSettingsContext, todo_query_suggestions,
 };
+#[path = "todo_focus_properties.rs"]
+mod focus;
+pub(super) use focus::FocusProperties;
 
 pub(super) const QUERY: usize = 0;
 pub(super) const COUNT: usize = 1;
 pub(super) const PRIORITY: usize = 2;
+const TAGS: usize = 3;
 
 pub(super) struct Fields {
     pub(super) token: SlotToken,
@@ -54,6 +59,21 @@ impl Editor {
     pub(super) fn todo_config(&self, token: SlotToken) -> Option<Result<TodoWidgetConfig, serde_json::Error>> {
         let draft = self.draft.as_ref()?.try_lock().ok()?;
         let slot = &draft.slots().iter().find(|slot| slot.token == token)?.slot;
+        if slot.widget == "todo_focus" {
+            drop(draft);
+            return self.todo_focus_config(token).map(|result| result.map(|config| {
+                let config = TodoFocusWidget::normalized_config(config);
+                TodoWidgetConfig {
+                    status: match config.status {
+                        TodoFocusStatusFilter::All => TodoStatusFilter::All,
+                        TodoFocusStatusFilter::Open => TodoStatusFilter::Open,
+                        TodoFocusStatusFilter::Done => TodoStatusFilter::Done,
+                    },
+                    min_priority: config.min_priority, filter_tags: config.filter_tags,
+                    query: config.query, ..TodoWidgetConfig::default()
+                }
+            }));
+        }
         (slot.widget == "todo").then(|| {
             if slot.settings.is_null() {
                 Ok(TodoWidgetConfig::default())
@@ -122,6 +142,16 @@ impl Editor {
         // A queued Change can lose admission as the host changes. Settle the
         // exact source field while its current slot and window still own it.
         let mount = fields.mount.clone();
+        let token = fields.token;
+        if let Some(tags) = fields.inputs.get(TAGS) {
+            let value = tags.read(cx).value().to_string();
+            let current = self.todo_focus_config(token).and_then(Result::ok);
+            if current.is_some_and(|config| parse_todo_focus_tags(&value) != config.filter_tags)
+                && !self.apply_todo_focus_property(token, &mount, TodoFocusProperty::FilterTags(value), window, cx)
+            {
+                return false;
+            }
+        }
         let Some((token, query)) = self.pending_todo_query(cx) else { return true; };
         self.apply_todo_property(token, &mount, TodoProperty::Query(query), window, cx)
     }
@@ -141,7 +171,7 @@ impl Editor {
         let valid = config.is_ok();
         let config = config.unwrap_or_default();
         let mut query = config.query;
-        if valid && query.is_none() && !self.unverified && self.current(window, cx)
+        if valid && self.todo_focus_config(token).is_none() && query.is_none() && !self.unverified && self.current(window, cx)
             && !window.has_active_dialog(cx)
             && let Some(suggestion) = self.todo_suggestions(cx).into_iter().next()
             && self.set_todo_property(token, TodoProperty::Query(suggestion.clone()), cx)
@@ -153,9 +183,13 @@ impl Editor {
             config.count.clamp(1, 50).to_string(),
             config.min_priority.to_string(),
         ];
-        let inputs = values.into_iter()
+        let mut inputs: Vec<_> = values.into_iter()
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
             .collect();
+        if let Some(config) = self.todo_focus_config(token) {
+            let tags = config.unwrap_or_default().filter_tags.join(", ");
+            inputs.push(cx.new(|cx| InputState::new(window, cx).default_value(tags)));
+        }
         self.install_todo_fields(token, inputs, window, cx);
     }
 
@@ -183,6 +217,9 @@ impl Editor {
                 }
                 let value = source.read(cx).value();
                 match (index, event) {
+                    (TAGS, InputEvent::Change) => {
+                        view.apply_todo_focus_property(token, &mount, TodoFocusProperty::FilterTags(value.to_string()), window, cx);
+                    }
                     (QUERY, InputEvent::Change) => {
                         view.apply_todo_property(token, &mount, TodoProperty::Query(value.to_string()), window, cx);
                     }
@@ -260,6 +297,20 @@ impl Editor {
     }
 
     fn set_todo_property(&mut self, token: SlotToken, property: TodoProperty, cx: &mut Context<Self>) -> bool {
+        if self.todo_focus_config(token).is_some() {
+            let property = match property {
+                TodoProperty::Status(status) => TodoFocusProperty::Status(match status {
+                    TodoStatusFilter::All => TodoFocusStatusFilter::All,
+                    TodoStatusFilter::Open => TodoFocusStatusFilter::Open,
+                    TodoStatusFilter::Done => TodoFocusStatusFilter::Done,
+                }),
+                TodoProperty::MinimumPriority(priority) => TodoFocusProperty::MinimumPriority(priority),
+                TodoProperty::Query(query) => TodoFocusProperty::Query(query),
+                TodoProperty::Reset => TodoFocusProperty::Reset,
+                _ => return false,
+            };
+            return self.set_todo_focus_property(token, property, cx);
+        }
         let Some(draft) = self.draft.clone() else { return false; };
         let result = draft.lock().map_err(|_| "Dashboard draft unavailable".to_owned())
             .and_then(|mut draft| draft.set_todo_property(token, property).map_err(|error| error.to_string()));

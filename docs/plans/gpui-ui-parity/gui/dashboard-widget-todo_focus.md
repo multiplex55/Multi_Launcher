@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-todo_focus`. The `TodoFocusWidget::settings_ui` callb
 Use one synthetic stable-ID Todo with a fake effect sink. Select `focus_filters_by_status_priority_and_tags` and `focus_config_persists_filter_state`.
 
 Native and GPUI remain pending.
+
+## Checked Todo Focus
+
+Stock normalized selection preserves status, priorities, tags, sorting, query overrides and legacy configuration. Toggle and Open use shared checked operations with exact row authority. Typed sparse Properties retain unrelated settings, and action feedback follows the checked result. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)

@@ -2009,6 +2009,7 @@ impl Editor {
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "command_history" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
+            "todo_focus" => todo_properties::FocusProperties { editor, disabled }.into_any_element(),
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "frequent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),

@@ -18,7 +18,7 @@ pub enum TodoFocusStatusFilter {
     Done,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoFocusConfig {
     #[serde(default)]
     pub status: TodoFocusStatusFilter,
@@ -53,6 +53,15 @@ impl TodoFocusWidget {
         Self {
             cfg: migrate_config(cfg),
         }
+    }
+
+    pub fn normalized_config(cfg: TodoFocusConfig) -> TodoFocusConfig {
+        migrate_config(cfg)
+    }
+
+    /// Select the same row for every frontend, preserving source order on ties.
+    pub fn focused_entry(&self, entries: &[TodoEntry]) -> Option<(usize, TodoEntry)> {
+        self.pick_focus(entries)
     }
 
     pub fn settings_ui(
@@ -119,7 +128,7 @@ impl TodoFocusWidget {
                     crate::gui::jump_mode::TargetKind::TextEntry,
                 );
                 if response.changed() {
-                    cfg.filter_tags = parse_tags(&tags);
+                    cfg.filter_tags = parse_todo_focus_tags(&tags);
                     changed = true;
                 }
             });
@@ -174,7 +183,7 @@ impl TodoFocusWidget {
     }
 }
 
-fn parse_tags(raw: &str) -> Vec<String> {
+pub fn parse_todo_focus_tags(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|tag| tag.trim())
         .filter(|tag| !tag.is_empty())
@@ -186,7 +195,7 @@ fn migrate_config(mut cfg: TodoFocusConfig) -> TodoFocusConfig {
     if cfg.show_done && cfg.status == TodoFocusStatusFilter::Open {
         cfg.status = TodoFocusStatusFilter::All;
     }
-    cfg.filter_tags = parse_tags(&cfg.filter_tags.join(","));
+    cfg.filter_tags = parse_todo_focus_tags(&cfg.filter_tags.join(","));
     cfg
 }
 
@@ -263,6 +272,33 @@ impl Widget for TodoFocusWidget {
 mod tests {
     use super::{TodoFocusConfig, TodoFocusStatusFilter, TodoFocusWidget};
     use crate::plugins::todo::TodoEntry;
+
+    #[test]
+    fn focus_normalizes_legacy_tags_and_uses_priority_then_source_order() {
+        let widget = TodoFocusWidget::new(TodoFocusConfig {
+            status: TodoFocusStatusFilter::Open,
+            show_done: true,
+            min_priority: 2,
+            filter_tags: vec![" work, HOME ".into(), " ".into()],
+            query: None,
+        });
+        let entry = |text: &str, priority, done, tag: &str| TodoEntry {
+            id: String::new(), text: text.into(), done, priority,
+            tags: vec![tag.into()], entity_refs: vec![],
+        };
+        let entries = vec![
+            entry("low", 1, false, "work"),
+            entry("other", 9, false, "other"),
+            entry("first", 5, true, "home"),
+            entry("second", 5, false, "WORK"),
+        ];
+        assert_eq!(widget.focused_entry(&entries).map(|(index, _)| index), Some(2));
+        let done = TodoFocusWidget::new(TodoFocusConfig {
+            status: TodoFocusStatusFilter::Done, min_priority: 6,
+            ..TodoFocusConfig::default()
+        });
+        assert!(done.focused_entry(&entries).is_none());
+    }
 
     #[test]
     fn focus_filters_by_status_priority_and_tags() {

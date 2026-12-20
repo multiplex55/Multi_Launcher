@@ -197,3 +197,7 @@ Designer query reveal checks source, configuration and epoch before native prese
 ## Designer File Search ExecuteFirst
 
 File Search projection captures the baseline epoch, query and visibility before projection, as does Calculator. Checked workspace Start/SetMode uses the exact scoped receipt. Valid empty results retain the existing fallback. Source review cleared corrections. The combined verification and separate stack diagnostic are recorded in the [receipt](../VALIDATION_LOG.md#designer-file-search-and-context-links). Native, visual and formal acceptance remain pending.
+
+## Designer Windows projection and checked actions
+
+Windows projection retains exact native identity. Switch and close recheck source and destination authority, modal and visibility state after projection. Close retains the existing Cancel-first confirmation, and empty results retain the existing fallback. Existing native fake tests provide scoped automated evidence. Independent source review cleared the direct dispatch guards. Other routes and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)

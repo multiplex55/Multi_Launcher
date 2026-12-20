@@ -367,7 +367,7 @@ impl RootWindow {
             });
             super::destructive_review::Review {
                 kind: multi_launcher::gui::DestructiveAction::CloseWindow, source: close.source,
-                stale: (!valid).then_some("The radial window target changed. Cancel and open it again."), confirm,
+                stale: (!valid).then_some("The window target changed. Cancel and open it again."), confirm,
                 cancel: Button::new("radial-window-close-cancel").track_focus(&cancel_focus).on_click(move |_, window, cx| dismiss(window, cx)),
                 close: Button::new("radial-window-close-dismiss").on_click(move |_, window, cx| title_close(window, cx)),
             }.render_with_target(dialog, panel, Some(&close.row.published_title), cx)
@@ -494,10 +494,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn close_review_cancellation_and_confirmation_are_single_use() {
-        let live = AtomicBool::new(true);
-        assert!(!claim_close_review(&live, false));
-        assert!(claim_close_review(&live, true));
-        assert!(!claim_close_review(&live, true), "cancelled or confirmed review cannot execute again");
+        let cancelled = AtomicBool::new(true);
+        assert!(!claim_close_review(&cancelled, false));
+        assert!(claim_close_review(&cancelled, true));
+        assert!(!claim_close_review(&cancelled, true), "cancelled review cannot confirm");
+        let confirmed = AtomicBool::new(true);
+        assert!(claim_close_review(&confirmed, true));
+        assert!(!claim_close_review(&confirmed, true), "confirmed review cannot execute again");
     }
 
     #[::core::prelude::v1::test]

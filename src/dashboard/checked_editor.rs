@@ -7,7 +7,8 @@ use super::placement::{
 use super::widgets::{
     ClipboardRecentConfig, CommandHistoryConfig, FrequentCommandsConfig, NoteOpenMode,
     PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig, QuickToolEntry,
-    QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, WeatherSiteConfig,
+    QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, TodoFocusConfig,
+    TodoFocusStatusFilter, parse_todo_focus_tags, WeatherSiteConfig,
     WidgetRegistry,
 };
 use serde::de::{Deserializer, Error, MapAccess, Visitor};
@@ -508,6 +509,15 @@ pub enum TodoProperty {
     Status(TodoStatusFilter),
     MinimumPriority(u8),
     Sort(TodoSort),
+    Query(String),
+    Reset,
+}
+
+#[derive(Clone)]
+pub enum TodoFocusProperty {
+    Status(TodoFocusStatusFilter),
+    MinimumPriority(u8),
+    FilterTags(String),
     Query(String),
     Reset,
 }
@@ -1597,6 +1607,52 @@ impl DashboardDraft {
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
         Ok(true)
+    }
+
+    pub fn set_todo_focus_property(&mut self, token: SlotToken, property: TodoFocusProperty) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "todo_focus", "Todo Focus slot changed");
+        let mut settings = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) if matches!(property, TodoFocusProperty::Reset)
+                && !value.get().trim_start().starts_with('{') => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        let changes = match property {
+            TodoFocusProperty::Status(status) => vec![
+                ("status", to_raw_value(&status)?),
+                ("show_done", to_raw_value(&false)?),
+            ],
+            TodoFocusProperty::MinimumPriority(priority) => vec![("min_priority", to_raw_value(&priority)?)],
+            TodoFocusProperty::FilterTags(tags) => vec![("filter_tags", to_raw_value(&parse_todo_focus_tags(&tags))?)],
+            TodoFocusProperty::Query(query) => vec![("query", to_raw_value(&(!query.trim().is_empty()).then_some(query))?)],
+            TodoFocusProperty::Reset => {
+                let defaults = TodoFocusConfig::default();
+                vec![
+                    ("status", to_raw_value(&defaults.status)?),
+                    ("min_priority", to_raw_value(&defaults.min_priority)?),
+                    ("filter_tags", to_raw_value(&defaults.filter_tags)?),
+                    ("show_done", to_raw_value(&defaults.show_done)?),
+                    ("query", to_raw_value(&defaults.query)?),
+                ]
+            }
+        };
+        let mut changed = false;
+        for (key, value) in changes {
+            if settings.get(key).is_none_or(|current| current.get() != value.get()) {
+                settings.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if changed {
+            let updated = to_raw_value(&settings)?;
+            slot.slot.settings = serde_json::from_str(updated.get())?;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(changed)
     }
 
     pub fn set_todo_property(&mut self, token: SlotToken, property: TodoProperty) -> anyhow::Result<bool> {
@@ -3882,6 +3938,32 @@ mod tests {
         stale.remove(removed).unwrap();
         stale.add_default_slot().unwrap();
         assert!(stale.set_frequent_commands_property(removed, FrequentCommandsProperty::Count(2)).is_err());
+    }
+
+    #[test]
+    fn todo_focus_properties_preserve_unknown_fields_and_exact_slot() {
+        use crate::dashboard::checked_editor::TodoFocusProperty;
+        use crate::dashboard::widgets::TodoFocusStatusFilter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let sibling = r#"[null,"todo_focus",1,0,1,1,{"other":true}]"#;
+        let original = format!(r#"{{"slots":[[null,"todo_focus",0,0,1,1,{{"show_done":true,"opaque":{{ "x": [1,2] }}}}],{sibling}]}}"#);
+        std::fs::write(&path, &original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let first = draft.slots()[0].token;
+        let second = draft.slots()[1].token;
+        assert!(draft.set_todo_focus_property(first, TodoFocusProperty::Status(TodoFocusStatusFilter::Open)).unwrap());
+        assert!(draft.set_todo_focus_property(first, TodoFocusProperty::FilterTags(" home, , work ".into())).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings["filter_tags"], serde_json::json!(["home", "work"]));
+        assert_eq!(draft.slots()[0].slot.settings["show_done"], false);
+        assert!(draft.set_todo_focus_property(first, TodoFocusProperty::MinimumPriority(255)).unwrap());
+        assert!(draft.set_todo_focus_property(first, TodoFocusProperty::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings["query"], "todo");
+        assert!(draft.set_todo_property(second, super::TodoProperty::Reset).is_err());
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "x": [1,2] }"#));
+        assert!(saved.contains(sibling));
     }
 
     #[test]

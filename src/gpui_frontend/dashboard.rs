@@ -100,6 +100,7 @@ pub(super) enum Widget {
     QueryList(QueryListConfig),
     FrequentCommands(FrequentCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
+    TodoFocus(multi_launcher::dashboard::widgets::TodoFocusConfig),
     ContextLinks,
     Tempfiles(TempfilesConfig),
     Weather(WeatherSiteConfig),
@@ -358,6 +359,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 ),
                 "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
+                "todo_focus" => Widget::TodoFocus(
+                    multi_launcher::dashboard::widgets::TodoFocusWidget::normalized_config(
+                        serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                    ),
+                ),
                 "context_links" => Widget::ContextLinks,
                 "tempfiles" => Widget::Tempfiles(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -1286,7 +1292,7 @@ impl RootWindow {
                         std::iter::once(history).chain(extra.into_iter().flatten()),
                     ));
                 }
-                Widget::Todo(_) => {
+                Widget::Todo(_) | Widget::TodoFocus(_) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(todo::TodoCard::new(
                         cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision, jump.clone(),

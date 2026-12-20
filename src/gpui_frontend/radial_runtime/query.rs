@@ -96,16 +96,40 @@ pub(super) fn pending_owner(
     None
 }
 
-pub(super) struct WindowProjection {
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct WindowProjection {
     pub generation: u64,
     pub rows: Vec<multi_launcher::plugins::windows::WindowOperationRow>,
 }
 
 impl WindowProjection {
-    fn selected(&self, row: &LauncherSearchResult) -> Option<&multi_launcher::plugins::windows::WindowOperationRow> {
+    pub(in crate::gpui_frontend) fn selected(&self, row: &LauncherSearchResult) -> Option<&multi_launcher::plugins::windows::WindowOperationRow> {
         if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "windows") { return None; }
-        self.rows.iter().find(|candidate| super::super::window_search::row_matches_action(candidate, &row.action))
+        let mut matches = self.rows.iter().filter(|candidate| super::super::window_search::row_matches_action(candidate, &row.action));
+        let selected = matches.next()?;
+        matches.next().is_none().then_some(selected)
     }
+}
+
+fn designer_window_binding_matches(binding: &FrozenBinding, result: &LauncherSearchResult,
+    row: &multi_launcher::plugins::windows::WindowOperationRow, command: &Command, generation: u64) -> bool {
+    use multi_launcher::plugins::windows::WindowOperation;
+    let FrozenBinding::Runtime { target: ActionTarget::Window { hwnd }, selected_action, action_id,
+        identity: Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }) } = binding else {
+        return false;
+    };
+    let operation_matches = match (row.operation, command) {
+        (WindowOperation::Switch, Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(selected))) =>
+            selected == hwnd && *action_id == action_ids::RESULT_EXECUTE,
+        (WindowOperation::Close, Command::System(multi_launcher::commands::SystemCommand::WindowClose(selected))) =>
+            selected == hwnd && *action_id == action_ids::WINDOW_CLOSE,
+        _ => false,
+    };
+    operation_matches && usize::try_from(*hwnd).ok() == Some(row.identity.native.hwnd)
+        && selected_action == &row.action && result.action == row.action && target == &row.identity.descriptor
+        && native == &row.identity.native && *catalog_generation == generation
+        && matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows")
+        && super::super::window_search::row_matches_action(row, &result.action)
 }
 
 fn query_action_id(close_window: bool) -> multi_launcher::universal_actions::ActionId {
@@ -305,6 +329,28 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    /// Freeze the actual ranked result and retain the exact provider operation.
+    pub(in crate::gpui_frontend) fn freeze_designer_window_first(&mut self, query: &str, projection: &WindowProjection)
+        -> Result<(FrozenBinding, LauncherSearchResult, multi_launcher::plugins::windows::WindowOperationRow, Command), String> {
+        if self.shared_window_catalog().window_catalog().generation() != projection.generation {
+            return Err("The window catalog changed.".into());
+        }
+        let (selection, result) = self.freeze_radial_projected_first(query, Some(projection), None, None, None, None, None, None, None)?;
+        let row = projection.selected(&result).ok_or("The first result is not an exact window operation.")?.clone();
+        let command = parse_action(&result.action).map_err(|error| error.to_string())?;
+        if !designer_window_binding_matches(&selection.binding, &result, &row, &command, projection.generation)
+            || self.shared_window_catalog().window_catalog().generation() != projection.generation {
+            return Err("The first window operation changed.".into());
+        }
+        Ok((selection.binding, result, row, command))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_window_projection_empty(&mut self, query: &str, projection: &WindowProjection) -> bool {
+        self.shared_window_catalog().window_catalog().generation() == projection.generation
+            && terminal_provider_rows(self, query, Some(projection), None, None, None, None, None, None, None)
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
+
     fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>, tempfile: Option<&super::super::tempfile_search::RadialProjection>) -> Result<LauncherSearchResult, String> {
         let projected = terminal_provider_rows(self, query, windows, file, calculator, notes, todos, timer, missing, tempfile)?;
         let empty = projected.rows.is_empty()
@@ -511,11 +557,41 @@ mod tests {
         let mut projected = WindowProjection { generation: 1, rows: vec![row] };
         let mut result = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
         assert!(projected.selected(&result).is_some());
+        projected.rows.push(projected.rows[0].clone());
+        assert!(projected.selected(&result).is_none());
+        projected.rows.pop();
         result.origin = LauncherResultOrigin::Saved;
         assert!(projected.selected(&result).is_none());
         result.origin = LauncherResultOrigin::Provider("windows".into());
         projected.rows[0].operation = WindowOperation::Close;
         assert!(projected.selected(&result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn designer_window_requires_exact_first_binding_operation_and_generation() {
+        use super::{LauncherResultOrigin, LauncherSearchResult};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        use multi_launcher::commands::SystemCommand;
+        let native = WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 };
+        let descriptor = WindowTargetIdentity { hwnd: 42, pid: 7, executable: Some("app.exe".into()), process_path: None, class_name: Some("fixture".into()) };
+        let action = Action { label: "Close Window".into(), desc: "Windows".into(), action: "window:close:42".into(), args: None };
+        let row = WindowOperationRow { operation: WindowOperation::Close, action: action.clone(),
+            identity: WindowSwitchIdentity { native, descriptor: descriptor.clone() }, published_title: "Window".into() };
+        let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
+        let binding = super::FrozenBinding::Runtime { target: super::ActionTarget::Window { hwnd: 42 },
+            selected_action: action, action_id: super::action_ids::WINDOW_CLOSE,
+            identity: Some(super::RuntimeTargetIdentity::WindowNativeSnapshot { target: descriptor, native, catalog_generation: 3 }) };
+        let close = super::Command::System(SystemCommand::WindowClose(42));
+        assert!(super::designer_window_binding_matches(&binding, &result, &row, &close, 3));
+        assert!(!super::designer_window_binding_matches(&binding, &result, &row, &close, 4));
+        assert!(!super::designer_window_binding_matches(&binding, &result, &row, &super::Command::System(SystemCommand::WindowSwitch(42)), 3));
+        let mut changed = row.clone();
+        changed.identity.native.tid += 1;
+        assert!(!super::designer_window_binding_matches(&binding, &result, &changed, &close, 3));
+        changed = row;
+        changed.action.label.push('!');
+        assert!(!super::designer_window_binding_matches(&binding, &result, &changed, &close, 3));
     }
 
     #[::core::prelude::v1::test]

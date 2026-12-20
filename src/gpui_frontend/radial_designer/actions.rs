@@ -547,6 +547,13 @@ pub(in crate::gpui_frontend) struct QueryReveal {
     permit: EffectPermit,
     calculator_fallback: Option<super::super::calculator_search::RadialProjection>,
     file: Option<(Option<FrozenBinding>, super::super::file_search::ScopedReceipt)>,
+    window_test: Option<DesignerWindowTest>,
+}
+
+struct DesignerWindowTest {
+    projection: super::super::radial_runtime::query::WindowProjection,
+    close: Option<super::super::radial_saved_actions::WindowCloseReveal>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl QueryReveal {
@@ -556,6 +563,8 @@ impl QueryReveal {
 
     pub(in crate::gpui_frontend) fn current(&self, revision: u64) -> bool {
         self.revision == revision && self.configuration.current()
+            && self.receipt.live.load(Ordering::Acquire)
+            && self.window_test.as_ref().is_none_or(|test| (test.current)())
             && current_foreground_identity() == Some(self.foreground)
             && native_window_is_valid(NativeWindow { identity: self.foreground })
     }
@@ -585,6 +594,20 @@ fn file_test_admitted(live: bool, configuration: bool, foreground: bool, fenced:
     live && configuration && foreground && !fenced
 }
 
+fn window_test_dispatch_admitted(source: bool, configuration: bool, foreground: bool,
+    fenced: bool, destination: bool, catalog: bool) -> bool {
+    source && configuration && foreground && !fenced && destination && catalog
+}
+
+fn designer_host_admitted(mounted: bool, root_host: bool, available: bool, prompt: bool, dashboard: bool, fenced: bool) -> bool {
+    mounted && root_host && available && !prompt && !dashboard && !fenced
+}
+
+fn window_effect_current(live: bool, configuration: bool, fenced: bool, epoch: u64, expected_epoch: u64,
+    generation: u64, expected_generation: u64, revision: u64, expected_revision: u64) -> bool {
+    live && configuration && !fenced && epoch == expected_epoch && generation == expected_generation && revision == expected_revision
+}
+
 #[derive(Clone)]
 struct QueryDestination {
     epoch: u64,
@@ -610,6 +633,151 @@ impl QueryDestination {
 }
 
 impl RootWindow {
+    fn designer_window_enabled(&self) -> bool {
+        let effective = super::super::plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+        );
+        super::super::window_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    fn test_designer_window_query(
+        &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let destination = QueryDestination::capture(self, cx);
+        let catalog = self.shared_window_catalog();
+        let worker_catalog = catalog.clone();
+        let worker_configuration = configuration.clone();
+        let live = receipt.live.clone();
+        let admission = self.restart_admission.clone();
+        let epoch = self.search_command_epoch_signal.clone();
+        let expected_epoch = destination.epoch;
+        let worker_query = query.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || live.load(Ordering::Acquire) && worker_configuration.current()
+                && !admission.is_fenced() && epoch.load(Ordering::Acquire) == expected_epoch;
+            let (filtered, _) = multi_launcher::common::query::split_action_filters(&worker_query);
+            worker_catalog.resolve_operations_if_current(&filtered, current)
+                .map(|(generation, rows)| super::super::radial_runtime::query::WindowProjection {
+                    generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect(),
+                }).map_err(str::to_owned)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let projection = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let source_current = root.designer_source_current(designer, host, &receipt, window, cx);
+                if !window_test_dispatch_admitted(source_current, configuration.current(),
+                    current_foreground_identity() == Some(native.identity), root.restart_admission.is_fenced(),
+                    destination.current(root, cx), root.designer_window_enabled()) {
+                    return;
+                }
+                let projection = match projection {
+                    Ok(projection) => projection,
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                if catalog.window_catalog().generation() != projection.generation { return; }
+                let (binding, result, row, command) = match root.freeze_designer_window_first(&query, &projection) {
+                    Ok(frozen) => frozen,
+                    Err(error) if empty_calculator_fallback(&error, root.designer_window_projection_empty(&query, &projection)) => {
+                        let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                        let command = Command::Query(QueryCommand::Set { query, argument: None });
+                        let signal = root.search_command_epoch_signal.clone();
+                        let live = receipt.live.clone();
+                        let config = configuration.clone();
+                        let admission = root.restart_admission.clone();
+                        let generation = projection.generation;
+                        let current = Arc::new(move || live.load(Ordering::Acquire) && config.current()
+                            && !admission.is_fenced() && signal.load(Ordering::Acquire) == expected_epoch
+                            && catalog.window_catalog().generation() == generation);
+                        let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                            designer, host, receipt, configuration, epoch: destination.epoch,
+                            previous_query: destination.previous_query, action, command, permit,
+                            calculator_fallback: None, file: None,
+                            window_test: Some(DesignerWindowTest { projection, close: None, current }) };
+                        if root.designer_query_current(&reveal, window, cx) {
+                            root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                        }
+                        return;
+                    }
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                use multi_launcher::plugins::windows::WindowOperation;
+                let initiating = multi_launcher::window_catalog::WindowNativeIdentity {
+                    hwnd: native.identity.hwnd, pid: native.identity.process_id, tid: native.identity.thread_id,
+                };
+                let source = ActivationSource::RadialRelease;
+                let generation = projection.generation;
+                if row.operation == WindowOperation::Close && root.require_confirm_destructive {
+                    let close = super::super::radial_saved_actions::WindowCloseReveal {
+                        row, generation, query, source, catalog_revision: root.search_catalog.canonical_revision,
+                        versions: multi_launcher::radial::dynamic::MutableResultCatalogVersions::current(),
+                        enabled: root.enabled_plugins.clone(), caps: root.enabled_capabilities.clone(),
+                        membership_pending: root.plugin_membership_pending,
+                    };
+                    let signal = root.search_command_epoch_signal.clone();
+                    let live = receipt.live.clone();
+                    let config = configuration.clone();
+                    let admission = root.restart_admission.clone();
+                    let current = Arc::new(move || live.load(Ordering::Acquire) && config.current()
+                        && !admission.is_fenced() && signal.load(Ordering::Acquire) == expected_epoch
+                        && catalog.window_catalog().generation() == generation);
+                    let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                        designer, host, receipt, configuration, epoch: destination.epoch,
+                        previous_query: destination.previous_query, action: result.action, command, permit,
+                        calculator_fallback: None, file: None,
+                        window_test: Some(DesignerWindowTest { projection, close: Some(close), current }) };
+                    if root.designer_query_current(&reveal, window, cx) {
+                        root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                    }
+                    return;
+                }
+                let epoch = root.claim_search_command_epoch();
+                let signal = root.search_command_epoch_signal.clone();
+                let live = receipt.live.clone();
+                let admission = root.restart_admission.clone();
+                let visibility = root.root_visibility.clone();
+                let revision = destination.revision;
+                let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                    window_effect_current(live.load(Ordering::Acquire), configuration.current(), admission.is_fenced(),
+                        signal.load(Ordering::Acquire), epoch, catalog.window_catalog().generation(), generation,
+                        visibility.request_revision.load(Ordering::Acquire), revision));
+                let preferences = root.external_launch_preferences.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let _permit = permit;
+                    let action = result.action;
+                    let prefs = multi_launcher::commands::LauncherRunPreferences {
+                        clear_query_after_run: false, hide_after_run: false, refocus: false,
+                    };
+                    let outcome = match (row.operation, command, binding) {
+                        (WindowOperation::Switch, Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(hwnd)), _) => {
+                            let effect = multi_launcher::window_activation::activate_checked_window_switch(
+                                multi_launcher::window_activation::CheckedWindowSwitch {
+                                    initiating, selected: row.identity, is_current: current,
+                                }).map_err(anyhow::Error::new);
+                            multi_launcher::commands::CommandBus.complete_checked_window_switch(hwnd, &action, source, effect, prefs)
+                        }
+                        (WindowOperation::Close, Command::System(multi_launcher::commands::SystemCommand::WindowClose(hwnd)), _) => {
+                            let effect = multi_launcher::window_close::post_checked_window_close(
+                                multi_launcher::window_close::CheckedWindowClose {
+                                    initiating, selected: row.identity, published_title: row.published_title, is_current: current,
+                                }).map_err(anyhow::Error::new);
+                            multi_launcher::commands::CommandBus.complete_checked_window_close(hwnd, &action, source, effect, prefs)
+                        }
+                        _ => return Err("The window command changed.".to_owned()),
+                    };
+                    RootWindow::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                });
+                cx.spawn(async move |root, cx| {
+                    if let Err(error) = task.await {
+                        let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+                    }
+                }).detach();
+            });
+        }).detach();
+    }
+
     fn designer_file_enabled(&self) -> bool {
         let effective = super::super::plugin_editor::effective_membership(
             self.enabled_plugins.as_ref(), self.plugin_membership_pending,
@@ -655,7 +823,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: None, file: Some((None, scoped)) };
+                            calculator_fallback: None, file: Some((None, scoped)), window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -672,7 +840,7 @@ impl RootWindow {
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                     previous_query: destination.previous_query.clone(), action: row.action, command, permit,
-                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)) };
+                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)), window_test: None };
                 if root.designer_query_current(&reveal, window, cx) {
                     root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                 }
@@ -718,7 +886,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: Some(projection), file: None };
+                            calculator_fallback: Some(projection), file: None, window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -734,7 +902,7 @@ impl RootWindow {
                 if !super::super::calculator_search::radial_command_matches(&identity, &row.action, &command) { return; }
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
-                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None };
+                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None, window_test: None };
                 if !root.designer_query_current(&reveal, window, cx) { return; }
                 let admission = root.restart_admission.clone();
                 let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt.live.load(Ordering::Acquire)
@@ -768,25 +936,28 @@ impl RootWindow {
         Ok(row.action)
     }
 
-    pub(in crate::gpui_frontend) fn designer_query_current(
-        &self, reveal: &QueryReveal, window: &mut Window, cx: &mut Context<Self>,
-    ) -> bool {
+    fn designer_source_current(&self, designer: gpui::EntityId, designer_host: WindowId,
+        receipt: &TestReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((host, view)) = &self.radial_designer else { return false; };
-        if host.window_id() != reveal.host || view.entity_id() != reveal.designer
-            || self.restart_admission.is_fenced() || self.root_window != Some(window.window_handle())
-            || !self.gesture_query_destination_available(window, cx) || window.has_active_prompt()
-            || self.dashboard_body_owned(cx) {
+        if !designer_host_admitted(host.window_id() == designer_host && view.entity_id() == designer,
+            self.root_window == Some(window.window_handle()), self.gesture_query_destination_available(window, cx),
+            window.has_active_prompt(), self.dashboard_body_owned(cx), self.restart_admission.is_fenced()) {
             return false;
         }
         let view = view.read(cx);
-        let receipt = &reveal.receipt;
         let candidate = match &view.action_picker {
             Some(picker) if picker.slot == receipt.slot => candidate_as_rendered(picker, cx),
             Some(_) => return false,
             None => current_binding(&view.session, &receipt.selection, receipt.slot),
         };
-        let current = view.action_picker_admitted() && receipt.matches(&view.session,
-            view.action_picker.as_ref().map(|picker| picker.value.entity_id()), candidate.as_ref());
+        view.action_picker_admitted() && receipt.matches(&view.session,
+            view.action_picker.as_ref().map(|picker| picker.value.entity_id()), candidate.as_ref())
+    }
+
+    pub(in crate::gpui_frontend) fn designer_query_current(
+        &self, reveal: &QueryReveal, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.designer_source_current(reveal.designer, reveal.host, &reveal.receipt, window, cx);
         presentation_authorized(current, reveal.configuration_current(), reveal.epoch,
             self.search_command_epoch, &reveal.previous_query, self.query.read(cx).value().as_str())
     }
@@ -798,6 +969,28 @@ impl RootWindow {
         if !self.designer_query_current(&reveal, window, cx) || !window.is_window_active()
             || checked_native_window(window).map_err(Stale)? != self.native_window {
             return Err(Stale("The Designer test destination changed.".into()));
+        }
+        if let Some(test) = &reveal.window_test {
+            let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
+                return Err(Stale("The window test binding changed.".into()));
+            };
+            if !self.designer_window_enabled() || !(test.current)() {
+                return Err(Stale("The window test changed.".into()));
+            }
+            if let Some(close) = &test.close {
+                let (_, result, row, command) = self.freeze_designer_window_first(query, &test.projection).map_err(Stale)?;
+                if row != close.row || test.projection.generation != close.generation
+                    || result.action != reveal.action || command != reveal.command {
+                    return Err(Stale("The first window close result changed.".into()));
+                }
+                return self.show_radial_window_close_review(close.clone(), test.current.clone(), window, cx)
+                    .map_err(|error| Stale(error.to_string()));
+            }
+            if !self.designer_window_projection_empty(query, &test.projection)
+                || !self.freeze_designer_window_first(query, &test.projection)
+                    .is_err_and(|error| error == "No executable first launcher result is available") {
+                return Err(Stale("The empty window result changed.".into()));
+            }
         }
         if let Some((binding, scoped)) = &reveal.file {
             let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
@@ -834,7 +1027,7 @@ impl RootWindow {
                 .map_err(|error| QueryDeliveryError::Dispatched(error.to_string()));
             }
         }
-        if reveal.file.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
+        if reveal.file.is_none() && reveal.window_test.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
             if let Some(projection) = &reveal.calculator_fallback {
                 let result = self.freeze_radial_calculator_first(query, projection);
                 if !result.is_err_and(|error| error == "No executable first launcher result is available") {
@@ -871,6 +1064,12 @@ impl RootWindow {
 
         let configuration = QueryConfigurationWitness::capture(self);
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
+            if super::super::window_search::query_is_windows(query) && self.designer_window_enabled() {
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_window_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
             if super::super::file_search::typed_query(query) && self.designer_file_enabled() {
                 let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
                 self.test_designer_file_query(designer, designer_host, native, receipt.clone(), query.clone(),
@@ -941,7 +1140,7 @@ impl RootWindow {
                 foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
                 designer, host: designer_host, receipt: receipt.clone(), configuration,
                 epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
-                action, command, permit, calculator_fallback: None, file: None,
+                action, command, permit, calculator_fallback: None, file: None, window_test: None,
             };
             return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
                 .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
@@ -1026,6 +1225,32 @@ mod tests {
         assert!(!file_test_admitted(true, false, true, false));
         assert!(!file_test_admitted(true, true, false, false));
         assert!(!file_test_admitted(true, true, true, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_dispatch_rejects_changed_host_modal_and_visibility_after_projection() {
+        assert!(designer_host_admitted(true, true, true, false, false, false));
+        for host in [
+            designer_host_admitted(false, true, true, false, false, false),
+            designer_host_admitted(true, false, true, false, false, false),
+            designer_host_admitted(true, true, false, false, false, false),
+            designer_host_admitted(true, true, true, true, false, false),
+            designer_host_admitted(true, true, true, false, true, false),
+            designer_host_admitted(true, true, true, false, false, true),
+        ] {
+            assert!(!window_test_dispatch_admitted(host, true, true, false, true, true));
+        }
+        assert!(!window_test_dispatch_admitted(true, true, true, false, false, true));
+        assert!(!window_test_dispatch_admitted(true, false, true, false, true, true));
+        assert!(!window_test_dispatch_admitted(true, true, false, false, true, true));
+        assert!(!window_test_dispatch_admitted(true, true, true, false, true, false));
+        assert!(window_effect_current(true, true, false, 8, 8, 3, 3, 11, 11));
+        assert!(!window_effect_current(false, true, false, 8, 8, 3, 3, 11, 11));
+        assert!(!window_effect_current(true, false, false, 8, 8, 3, 3, 11, 11));
+        assert!(!window_effect_current(true, true, true, 8, 8, 3, 3, 11, 11));
+        assert!(!window_effect_current(true, true, false, 9, 8, 3, 3, 11, 11));
+        assert!(!window_effect_current(true, true, false, 8, 8, 4, 3, 11, 11));
+        assert!(!window_effect_current(true, true, false, 8, 8, 3, 3, 12, 11));
     }
 
     #[::core::prelude::v1::test]

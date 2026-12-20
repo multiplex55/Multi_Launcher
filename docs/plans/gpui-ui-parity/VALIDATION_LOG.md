@@ -5737,3 +5737,13 @@ Run b0db4e8d-2ef7-489d-b7fa-d2133d478cce passed 832/834 across three binaries, s
 A diagnostic run restricted to those two tests with process-local RUST_MIN_STACK=16777216 passed 2/2, skipped 11,654, build 2.25s, tests 1.834s, VERIFY_EXIT=0. Run fb0d1283-7064-4750-9de6-41c5bd116c9a, log gpui-radial-file-dashboard-context-stack-diagnostic.log. All selected cases passed across the two runs. The diagnostic does not waive the default-stack failure.
 
 Initial compile attempts exited 101 for recursive test attribute expansion and then E0308/E0061; corrected before the combined run. Logs gpui-radial-file-dashboard-context-verification.log and gpui-radial-file-dashboard-context-verification-fixed.log. Source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Designer Windows and Dashboard Todo Focus
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(window_activation) | test(window_close) | test(todo_focus) | test(dashboard::todo) | test(dashboard::checked_editor) | test(context_links) | test(todo_view)'
+```
+
+Run 3243ae8f-830d-4a90-ae10-f8d7aaf05f20 passed 348/348 across three binaries, with 11,313 skipped. Build 8m23s, tests 26.636s, VERIFY_EXIT=0. Log gpui-radial-windows-dashboard-todo-focus-verification-fixed.log. The initial run exited 101 with E0422/E0433 from two missing test imports in query.rs. Log gpui-radial-windows-dashboard-todo-focus-verification.log.
+
+Independent source reviews cleared the post-projection direct native source, destination, modal and visibility guards and Todo Focus feedback corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

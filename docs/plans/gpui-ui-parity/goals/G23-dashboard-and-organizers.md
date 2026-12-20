@@ -98,3 +98,7 @@ Stopwatch rows are sorted and display live elapsed time. Pause, Resume and Stop 
 ## Context Links checkpoint
 
 Context Links uses shared Note and Todo owners, preserves tag counts, ordering and limits, and fills the exact tag query without execution. Version guards and visibility hooks protect delivery. Source review cleared corrections. Combined verification and the separate stack diagnostic are recorded in the [receipt](../VALIDATION_LOG.md#designer-file-search-and-context-links). Native, visual and formal acceptance remain pending.
+
+## Todo Focus
+
+The widget uses stock normalized selection and preserves legacy configuration. Shared checked Toggle and Open operations retain exact row authority, including query overrides. Typed sparse Properties preserve unrelated settings. Action feedback corrections cleared source review. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)

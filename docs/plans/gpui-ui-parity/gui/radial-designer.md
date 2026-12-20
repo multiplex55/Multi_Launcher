@@ -76,3 +76,7 @@ Designer query reveal retains source authority through presentation and activati
 ## File Search ExecuteFirst
 
 Checked File Search projection retains the pre-projection epoch, query and visibility. Workspace Start/SetMode uses the exact scoped receipt. Calculator shares the baseline capture safeguard. Valid empty results retain the existing fallback. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-file-search-and-context-links)
+
+## Windows actions
+
+Windows projection retains exact native identity. Direct switch and close recheck source, destination, modal and visibility authority after projection. Close uses the existing Cancel-first confirmation. Empty results retain the existing fallback. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)

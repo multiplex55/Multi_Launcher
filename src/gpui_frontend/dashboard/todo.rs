@@ -2,6 +2,8 @@ use super::*;
 mod chooser;
 mod jump;
 mod priority;
+#[path = "todo_focus.rs"]
+mod focus;
 use jump::{Bindings, Header};
 pub(super) use jump::JumpTarget;
 use multi_launcher::dashboard::widgets::{TodoStatusFilter, TodoWidget, TodoWidgetConfig};
@@ -17,6 +19,7 @@ pub(super) struct UiState {
 struct CardState {
     generation: u64,
     config: TodoWidgetConfig,
+    focus_config: Option<multi_launcher::dashboard::widgets::TodoFocusConfig>,
     focus: FocusHandle,
     feedback: Option<String>,
     edit_epoch: u64,
@@ -30,12 +33,32 @@ impl CardState {
         Self {
             generation: origin.generation,
             config: config.clone(),
+            focus_config: None,
             focus: cx.focus_handle(),
             feedback: None,
             edit_epoch: 0,
             focuses: jump::Focuses::new(cx),
             priority: priority::Priority::new(origin, config.min_priority, window, cx),
             popups: [cx.focus_handle(), cx.focus_handle()],
+        }
+    }
+}
+
+impl CardState {
+    fn shows_id(&self, entries: &[TodoEntry], id: &str) -> bool {
+        if let Some(config) = &self.focus_config {
+            focus::visible_id(config, entries, id)
+        } else {
+            visible_todo_id(&self.config, entries, id)
+        }
+    }
+
+    fn shows_index(&self, entries: &[TodoEntry], index: usize) -> bool {
+        if let Some(config) = &self.focus_config {
+            focus::selected(config, entries).is_some_and(|(selected, _)| selected == index)
+        } else {
+            TodoWidget::new(self.config.clone()).displayed_entries(entries)
+                .iter().any(|(shown, _)| *shown == index)
         }
     }
 }
@@ -264,7 +287,7 @@ impl RootWindow {
                 .is_some_and(|card| {
                     card.generation == origin.generation
                         && edit_epoch.is_none_or(|epoch| card.edit_epoch == epoch)
-                        && visible_todo_id(&card.config, &snapshot.entries, id)
+                        && card.shows_id(&snapshot.entries, id)
                 })
     }
 
@@ -282,6 +305,13 @@ impl RootWindow {
         }
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(card) = self.dashboard_ui.todo.slots.get_mut(&origin.slot) else { return; };
+        let query_override = card.focus_config.as_ref().map(|config| {
+            config.query.clone().unwrap_or_else(|| {
+                let text = snapshot.entries.iter().find(|entry| entry.id == id)
+                    .map_or("", |entry| entry.text.as_str());
+                format!("todo edit {text}")
+            })
+        });
         card.edit_epoch = card.edit_epoch.wrapping_add(1);
         let edit_epoch = card.edit_epoch;
         let host = window.window_handle();
@@ -312,12 +342,12 @@ impl RootWindow {
                 };
                 let issued_owner = owner.clone();
                 let issued_snapshot = snapshot.clone();
-                root.present_dashboard_todo(
+                root.present_dashboard_todo_with_query(
                     owner, snapshot, basis, permit,
                     move |root, require_action_epoch, cx| root.dashboard_todo_entry_current(
                         &origin, &issued_owner, &issued_snapshot, &id, Some(edit_epoch), require_action_epoch, cx,
                     ),
-                    window, cx,
+                    query_override, window, cx,
                 );
             });
         }).detach();
@@ -386,11 +416,7 @@ impl RootWindow {
         ) else {
             return;
         };
-        if !TodoWidget::new(card.config.clone())
-            .displayed_entries(&snapshot.entries)
-            .iter()
-            .any(|(shown, _)| *shown == index)
-        {
+        if !card.shows_index(&snapshot.entries, index) {
             return;
         }
         let focus = card.focus.clone();
@@ -467,6 +493,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Widget::TodoFocus(config) = &slot.widget {
+            return focus::build(self, slot, &origin, config, window, cx);
+        }
         let Widget::Todo(config) = &slot.widget else {
             return gpui::Empty.into_any_element();
         };
