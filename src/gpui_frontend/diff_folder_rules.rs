@@ -37,7 +37,7 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.running.get() || self.workspace.current_view.id != id {
+        if self.running.get() || super::folder::mutation_active() || self.workspace.current_view.id != id {
             return;
         }
         let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {
@@ -75,7 +75,7 @@ impl DiffView {
     }
 
     pub(super) fn rescan_folder(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.running.get() || self.workspace.current_view.id != id {
+        if self.running.get() || super::folder::mutation_active() || self.workspace.current_view.id != id {
             return;
         }
         let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {

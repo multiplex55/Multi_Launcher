@@ -832,6 +832,7 @@ pub(super) struct DiffView {
     file_watches: HashMap<u64, WatchedComparison>,
     watching_files: bool,
     folder_rules: Option<folder_rules::Editor>,
+    folder_operations: folder::Operations,
     watching_folders: bool,
     error: Option<String>,
 }
@@ -885,6 +886,7 @@ impl DiffView {
             file_watches: HashMap::new(),
             watching_files: false,
             folder_rules: None,
+            folder_operations: Default::default(),
             watching_folders: false,
             error: None,
         }
@@ -905,7 +907,7 @@ impl DiffView {
     }
 
     fn compare(&mut self, cx: &mut Context<Self>) {
-        if self.running.get() {
+        if self.running.get() || folder::mutation_active() {
             return;
         }
         let [left, right] = self
@@ -1020,6 +1022,11 @@ impl DiffView {
     }
 
     fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
+        if folder::mutation_active() {
+            self.error = Some("Wait for the folder operation to finish.".into());
+            cx.notify();
+            return;
+        }
         let cancellation = CancellationToken::default();
         let progress = FolderProgressSlot::default();
         self.path_request = Some(PathRequest {
@@ -1468,6 +1475,9 @@ impl DiffView {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if folder::mutation_active() {
+            return;
+        }
         self.cancel_paths();
         self.folder_rules = None;
         let retired = self.workspace.current_view.id;

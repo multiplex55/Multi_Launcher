@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Folder Diff operations and Hot Folder commands
+
+Base `29bec0215`. Folder Diff supports checked CopyLeft/Right and DeleteLeft/Right previews with byte totals, conflicts and errors. Confirmation rechecks roots, selection, generation, mount and window ownership after asynchronous root validation. Operation ownership survives cancellation and matching terminal rescan.
+
+Hot Folder admits stock cached Open/Pause/Resume commands with current capability and membership checks. Runtime acknowledgements and restart guards protect requests. Feedback is scoped to the originating query and command epoch.
+
+Reviews cleared. Focused verification passed 78/78 and the corrected Folder Diff run passed 19/19. Native and visual verification, including actual Recycle Bin interaction, remain pending. See [verification](VALIDATION_LOG.md#folder-diff-operations-and-hot-folder-commands).
+
 ## Search/Replace hosting and Downloads Triage
 
 Base `c73b20cb7`. Search/Replace retains its view and preview across checked native Pop Out/Dock. Mount and window guards protect deferred actions, root focus is restored on Dock, and picker and restart guards remain active. Hosted tests verify result, approval and candidate retention. Downloads Triage supports root selection and Windows Downloads reset through canonical profile persistence, with search, filters, grouping and sorting. Original row identities and selection survive view changes. Pending Inspect and ZIP receipts are retired when the view changes, and Refresh is blocked during root selection.

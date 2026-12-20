@@ -2,6 +2,10 @@
 use super::*;
 use gpui_kit::ScrollStrategy;
 use gpui_kit::base::Selectable;
+use multi_launcher::diff::file_ops::{
+    self, CopyDirection, CopyPlan, DeleteMode, DeletePlan, ExecutionReport, ItemOutcome,
+    OperationEvent, OperationHandle,
+};
 use multi_launcher::diff::{
     folder_compare::{FolderStatus, project_folder_rows},
     folder_runtime::FolderRoots,
@@ -10,7 +14,638 @@ use multi_launcher::diff::{
     settings::FolderSortColumn,
     watch::FolderWatch,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+static MUTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn next_operation_id() -> u64 {
+    NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn owns_terminal(active_id: u64, listener_id: u64, generation: u64) -> bool {
+    active_id == listener_id && listener_id == generation
+}
+
+fn take_owned<T>(slot: &mut Option<T>, matches: impl FnOnce(&T) -> bool) -> Option<T> {
+    if slot.as_ref().is_some_and(matches) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+pub(super) fn mutation_active() -> bool {
+    MUTATION_ACTIVE.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy)]
+enum OperationKind {
+    CopyLeft,
+    CopyRight,
+    DeleteLeft,
+    DeleteRight,
+}
+
+enum Plan {
+    Copy(CopyPlan),
+    Delete(DeletePlan),
+}
+
+impl Plan {
+    fn targets(&self) -> Vec<&std::path::Path> {
+        match self {
+            Self::Copy(plan) => plan
+                .copies
+                .iter()
+                .map(|item| item.target.as_path())
+                .collect(),
+            Self::Delete(plan) => plan
+                .items
+                .iter()
+                .map(|item| item.target.as_path())
+                .collect(),
+        }
+    }
+
+    fn blocked(&self, dirty: &HashSet<PathBuf>) -> bool {
+        let fatal = match self {
+            Self::Copy(plan) => plan.has_fatal_errors(),
+            Self::Delete(plan) => plan.errors.iter().any(|error| error.fatal),
+        };
+        fatal
+            || self
+                .targets()
+                .iter()
+                .any(|target| contains_dirty(target, dirty))
+    }
+}
+
+fn copy_byte_totals(plan: &CopyPlan) -> (u128, u128, u128) {
+    let mut copy = 0;
+    let mut overwrite_source = 0;
+    let mut replaced = 0;
+    for item in &plan.copies {
+        let bytes = u128::from(item.expected_source.len);
+        copy += bytes;
+        if item.overwrite {
+            overwrite_source += bytes;
+            replaced += item
+                .expected_destination
+                .as_ref()
+                .map_or(0, |id| u128::from(id.len));
+        }
+    }
+    (copy, overwrite_source, replaced)
+}
+
+fn contains_dirty(target: &std::path::Path, dirty: &HashSet<PathBuf>) -> bool {
+    let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    dirty.iter().any(|path| {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        path == target || path.starts_with(&target)
+    })
+}
+
+struct Preview {
+    id: u64,
+    host: OperationHost,
+    view_id: u64,
+    generation: u64,
+    roots: FolderRoots,
+    paths: [PathBuf; 2],
+    selection: std::collections::BTreeSet<PathBuf>,
+    source_selection: Vec<PathBuf>,
+    dirty: HashSet<PathBuf>,
+    blocked_paths: Vec<PathBuf>,
+    blocked: bool,
+    plan: Plan,
+}
+
+#[derive(Clone)]
+struct OperationHost {
+    mount: MountIdentity,
+    owner: gpui::EntityId,
+    window: gpui::AnyWindowHandle,
+    native: NativeWindow,
+}
+
+// The lease follows the worker through cancellation and a window close.
+struct MutationLease {
+    _permit: EffectPermit,
+}
+
+impl Drop for MutationLease {
+    fn drop(&mut self) {
+        MUTATION_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+struct ActiveOperation {
+    id: u64,
+    view_id: u64,
+    generation: u64,
+    roots: FolderRoots,
+    paths: [PathBuf; 2],
+    handle: Option<OperationHandle>,
+    lease: Option<MutationLease>,
+}
+
+impl Drop for ActiveOperation {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.cancel();
+            let lease = self.lease.take();
+            // Keep admission closed until the worker exits, without blocking the UI.
+            std::thread::spawn(move || {
+                let _lease = lease;
+                while let Ok(event) = handle.receiver.recv() {
+                    if matches!(event, OperationEvent::Completed(_)) {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Operations {
+    planning: Option<u64>,
+    preview: Option<Preview>,
+    active: Option<ActiveOperation>,
+    feedback: Option<String>,
+}
+
+fn report_summary(report: &ExecutionReport) -> String {
+    let mut completed = 0;
+    let mut failed = 0;
+    let mut details = Vec::new();
+    for item in &report.items {
+        match &item.outcome {
+            ItemOutcome::Failed(message) => {
+                failed += 1;
+                if details.len() < 20 {
+                    details.push(format!("{}: failed, {message}", item.relative.display()));
+                }
+            }
+            ItemOutcome::Cancelled => {
+                if details.len() < 20 {
+                    details.push(format!("{}: cancelled", item.relative.display()));
+                }
+            }
+            outcome => {
+                completed += 1;
+                if details.len() < 20 {
+                    details.push(format!("{}: {outcome:?}", item.relative.display()));
+                }
+            }
+        }
+    }
+    let mut result = format!(
+        "Completed: {completed}, failed: {failed}{}",
+        if report.cancelled { ", cancelled" } else { "" }
+    );
+    for detail in details {
+        result.push_str(&format!("\n{detail}"));
+    }
+    if report.items.len() > 20 {
+        result.push_str(&format!("\n{} further outcomes", report.items.len() - 20));
+    }
+    result
+}
+
+impl DiffView {
+    fn operation_host(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OperationHost> {
+        let host = OperationHost {
+            mount: self.mount,
+            owner: cx.entity_id(),
+            window: window.window_handle(),
+            native: checked_active_dialog_owner(window).ok().flatten()?,
+        };
+        self.operation_host_current(&host, window, cx)
+            .then_some(host)
+    }
+
+    fn operation_host_current(
+        &self,
+        host: &OperationHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.operation_owner_current(host, cx)
+            || window.window_handle().window_id() != host.window.window_id()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || checked_active_dialog_owner(window).ok().flatten() != Some(host.native)
+            || current_foreground_identity() != Some(host.native.identity)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn operation_owner_current(&self, host: &OperationHost, cx: &Context<Self>) -> bool {
+        if self.mount != host.mount
+            || cx.entity_id() != host.owner
+            || self.path_picker.is_some()
+            || self.folder_rules.is_some()
+        {
+            return false;
+        }
+        self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            !root.restart_admission.is_fenced()
+                && root
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == host.owner)
+                && root.floating_workspace.is_mounted(KEY, host.mount)
+        })
+    }
+
+    fn dirty_folder_paths(&self) -> HashSet<PathBuf> {
+        let mut dirty = HashSet::new();
+        for comparison in self.comparisons.values() {
+            let model = &comparison.model;
+            if model.left.is_dirty()
+                && let Some(path) = &model.left_path
+            {
+                dirty.insert(path.clone());
+            }
+            if model.right.is_dirty()
+                && let Some(path) = &model.right_path
+            {
+                dirty.insert(path.clone());
+            }
+        }
+        dirty
+    }
+
+    fn preview_folder_operation(
+        &mut self,
+        id: u64,
+        kind: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running.get()
+            || mutation_active()
+            || self.folder_operations.planning.is_some()
+            || self.workspace.current_view.id != id
+        {
+            return;
+        }
+        let Some(host) = self.operation_host(window, cx) else {
+            self.error =
+                Some("Activate the attached Diff window to preview a folder operation.".into());
+            cx.notify();
+            return;
+        };
+        let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {
+            return;
+        };
+        let Some(roots) = self.folders.get(&id).and_then(|p| p.roots.clone()) else {
+            return;
+        };
+        let source_left = matches!(kind, OperationKind::CopyRight | OperationKind::DeleteLeft);
+        let selected: Vec<_> = state
+            .selected_paths
+            .iter()
+            .filter(|path| {
+                state.model.entries.values().any(|entry| {
+                    &entry.relative_path == *path
+                        && if source_left {
+                            entry.left.is_some()
+                        } else {
+                            entry.right.is_some()
+                        }
+                })
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        let paths = [state.left_root.clone(), state.right_root.clone()];
+        let selection = state.selected_paths.clone();
+        let source_selection = selected.clone();
+        let generation = self.folders[&id].generation;
+        let dirty = self.dirty_folder_paths();
+        let operation_id = next_operation_id();
+        self.folder_operations.preview = None;
+        self.folder_operations.planning = Some(operation_id);
+        self.folder_operations.feedback = None;
+        let expected_roots = roots.clone();
+        let expected_paths = paths.clone();
+        let expected_dirty = dirty.clone();
+        let task = cx.background_executor().spawn(async move {
+            roots.recheck()?;
+            let plan = match kind {
+                OperationKind::CopyRight => file_ops::plan_copy(
+                    &paths[0],
+                    &paths[1],
+                    CopyDirection::LeftToRight,
+                    selected,
+                    operation_id,
+                )
+                .map(Plan::Copy),
+                OperationKind::CopyLeft => file_ops::plan_copy(
+                    &paths[1],
+                    &paths[0],
+                    CopyDirection::RightToLeft,
+                    selected,
+                    operation_id,
+                )
+                .map(Plan::Copy),
+                OperationKind::DeleteLeft => file_ops::plan_delete(
+                    &paths[0],
+                    "Left",
+                    selected,
+                    operation_id,
+                    DeleteMode::Recycle,
+                )
+                .map(Plan::Delete),
+                OperationKind::DeleteRight => file_ops::plan_delete(
+                    &paths[1],
+                    "Right",
+                    selected,
+                    operation_id,
+                    DeleteMode::Recycle,
+                )
+                .map(Plan::Delete),
+            }?;
+            roots.recheck()?;
+            let blocked = plan.blocked(&expected_dirty);
+            let blocked_paths: Vec<_> = expected_dirty
+                .iter()
+                .filter(|path| {
+                    let singleton = HashSet::from([(*path).clone()]);
+                    plan.targets()
+                        .iter()
+                        .any(|target| contains_dirty(target, &singleton))
+                })
+                .cloned()
+                .collect();
+            Ok::<_, String>((plan, blocked, blocked_paths))
+        });
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let _ = owner.update(cx, |view, cx| {
+                if view.folder_operations.planning != Some(operation_id) {
+                    return;
+                }
+                view.folder_operations.planning = None;
+                match result {
+                    Ok((plan, blocked, blocked_paths)) => {
+                        let preview = Preview {
+                            id: operation_id,
+                            host,
+                            view_id: id,
+                            generation,
+                            roots: expected_roots,
+                            paths: expected_paths,
+                            selection,
+                            source_selection,
+                            dirty,
+                            blocked_paths,
+                            blocked,
+                            plan,
+                        };
+                        if view.operation_owner_current(&preview.host, cx)
+                            && current_foreground_identity() == Some(preview.host.native.identity)
+                            && view.folder_preview_current(&preview)
+                            && view.dirty_folder_paths() == preview.dirty
+                        {
+                            view.folder_operations.preview = Some(preview);
+                        } else {
+                            view.error = Some("Folder operation changed. Preview it again.".into());
+                        }
+                    }
+                    Err(error) => {
+                        view.error = Some(format!("Cannot plan folder operation: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn folder_preview_current(&self, preview: &Preview) -> bool {
+        self.workspace.current_view.id == preview.view_id
+            && self.folders.get(&preview.view_id).is_some_and(|p| {
+                p.generation == preview.generation && p.roots.as_ref() == Some(&preview.roots)
+            })
+            && matches!(&self.workspace.current_view.view, DomainView::FolderCompare(state)
+                if state.left_root == preview.paths[0] && state.right_root == preview.paths[1]
+                    && state.selected_paths == preview.selection)
+    }
+
+    fn execute_folder_operation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = take_owned(&mut self.folder_operations.preview, |p| p.id == id) else {
+            return;
+        };
+        let dirty = self.dirty_folder_paths();
+        if self.running.get()
+            || self.folder_operations.active.is_some()
+            || !self.operation_host_current(&preview.host, window, cx)
+            || !self.folder_preview_current(&preview)
+            || dirty != preview.dirty
+            || preview.blocked
+            || self.folder_operations.planning.is_some()
+        {
+            self.error = Some(
+                "Folder operation changed or is blocked by unsaved changes. Preview it again."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let id = preview.id;
+        let host_window = preview.host.window.clone();
+        self.folder_operations.planning = Some(id);
+        let roots = preview.roots.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { roots.recheck() });
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let Some(view) = owner.upgrade() else { return };
+            let delivered =
+                update_kit_window_content(host_window, &view, cx, |view, window, cx| {
+                    if view.folder_operations.planning != Some(id) {
+                        return;
+                    }
+                    view.folder_operations.planning = None;
+                    if let Err(error) = result {
+                        view.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                    view.start_verified_folder_operation(preview, window, cx);
+                });
+            if delivered.is_err() {
+                view.update(cx, |view, cx| {
+                    if view.folder_operations.planning == Some(id) {
+                        view.folder_operations.planning = None;
+                        view.error = Some("The attached Diff window closed.".into());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_verified_folder_operation(
+        &mut self,
+        preview: Preview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty = self.dirty_folder_paths();
+        if self.running.get()
+            || self.folder_operations.active.is_some()
+            || !self.operation_host_current(&preview.host, window, cx)
+            || !self.folder_preview_current(&preview)
+            || dirty != preview.dirty
+            || preview.blocked
+        {
+            self.error = Some("Folder operation changed. Preview it again.".into());
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self
+            .root
+            .update(cx, |root, _| root.restart_admission.admit())
+            .ok()
+            .flatten()
+        else {
+            self.error = Some("Restart is in progress. Folder operation was not started.".into());
+            cx.notify();
+            return;
+        };
+        if MUTATION_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.error = Some("Another folder operation is still finishing.".into());
+            cx.notify();
+            return;
+        }
+        let lease = MutationLease { _permit: permit };
+        let Preview {
+            id,
+            view_id,
+            generation,
+            roots,
+            paths,
+            plan,
+            ..
+        } = preview;
+        let handle = match plan {
+            Plan::Copy(plan) => Ok(file_ops::spawn_copy(plan, dirty)),
+            Plan::Delete(plan) => file_ops::spawn_recycle_delete(
+                plan,
+                dirty,
+                std::sync::Arc::new(file_ops::SystemTrash),
+            ),
+        };
+        match handle {
+            Ok(handle) => {
+                self.folder_operations.active = Some(ActiveOperation {
+                    id,
+                    view_id,
+                    generation,
+                    roots,
+                    paths,
+                    handle: Some(handle),
+                    lease: Some(lease),
+                });
+                let owner = cx.weak_entity();
+                cx.spawn(async move |_, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let active =
+                            owner.update(cx, |view, cx| view.poll_folder_operation(id, cx));
+                        if !matches!(active, Ok(true)) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn poll_folder_operation(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self
+            .folder_operations
+            .active
+            .as_ref()
+            .filter(|active| active.id == id)
+        else {
+            return false;
+        };
+        let Some(handle) = active.handle.as_ref() else {
+            return false;
+        };
+        let mut terminal = None;
+        loop {
+            match handle.receiver.try_recv() {
+                Ok(OperationEvent::Completed(report))
+                    if owns_terminal(active.id, id, report.generation) =>
+                {
+                    terminal = Some(Ok(report));
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    terminal = Some(Err(
+                        "Folder operation worker stopped unexpectedly.".to_owned()
+                    ));
+                    break;
+                }
+            }
+        }
+        let Some(result) = terminal else { return true };
+        let mut active = self
+            .folder_operations
+            .active
+            .take()
+            .expect("matching operation");
+        active.handle.take();
+        active.lease.take();
+        self.folder_operations.feedback = Some(match result {
+            Ok(report) => report_summary(&report),
+            Err(error) => error,
+        });
+        let current = self.workspace.current_view.id == active.view_id
+            && self.folders.get(&active.view_id).is_some_and(|p| {
+                p.generation == active.generation && p.roots.as_ref() == Some(&active.roots)
+            })
+            && matches!(&self.workspace.current_view.view, DomainView::FolderCompare(state)
+                if state.left_root == active.paths[0] && state.right_root == active.paths[1]);
+        if current && !self.running.get() {
+            self.rescan_folder(active.view_id, cx);
+        }
+        cx.notify();
+        false
+    }
+}
 
 pub(super) struct Row {
     path: PathBuf,
@@ -70,6 +705,7 @@ pub(super) struct FolderPresentation {
     refresh: WatchRefresh,
     next_root_check: std::time::Instant,
     watch_generation: u64,
+    generation: u64,
     root_check_pending: bool,
     path_filter: Option<FolderPathFilter>,
 }
@@ -89,16 +725,284 @@ pub(super) struct WatchRefresh {
 
 #[cfg(test)]
 mod tests {
-    use super::{WatchRefresh, project};
+    use super::{Plan, WatchRefresh, copy_byte_totals, owns_terminal, project, take_owned};
     use multi_launcher::diff::{
+        file_ops::{self, CopyDirection, DeleteMode, ItemOutcome, OperationEvent, TrashBackend},
         folder_compare::{EntrySide, PathKeyPolicy},
         folder_selection::{
             DifferenceNavigation, SelectionGesture, apply_selection, difference_index,
         },
-        model::FolderCompareState,
+        model::{FolderCompareState, PreparedPaths},
+        settings::DiffConfigV1,
+        worker::CancellationToken,
     };
-    use std::path::Path;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn checked_copy_preview_blocks_dirty_overwrites() {
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("file.txt"), "new content").unwrap();
+        std::fs::write(right.join("file.txt"), "old").unwrap();
+        let plan = file_ops::plan_copy(
+            &left,
+            &right,
+            CopyDirection::LeftToRight,
+            [PathBuf::from("file.txt")],
+            1,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.overwrites, 1);
+        assert_eq!(copy_byte_totals(&plan), (11, 11, 3));
+        let plan = Plan::Copy(plan);
+        assert!(!plan.blocked(&HashSet::new()));
+        assert!(plan.blocked(&HashSet::from([right.join("file.txt")])));
+        assert_eq!(
+            std::fs::read_to_string(right.join("file.txt")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn confirmation_consumes_only_its_own_preview_once() {
+        let mut preview = Some(12);
+        assert_eq!(take_owned(&mut preview, |id| *id == 11), None);
+        assert_eq!(take_owned(&mut preview, |id| *id == 12), Some(12));
+        assert_eq!(take_owned(&mut preview, |id| *id == 12), None);
+    }
+
+    #[test]
+    fn hosted_confirmation_rejects_a_retired_owner_and_cannot_be_replayed() {
+        use super::*;
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("file"), "new").unwrap();
+        std::fs::write(right.join("file"), "old").unwrap();
+        let token = CancellationToken::default();
+        let mut prepared = PreparedPaths::resolve(
+            [&left, &right].map(|p| p.to_string_lossy().into_owned()),
+            &DiffConfigV1::default(),
+            &token,
+        )
+        .unwrap();
+        prepared.load_folder(&token, |_| {}).unwrap();
+        let roots = prepared.folder_roots().unwrap().clone();
+        let plan = file_ops::plan_copy(
+            &left,
+            &right,
+            CopyDirection::LeftToRight,
+            [PathBuf::from("file")],
+            42,
+        )
+        .unwrap();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(
+                &Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark,
+                cx,
+            );
+        });
+        let mount = MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            DiffView::new(
+                mount,
+                WeakEntity::new_invalid(),
+                std::rc::Rc::new(std::cell::Cell::new(false)),
+                window,
+                cx,
+            )
+        });
+        handle
+            .update(&mut app, |view, window, cx| {
+                let id = view.workspace.adopt_prepared_paths(prepared);
+                let DomainView::FolderCompare(state) = &view.workspace.current_view.view else {
+                    panic!("expected folder")
+                };
+                let paths = [state.left_root.clone(), state.right_root.clone()];
+                let selection = state.selected_paths.clone();
+                let generation = 1;
+                view.folders.insert(
+                    id,
+                    FolderPresentation::new(
+                        project(state),
+                        Some(roots.clone()),
+                        None,
+                        cx.focus_handle(),
+                    ),
+                );
+                view.folder_operations.preview = Some(Preview {
+                    id: 42,
+                    host: OperationHost {
+                        mount,
+                        owner: cx.entity_id(),
+                        window: window.window_handle(),
+                        native: NativeWindow {
+                            identity: ForegroundIdentity {
+                                hwnd: 0,
+                                process_id: 0,
+                                thread_id: 0,
+                            },
+                        },
+                    },
+                    view_id: id,
+                    generation,
+                    roots,
+                    paths,
+                    selection,
+                    source_selection: vec![PathBuf::from("file")],
+                    dirty: HashSet::new(),
+                    blocked_paths: Vec::new(),
+                    blocked: false,
+                    plan: Plan::Copy(plan),
+                });
+                view.execute_folder_operation(41, window, cx);
+                assert!(view.folder_operations.preview.is_some());
+                view.execute_folder_operation(42, window, cx);
+                assert!(view.folder_operations.preview.is_none());
+                assert!(view.folder_operations.active.is_none());
+                view.execute_folder_operation(42, window, cx);
+                assert!(view.folder_operations.active.is_none());
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(right.join("file")).unwrap(), "old");
+    }
+
+    #[test]
+    fn captured_folder_roots_reject_replacement() {
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let token = CancellationToken::default();
+        let mut prepared = PreparedPaths::resolve(
+            [&left, &right].map(|p| p.to_string_lossy().into_owned()),
+            &DiffConfigV1::default(),
+            &token,
+        )
+        .unwrap();
+        prepared.load_folder(&token, |_| {}).unwrap();
+        let roots = prepared.folder_roots().unwrap().clone();
+        assert!(roots.recheck().is_ok());
+        std::fs::rename(&right, fixture.path().join("previous")).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        assert!(roots.recheck().is_err());
+    }
+
+    struct TestTrash;
+    impl TrashBackend for TestTrash {
+        fn recycle(&self, path: &Path) -> Result<(), String> {
+            if path.file_name().unwrap() == "b" {
+                Err("test failure".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn permanently_delete(&self, _: &Path) -> Result<(), String> {
+            panic!("permanent deletion is forbidden")
+        }
+    }
+
+    #[test]
+    fn recycle_reports_partial_failure_without_using_system_trash() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(fixture.path().join(name), name).unwrap();
+        }
+        let plan = file_ops::plan_delete(
+            fixture.path(),
+            "Left",
+            [PathBuf::from("a"), PathBuf::from("b")],
+            7,
+            DeleteMode::Recycle,
+        )
+        .unwrap();
+        let handle =
+            file_ops::spawn_recycle_delete(plan, HashSet::new(), Arc::new(TestTrash)).unwrap();
+        let OperationEvent::Completed(report) = handle.receiver.recv().unwrap() else {
+            panic!("expected terminal")
+        };
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|item| matches!(item.outcome, ItemOutcome::Copied))
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|item| matches!(item.outcome, ItemOutcome::Failed(_)))
+        );
+        assert!(fixture.path().join("a").exists());
+    }
+
+    struct BlockingTrash {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TrashBackend for BlockingTrash {
+        fn recycle(&self, _: &Path) -> Result<(), String> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(())
+        }
+        fn permanently_delete(&self, _: &Path) -> Result<(), String> {
+            panic!("permanent deletion is forbidden")
+        }
+    }
+
+    #[test]
+    fn cancel_keeps_worker_owned_until_terminal_and_rejects_late_results() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(fixture.path().join(name), name).unwrap();
+        }
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let backend = Arc::new(BlockingTrash {
+            entered,
+            release: Mutex::new(resume),
+        });
+        let plan = file_ops::plan_delete(
+            fixture.path(),
+            "Left",
+            [PathBuf::from("a"), PathBuf::from("b")],
+            8,
+            DeleteMode::Recycle,
+        )
+        .unwrap();
+        let handle = file_ops::spawn_recycle_delete(plan, HashSet::new(), backend).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.cancel();
+        release.send(()).unwrap();
+        let OperationEvent::Completed(report) = handle
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected terminal")
+        };
+        assert!(report.cancelled);
+        assert_eq!(report.items.len(), 1);
+        assert!(owns_terminal(8, 8, report.generation));
+        assert!(!owns_terminal(9, 8, report.generation));
+        assert!(!owns_terminal(9, 9, report.generation));
+    }
 
     #[test]
     fn folder_watch_coalesces_and_retries_only_new_revisions() {
@@ -215,6 +1119,7 @@ impl FolderPresentation {
             refresh: WatchRefresh::default(),
             next_root_check: std::time::Instant::now() + Duration::from_secs(2),
             watch_generation: 0,
+            generation: next_operation_id(),
             root_check_pending: false,
             path_filter: None,
         };
@@ -245,6 +1150,7 @@ impl FolderPresentation {
     }
 
     pub(super) fn replace_rows(&mut self, rows: Vec<Row>, view: &DomainView) {
+        self.generation = next_operation_id();
         self.rows = rows;
         if let DomainView::FolderCompare(state) = view {
             self.reveal_anchor(state);
@@ -422,7 +1328,7 @@ impl DiffView {
                 refresh = true;
             }
         }
-        if refresh && !self.running.get() && self.folder_rules.is_none() {
+        if refresh && !self.running.get() && !mutation_active() && self.folder_rules.is_none() {
             self.rescan_folder(id, cx);
         }
     }
@@ -643,6 +1549,7 @@ pub(super) fn render(
             view.folder_selection_key(id, event, window, cx);
         }))
         .child(render_controls(view, presentation, state, id, cx))
+        .child(render_operation_preview(view, id, cx))
         .when(presentation.rows.is_empty(), |panel| {
             panel.child(Label::new("No matching entries."))
         })
@@ -832,6 +1739,7 @@ fn render_actions(
         .flex_wrap()
         .gap_1()
         .child(render_difference_navigation(id, cx))
+        .child(render_operation_actions(view, state, id, cx))
         .child(open_file)
         .child(
             Button::new("diff-folder-rules")
@@ -850,6 +1758,241 @@ fn render_actions(
                 .tab_stop(true)
                 .disabled(view.running.get())
                 .on_click(cx.listener(move |view, _, _, cx| view.rescan_folder(id, cx))),
+        )
+        .into_any_element()
+}
+
+fn render_operation_actions(
+    view: &DiffView,
+    state: &FolderCompareState,
+    id: u64,
+    cx: &Context<DiffView>,
+) -> AnyElement {
+    let busy = view.running.get()
+        || MUTATION_ACTIVE.load(Ordering::Acquire)
+        || view.folder_rescan_pending()
+        || view.folder_operations.planning.is_some();
+    let actions = [
+        ("Copy to left", OperationKind::CopyLeft, false),
+        ("Copy to right", OperationKind::CopyRight, true),
+        ("Delete left", OperationKind::DeleteLeft, true),
+        ("Delete right", OperationKind::DeleteRight, false),
+    ];
+    let buttons = actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, kind, left))| {
+            let available = state.model.entries.values().any(|entry| {
+                state.selected_paths.contains(&entry.relative_path)
+                    && if left {
+                        entry.left.is_some()
+                    } else {
+                        entry.right.is_some()
+                    }
+            });
+            Button::new(("diff-folder-operation", index))
+                .label(label)
+                .small()
+                .tab_stop(true)
+                .disabled(busy || !available)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.preview_folder_operation(id, kind, window, cx)
+                }))
+        });
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(buttons)
+        .into_any_element()
+}
+
+fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) -> AnyElement {
+    let mut panel = div().flex().flex_col().gap_1();
+    if let Some(planning) = view.folder_operations.planning {
+        panel = panel.child(Label::new("Checking folder operation…")).child(
+            Button::new("diff-folder-cancel-planning")
+                .label("Cancel")
+                .small()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.folder_operations.planning == Some(planning) {
+                        view.folder_operations.planning = None;
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    if let Some(feedback) = &view.folder_operations.feedback {
+        panel = panel.child(Label::new(feedback.clone()).id("diff-folder-operation-feedback"));
+    }
+    if let Some(active) = &view.folder_operations.active {
+        let operation_id = active.id;
+        panel = panel
+            .child(Label::new("Folder operation in progress"))
+            .child(
+                Button::new("diff-folder-cancel-operation")
+                    .label("Cancel operation")
+                    .small()
+                    .on_click(cx.listener(move |view, _, _, _| {
+                        if let Some(active) = view
+                            .folder_operations
+                            .active
+                            .as_ref()
+                            .filter(|active| active.id == operation_id)
+                            && let Some(handle) = &active.handle
+                        {
+                            handle.cancel();
+                        }
+                    })),
+            );
+    }
+    let Some(preview) = view
+        .folder_operations
+        .preview
+        .as_ref()
+        .filter(|p| p.view_id == id)
+    else {
+        return panel.into_any_element();
+    };
+    let mut details = Vec::new();
+    let heading = match &preview.plan {
+        Plan::Copy(plan) => {
+            let (copy_bytes, overwrite_bytes, replaced_bytes) = copy_byte_totals(plan);
+            details.push(format!(
+                "Copy bytes: {copy_bytes} · Overwrite source bytes: {overwrite_bytes} · Replaced bytes: {replaced_bytes}"
+            ));
+            for item in &plan.copies {
+                details.push(format!(
+                    "{}: {}",
+                    item.relative.display(),
+                    if item.overwrite { "overwrite" } else { "copy" }
+                ));
+            }
+            for item in &plan.directories {
+                details.push(format!("{}: create directory", item.relative.display()));
+            }
+            for item in &plan.conflicts {
+                details.push(format!(
+                    "{}: conflict, {}",
+                    item.relative.display(),
+                    item.message
+                ));
+            }
+            for item in &plan.skipped {
+                details.push(format!(
+                    "{}: skipped, {}",
+                    item.relative.display(),
+                    item.reason
+                ));
+            }
+            for error in &plan.errors {
+                details.push(format!(
+                    "{}: {}",
+                    error
+                        .relative
+                        .as_deref()
+                        .map_or_else(|| "root".into(), |p| p.display().to_string()),
+                    error.message
+                ));
+            }
+            let direction = match plan.direction {
+                CopyDirection::LeftToRight => "left to right",
+                CopyDirection::RightToLeft => "right to left",
+            };
+            format!(
+                "Confirm copy {direction} · Files {} · Overwrites {} · Directories {} · Conflicts {} · Skipped {} · Errors {}",
+                plan.totals.files_copied,
+                plan.totals.overwrites,
+                plan.totals.directories_created,
+                plan.totals.conflicts,
+                plan.totals.skips,
+                plan.totals.errors
+            )
+        }
+        Plan::Delete(plan) => {
+            for item in &plan.items {
+                details.push(format!("{}: recycle", item.relative.display()));
+            }
+            for error in &plan.errors {
+                details.push(format!(
+                    "{}: {}",
+                    error
+                        .relative
+                        .as_deref()
+                        .map_or_else(|| "root".into(), |p| p.display().to_string()),
+                    error.message
+                ));
+            }
+            format!(
+                "Confirm delete {} · Paths {} · Errors {}",
+                plan.side,
+                plan.items.len(),
+                plan.errors.len()
+            )
+        }
+    };
+    let blocked = preview.blocked;
+    if blocked {
+        details.push("Blocked by validation errors or unsaved Diff changes.".into());
+    }
+    details.push(format!(
+        "Left: {} · Right: {}",
+        preview.paths[0].display(),
+        preview.paths[1].display()
+    ));
+    details.push(format!(
+        "Selected source paths: {}",
+        preview.source_selection.len()
+    ));
+    for path in &preview.blocked_paths {
+        details.push(format!("Unsaved: {}", path.display()));
+    }
+    let operation_id = preview.id;
+    panel
+        .child(Label::new(heading))
+        .child(
+            div()
+                .id("diff-folder-operation-details")
+                .overflow_y_scroll()
+                .max_h(px(160.0))
+                .children(details.into_iter().map(Label::new)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    Button::new("diff-folder-execute")
+                        .label("Execute")
+                        .small()
+                        .tab_stop(true)
+                        .disabled(
+                            blocked
+                                || !view.folder_preview_current(preview)
+                                || view.running.get()
+                                || MUTATION_ACTIVE.load(Ordering::Acquire),
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.execute_folder_operation(operation_id, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("diff-folder-cancel-preview")
+                        .label("Cancel")
+                        .small()
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view
+                                .folder_operations
+                                .preview
+                                .as_ref()
+                                .is_some_and(|p| p.id == operation_id)
+                            {
+                                view.folder_operations.preview = None;
+                                cx.notify();
+                            }
+                        })),
+                ),
         )
         .into_any_element()
 }

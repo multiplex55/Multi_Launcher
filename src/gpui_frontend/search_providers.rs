@@ -1661,6 +1661,14 @@ pub(super) fn search_routed_excluding<'a>(
 }
 
 fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Action> {
+    // Hot Folder owns its typed controls and dispatches them through its
+    // retained runtime. They are admitted at that dedicated boundary.
+    if provider.name() == "hotfolder" {
+        return provider.commands().into_iter().filter(|action| matches!(
+            multi_launcher::commands::parse_action(action),
+            Ok(multi_launcher::commands::Command::HotFolder(_))
+        ) || action.action == "query:hotfolder").collect();
+    }
     // Notes owns its typed query destinations and the dedicated unused-assets
     // opener. Its catalog already filters to routes installed by GPUI.
     if provider.name() == "notes" {

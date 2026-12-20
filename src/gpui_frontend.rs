@@ -3302,6 +3302,8 @@ struct RootWindow {
     todo_list_view: Option<Entity<todo_list::TodoListView>>,
     hotfolder_view: Option<Entity<hotfolder::HotFolderView>>,
     hotfolder_runtime: Arc<Mutex<multi_launcher::gui::hotfolder_runtime::HotFolderRuntimeDriver>>,
+    hotfolder_control_pending: Option<u64>,
+    hotfolder_control_notice: Option<(u64, String, String)>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
@@ -14674,6 +14676,21 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if result.origin == LauncherResultOrigin::CachedCommand
+            && matches!(parse_action(&result.action), Ok(Command::HotFolder(_)))
+        {
+            if hotfolder::cached_command_is_current(
+                &self.search_catalog.commands, &result.action,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "hotfolder") {
+                if matches!(parse_action(&result.action), Ok(Command::HotFolder(multi_launcher::commands::HotFolderCommand::Open))) {
+                    self.open_hotfolder_view(window, cx);
+                } else {
+                    self.hotfolder_control_command(&result.action, cx);
+                }
+            }
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "convert_panel") {
             if convert_panel::current_activation(
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
@@ -19539,6 +19556,14 @@ impl Render for RootWindow {
                         .into_any_element(),
                 )
             }))
+            .children(self.hotfolder_control_notice.as_ref()
+                .filter(|(epoch, query, _)| *epoch == self.search_command_epoch && self.query.read(cx).value().as_str() == query)
+                .map(|(_, _, notice)| {
+                inset_dashboard_search_status(Label::new(notice.clone())
+                    .text_color(appearance::to_hsla(palette.primary_text))
+                    .text_size(px(metrics.small_text_size))
+                    .into_any_element())
+            }))
             .children(self.legacy_macro_run.status_element(
                 self.search_command_epoch, self.launcher_results.query.as_str(), metrics.small_text_size,
             ).map(|status| inset_dashboard_search_status(status)))
@@ -23362,6 +23387,8 @@ pub(crate) fn run_foundation_window(
                 todo_list_view: None,
                 hotfolder_view: None,
                 hotfolder_runtime: hotfolder_runtime_for_root.clone(),
+                hotfolder_control_pending: None,
+                hotfolder_control_notice: None,
                 unused_note_assets: None,
                 diff_sequence: 0,
                 diff_running: Rc::default(),
