@@ -6,7 +6,8 @@ use multi_launcher::radial::model::{RadialDocument, RadialFeatureSettings};
 use std::sync::Arc;
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
-    ScopedSettingsError, Settings, SettingsBooleanSaveToken,
+    ScopedSettingsError, Settings, SettingsBooleanSaveToken, SubmenuMigrationState,
+    SubmenuPresentationMigrationReceipt,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +138,23 @@ fn read_document(profile: &multi_launcher::platform::app_data::AppDataRoot) -> R
     }
 }
 
+#[derive(Clone)]
+struct RestoreOffer {
+    receipt: SubmenuPresentationMigrationReceipt,
+    mount: utility_mount::MountReceipt,
+    generation: u64,
+}
+
+impl RestoreOffer {
+    fn current(&self, pending: Option<&Self>, receipt: Option<&SubmenuPresentationMigrationReceipt>, mount: &utility_mount::MountReceipt) -> bool {
+        self.mount.is_current() && self.mount.matches(mount)
+            && self.receipt.state == SubmenuMigrationState::Applied
+            && receipt == Some(&self.receipt)
+            && pending.is_some_and(|pending| pending.generation == self.generation
+                && pending.mount.matches(&self.mount) && pending.receipt == self.receipt)
+    }
+}
+
 pub(super) struct RadialSettings {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -149,7 +167,7 @@ pub(super) struct RadialSettings {
     unverified: bool,
     pending: Option<SettingsBooleanSaveToken>,
     status: Option<String>,
-    focus: [FocusHandle; 12],
+    focus: [FocusHandle; 13],
     threshold_input: Entity<InputState>,
     _threshold_subscription: Subscription,
     menus: Vec<(MenuId, String)>,
@@ -157,6 +175,10 @@ pub(super) struct RadialSettings {
     launcher_hotkey: Option<String>,
     validation: Option<(Arc<RadialDocument>, Vec<(String, String)>)>,
     validating: bool,
+    migration: Option<SubmenuPresentationMigrationReceipt>,
+    restore_confirmation: Option<RestoreOffer>,
+    restore_generation: u64,
+    restoring: bool,
     delay_input: Entity<InputState>,
     _delay_subscription: Subscription,
 }
@@ -202,11 +224,15 @@ impl RadialSettings {
             launcher_hotkey: None,
             validation: None,
             validating: false,
+            migration: None,
+            restore_confirmation: None,
+            restore_generation: 0,
+            restoring: false,
         }
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.reading || self.validating || self.pending.is_some()
+        self.reading || self.validating || self.restoring || self.pending.is_some()
     }
 
     pub(super) fn can_focus(&self) -> bool {
@@ -243,12 +269,16 @@ impl RadialSettings {
             settings_navigation::Target::RadialSafety => 9,
             settings_navigation::Target::RadialGlobalInputs => 10,
             settings_navigation::Target::RadialInputScope => 11,
+            settings_navigation::Target::RadialRestoreSubmenu => 12,
             _ => return false,
         };
         if let Some(draft) = &self.draft {
-            if !draft.enabled && index != 3 { index = 3; }
+            if !draft.enabled && index != 3 && index != 12 { index = 3; }
             else if index == 11 && !draft.global_inputs && draft.input_scope == TriggerScope::Global { index = 10; }
             else if index == 6 && self.document_default.is_none() { index = 3; }
+        }
+        if index == 12 && !self.migration.as_ref().is_some_and(|receipt| receipt.state == SubmenuMigrationState::Applied) {
+            index = 3;
         }
         if index == 5 {
             self.threshold_input.focus_handle(cx).focus(window, cx);
@@ -351,6 +381,7 @@ impl RadialSettings {
                 view.reading = false;
                 match result {
                     Ok(settings) => {
+                        view.migration = settings.radial_submenu_migration.clone();
                         view.launcher_hotkey = settings.hotkey.clone();
                         let value = Values::from_settings(&settings);
                         view.baseline = Some(value.clone());
@@ -433,6 +464,118 @@ impl RadialSettings {
             }
         }
         Some(desired)
+    }
+
+    fn restore_available(&self, cx: &App) -> bool {
+        !self.busy() && !self.unverified && self.mount.is_current()
+            && self.draft.is_some() && !self.dirty(cx)
+            && self.migration.as_ref().is_some_and(|receipt| receipt.state == SubmenuMigrationState::Applied)
+    }
+
+    fn request_restore(
+        &mut self,
+        displayed: SubmenuPresentationMigrationReceipt,
+        mount: utility_mount::MountReceipt,
+        confirmation: Option<RestoreOffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.restore_available(cx) || !window.is_window_active() || window.has_active_dialog(cx) {
+            return;
+        }
+        if !mount.is_current() || !mount.matches(&self.mount) || self.migration.as_ref() != Some(&displayed) {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let window_id = window.window_handle().window_id();
+        if !state.settings_editor.open || state.restart_admission.is_fenced()
+            || !state.settings_interaction_current(window, cx)
+            || !state.settings_editor.shell_receipt().is_some_and(|shell| state.settings_shell_host_current(&shell, window_id, cx))
+            || state.settings_radial.as_ref().is_none_or(|view| view.entity_id() != cx.entity_id())
+            || !state.settings_editor.section_expanded(settings_editor::MainSection::Radial)
+        { return; }
+        let Some(confirmation) = confirmation else {
+            self.restore_generation = self.restore_generation.wrapping_add(1).max(1);
+            self.restore_confirmation = Some(RestoreOffer {
+                receipt: displayed,
+                mount,
+                generation: self.restore_generation,
+            });
+            cx.notify();
+            return;
+        };
+        if !confirmation.current(self.restore_confirmation.as_ref(), self.migration.as_ref(), &self.mount) { return; }
+        let expected = confirmation.receipt;
+        let Some(permit) = state.restart_admission.admit() else { return; };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(session) = state.capture_settings_operation(cx.entity_id(), self.mount.clone(), attempt, window_id, cx) else { return; };
+        let profile = state.app_data_root.clone();
+        let path = state.settings_path.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let result = (|| {
+                let store = multi_launcher::radial::store::RadialStore::new(&profile).map_err(|error| error.to_string())?;
+                store.reload().map_err(|error| error.to_string())?;
+                multi_launcher::radial::submenu_migration::restore_checked(&store, &path, &expected)
+            })();
+            // A failed operation may have durably prepared or completed part of
+            // the undo. Read both owners again before offering another action.
+            let current = Settings::read_current(&path).map_err(|error| error.to_string())
+                .and_then(|settings| read_document(&profile).map(|document| (settings, document)));
+            (result, current)
+        });
+        self.attempt = attempt;
+        self.restoring = true;
+        self.restore_confirmation = None;
+        self.status = None;
+        let weak = cx.entity().downgrade();
+        let root = self.root.clone();
+        let host_window = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let (result, current) = task.await;
+            let Some(entity) = weak.upgrade() else { return; };
+            let _ = update_kit_window_content(host_window, &entity, cx, |view, window, cx| {
+                if !session.session_current(cx.entity_id(), &view.mount, view.attempt) { return; }
+                view.restoring = false;
+                let valid = root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.settings_operation_session_current(&session, cx.entity_id(), &view.mount, view.attempt)
+                        && root.settings_radial.as_ref().is_some_and(|current| current.entity_id() == cx.entity_id())
+                });
+                if !valid { return; }
+                match current {
+                    Ok((settings, document)) => {
+                        view.migration = settings.radial_submenu_migration.clone();
+                        let value = Values::from_settings(&settings);
+                        view.baseline = Some(value.clone());
+                        view.draft = Some(value.clone());
+                        view.delay_input.update(cx, |input, cx| input.set_value(value.delay.to_string(), window, cx));
+                        view.threshold_input.update(cx, |input, cx| input.set_value(value.threshold.to_string(), window, cx));
+                        view.document_default = Some(document.default_menu_id.clone());
+                        view.menus = document.menus.iter().map(|menu| (menu.id.clone(), menu.name.clone())).collect();
+                        if let Some((_, reserved)) = &view.validation {
+                            view.validation = Some((document, reserved.clone()));
+                        }
+                        view.status = Some(match result {
+                            Ok(outcome) => {
+                                let notice = outcome.notice.as_deref().unwrap_or("Radial submenu restore finished.");
+                                if view.migration.as_ref().is_some_and(|receipt| receipt.state == SubmenuMigrationState::Undone) {
+                                    format!("{notice} Restart to apply changes.")
+                                } else { notice.to_owned() }
+                            }
+                            Err(error) => format!("Could not complete radial submenu restore: {error}"),
+                        });
+                    }
+                    Err(error) => {
+                        view.unverified = true;
+                        view.status = Some(format!("Could not verify radial submenu restore: {error}. Close Settings and restart to recover."));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,6 +885,58 @@ impl Render for RadialSettings {
                 .disabled(!enabled || !self.dirty(cx) || self.desired(cx).is_none())
                 .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
         );
+        if let Some(receipt) = &self.migration {
+            match receipt.state {
+                SubmenuMigrationState::Applied => {
+                    panel = panel.child(Label::new("Existing submenu presentations were converted to Same center."));
+                    let available = self.restore_available(cx);
+                    let displayed = receipt.clone();
+                    let mount = self.mount.clone();
+                    panel = panel.child(Button::new("radial-restore-submenu")
+                        .label("Restore previous submenu presentation")
+                        .track_focus(&self.focus[12])
+                        .disabled(!available)
+                        .on_click(cx.listener(move |view, _, window, cx| view.request_restore(
+                            displayed.clone(), mount.clone(), None, window, cx
+                        ))));
+                    if let Some(offer) = self.restore_confirmation.as_ref()
+                        .filter(|offer| offer.current(self.restore_confirmation.as_ref(), Some(receipt), &self.mount))
+                        .cloned()
+                    {
+                        panel = panel.child(Label::new("Restore the previous presentation for unchanged menus and the default where applicable? Later menu changes will be kept."));
+                        let confirm = offer.clone();
+                        panel = panel.child(Button::new("radial-confirm-restore-submenu")
+                            .label("Confirm restore").disabled(!available)
+                            .on_click(cx.listener(move |view, _, window, cx| view.request_restore(
+                                confirm.receipt.clone(), confirm.mount.clone(), Some(confirm.clone()), window, cx
+                            ))));
+                        panel = panel.child(Button::new("radial-cancel-restore-submenu")
+                            .label("Cancel")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if offer.current(view.restore_confirmation.as_ref(), view.migration.as_ref(), &view.mount) {
+                                    view.restore_confirmation = None;
+                                    cx.notify();
+                                }
+                            })));
+                    }
+                    if self.dirty(cx) {
+                        panel = panel.child(Label::new("Save or discard Radial Settings changes before restoring."));
+                    }
+                }
+                SubmenuMigrationState::Prepared | SubmenuMigrationState::UndoPrepared => {
+                    panel = panel.child(Label::new("Radial submenu migration recovery is pending."));
+                }
+                SubmenuMigrationState::Undone => {
+                    panel = panel.child(Label::new("The one-time radial submenu migration has been restored."));
+                }
+                SubmenuMigrationState::Failed => {
+                    panel = panel.child(Label::new(receipt.failure.as_deref().unwrap_or("Radial migration failed.").to_owned()));
+                }
+            }
+        }
+        if self.restoring {
+            panel = panel.child(Label::new("Restoring radial submenu presentation…"));
+        }
         if self.draft.is_some() && self.desired(cx).is_none() {
             panel = panel.child(Label::new("Check the hold threshold (100–2000 ms), tooltip delay (0–5000 ms), default menu and item input scope."));
         }
@@ -784,6 +979,53 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn restore_requires_confirmation_of_the_current_applied_receipt() {
+        let receipt = SubmenuPresentationMigrationReceipt {
+            migration_id: multi_launcher::radial::submenu_migration::MIGRATION_ID.into(),
+            version: multi_launcher::radial::submenu_migration::MIGRATION_VERSION,
+            state: SubmenuMigrationState::Applied,
+            source_settings_sha256: "settings".into(),
+            source_radial_sha256: "radial".into(),
+            settings_backup_path: "settings-backup".into(),
+            settings_backup_sha256: "settings".into(),
+            settings_source_existed: true,
+            radial_backup_path: "radial-backup".into(),
+            radial_backup_sha256: "radial".into(),
+            settings_default_before: SubmenuPresentation::Cascade,
+            settings_default_target: SubmenuPresentation::SameCenter,
+            changed_menus: Vec::new(),
+            target_radial_revision: 1,
+            target_radial_sha256: "target".into(),
+            target_settings_content_sha256: "target-settings".into(),
+            undo_restored_menu_ids: Vec::new(),
+            undo_source_radial_sha256: None,
+            undo_target_radial_revision: None,
+            undo_target_radial_sha256: None,
+            undo_source_settings_content_sha256: None,
+            undo_target_settings_content_sha256: None,
+            undo_settings_default_source: None,
+            undo_restores_settings_default: false,
+            failure: None,
+        };
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let offer = RestoreOffer { receipt: receipt.clone(), mount: mount.clone(), generation: 1 };
+        assert!(!offer.current(None, Some(&receipt), &mount));
+        assert!(offer.current(Some(&offer), Some(&receipt), &mount));
+        let replacement = RestoreOffer { generation: 2, ..offer.clone() };
+        assert!(!offer.current(Some(&replacement), Some(&receipt), &mount));
+        let other_mount = utility_mount::MountOwner::default().attach();
+        assert!(!offer.current(Some(&offer), Some(&receipt), &other_mount));
+        let mut changed = receipt.clone();
+        changed.target_radial_revision += 1;
+        assert!(!offer.current(Some(&offer), Some(&changed), &mount));
+        changed.state = SubmenuMigrationState::UndoPrepared;
+        assert!(!offer.current(Some(&offer), Some(&changed), &mount));
+        owner.retire();
+        assert!(!offer.current(Some(&offer), Some(&receipt), &mount));
+    }
 
     #[::core::prelude::v1::test]
     fn delay_text_compares_semantically_and_preserves_disabled_legacy_values() {

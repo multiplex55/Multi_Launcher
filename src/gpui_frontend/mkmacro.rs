@@ -1591,8 +1591,17 @@ impl Manager {
                 action_draft::StepSettings::from_step(step),
             )
         } else {
+            let mut default_action = action.default_action();
+            if let MkAction::FindPixel(payload) = &mut default_action {
+                let Some(id) = action_draft::pixel_draft::unused_search_id(&item.steps, None) else {
+                    self.status = Some("No pixel search ID is available.".into());
+                    cx.notify();
+                    return;
+                };
+                payload.search_id = id;
+            }
             (
-                action.default_action(),
+                default_action,
                 step_fields::Common {
                     repeat: 1,
                     delay: 0,
@@ -1716,6 +1725,15 @@ impl Manager {
         };
         if !preview.matches(self.selected, self.child) {
             return Err("The selected macro or editor changed.".into());
+        }
+        if let MkAction::FindPixel(payload) = &payload {
+            let item = self.selected().ok_or("The selected macro no longer exists.")?;
+            if payload.search_id == 0 || item.steps.iter().any(|existing| {
+                Some(existing.id) != step && matches!(&existing.action,
+                    MkAction::FindPixel(other) if other.search_id == payload.search_id)
+            }) {
+                return Err("Pixel search IDs must be non-zero and unique within the macro.".into());
+            }
         }
         if matches!(payload, MkAction::Return(_) | MkAction::CallMacro(_) | MkAction::WriteClipboardText(_)) {
             let context = self.action_editor.as_ref()

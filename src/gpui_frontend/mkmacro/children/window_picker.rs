@@ -57,6 +57,7 @@ fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
     let actual = match payload {
         action_draft::Payload::Image { kind, .. } | action_draft::Payload::Ocr { kind, .. } => *kind,
         action_draft::Payload::Screenshot(_) => action_draft::Kind::CaptureScreenshot,
+        action_draft::Payload::PixelFind(_) => action_draft::Kind::PixelFind,
         action_draft::Payload::VisualWait(_) => action_draft::Kind::WaitForVisualChange,
         _ => return false,
     };

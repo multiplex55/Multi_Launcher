@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Radial startup restoration and MkMacro Pixel actions
+
+G06 reads the persisted radial startup document and uses the gated shared startup migration in the GPUI path. Settings submenu restore requires an exact confirmation receipt bound to the mount and generation. The shared persisted receipt uses version compare-and-swap, and asynchronous restart reconciles the permit and session. Inert invocation uses the actual document. Live radial runtime, Designer, skin and menu editing remain pending.
+
+G19 adds typed Find Pixel and Check Pixel drafts with stock defaults and legacy bounds, unique search IDs, guarded region, matcher, point and color pickers including rehost binding, RGB picker and swatch, and read-only Test Pixel through the shared backend. Focused fake-backend coverage and review corrections are complete.
+
+The focused union passed 1002/1002. Native, visual and formal acceptance remain pending. No actual effects or stable build ran. [Receipts](VALIDATION_LOG.md#radial-startup-restoration-and-mkmacro-pixel-actions)
+
 ## Radial settings and MkMacro Test OCR
 
 G06 implements ordinary Radial enablement, shared tap/hold threshold, default menu, interaction, submenu presentation, safety and global inputs and scope. Current document choices and shared hotkey diagnostics/reservations are checked before Save. Sparse raw values and defaults are preserved with restart classification. Global scope normalization occurs only on explicit disabling. Menu editing, skin and restore actions remain pending. Concurrent document publication can race the pre-save check.

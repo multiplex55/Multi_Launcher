@@ -1,5 +1,11 @@
 # Validation log
 
+## Radial startup restoration and MkMacro Pixel actions
+
+The focused command was `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pixel) | test(mkmacro::action_draft) | test(mkmacro::children::region) | test(position_picker) | test(window_picker) | test(radial) | test(submenu_migration) | test(settings_navigation)'`. The initial compile exited 101 because the backend lacked read_pixel. After correction the final run exited 0 with 1002/1002 passed across three binaries, 10508 skipped. Build 6m02s, test execution 83.168s, run ID `70e82bfa-cbf7-4204-8d46-60c36da1ea8d`. Log: `gpui-pixel-restore-verification-final.log`.
+
+Review corrections were incorporated. Tests used fake backend behavior and exercised persisted radial startup and checked restore ownership, restart reconciliation and Pixel draft and picker guards. Native and visual evidence and coordinator acceptance remain pending. No actual effects or stable build ran.
+
 ## Radial settings and MkMacro Test OCR
 
 The initial focused build failed with E0599/E0282, exit 101. Corrections preceded the final run. Nextest exited 0 with 927/927 passed across 3 binaries and 10575 skipped. Build took 6m57s and tests 71.265s. Run `dd7ef443-09c0-453e-a4bc-51db053e09d1`, log `gpui-radial-ocr-test-verification-final.log`.

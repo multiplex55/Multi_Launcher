@@ -56,3 +56,7 @@ CaptureScreenshot and WaitForVisualChange initialize monitor descriptors for exi
 ## Test OCR
 
 Test OCR runs one read-only recognition or search against the exact current draft. The annotated image, geometry, selected match and selectable text are retained. Every capture mode requires an explicit desktop overlay gesture. Owned tokens and retirement prevent stale capture or test receipts from replacing current results. Native and visual verification remain pending. [Validation](../VALIDATION_LOG.md#radial-settings-and-mkmacro-test-ocr)
+
+## Pixel action authoring
+
+Find Pixel and Check Pixel use typed drafts with stock defaults and edited-field bounds while preserving untouched legacy values. Region, matcher, point and color pickers check ownership and retain their binding across rehost. RGB picker and swatch support color editing. Test Pixel reads through the shared backend against the current draft. Focused tests used a fake backend and performed no actual effects. Native and visual verification and formal acceptance remain pending. [Validation](../VALIDATION_LOG.md#radial-startup-restoration-and-mkmacro-pixel-actions)

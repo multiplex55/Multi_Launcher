@@ -4863,6 +4863,28 @@ fn main() -> anyhow::Result<()> {
     }
     actions_timer.finish("startup.action_load");
     if frontend == gpui_frontend::Frontend::Gpui {
+        let radial_store = RadialStore::new(&app_data_root).map_err(anyhow::Error::msg)?;
+        let (mut radial_document, radial_loaded) = match radial_store.reload() {
+            Ok(document) => (document, true),
+            Err(error) => {
+                tracing::warn!(%error, "using retained starter radial definition");
+                (radial_store.snapshot().map_err(anyhow::Error::msg)?, false)
+            }
+        };
+        if startup_settings_diagnostic.is_none() && radial_loaded {
+            match multi_launcher::radial::submenu_migration::startup_migrate(
+                &radial_store, app_data_root.path().join("settings.json"), true,
+            ) {
+                Ok(outcome) => {
+                    settings = outcome.settings;
+                    radial_document = outcome.document;
+                    if let Some(notice) = outcome.notice {
+                        tracing::info!(%notice, "radial submenu migration");
+                    }
+                }
+                Err(error) => tracing::error!(%error, "radial submenu migration did not complete"),
+            }
+        }
         let (folder_aliases_lc, bookmark_aliases_lc) = load_gpui_search_aliases();
         let launcher_hotkey = settings.hotkey();
         let launcher_hotkey_display = settings
@@ -4921,7 +4943,7 @@ fn main() -> anyhow::Result<()> {
                 &startup_recovery,
             ),
             #[cfg(windows)]
-            inert_invocation_config(&settings, &RadialDocument::starter(), 0),
+            inert_invocation_config(&settings, &radial_document, 0),
             launcher_hotkey,
             launcher_hotkey_display,
             settings.help_hotkey.clone(),

@@ -14,6 +14,8 @@ mod play_sound;
 mod direct_open;
 mod image_assets;
 mod image_test;
+mod pixel_test;
+mod pixel_color;
 mod ocr_actions;
 mod ocr_test;
 mod binding_form;
@@ -259,6 +261,7 @@ pub(in crate::gpui_frontend) struct Pane {
     _launcher_query_observer: Option<Subscription>,
     _process_arguments_observer: Option<Subscription>,
     editor: Option<Editor>,
+    pixel_color: Option<pixel_color::Control>,
     position_picker: Option<position_picker::PositionPicker>,
     region_pick: Option<region::RegionPick>,
     region_capture_error: Option<String>,
@@ -289,6 +292,7 @@ enum FieldFocus {
 #[derive(Clone, Copy)]
 enum CoordinateSelector {
     Click,
+    Pixel,
     Move,
     Drag(action_draft::DragEndpoint),
 }
@@ -407,6 +411,7 @@ impl Pane {
             _launcher_query_observer: None,
             _process_arguments_observer: None,
             editor: None,
+            pixel_color: None,
             position_picker: None,
             region_pick: None,
             region_capture_error: None,
@@ -514,6 +519,14 @@ impl Pane {
             ])
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
             .collect();
+        let color_index = match &payload {
+            action_draft::Payload::PixelFind(_) => Some(10),
+            action_draft::Payload::PixelCheck(_) => Some(7),
+            _ => None,
+        };
+        if let Some(index) = color_index {
+            pane.pixel_color = Some(pixel_color::Control::new(&fields[index], window, cx));
+        }
         if matches!(
             &payload,
             action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
@@ -546,7 +559,7 @@ impl Pane {
             error: None,
         });
         if pane.editor.as_ref().is_some_and(|editor| {
-            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. })
+            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_))
                 && matches!(editor.fields[4].read(cx).value().as_str(), "Monitor" | "Desktop")
         }) {
             pane.refresh_visual_monitors(cx);
@@ -2002,6 +2015,46 @@ impl Pane {
     }
 
     #[inline(never)]
+    fn pixel_check_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use action_draft::{ClickTarget, Payload};
+        let Some(Editor { payload: Payload::PixelCheck(draft), fields, .. }) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let target = draft.target();
+        let selector = if let Some(label) = draft.retained_target_label() {
+            Label::new(label).id("mkmacro-pixel-retained-target").into_any_element()
+        } else {
+            self.coordinate_target_choices(target, enabled, CoordinateSelector::Pixel, cx)
+        };
+        let mut form = div().id("mkmacro-pixel-check").flex().flex_col().gap_2()
+            .child(Label::new("Check Pixel Color").id("title"))
+            .child(selector);
+        if target == ClickTarget::MatchedWindow {
+            form = form.child(Self::click_matcher_fields(fields, enabled))
+                .child(self.window_picker_trigger(position_picker::PositionSlot::Pixel, enabled, cx));
+        }
+        if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
+            form = form.child(Self::click_point_fields(fields, enabled))
+                .child(self.render_position_picker_button(position_picker::PositionSlot::Pixel, target, enabled, cx));
+        }
+        for (index, label) in [(7, "Color (#RRGGBB)"), (8, "RGB tolerance (0–255)")] {
+            form = form.child(div().id(("mkmacro-pixel-field", index as u64)).flex().flex_col().gap_1()
+                .child(Label::new(label).id("label"))
+                .child(Input::new(&fields[index]).aria_label(label).disabled(!enabled)));
+        }
+        form = form.child(self.pixel_color_control(enabled, cx));
+        form = form.child(self.render_position_picker_button(
+            position_picker::PositionSlot::PixelCheckColor, ClickTarget::Screen, enabled, cx,
+        ));
+        form = form.child(self.pixel_test_control(cx));
+        if let Some(message) = &self.region_capture_error {
+            form = form.child(Label::new(message.clone()).id("pixel-test-result"));
+        }
+        form.into_any_element()
+    }
+
+    #[inline(never)]
     fn mouse_click_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         use action_draft::{CLICK_COUNT, ClickTarget, Payload};
 
@@ -2244,6 +2297,7 @@ impl Pane {
         ];
         let (id, targets) = match selector {
             CoordinateSelector::Click => ("mkmacro-click-target", ClickTarget::ALL.as_slice()),
+            CoordinateSelector::Pixel => ("mkmacro-pixel-target", move_targets.as_slice()),
             CoordinateSelector::Move => ("mkmacro-move-target", move_targets.as_slice()),
             CoordinateSelector::Drag(action_draft::DragEndpoint::Start) =>
                 ("mkmacro-drag-start-target", move_targets.as_slice()),
@@ -2272,6 +2326,7 @@ impl Pane {
                     {
                         match (selector, &mut editor.payload) {
                             (CoordinateSelector::Click, Payload::MouseClick { draft, .. }) => draft.select_target(choice),
+                            (CoordinateSelector::Pixel, Payload::PixelCheck(draft)) => draft.select_target(choice),
                             (CoordinateSelector::Move, Payload::MouseMove(draft)) => draft.select_target(choice),
                             (CoordinateSelector::Drag(endpoint), Payload::MouseDrag(draft)) => {
                                 if draft.target(endpoint) != target {
@@ -2701,6 +2756,8 @@ impl Pane {
                     *kind
                 } else if matches!(editor.payload, action_draft::Payload::Screenshot(_)) {
                     action_draft::Kind::CaptureScreenshot
+                } else if matches!(editor.payload, action_draft::Payload::PixelFind(_)) {
+                    action_draft::Kind::PixelFind
                 } else {
                     action_draft::Kind::WaitForVisualChange
                 };
@@ -2725,6 +2782,23 @@ impl Pane {
             _ => {}
         }
         match &editor.payload {
+            action_draft::Payload::PixelFind(_) => {
+                form = form.child(field(10, "Color (#RRGGBB)"))
+                    .child(self.pixel_color_control(enabled, cx))
+                    .child(self.render_position_picker_button(
+                        position_picker::PositionSlot::PixelFindColor, action_draft::ClickTarget::Screen, enabled, cx,
+                    ))
+                    .child(field(11, "RGB tolerance (0–255)"))
+                    .child(field(12, "Search ID"))
+                    .child(field(13, "Timeout (ms, 0 = unlimited)"))
+                    .child(field(14, "Poll interval (ms)"))
+                    .child(choice(15, "When not found", &["Continue", "Fail"], cx))
+                    .child(field(16, "Found variable (optional)"))
+                    .child(field(17, "Point variable (optional)"))
+                    .child(field(18, "X variable (optional)"))
+                    .child(field(19, "Y variable (optional)"));
+                form = form.child(self.pixel_test_control(cx));
+            }
             action_draft::Payload::Ocr { kind, .. } => {
                 if *kind != action_draft::Kind::OcrRead {
                     form = form.child(field(10, "Text or template"));
@@ -3118,8 +3192,10 @@ impl Pane {
                     self.mouse_move_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
                     self.mouse_drag_fields(cx)
-                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }) {
+                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)) {
                     self.visual_action_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::PixelCheck(_)) {
+                    self.pixel_check_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)
                 } else if matches!(delay.payload, action_draft::Payload::DesktopGoTo(_)) {

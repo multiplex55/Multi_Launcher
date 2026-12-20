@@ -203,7 +203,7 @@ impl RegionPick {
                         matches!(
                             editor.payload,
                             action_draft::Payload::Screenshot(_)
-                                | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                                | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
                         ) && fields.iter().enumerate().all(|(index, (field, value))| {
                             editor.fields.get(index + 4) == Some(field)
                                 && field.read(cx).value().as_str() == value
@@ -214,7 +214,7 @@ impl RegionPick {
                             || (matches!(
                                 editor.payload,
                                 action_draft::Payload::Screenshot(_)
-                                    | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                                    | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
                             ) && if let Some((field, value)) = &self.visual_monitor {
                                 editor.fields[4].read(cx).value().as_str() == "Monitor"
                                     && editor.fields.get(5) == Some(field)
@@ -335,7 +335,7 @@ impl Pane {
             && self.editor.as_ref().is_some_and(|editor| {
                 matches!(
                     editor.payload,
-                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
                 ) && matches!(
                     editor.fields[4].read(cx).value().as_str(),
                     "Desktop" | "Monitor"
@@ -348,7 +348,7 @@ impl Pane {
             matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_))
                 || (matches!(
                     editor.payload,
-                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
                 ) && (editor.fields[4].read(cx).value().as_str() == "Rectangle" || !select
                     || (reference && matches!(editor.payload, action_draft::Payload::Image { .. }))))
         }) else {
@@ -369,7 +369,7 @@ impl Pane {
         let visual_preview = if !select
             && matches!(
                 editor.payload,
-                action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
             ) {
             Some(
                 (4..10)
@@ -392,7 +392,7 @@ impl Pane {
         }
         let visual_monitor = if !reference && matches!(
             editor.payload,
-            action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+            action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
         ) && editor.fields[4].read(cx).value().as_str() == "Monitor"
         {
             let field = editor.fields[5].clone();
@@ -408,6 +408,7 @@ impl Pane {
                 action_draft::Payload::Screenshot(payload) => &payload.region,
                 action_draft::Payload::VisualWait(payload) => &payload.region,
                 action_draft::Payload::Image { payload, .. } => &payload.region,
+                action_draft::Payload::PixelFind(payload) => &payload.region,
                 action_draft::Payload::Ocr { action, .. } => {
                     let Some(region) = action_draft::ocr_region(action) else { return; };
                     region
@@ -561,7 +562,7 @@ impl Pane {
                 && self.editor.as_ref().is_some_and(|editor| {
                     matches!(
                         editor.payload,
-                        action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }
+                        action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
                     ) && matches!(
                         editor.fields[4].read(cx).value().as_str(),
                         "Desktop" | "Monitor"

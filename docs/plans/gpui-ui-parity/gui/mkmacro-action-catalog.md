@@ -27,3 +27,7 @@ Minimize, Maximize and Restore open distinct typed drafts with stock defaults. W
 G19 Break and Continue insert directly with stock defaults after the last selected row when an enclosing loop exists. Checked catalog offers reject stale selection and revision.
 
 Virtual Desktop includes Create, Switch Left, Switch Right, Close Current and Go To with stock search aliases. The first four use checked direct insertion. Go To opens the typed editor. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)
+
+## Pixel actions
+
+Find Pixel and Check Pixel open typed drafts in the [Action Editor](mkmacro-action-editor.md). Search IDs distinguish the actions. [Validation](../VALIDATION_LOG.md#radial-startup-restoration-and-mkmacro-pixel-actions)

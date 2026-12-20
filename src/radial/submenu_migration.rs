@@ -80,12 +80,35 @@ pub fn restore(
     store: &RadialStore,
     settings_path: impl AsRef<Path>,
 ) -> Result<MigrationOutcome, String> {
-    let settings_path = settings_path.as_ref();
+    restore_current(store, settings_path.as_ref(), None)
+}
+
+/// Restore only the receipt the user authorized. The checked settings write
+/// below also protects against changes after this initial read.
+pub fn restore_checked(
+    store: &RadialStore,
+    settings_path: impl AsRef<Path>,
+    expected: &SubmenuPresentationMigrationReceipt,
+) -> Result<MigrationOutcome, String> {
+    restore_current(store, settings_path.as_ref(), Some(expected))
+}
+
+fn restore_current(
+    store: &RadialStore,
+    settings_path: &Path,
+    expected: Option<&SubmenuPresentationMigrationReceipt>,
+) -> Result<MigrationOutcome, String> {
     let settings = load_settings(settings_path)?;
     let mut receipt = settings
         .radial_submenu_migration
         .clone()
         .ok_or_else(|| "there is no radial submenu migration to restore".to_owned())?;
+    if expected.is_some_and(|expected| expected != &receipt) {
+        return Err("radial migration receipt changed before restore".into());
+    }
+    if receipt.migration_id != MIGRATION_ID || receipt.version != MIGRATION_VERSION {
+        return Err("unsupported radial submenu migration receipt".into());
+    }
     if receipt.state != SubmenuMigrationState::Applied {
         return Err(format!(
             "radial submenu migration cannot be restored while {:?}",
@@ -909,6 +932,22 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn checked_restore_rejects_a_changed_receipt_without_writing() {
+        let fixture = fixture();
+        let outcome = startup_migrate(&fixture.store, &fixture.settings_path, true).unwrap();
+        let authorized = outcome.settings.radial_submenu_migration.unwrap();
+        rewrite_settings(&fixture.settings_path, |settings| {
+            settings.radial_submenu_migration.as_mut().unwrap().failure = Some("changed".into());
+        });
+        let settings_before = std::fs::read(&fixture.settings_path).unwrap();
+        let radial_before = std::fs::read(&fixture.radial_path).unwrap();
+        let error = restore_checked(&fixture.store, &fixture.settings_path, &authorized).unwrap_err();
+        assert!(error.contains("receipt changed"));
+        assert_eq!(std::fs::read(&fixture.settings_path).unwrap(), settings_before);
+        assert_eq!(std::fs::read(&fixture.radial_path).unwrap(), radial_before);
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub(super) enum Target {
     RadialMenu,
     RadialInteraction,
     RadialSubmenu,
+    RadialRestoreSubmenu,
     RadialSafety,
     RadialGlobalInputs,
     RadialInputScope,
@@ -156,6 +157,7 @@ impl Target {
             "radial.default_menu" => Self::RadialMenu,
             "radial.default_interaction" => Self::RadialInteraction,
             "radial.default_submenu_presentation" => Self::RadialSubmenu,
+            "radial.restore_submenu_presentation" => Self::RadialRestoreSubmenu,
             "radial.safety_policy" => Self::RadialSafety,
             "radial.global_item_inputs" => Self::RadialGlobalInputs,
             "radial.default_item_input_scope" => Self::RadialInputScope,
@@ -207,7 +209,7 @@ impl Target {
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics | Self::RadialEnabled
             | Self::RadialShared | Self::RadialThreshold | Self::RadialMenu | Self::RadialInteraction
-            | Self::RadialSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
+            | Self::RadialSubmenu | Self::RadialRestoreSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
             Self::FileSearch(_) => Some(MainSection::FileSearch),
             Self::NoteSaveOnClose | Self::NoteShowDetails | Self::NoteMoreLimit | Self::NotePanelWidth
             | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
@@ -1419,6 +1421,7 @@ mod tests {
             ("radial.default_menu", Target::RadialMenu),
             ("radial.default_interaction", Target::RadialInteraction),
             ("radial.default_submenu_presentation", Target::RadialSubmenu),
+            ("radial.restore_submenu_presentation", Target::RadialRestoreSubmenu),
             ("radial.safety_policy", Target::RadialSafety),
             ("radial.global_item_inputs", Target::RadialGlobalInputs),
             ("radial.default_item_input_scope", Target::RadialInputScope),

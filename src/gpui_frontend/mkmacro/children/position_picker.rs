@@ -54,6 +54,9 @@ enum CoordinateSpace {
 #[derive(Clone, Copy)]
 pub(super) enum PositionSlot {
     Click,
+    Pixel,
+    PixelFindColor,
+    PixelCheckColor,
     Move,
     Drag(DragEndpoint),
     SetVariablePoint,
@@ -62,13 +65,15 @@ pub(super) enum PositionSlot {
 impl PositionSlot {
     pub(super) fn fields_start(self) -> usize {
         match self {
-            Self::Click | Self::Move | Self::SetVariablePoint => 0,
+            Self::Click | Self::Pixel | Self::PixelFindColor | Self::PixelCheckColor | Self::Move | Self::SetVariablePoint => 0,
             Self::Drag(endpoint) => endpoint.fields_start(),
         }
     }
 
     fn coordinate_indices(self) -> [usize; 2] {
         match self {
+            Self::PixelFindColor => [10, 10],
+            Self::PixelCheckColor => [7, 7],
             Self::SetVariablePoint => [
                 action_draft::VARIABLE_POINT_X_FIELD,
                 action_draft::VARIABLE_POINT_Y_FIELD,
@@ -81,6 +86,9 @@ impl PositionSlot {
         use action_draft::Payload;
         match (self, payload) {
             (Self::Click, Payload::MouseClick { draft, .. }) => Some(draft.target()),
+            (Self::Pixel, Payload::PixelCheck(draft)) => Some(draft.target()),
+            (Self::PixelFindColor, Payload::PixelFind(_))
+            | (Self::PixelCheckColor, Payload::PixelCheck(_)) => Some(ClickTarget::Screen),
             (Self::Move, Payload::MouseMove(draft)) => Some(draft.target()),
             (Self::Drag(endpoint), Payload::MouseDrag(draft)) => Some(draft.target(endpoint)),
             (
@@ -97,6 +105,8 @@ impl PositionSlot {
     fn label(self) -> &'static str {
         match self {
             Self::Click => "Pick Click Position",
+            Self::Pixel => "Pick Pixel Position",
+            Self::PixelFindColor | Self::PixelCheckColor => "Pick Pixel Color",
             Self::Move => "Pick Move Position",
             Self::Drag(DragEndpoint::Start) => "Pick Start Position",
             Self::Drag(DragEndpoint::Destination) => "Pick Destination Position",
@@ -127,6 +137,7 @@ pub(super) struct PositionPicker {
     host: AnyWindowHandle,
     native: NativeWindow,
     slot: PositionSlot,
+    pixel_color_target: Option<ClickTarget>,
     target: ClickTarget,
     space: CoordinateSpace,
     x_y: [Entity<InputState>; 2],
@@ -147,6 +158,9 @@ impl PositionPicker {
         let offset = self.slot.fields_start();
         comment.entity_id() == self.draft
             && self.slot.target(payload) == Some(self.target)
+            && self.pixel_color_target.is_none_or(|target| {
+                matches!(payload, action_draft::Payload::PixelCheck(draft) if draft.target() == target)
+            })
             && self
                 .slot
                 .coordinate_indices()
@@ -283,6 +297,10 @@ impl Pane {
             host: self.host,
             native,
             slot,
+            pixel_color_target: match (slot, payload) {
+                (PositionSlot::PixelCheckColor, action_draft::Payload::PixelCheck(draft)) => Some(draft.target()),
+                _ => None,
+            },
             target,
             space,
             x_y,
@@ -483,6 +501,12 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(picker.slot, PositionSlot::PixelFindColor | PositionSlot::PixelCheckColor) {
+            if let Ok(point) = result {
+                self.sample_pixel_color(picker, point, cx);
+                return;
+            }
+        }
         self.position_capture_error = match result {
             Ok(point) => {
                 for (field, coordinate) in picker.x_y.iter().zip([point.x, point.y]) {
@@ -495,6 +519,54 @@ impl Pane {
             Err(error) => Some(error),
         };
         cx.notify();
+    }
+
+    fn sample_pixel_color(&mut self, mut picker: PositionPicker, point: MkPoint, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(permit) = root.read(cx).restart_admission.admit() else { return; };
+        let token = picker.token.clone();
+        let host = picker.host;
+        picker.pending_match = true;
+        self.position_picker = Some(picker);
+        let task = cx.background_executor().spawn(async move {
+            #[cfg(windows)]
+            {
+                multi_launcher::mkmacro::WindowsScreenCaptureBackend::system().read_pixel(point)
+                    .map(|rgba| multi_launcher::mkmacro::format_rgb([rgba[0], rgba[1], rgba[2]]))
+                    .map_err(|error| error.to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = point;
+                Err("Pixel sampling is available only on Windows.".to_owned())
+            }
+        });
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let Some(pane) = weak.upgrade() else { return; };
+            if update_kit_window_content(host, &pane, cx, |pane, window, cx| {
+                if !pane.position_picker.as_ref().is_some_and(|p| Arc::ptr_eq(&p.token, &token)) {
+                    return;
+                }
+                let Some(picker) = pane.position_picker.take() else { return; };
+                if !picker.current(pane, window, cx) { cx.notify(); return; }
+                match result {
+                    Ok(color) => {
+                        if let Some(control) = &pane.pixel_color {
+                            control.sync(&color, window, cx);
+                        }
+                        picker.x_y[0].update(cx, |input, cx| input.set_value(color, window, cx));
+                        pane.position_capture_error = None;
+                    }
+                    Err(error) => pane.position_capture_error = Some(error),
+                }
+                cx.notify();
+            }).is_err() {
+                let _ = pane.update(cx, |pane, cx| pane.clear_position_picker(&token, cx));
+            }
+        }).detach();
     }
 
     pub(super) fn position_picker_key(
@@ -594,7 +666,9 @@ impl Pane {
         Button::new(slot.label())
             .small()
             .h(px(28.0))
-            .label("Pick Position")
+            .label(if matches!(slot, PositionSlot::PixelFindColor | PositionSlot::PixelCheckColor) {
+                "Pick Color"
+            } else { "Pick Position" })
             .accessibility_label(slot.label())
             .disabled(!enabled || self.position_picker.is_some() || !cfg!(windows))
             .on_click(cx.listener(move |pane, _, window, cx| {
