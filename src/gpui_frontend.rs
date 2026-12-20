@@ -22773,8 +22773,6 @@ pub(crate) fn run_foundation_window(
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
     let (activity_center, hash_session) = new_activity_hash_session();
-    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")));
-    let hotfolder_runtime_for_root = hotfolder_runtime.clone();
     let batch_rename_coordinator = batch_rename::start_coordinator(&app_data_root, activity_center.clone());
     let batch_rename_for_root = batch_rename_coordinator.clone();
     let replace_runtime = search_replace::start_replace_runtime(&app_data_root, activity_center.clone());
@@ -22827,6 +22825,8 @@ pub(crate) fn run_foundation_window(
     };
     let gesture_owner_for_run = gesture_lifetime.clone();
     let mkmacro_runtime_lifetime: mkmacro::playback::Lifetime = Default::default();
+    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")), mkmacro_runtime_lifetime.clone());
+    let hotfolder_runtime_for_root = hotfolder_runtime.clone();
     let mkmacro_runtime_for_run = mkmacro_runtime_lifetime.clone();
     let gesture_wake_for_run = gesture_wake.clone();
     let timer_wake = Arc::new(HashWakeSignal::default());

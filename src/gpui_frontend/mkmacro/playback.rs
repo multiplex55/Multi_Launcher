@@ -1,6 +1,5 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    executor::Backends,
     runtime::{ExplicitRun, ExplicitRunKind, PreparedExplicitRun, PreparedRecordingPreview, RuntimeSnapshot, RuntimeState},
     PlaybackRecorderPair, PlaybackRecorderRestartReservation,
     MkInvocationSubset,
@@ -56,11 +55,9 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     // scoped to an admitted Run or Review target. Other effects require
     // explicitly installed frontend consumers.
     lifetime.pair
-        .get_or_init(|| PlaybackRecorderPair::new(store, Backends {
-            launcher: lifetime.launcher.clone(),
-            prompt: lifetime.prompts.clone(),
-            ..Backends::unsupported()
-        }))
+        .get_or_init(|| PlaybackRecorderPair::new(store,
+            multi_launcher::mkmacro::executor::frontend_backends(
+                lifetime.launcher.clone(), lifetime.prompts.clone())))
         .clone()
 }
 

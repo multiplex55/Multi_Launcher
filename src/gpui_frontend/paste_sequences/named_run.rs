@@ -270,8 +270,9 @@ impl RootWindow {
                         editor
                     } else {
                         let weak = cx.weak_entity();
+                        let jump_controller = root.search_jump_mode.fresh();
                         let editor = cx.new(|cx| {
-                            let mut editor = PasteSequencesView::new(weak, admission.clone(), Some(native), invocation, Ok(snapshot), window, cx);
+                            let mut editor = PasteSequencesView::new(weak, admission.clone(), Some(native), invocation, Ok(snapshot), jump_controller, window, cx);
                             editor.select(claim.id(), revision, window, cx);
                             editor
                         });
@@ -500,8 +501,9 @@ impl RootWindow {
                         let saved_revision = snapshot.revision();
                         let weak = cx.weak_entity();
                         let admission = root.restart_admission.clone();
+                        let jump_controller = root.search_jump_mode.fresh();
                         let editor = cx.new(|cx| {
-                            let mut editor = PasteSequencesView::new(weak, admission, Some(native), invocation, Ok(snapshot), window, cx);
+                            let mut editor = PasteSequencesView::new(weak, admission, Some(native), invocation, Ok(snapshot), jump_controller, window, cx);
                             editor.select(id, saved_revision, window, cx);
                             editor
                         });

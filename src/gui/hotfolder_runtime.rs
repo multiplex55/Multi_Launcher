@@ -1024,9 +1024,14 @@ fn driver_main(
         match receiver.recv_timeout(wait) {
             Ok(request) => {
                 let preserve_error = matches!(&request.operation, DriverOperation::EnsureLoaded);
-                if let Some(next_inputs) = request.inputs {
+                if let Some(mut next_inputs) = request.inputs {
+                    if adapter.current_macro_document().is_some() {
+                        next_inputs.mkmacro_document = inputs.mkmacro_document.clone();
+                    }
                     inputs = next_inputs;
                 }
+                refresh_and_reconcile_macro_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
+                    &store, &mut watcher, &engine, &control, &mut last_error);
                 let gate_generation = request.gate_generation;
                 let restore_admission_on_error = request.restore_admission_on_error;
                 let revision_before = store.snapshot().revision;
@@ -1085,6 +1090,9 @@ fn driver_main(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
+        refresh_and_reconcile_macro_inputs(&mut inputs, adapter.as_ref(), plugin_enabled, &mut paused,
+            &store, &mut watcher, &engine, &control, &mut last_error);
+
         if let (Some(center), Some(engine)) = (activity_center.as_ref(), engine.as_mut()) {
             engine.attach_activity_center(center.clone());
         }
@@ -1137,6 +1145,45 @@ fn driver_main(
         &pending_enables,
     );
     shutdown
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_and_reconcile_macro_inputs(
+    inputs: &mut HotFolderCapabilityInputs,
+    adapter: &dyn crate::hotfolder::HotFolderExternalActionAdapter,
+    enabled: bool,
+    paused: &mut bool,
+    store: &crate::hotfolder::HotFolderRulesStore,
+    watcher: &mut Option<HotFolderWatchService>,
+    engine: &Option<HotFolderExecutionEngine>,
+    control: &HotFolderExecutionControl,
+    error: &mut Option<String>,
+) {
+    let Some(document) = adapter.current_macro_document() else { return; };
+    if inputs.mkmacro_document == *document { return; }
+    let previous = std::mem::replace(&mut inputs.mkmacro_document, (*document).clone());
+    if !enabled || *paused { return; }
+    if let Some(watcher) = watcher.as_mut() {
+        let rules = store.snapshot();
+        let newly_valid = rules.rules.iter().filter_map(|rule| {
+            let RuleAction::MkMacro { macro_id, configuration_fingerprint } = &rule.action else { return None; };
+            let supported = |doc: &MkMacroDocument| matches!(
+                crate::hotfolder::validate_unattended_mkmacro(*macro_id, configuration_fingerprint, doc),
+                ActionCapability::Supported { .. }
+            );
+            (rule.enabled && adapter.supports(&rule.action) && !supported(&previous) && supported(&inputs.mkmacro_document))
+                .then(|| ConfigurationFingerprint::of_serializable(rule).ok().map(|fp| (rule.id.clone(), fp))).flatten()
+        }).collect();
+        let result = inputs.with_context(&rules, adapter, |context| watcher.reconcile_capabilities(&rules, &context, newly_valid));
+        if let Some(engine) = engine.as_ref() { engine.reconcile_rules(&rules); }
+        if let Err(reason) = result {
+            control.block_admission();
+            let _ = watcher.pause();
+            if let Some(engine) = engine.as_ref() { engine.pause_after_admission_closed(); }
+            *paused = true;
+            *error = Some(format!("Hot Folder capability refresh failed: {reason:?}"));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

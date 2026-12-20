@@ -242,6 +242,9 @@ pub struct HotFolderExternalActionOutcome {
 
 /// Narrow integration seam for M10-D. Production remains `None` through M10-C.
 pub trait HotFolderExternalActionAdapter: Send + Sync {
+    /// Optional live document source. Called on the Hot Folder worker.
+    fn current_macro_document(&self) -> Option<Arc<crate::mkmacro::MkMacroDocument>> { None }
+
     /// True only while the actual completion-bearing target bridge is
     /// installed. Target identity and fingerprint are validated separately.
     fn supports(&self, action: &RuleAction) -> bool;

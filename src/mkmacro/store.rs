@@ -248,6 +248,12 @@ impl MkMacroStore {
     pub fn snapshot(&self) -> Arc<MkMacroDocument> {
         self.inner.snapshot.read().unwrap().clone()
     }
+
+    /// Exercise consumers against an ambiguous snapshot without save-time ID repair.
+    #[cfg(test)]
+    pub(crate) fn publish_unchecked_for_test(&self, document: MkMacroDocument) {
+        publish(&self.inner, document);
+    }
     pub fn diagnostics(&self) -> Arc<[MkDiagnostic]> {
         self.inner.diagnostics.read().unwrap().clone()
     }

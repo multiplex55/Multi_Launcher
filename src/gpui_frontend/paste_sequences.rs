@@ -7,6 +7,7 @@ use multi_launcher::paste_sequence::{
 };
 
 mod floating;
+mod jump;
 pub(super) mod named_run;
 mod picker_view;
 mod preview;
@@ -305,6 +306,10 @@ pub(super) struct PasteSequencesView {
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
     remove_confirmation: Option<Arc<RemoveConfirmation>>,
+    jump: scoped_jump::ScopedJump,
+    jump_scope: Option<jump::Scope>,
+    jump_draft: Option<std::rc::Rc<std::cell::RefCell<JumpGeometryDraft>>>,
+    jump_focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
 }
 
 impl PasteSequencesView {
@@ -314,6 +319,7 @@ impl PasteSequencesView {
         native: Option<NativeWindow>,
         invocation: SequenceInvocationContext,
         loaded: Result<SequenceSnapshot, String>,
+        jump_controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -359,6 +365,10 @@ impl PasteSequencesView {
             presentation_error: None,
             geometry_error: None,
             remove_confirmation: None,
+            jump: scoped_jump::ScopedJump::new("paste-sequences", jump_controller),
+            jump_scope: None,
+            jump_draft: None,
+            jump_focus: Default::default(),
         };
         view.watch_draft_inputs(cx);
         view
@@ -393,6 +403,10 @@ impl PasteSequencesView {
         cx: &mut Context<Self>,
     ) {
         self.defer_retire_preparation(cx);
+        self.jump = scoped_jump::ScopedJump::new("paste-sequences", self.jump.controller.fresh());
+        self.jump_scope = None;
+        self.jump_draft = None;
+        self.jump_focus.borrow_mut().clear();
         self.mount = self.owner.attach();
         self.host = host;
         self.native = native;
@@ -416,6 +430,9 @@ impl PasteSequencesView {
         self.prompt.take();
         self.draft_subscriptions.clear();
         self.owner.retire();
+        self.jump.controller.retire();
+        *self.jump.frame.borrow_mut() = None;
+        self.jump_scope = None;
         cx.notify();
     }
 
@@ -475,6 +492,9 @@ impl PasteSequencesView {
         });
         self.pending_scroll = Some(self.outer_scroll.offset());
         self.rehosting = true;
+        self.jump_scope = None;
+        self.jump.controller.retire();
+        *self.jump.frame.borrow_mut() = None;
         let source = self.receipt();
         let root = self.root.clone();
         cx.spawn(async move |_, cx| {
@@ -524,6 +544,9 @@ impl PasteSequencesView {
         else {
             return;
         };
+        self.jump_scope = None;
+        self.jump.controller.retire();
+        *self.jump.frame.borrow_mut() = None;
         self.draft = DraftEditor::new(SequenceDraft::from_sequence(sequence), window, cx);
         self.preview.clear();
         self.watch_draft_inputs(cx);
@@ -1113,8 +1136,9 @@ impl RootWindow {
                 }
                 let weak = cx.weak_entity();
                 let admission = root.restart_admission.clone();
+                let jump_controller = root.search_jump_mode.fresh();
                 let view = cx.new(|cx| {
-                    PasteSequencesView::new(weak, admission, native, invocation, loaded, window, cx)
+                    PasteSequencesView::new(weak, admission, native, invocation, loaded, jump_controller, window, cx)
                 });
                 root.paste_sequences = Some(view.clone());
                 root.raise_paste_sequences_workspace(window, cx);
@@ -1151,6 +1175,7 @@ enum EditorIntent {
     ChooseStep(u64),
     Move(isize),
     RemoveStep(u64),
+    RemoveSelected(u64),
     AskRemove(SequenceId),
     Keep,
     ConfirmRemove(SequenceId),
@@ -1221,6 +1246,9 @@ impl PasteSequencesView {
         if self.intent_blocked(intent, cx) {
             return;
         }
+        self.jump_scope = None;
+        self.jump.controller.retire();
+        *self.jump.frame.borrow_mut() = None;
         match intent {
             EditorIntent::PlaybackSettings => self.open_playback_settings(window, cx),
             EditorIntent::New => {
@@ -1264,12 +1292,12 @@ impl PasteSequencesView {
                     self.preview.clear();
                 }
             }
-            EditorIntent::RemoveStep(id) if self.draft.index(id).is_some() => {
+            EditorIntent::RemoveStep(id) | EditorIntent::RemoveSelected(id) if self.draft.index(id).is_some() => {
                 self.draft.remove(id);
                 self.preview.clear();
                 self.watch_draft_inputs(cx);
             }
-            EditorIntent::RemoveStep(_) => {}
+            EditorIntent::RemoveStep(_) | EditorIntent::RemoveSelected(_) => {}
             EditorIntent::AskRemove(id) if self.draft.source.id == Some(id) => {
                 self.remove_confirmation = self.snapshot.as_ref().and_then(|snapshot| {
                     let sequence = snapshot.sequence(id)?;
@@ -1351,10 +1379,15 @@ impl PasteSequencesView {
         };
         let confirmation = matches!(intent, EditorIntent::ConfirmRemove(_) | EditorIntent::Keep)
             .then(|| self.remove_confirmation.clone()).flatten();
-        Button::new(id)
-            .label(label)
+        let disabled = disabled || self.busy() || self.rehosting || self.intent_blocked(intent, cx);
+        let label: SharedString = label.into();
+        let target = jump::button_target(intent);
+        let focus = target.map(|(name, _)| self.jump_button_focus(name, cx));
+        let button = Button::new(id)
+            .label(label.clone())
             .tab_stop(true)
-            .disabled(disabled || self.busy() || self.rehosting || self.intent_blocked(intent, cx))
+            .when_some(focus.clone(), |button, focus| button.track_focus(&focus))
+            .disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.live(&receipt, window) && view.draft.name.entity_id() == draft
                     && run.is_none_or(|run| view.playback_generation(cx) == run)
@@ -1369,8 +1402,13 @@ impl PasteSequencesView {
                         view.apply_intent(intent, window, cx);
                     }
                 }
-            }))
-            .into_any_element()
+            }));
+        if let (Some((name, order)), Some(focus)) = (target, focus) {
+            self.jump_wrap(button, name.into(), &label.to_string(),
+                multi_launcher::launcher::jump_mode::TargetKind::Button, order, focus, !disabled, cx)
+        } else {
+            button.into_any_element()
+        }
     }
 
     #[inline(never)]
@@ -1420,24 +1458,28 @@ impl PasteSequencesView {
             if catalog.sequences.is_empty() {
                 rows = rows.child(Label::new("No saved sequences yet."));
             }
-            for row in catalog.sequences {
+            for (index, row) in catalog.sequences.into_iter().enumerate() {
                 let description = format!("{}  ·  {} steps", row.name, row.step_count);
                 let receipt = self.receipt();
                 let id = row.id;
                 let revision = catalog.revision;
-                rows = rows.child(
-                    Button::new(("paste-saved", id.get() as usize))
-                        .label(description)
+                let name = jump::saved_target(id);
+                let focus = self.jump_button_focus(&name, cx);
+                let disabled = self.busy() || self.rehosting;
+                let button = Button::new(("paste-saved", id.get() as usize))
+                        .label(description.clone())
                         .tab_stop(true)
+                        .track_focus(&focus)
                         .selected(saved_id == Some(id))
-                        .disabled(self.busy() || self.rehosting)
+                        .disabled(disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.live(&receipt, window) {
                                 view.apply_intent(EditorIntent::Select(id, revision), window, cx);
                             }
-                        }))
-                        .into_any_element(),
-                );
+                        }));
+                rows = rows.child(self.jump_wrap(button, name, &description,
+                    multi_launcher::launcher::jump_mode::TargetKind::Button, 100 + index as u64,
+                    focus, !disabled, cx));
             }
         }
         let mut group = div()
@@ -1514,8 +1556,17 @@ impl PasteSequencesView {
         }
         let name = Input::new(&self.draft.name)
             .aria_label("Name")
-            .readonly(locked)
-            .into_any_element();
+            .readonly(locked);
+        let name = self.jump_wrap(name, "name".into(), "Name",
+            multi_launcher::launcher::jump_mode::TargetKind::TextEntry, 1_000_000,
+            self.draft.name.focus_handle(cx), !locked, cx);
+        let hotkey = self.jump_wrap(
+            Input::new(&self.draft.start_chord)
+                .aria_label("Optional start hotkey")
+                .readonly(locked || !cfg!(windows)),
+            "start-hotkey".into(), "Optional start hotkey",
+            multi_launcher::launcher::jump_mode::TargetKind::TextEntry, 1_000_001,
+            self.draft.start_chord.focus_handle(cx), !locked && cfg!(windows), cx);
         let delay = Input::new(&self.draft.delay)
             .aria_label("Delay between steps")
             .readonly(locked || self.draft.source.mode == PlaybackMode::PasteToAdvance)
@@ -1539,11 +1590,7 @@ impl PasteSequencesView {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Optional start hotkey"))
-                    .child(div().w(px(180.0)).child(
-                        Input::new(&self.draft.start_chord)
-                            .aria_label("Optional start hotkey")
-                            .readonly(locked || !cfg!(windows)),
-                    ))
+                    .child(div().w(px(180.0)).child(hotkey))
                     .into_any_element(),
             )
             .child(Label::new("Uses the application's existing chord syntax"))
@@ -1609,7 +1656,7 @@ impl PasteSequencesView {
                 "paste-remove-step",
                 "Remove",
                 unavailable,
-                EditorIntent::RemoveStep(key),
+                EditorIntent::RemoveSelected(key),
                 cx,
             ));
         }
@@ -1811,6 +1858,37 @@ impl Render for PasteSequencesView {
                 self.last_editor_focus = Some(focus);
             }
         }
+        let scope = jump::Scope::new(self);
+        if self.jump_scope != Some(scope) {
+            self.jump.controller.retire();
+            // A previous paint may still publish after this render. Give each
+            // scope its own frame slot while retaining the held-key latch.
+            let replacement = scoped_jump::ScopedJump::new("paste-sequences", self.jump.controller.fresh());
+            let previous = std::mem::replace(&mut self.jump, replacement);
+            self.jump.controller = previous.controller;
+            self.jump_scope = Some(scope);
+        }
+        self.jump_draft = if scope.allows("new-sequence") || scope.allows("confirm-remove") {
+            self.jump.begin()
+        } else { None };
+        let publisher = self.jump_draft.clone().map(|draft| {
+            let mount = self.receipt();
+            let host = self.host.window_id();
+            self.jump.publish(draft, cx, move |view, frame, window, cx, changed| {
+                if !mount.is_current() || !view.mount.matches(&mount)
+                    || host != window.window_handle().window_id()
+                    || view.jump_scope != Some(scope) || jump::Scope::new(view) != scope
+                { return; }
+                if !view.owns_focus(window, cx) || !window.is_window_active() {
+                    if view.jump.controller.retire() { cx.notify(); }
+                    return;
+                }
+                let retired = view.jump.controller.reconcile_frame(Some(frame));
+                if retired || (changed && view.jump.controller.is_active() && frame.matches_active_session) {
+                    cx.notify();
+                }
+            })
+        });
         let receipt = self.receipt();
         let rehost = self.button(
             "paste-rehost",
@@ -1879,6 +1957,7 @@ impl Render for PasteSequencesView {
             )
             .child(scroll)
             .child(footer)
+            .children(publisher)
             .into_any_element()
     }
 }

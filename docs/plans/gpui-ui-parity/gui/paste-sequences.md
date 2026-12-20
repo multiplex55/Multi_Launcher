@@ -60,3 +60,7 @@ Supported startup-configured chords use the shared checked Windows observer for 
 ## Saved Start
 
 An existing saved Start binding is installed through the checked Windows observer. Its first effect stays pinned to the external window captured at the accepted edge. If the sequence needs a prompt, the app verifies the original window after a single handback before starting playback. The Windows comparison verified installation and ordinary local cancellation in a retained dirty editor. Optional chord authoring preserves saved content after binding refusal and preserves the draft through native rehosting. [Authoring](../evidence/visual/paste-sequences/README.md#gpui-optional-saved-start-authoring) Bound removal validates the exact saved row and retires its shortcut. [Bound removal replay](../evidence/visual/paste-sequences/README.md#bound-saved-removal) Physical activation remains open. [Windows replay](../evidence/visual/paste-sequences/README.md#saved-start-installation-and-ordinary-prompt-cancellation)
+
+## Jump navigation
+
+Main Jump controls and saved rows check scope, geometry, current IDs, revision and eligibility. Acceptance focuses the target only. Nested, prompt and removal paths suspend reset. Scope retirement is immediate, and root dispatch occurs outside the active root update. Native and visual verification remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-macro-binding-and-paste-sequences-jump)

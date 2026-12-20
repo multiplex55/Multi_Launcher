@@ -343,6 +343,28 @@ fn evaluate_mkmacro(
     document: &MkMacroDocument,
     context: &HotFolderCapabilityContext<'_>,
 ) -> ActionCapability {
+    let capability = validate_unattended_mkmacro(macro_id, saved_fingerprint, document);
+    if !matches!(capability, ActionCapability::Supported { .. }) {
+        return capability;
+    }
+    let action = RuleAction::MkMacro {
+        macro_id,
+        configuration_fingerprint: saved_fingerprint.clone(),
+    };
+    if !context.external_adapter.is_some_and(|adapter| adapter.supports(&action)) {
+        return ActionCapability::Unavailable { reason: "MkMacro completion bridge is unavailable" };
+    }
+    capability
+}
+
+pub fn validate_unattended_mkmacro(
+    macro_id: u64,
+    saved_fingerprint: &ConfigurationFingerprint,
+    document: &MkMacroDocument,
+) -> ActionCapability {
+    if macro_id == 0 {
+        return ActionCapability::Invalid { reason: "MkMacro ID must be non-zero" };
+    }
     let mut matches = document
         .macros
         .iter()
@@ -387,19 +409,6 @@ fn evaluate_mkmacro(
     if current_fingerprint != *saved_fingerprint {
         return ActionCapability::Unavailable {
             reason: "MkMacro configuration changed",
-        };
-    }
-
-    let action = RuleAction::MkMacro {
-        macro_id,
-        configuration_fingerprint: saved_fingerprint.clone(),
-    };
-    if !context
-        .external_adapter
-        .is_some_and(|adapter| adapter.supports(&action))
-    {
-        return ActionCapability::Unavailable {
-            reason: "MkMacro completion bridge is unavailable",
         };
     }
 

@@ -1,5 +1,12 @@
 # GPUI parity continuation status
 
+## Hot Folder macro binding and Paste Sequences Jump
+
+Base `61f126cea` matched GitLab. Hot Folder adds typed MkMacro selection and uses the actual pair-bound GPUI runtime and store. Admission checks the exact ID, transitive fingerprint and runtime-compiled dependencies. Start, cancellation and terminal reporting remain owned by the run. Live capability refresh preserves pause and tripped roots and unrelated existing-only state while recognizing the exact newly valid macro ID and fingerprint. External launcher action verification remains pending.
+
+Paste Sequences adds main Jump controls and saved-row access. Requests check scope, geometry, current IDs, revision and eligibility. Acceptance only focuses the target. Nested, prompt and removal paths suspend reset, retired scopes are rejected immediately, and root dispatch occurs outside the active root update. Reviews cleared. The focused run passed 68/69 before the ambiguous fixture correction, and the corrected exact test passed 1/1. Native and visual checks and actual macro action verification remain pending. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#hot-folder-macro-binding-and-paste-sequences-jump)
+
+
 ## Hot Folder action authoring and Explorer Tabs folder picker
 
 Base `7f67edead` matched GitLab. Hot Folder authoring supports typed Copy, Move and Rename, scope, trigger, filters, settling and extension controls, and checked destination selection. The full original rule and unsupported external actions are preserved. The read-only preview uses canonical sample metadata and condition, transform and capability checks without dispatch. Stale or unmounted receipts are rejected; enablement retains strong confirmation.

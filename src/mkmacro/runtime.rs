@@ -357,7 +357,7 @@ pub enum CommandResult {
 /// One terminal result for a runtime run admitted by a caller that owns its
 /// completion lifecycle. Started and queued states are deliberately absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnedMacroRunCompletion {
+pub struct OwnedMacroRunCompletion {
     pub run_id: u64,
     pub macro_id: u64,
     pub state: RuntimeState,
@@ -366,7 +366,7 @@ pub(crate) struct OwnedMacroRunCompletion {
 
 /// Handle for one exact admitted run. Cancellation compares the ID and latches
 /// Stop under the same admission lock used by new runs.
-pub(crate) struct OwnedMacroRun {
+pub struct OwnedMacroRun {
     runtime: Arc<MacroRuntime>,
     run_id: u64,
     start_gate: Arc<OwnedRunStartGate>,
@@ -765,11 +765,11 @@ impl ExplicitKeyboardRun {
 }
 
 impl OwnedMacroRun {
-    pub(crate) fn run_id(&self) -> u64 {
+    pub fn run_id(&self) -> u64 {
         self.run_id
     }
 
-    pub(crate) fn try_completion(
+    pub fn try_completion(
         &self,
     ) -> Result<Option<OwnedMacroRunCompletion>, mpsc::TryRecvError> {
         match self.completion.try_recv() {
@@ -780,7 +780,7 @@ impl OwnedMacroRun {
         }
     }
 
-    pub(crate) fn wait_completion(
+    pub fn wait_completion(
         &self,
         timeout: std::time::Duration,
     ) -> Result<OwnedMacroRunCompletion, mpsc::RecvTimeoutError> {
@@ -792,14 +792,14 @@ impl OwnedMacroRun {
         }
     }
 
-    pub(crate) fn stop_if_current(&self) -> bool {
+    pub fn stop_if_current(&self) -> bool {
         self.runtime.stop_if_current(self.run_id)
     }
 
     /// Atomically choose whether this pending run may begin effects. A token
     /// already cancelled at this boundary receives a terminal Stopped result
     /// without entering the macro executor.
-    pub(crate) fn activate_if_not_cancelled(
+    pub fn activate_if_not_cancelled(
         &self,
         cancellation: &crate::file_operations::ScanCancellation,
     ) -> bool {
@@ -1695,8 +1695,33 @@ impl MacroRuntime {
         gate.transition(OWNED_RUN_STARTED)
     }
 
-    fn is_available(&self) -> bool {
+    pub fn is_available(&self) -> bool {
         self.available.load(Ordering::Acquire)
+    }
+
+    /// Admit an unattended Hot Folder invocation against the current store.
+    pub fn start_hotfolder_action(
+        self: &Arc<Self>,
+        macro_id: u64,
+        fingerprint: &crate::hotfolder::ConfigurationFingerprint,
+    ) -> ExecResult<OwnedMacroRun> {
+        let document = self.store.snapshot();
+        if let crate::hotfolder::ActionCapability::Unsupported { reason }
+        | crate::hotfolder::ActionCapability::Unavailable { reason }
+        | crate::hotfolder::ActionCapability::Invalid { reason } =
+            crate::hotfolder::validate_unattended_mkmacro(macro_id, fingerprint, &document)
+        {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, reason));
+        }
+        let (action, dependencies) = crate::hotfolder::bind_mkmacro_action_with_dependencies(&document, macro_id)
+            .map_err(|message| ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, message))?;
+        if !matches!(action, crate::hotfolder::RuleAction::MkMacro { configuration_fingerprint, .. } if configuration_fingerprint == *fingerprint) {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "MkMacro configuration changed"));
+        }
+        let root = dependencies.iter().find(|item| item.id == macro_id).ok_or_else(|| {
+            ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "MkMacro root is missing")
+        })?;
+        self.start_owned_hotfolder_macro(root, &dependencies)
     }
 
     fn start_owned_hotfolder_macro(
@@ -8406,6 +8431,37 @@ mod run_mode_tests {
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.completed_steps, 0);
         assert!(fake.events().is_empty());
+    }
+
+    #[test]
+    fn hotfolder_entry_checks_live_binding_and_returns_owned_terminal() {
+        let root = test_macro(710, true, vec![step(1, MkAction::CallMacro(
+            crate::mkmacro::MkCallMacroPayload { macro_id: 711, ..Default::default() }
+        ))]);
+        let child = test_macro(711, true, vec![step(1, MkAction::Delay(MkDelayPayload::default()))]);
+        let document = crate::mkmacro::MkMacroDocument {
+            macros: vec![root.clone(), child.clone()], ..Default::default()
+        };
+        let crate::hotfolder::RuleAction::MkMacro { configuration_fingerprint, .. } =
+            crate::hotfolder::bind_mkmacro_action(&document, root.id).unwrap() else { unreachable!() };
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![root.clone(), child.clone()]);
+        let runtime = Arc::new(runtime);
+        let run = runtime.start_hotfolder_action(root.id, &configuration_fingerprint).unwrap();
+        let id = run.run_id();
+        assert!(run.activate_if_not_cancelled(&crate::file_operations::ScanCancellation::new()));
+        let terminal = run.wait_completion(Duration::from_secs(2)).unwrap();
+        assert_eq!((terminal.run_id, terminal.macro_id, terminal.state), (id, root.id, RuntimeState::Completed));
+        assert!(backend.events().is_empty());
+
+        let mut changed = child.clone();
+        changed.name.push_str(" changed");
+        let (_dir, runtime, _guard, _) = runtime_with_effects(vec![root.clone(), changed]);
+        assert!(Arc::new(runtime).start_hotfolder_action(root.id, &configuration_fingerprint).is_err());
+        let (_dir, runtime, _guard, _) = runtime_with_effects(vec![root.clone(), child.clone()]);
+        runtime.store.publish_unchecked_for_test(crate::mkmacro::MkMacroDocument {
+            macros: vec![root.clone(), child.clone(), child], ..Default::default()
+        });
+        assert!(Arc::new(runtime).start_hotfolder_action(root.id, &configuration_fingerprint).is_err());
     }
 
     #[test]

@@ -407,6 +407,17 @@ impl HotFolderWatchService {
         self.reconcile_with_mode(snapshot, context, ActivationPolicy::ExistingOnly)
     }
 
+    /// Re-evaluate previously authorized persisted rows after a capability
+    /// source changes. Keep pause and tripped-root state intact.
+    pub fn reconcile_capabilities(
+        &mut self,
+        snapshot: &HotFolderRulesSnapshot,
+        context: &HotFolderCapabilityContext<'_>,
+        newly_valid: HashMap<RuleId, ConfigurationFingerprint>,
+    ) -> Result<HotFolderReconcileReport, HotFolderRuntimeError> {
+        self.reconcile_with_mode(snapshot, context, ActivationPolicy::CapabilitiesChanged { newly_valid })
+    }
+
     pub fn resume_enabled_rules(
         &mut self,
         snapshot: &HotFolderRulesSnapshot,
@@ -934,6 +945,7 @@ enum ActivationPolicy {
     AllEnabled,
     /// Preserve only rules that are already active with the same config/root.
     ExistingOnly,
+    CapabilitiesChanged { newly_valid: HashMap<RuleId, ConfigurationFingerprint> },
     /// Admit one exact rule/config after an explicit enable request.
     ExplicitRule {
         rule_id: RuleId,
@@ -1128,8 +1140,9 @@ fn reconcile_core(
         .iter()
         .map(|rule| rule.rule.watched_root.clone())
         .collect::<std::collections::HashSet<_>>();
-    core.blocked_roots
-        .retain(|blocked| configured_roots.contains(blocked));
+    if !matches!(&activation, ActivationPolicy::CapabilitiesChanged { .. }) {
+        core.blocked_roots.retain(|blocked| configured_roots.contains(blocked));
+    }
     let mut groups: HashMap<NativeFileIdentity, (NativeWatchRoot, Vec<EligibleRule>)> =
         HashMap::new();
     let mut skipped = skipped;
@@ -1202,6 +1215,12 @@ fn reconcile_core(
         let requested_count = rules.len();
         rules.retain(|rule| match &activation {
             ActivationPolicy::AllEnabled => true,
+            ActivationPolicy::CapabilitiesChanged { newly_valid } => {
+                newly_valid.get(&rule.rule.id) == Some(&rule.fingerprint)
+                    || (same_root_identity && old_roots.get(&identity).is_some_and(|old| {
+                        old.rules.get(&rule.rule.id).is_some_and(|active| active.fingerprint == rule.fingerprint)
+                    }))
+            }
             ActivationPolicy::ExistingOnly => {
                 same_root_identity
                     && old_roots.get(&identity).is_some_and(|old| {
@@ -2723,6 +2742,32 @@ mod tests {
             2,
             "ordinary reconcile does not resurrect lost coverage"
         );
+    }
+
+    #[test]
+    fn capability_refresh_preserves_tripped_roots_and_only_restores_proven_rules() {
+        let tripped = test_rule("tripped", test_root("capability-tripped"));
+        let restored = test_rule("restored", test_root("capability-restored"));
+        let unrelated = test_rule("unrelated", test_root("capability-unrelated"));
+        let mut runtime = TestRuntime::new(&[tripped.clone(), restored.clone(), unrelated.clone()], Vec::new());
+        runtime.core.blocked_roots.insert(tripped.watched_root.clone());
+        let (sender, _receiver) = mpsc::sync_channel(MAX_WATCH_INGRESS_EVENTS);
+        reconcile_core(&mut runtime.core, 18, Vec::new(), 3,
+            ActivationPolicy::CapabilitiesChanged { newly_valid: HashMap::new() },
+            &sender, &runtime.output, &runtime.boundary_port, &runtime.watcher_port);
+        assert!(runtime.core.blocked_roots.contains(&tripped.watched_root));
+        let eligible: Vec<_> = [tripped.clone(), restored.clone(), unrelated.clone()].into_iter()
+            .map(|rule| EligibleRule { fingerprint: ConfigurationFingerprint::of_serializable(&rule).unwrap(), rule })
+            .collect();
+        let newly_valid = eligible.iter().filter(|item| item.rule.id != unrelated.id)
+            .map(|item| (item.rule.id.clone(), item.fingerprint.clone())).collect();
+        let report = reconcile_core(&mut runtime.core, 19, eligible, 0,
+            ActivationPolicy::CapabilitiesChanged { newly_valid }, &sender, &runtime.output,
+            &runtime.boundary_port, &runtime.watcher_port);
+        assert_eq!(report.active_rules, 1);
+        assert!(runtime.core.blocked_roots.contains(&tripped.watched_root));
+        assert!(active_root_identity_for_path(&runtime.core, &restored.watched_root).is_some());
+        assert!(active_root_identity_for_path(&runtime.core, &unrelated.watched_root).is_none());
     }
 
     #[test]

@@ -899,6 +899,29 @@ pub fn production_backends_with_store(store: Arc<MkMacroStore>) -> Backends {
     let _ = store;
     backends
 }
+
+/// Effects available to the GPUI playback owner. Keyboard input remains
+/// installed per checked run by the runtime.
+pub fn frontend_backends(
+    launcher: Arc<super::LauncherCommandBroker>,
+    prompt: Arc<super::PromptBroker>,
+) -> Backends {
+    #[cfg(windows)]
+    {
+        Backends {
+            notification: Arc::new(super::notifications::WindowsNotificationBackend::new()),
+            sound: Arc::new(ProductionSoundBackend),
+            launcher: Arc::new(ProductionLauncher { command_broker: launcher }),
+            prompt,
+            ..Backends::unsupported()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = launcher;
+        Backends { prompt, ..Backends::unsupported() }
+    }
+}
 impl LauncherBackend for Unsupported {
     fn launch_process(&self, _: &MkProcessPayload) -> ExecResult {
         unsupported()

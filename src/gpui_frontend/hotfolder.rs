@@ -288,6 +288,72 @@ fn evaluate_native_sample(request: SampleRequest) -> SampleResult {
 
 struct NativeActions;
 
+/// Uses the same playback owner as the macro editor and recorder.
+struct MacroActions {
+    lifetime: super::mkmacro::playback::Lifetime,
+    directory: PathBuf,
+}
+
+impl HotFolderExternalActionAdapter for MacroActions {
+    fn current_macro_document(&self) -> Option<Arc<multi_launcher::mkmacro::MkMacroDocument>> {
+        let Ok(store) = self.lifetime.source.open(self.directory.clone()) else {
+            return Some(Arc::new(Default::default()));
+        };
+        super::mkmacro::playback::runtime_for_store(&self.lifetime, store.clone());
+        Some(store.snapshot())
+    }
+
+    fn supports(&self, action: &RuleAction) -> bool {
+        matches!(action, RuleAction::MkMacro { .. })
+            && self.lifetime.get().is_some_and(|pair| pair.playback().is_available())
+    }
+
+    fn dispatch(&self, request: HotFolderExternalActionRequest, cancellation: &multi_launcher::file_operations::ScanCancellation) -> HotFolderExternalActionOutcome {
+        let rejected = |reason: &str, status| HotFolderExternalActionOutcome {
+            operation_id: request.operation_id, macro_run_id: None, status,
+            phase: HotFolderExecutionPhase::Admission, reason: Some(reason.to_owned()),
+        };
+        if cancellation.is_cancelled() { return rejected("Cancelled before macro admission", HotFolderTerminalStatus::Cancelled); }
+        let RuleAction::MkMacro { macro_id, configuration_fingerprint } = &request.action else {
+            return rejected("External action is unavailable", HotFolderTerminalStatus::Failure);
+        };
+        if request.authorization.rule_fingerprint != request.rule_fingerprint {
+            return rejected("Hot Folder authorization changed", HotFolderTerminalStatus::Failure);
+        }
+        let Some(pair) = self.lifetime.get() else {
+            return rejected("MkMacro runtime is unavailable", HotFolderTerminalStatus::Failure);
+        };
+        let document = pair.store().snapshot();
+        let capability = multi_launcher::hotfolder::validate_unattended_mkmacro(*macro_id, configuration_fingerprint, &document);
+        if !matches!(capability, ActionCapability::Supported { enablement } if enablement == request.authorization.enablement) {
+            return rejected("MkMacro capability or authorization changed", HotFolderTerminalStatus::Failure);
+        }
+        let run = match pair.playback().start_hotfolder_action(*macro_id, configuration_fingerprint) {
+            Ok(run) => run,
+            Err(_) => return rejected("MkMacro could not be admitted", HotFolderTerminalStatus::Failure),
+        };
+        let run_id = run.run_id();
+        if !run.activate_if_not_cancelled(cancellation) { run.stop_if_current(); }
+        let status = loop {
+            if cancellation.is_cancelled() { run.stop_if_current(); }
+            match run.wait_completion(std::time::Duration::from_millis(50)) {
+                Ok(completion) if completion.macro_id == *macro_id => break match completion.state {
+                    multi_launcher::mkmacro::runtime::RuntimeState::Completed => HotFolderTerminalStatus::Success,
+                    multi_launcher::mkmacro::runtime::RuntimeState::Stopped => HotFolderTerminalStatus::Cancelled,
+                    _ => HotFolderTerminalStatus::Failure,
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                _ => break HotFolderTerminalStatus::Failure,
+            }
+        };
+        HotFolderExternalActionOutcome {
+            operation_id: request.operation_id, macro_run_id: Some(run_id), status,
+            phase: HotFolderExecutionPhase::Complete,
+            reason: (status == HotFolderTerminalStatus::Failure).then(|| "MkMacro execution failed".into()),
+        }
+    }
+}
+
 impl HotFolderExternalActionAdapter for NativeActions {
     fn supports(&self, _: &RuleAction) -> bool { false }
 
@@ -302,8 +368,8 @@ impl HotFolderExternalActionAdapter for NativeActions {
     }
 }
 
-pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool) -> Arc<Mutex<HotFolderRuntimeDriver>> {
-    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(NativeActions), activity);
+pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool, lifetime: super::mkmacro::playback::Lifetime) -> Arc<Mutex<HotFolderRuntimeDriver>> {
+    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(MacroActions { lifetime, directory: root.path().to_path_buf() }), activity);
     if enabled { let _ = driver.start(HotFolderCapabilityInputs::empty()); }
     Arc::new(Mutex::new(driver))
 }
@@ -333,12 +399,20 @@ pub(super) struct HotFolderView {
     notice: Option<String>,
     generation: u64,
     pending: Option<Pending>,
+    macro_picker: Option<MacroPicker>,
+}
+
+struct MacroPicker {
+    receipt: Receipt,
+    document: Arc<multi_launcher::mkmacro::MkMacroDocument>,
+    choices: Vec<(String, RuleAction)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     Choose,
     Sample,
+    MacroPicker,
     Control(u64),
 }
 
@@ -379,6 +453,7 @@ impl HotFolderView {
             last_deleted: None,
             generation: 0,
             pending: None,
+            macro_picker: None,
             notice: None,
         };
         view.load(window, cx);
@@ -390,6 +465,7 @@ impl HotFolderView {
             Some(Pending::Control(_)) => Some("Hot Folder is waiting for a control request."),
             Some(Pending::Choose) => Some("Close the Hot Folder picker first."),
             Some(Pending::Sample) => Some("Wait for the Hot Folder sample preview."),
+            Some(Pending::MacroPicker) => Some("Wait for the MkMacro picker."),
             _ if self.preview.is_some() => Some("Cancel the Hot Folder enable confirmation first."),
             _ if self.editor.is_some() => Some("Hot Folder has an unsaved rule draft."),
             _ if self.delete_confirmation.is_some() => Some("Cancel the Hot Folder delete confirmation first."),
@@ -654,6 +730,7 @@ impl HotFolderView {
     fn editor_change(&mut self, receipt: Receipt, change: EditorChange, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(receipt, window, cx) || self.pending.is_some() || window.has_active_dialog(cx) { return; }
         let Some(editor) = &mut self.editor else { return; };
+        self.macro_picker = None;
         match change {
             EditorChange::Action(choice) => editor.select_action(choice, window, cx),
             EditorChange::Trigger(trigger) => editor.rule.trigger = trigger,
@@ -662,6 +739,62 @@ impl HotFolderView {
             EditorChange::SampleEvent(event) => editor.sample_event = event,
         }
         editor.sample_result = None;
+        self.generation = self.generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn macro_document(&self, cx: &App) -> Option<Arc<multi_launcher::mkmacro::MkMacroDocument>> {
+        let root = self.root.upgrade()?;
+        let pair = root.read(cx).mkmacro_playback.lifetime.get()?.clone();
+        Some(pair.store().snapshot())
+    }
+
+    fn open_macro_picker(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.editor.is_none() { return; }
+        let Some(document) = self.macro_document(cx) else {
+            self.notice = Some("MkMacro store is unavailable.".into());
+            cx.notify();
+            return;
+        };
+        let Some(permit) = self.admission.admit() else { return; };
+        self.pending = Some(Pending::MacroPicker);
+        let source = document.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut choices = Vec::new();
+            for item in &source.macros {
+                let Ok(action) = multi_launcher::hotfolder::bind_mkmacro_action(&source, item.id) else { continue; };
+                let RuleAction::MkMacro { configuration_fingerprint, .. } = &action else { continue; };
+                if matches!(multi_launcher::hotfolder::validate_unattended_mkmacro(item.id, configuration_fingerprint, &source), ActionCapability::Supported { .. }) {
+                    choices.push((format!("{} · ID {}", item.name, item.id), action));
+                }
+            }
+            choices
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let _permit = permit;
+            let choices = task.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                if !view.finish(receipt, Pending::MacroPicker, window, cx) { return; }
+                if !view.macro_document(cx).is_some_and(|current| Arc::ptr_eq(&current, &document)) {
+                    view.notice = Some("MkMacro definitions changed. Open the picker again.".into());
+                    return;
+                }
+                view.macro_picker = Some(MacroPicker { receipt: view.receipt(), document, choices });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn select_macro(&mut self, receipt: Receipt, action: RuleAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() { return; }
+        let current = self.macro_document(cx);
+        let valid = self.macro_picker.as_ref().is_some_and(|picker| picker.receipt == receipt
+            && current.as_ref().is_some_and(|doc| Arc::ptr_eq(doc, &picker.document))
+            && picker.choices.iter().any(|(_, choice)| *choice == action));
+        self.macro_picker = None;
+        if valid {
+            if let Some(editor) = &mut self.editor { editor.rule.action = action; editor.sample_result = None; }
+        } else { self.notice = Some("MkMacro definitions changed. Open the picker again.".into()); }
         self.generation = self.generation.wrapping_add(1);
         cx.notify();
     }
@@ -968,7 +1101,7 @@ impl Render for HotFolderView {
         match self.pending {
             Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…")),
             // Keep the issued draft visible behind its modal directory chooser.
-            Some(Pending::Choose) | Some(Pending::Sample) | None => {}
+            Some(Pending::Choose) | Some(Pending::Sample) | Some(Pending::MacroPicker) | None => {}
         }
         if let Some(message) = &self.notice {
             body = body.child(Label::new(message.clone()));
@@ -1090,6 +1223,21 @@ impl Render for HotFolderView {
                     .child(change("hf-copy", if matches!(editor.rule.action, RuleAction::Copy { .. }) { "✓ Copy" } else { "Copy" }, EditorChange::Action(NativeActionChoice::Copy), cx))
                     .child(change("hf-move", if matches!(editor.rule.action, RuleAction::Move { .. }) { "✓ Move" } else { "Move" }, EditorChange::Action(NativeActionChoice::Move), cx))
                     .child(change("hf-rename", if matches!(editor.rule.action, RuleAction::Rename { .. }) { "✓ Rename" } else { "Rename" }, EditorChange::Action(NativeActionChoice::Rename), cx))));
+            form = form.child(Button::new("hf-select-macro").small().label("Choose MkMacro…")
+                .on_click(cx.listener(move |view, _, window, cx| view.open_macro_picker(receipt, window, cx))));
+            if let Some(picker) = &self.macro_picker {
+                let picker_receipt = picker.receipt;
+                if picker_receipt == receipt {
+                    if picker.choices.is_empty() { form = form.child(Label::new("No unattended MkMacros available.")); }
+                    for (index, (name, action)) in picker.choices.iter().enumerate() {
+                        let action = action.clone();
+                        form = form.child(Button::new(SharedString::from(format!("hf-macro-choice-{index}")))
+                            .small().label(name.clone()).on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_macro(picker_receipt, action.clone(), window, cx);
+                            })));
+                    }
+                }
+            }
             if matches!(editor.rule.action, RuleAction::Rename { .. }) {
                 form = form.child(input(&editor.prefix, "Rename prefix")).child(input(&editor.suffix, "Rename suffix"));
             } else if let RuleAction::Copy { destination } | RuleAction::Move { destination } = &editor.rule.action {
@@ -1097,7 +1245,11 @@ impl Render for HotFolderView {
                     .child(directory_label(destination.display().to_string()))
                     .child(self.button("hf-destination", "Choose destination…", Intent::ChooseDestination, cx))));
             } else {
-                form = form.child(Label::new(format!("Preserved external action: {} · unavailable in GPUI", editor.rule.action.kind_name())));
+                let description = match &editor.rule.action {
+                    RuleAction::MkMacro { macro_id, .. } => format!("MkMacro ID {macro_id}"),
+                    _ => format!("Preserved external action: {}", editor.rule.action.kind_name()),
+                };
+                form = form.child(Label::new(description));
             }
             form = form.child(row("Sample file", div().flex().flex_wrap().gap_1()
                 .child(directory_label(editor.sample.as_ref().map_or_else(|| "No sample selected".into(), |p| p.display().to_string())))
@@ -1749,6 +1901,7 @@ mod tests {
                 admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,
                 preview: None, paused: false, snapshot: None, editor: Some(editor),
                 delete_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
+                macro_picker: None,
             }
         });
         let mut driver = runtime.lock().unwrap();

@@ -29,7 +29,7 @@ impl StoreSource {
         self.publication.changed.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn open(&self, directory: PathBuf) -> anyhow::Result<Arc<MkMacroStore>> {
+    pub(in crate::gpui_frontend) fn open(&self, directory: PathBuf) -> anyhow::Result<Arc<MkMacroStore>> {
         self.store.get_or_try_init(|| {
             let store = Arc::new(MkMacroStore::open(directory)?.0);
             let publication = self.publication.clone();

@@ -5398,3 +5398,10 @@ Reviews cleared. Hot Folder typed action switching preserves the full original r
 Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(explorer_tabs) | test(saved_folder_picker)'` passed 127/127, exit 0, UUID `9d6df73c-ab04-45a2-ab46-3f301ef089b4`. Build 16m58s, execution 9.742s.
 
 After warning cleanup for explicit subscription drop and redundant Copy drop, the same command with `-E 'test(explorer_tabs_hosted_close_retires_picker_and_preserves_draft) | test(editor_action_switch_resets_only_when_entering_rename)'` passed 2/2, exit 0, UUID `bebf0355-1073-4efb-8ed0-d1523c3e1204`. Build 1.37s, execution 0.760s. An initial exact-name filter selected zero tests and exited 4. Native and visual checks and external Hot Folder dispatch remain pending.
+## Hot Folder macro binding and Paste Sequences Jump
+
+Reviews cleared. Tests cover changed nested definitions, an actual ambiguous snapshot injected only in the test after normal saved-ID repair, exact owned cancellation and tripped-root restoration. No external or input actions were performed.
+
+The elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(paste_sequences::jump) | test(owned_hotfolder_run) | test(hotfolder_entry_checks_live_binding_and_returns_owned_terminal)'` initially encountered test macro recursion, then missing picker fixture and private-method compilation errors, which were corrected. The union passed 68/69, exit 100, UUID `2ee1835e-e0f6-4384-874f-c923f9d968b8`. Build 7m06s, execution 7.057s. The remaining ambiguous fixture was corrected.
+
+The same command with `-E 'test(hotfolder_entry_checks_live_binding_and_returns_owned_terminal)'` passed 1/1, exit 0, UUID `0a7c8d2d-bfce-4c3f-bfad-e11b2f46f628`. Build 4m24s, execution 1.823s. Native and visual checks and actual macro action verification remain pending.

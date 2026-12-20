@@ -240,18 +240,20 @@ pub(super) fn dispatch(
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
+    let paste = context_stack_has_primary(contexts, "PasteSequencesPane");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
     let timer = context_stack_has_primary(contexts, "TimerWindow");
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
     let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
         || context_stack_has_primary(contexts, "DashboardSlotRemove");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !image && !timer && !dashboard && !dashboard_review {
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
     let mut note = None;
     let mut timer_view = None;
     let mut dashboard_editor = None;
+    let mut paste_view = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -343,6 +345,14 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_regex_jump(receipt, window, cx));
         }
+        if paste {
+            let Some(view) = root.paste_sequences.clone() else { return false; };
+            let state = view.read(cx);
+            if exact_host(root, root.paste_sequences_popup.as_ref(), state.popout, receipt, window) {
+                paste_view = Some(view.clone());
+            }
+            return false;
+        }
         if xml {
             let Some(view) = root.xml_view.clone() else {
                 return false;
@@ -357,6 +367,9 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
+    if let Some(view) = paste_view {
+        return view.update(app, |view, cx| view.handle_paste_jump(receipt, window, cx));
+    }
     if let Some(view) = dashboard_editor {
         return view.update(app, |view, cx| {
             if dashboard_review {
