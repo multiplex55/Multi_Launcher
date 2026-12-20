@@ -1311,6 +1311,74 @@ impl HostedUtility for super::file_search::FileSearchView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::batch_rename::BatchRenameView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::BatchRename;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "batch-rename";
+    const TITLE: &'static str = "Batch Renamer";
+    const INITIAL: (f32, f32) = (900.0, 620.0);
+    const MINIMUM: (f32, f32) = (560.0, 360.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.batch_rename_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.batch_rename_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.batch_rename_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.batch_rename_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.batch_rename_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout { root.floating_workspace.unmount(batch_rename::KEY); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.batch_rename_view.as_ref().is_some_and(|view| destination.matches(&view.read(cx).host_mount))
+            && root.sync_batch_rename_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(batch_rename::KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_batch_rename_workspace_mount(cx);
+        cx.notify();
+    }
+    fn retire(root: &mut RootWindow, _: &mut Context<RootWindow>) { root.floating_workspace.unmount(batch_rename::KEY); }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn close_blocked(&self, _: &App) -> bool { self.host_close_blocked() }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.batch_rename_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.is_mounted_in(id, true) && view.native == native
+                && root.batch_rename_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.is_mounted_in(id, true) {
+            self.request_rehost(false, cx);
+            return false;
+        }
+        true
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.host_mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { super::batch_rename::BatchRenameView::focus(self, window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::folder_size::FolderSizeView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FolderSize;
     const PANEL: Option<Panel> = Some(Panel::FolderSizeDialog);
@@ -2687,6 +2755,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
+    if kind == utility_mount::UtilityKind::BatchRename { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3032,6 +3101,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroCatalog => &mut root.mkmacro_children.catalog.retiring,
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::MkMacroRecordingReview => &mut root.mkmacro_recording_review.retiring,
+        utility_mount::UtilityKind::BatchRename => &mut root.batch_rename_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
@@ -3180,7 +3250,7 @@ impl RootWindow {
     pub(super) fn drain_regex_native_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::regex_tester::RegexWorkspace>(cx, detach);
     }
-    fn drain_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>, detach: bool) {
+    pub(super) fn drain_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>, detach: bool) {
         let Some(popup) = T::popup_mut(self).as_mut() else {
             return;
         };
@@ -3473,7 +3543,7 @@ impl RootWindow {
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
             && self.utility_reveal_origin_current(&origin.focus, origin.host, false, cx)
     }
-    fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
 
@@ -4128,6 +4198,10 @@ impl RootWindow {
     pub(super) fn drain_diagram_studio_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<DiagramStudio>(cx, detach);
     }
+    pub(super) fn start_batch_rename_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<batch_rename::BatchRenameView>(popout, gesture, source, None, None, cx);
+    }
+
     fn start_hosted_rehost<T: HostedUtility>(
         &mut self,
         popout: bool,

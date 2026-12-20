@@ -5315,3 +5315,19 @@ Saved document arguments use guarded direct process launch for nonblank argument
 Elevated cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast with filters batch_rename, saved_document, document_association and external_launch initially passed 116/117. The pinned-row expectation was updated for argument support. The second run passed 117/118 after a one-minute build and 9.323 seconds of tests. The hosted test required appearance initialization. The exact hosted test then passed 1/1 with exit 0 after a 51.03-second build and 0.354 seconds of tests. Redirected logs supplied no run IDs.
 
 The MkMacro native attempt used unchanged MkMacro code in the stable artifact with SHA256 F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2. The disposable egui profile had both Paste shortcuts disabled. The controller cropped the window to 402 × 252 and rejected the New Macro point outside its bounds. Stock Cancel and GPUI saved conversion remain unverified. No Execute occurred and the owned process was closed.
+
+## Batch Rename hosting and Note Find
+
+The elevated combined command used cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast with filters batch_rename, task_continuation_find_targets_exact_rows_in_hosted_render_and_split and task_softbreak_find_mapping_keeps_later_paragraphs_out_of_checkbox_rows. Initial compilation exited 101 on visibility and focus issues. The corrected union passed 61/62 in 7.062s. The hosted Apply/Undo fixture needed a fresh mount receipt after reopening. The exact hosted test passed 1/1 with exit 0 in run 64e5f5cd-73b4-4e39-9bf5-3117b554e094, with 41.98s build and 0.346s execution.
+
+Independent reviews cleared checked host transfer, retained state, picker and confirmation guards, native close docking, visible errors and scan ticket identity. Note Find review cleared exact rendered ranges and receipt guards for later paragraphs, including Unicode, CRLF, repeated text and folded fallback. Native Pop Out/Dock and Note Find visual replay remain pending.
+
+## Batch Rename native replay
+
+The initial stable build took 7m49s (SHA 108260EA...). GPUI Pop Out crashed with Windows Event 1000, 0xc0000409. Diagnostic stderr reported cannot read RootWindow while it is already being updated. Deferred work now checks captured mount and current attached window. Independent review cleared the correction.
+
+The guarded artifact F2CA7D... opened a distinct native host and accepted a Suffix rule with -review input. Dock failed with the focus message because Batch Rename was missing from root visibility and focus dispatch. The exact receipt, window and workspace checks were added to that dispatch. Review cleared the correction.
+
+The focused hosted transfer test passed 1/1 in run 2d5876a5-ca2c-40ae-a2da-73ac197383fb, with 1m build and 0.257s execution. cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher passed in 1m20s. Final SHA256 6C735D7C63F2848F975ABB564D55B6FE485CA1507691CF104BEFD64A81F0BA1F.
+
+Fresh paired disposable profiles disabled both Paste shortcuts. GPUI Pop Out opened a distinct native window. After adding Suffix and typing -review, Dock removed that window and the attached tree retained the 1. Suffix field. The 402 × 252 capture crop prevented exact text verification. Egui Pop Out opened Batch Renamer — 0, but only the child titlebar was accessible. Further interaction remains pending. No rename ran, fixture hashes were unchanged, owned PIDs were closed and no panic occurred in the final replay. Paired visual, exact text and native Apply gates remain pending.

@@ -15,4 +15,8 @@ G09 owns `batch-rename`. The built-in `batch_rename` plugin matches the trimmed,
 
 GPUI rule authoring supports all seven typed rules, ordered edits and bounded padding with preview invalidation. Focused verification passed 57/57 and independent review cleared the slice. Native rule replay and guarded Apply/Undo/Recovery remain pending. See the [verification receipt](../VALIDATION_LOG.md#batch-rename-rules-and-file-search-fixture).
 
-Guarded Apply/Undo/Recovery now uses an app-retained coordinator and journal. Hosted disposable tests cover frozen confirmation, stale and duplicate decisions, cancellation, Apply/Undo and close/reopen. Native host integration and Pop Out/Dock remain pending. See [verification](../VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).
+Guarded Apply/Undo/Recovery now uses an app-retained coordinator and journal. Hosted disposable tests cover frozen confirmation, stale and duplicate decisions, cancellation, Apply/Undo and close/reopen. Checked native host integration is implemented. Native Pop Out/Dock replay remains pending. See [verification](../VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).
+
+The retained Batch Rename view transfers through the shared checked host lifecycle. Pending pickers and confirmations block transfer. Native close requests Dock, and failed transitions expose errors. Scan tickets preserve identity across host changes. Hosted transfer tests passed. Native replay remains pending. [Verification](../VALIDATION_LOG.md#batch-rename-hosting-and-note-find)
+
+Final paired replay verified a distinct GPUI native host and Dock with the Suffix row retained. Exact text, stock child interaction and native Apply remain pending. [Replay](../VALIDATION_LOG.md#batch-rename-native-replay)

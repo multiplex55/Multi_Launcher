@@ -312,10 +312,10 @@ impl NoteEditor {
                     if task_marker.is_some_and(|marker| {
                         preview.set_source_task_row_overlay(marker, fill, stroke, on_locate.clone(), cx)
                     }) { return; }
-                    if !preview.set_source_block_overlay(projected, fill, stroke, on_locate, cx) {
-                        let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
-                        let _ = preview.reveal_range(range, cx);
-                    }
+                    // A root block can contain several paragraphs or list items.
+                    // Use the rendered range to paint and locate the actual hit.
+                    let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
+                    let _ = preview.reveal_range(range, cx);
                 });
                 PreviewMatch::Visible(key)
             } else {
@@ -566,11 +566,15 @@ mod tests {
     struct HostedTaskFindPreview {
         preview: Entity<TextViewState>,
         mode: NoteViewMode,
+        locations: Rc<RefCell<Vec<(bool, Bounds<Pixels>)>>>,
     }
 
     impl Render for HostedTaskFindPreview {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let preview = TextView::new(&self.preview).task_row_style(|_| {
+            let locations = self.locations.clone();
+            let preview = TextView::new(&self.preview).on_locate_reveal(move |bounds, _, _| {
+                locations.borrow_mut().push((false, bounds));
+            }).task_row_style(|_| {
                 Some(TaskRowStyle { indent: px(0.), checkbox_size: px(14.), checkbox_gap: px(4.) })
             });
             match self.mode {
@@ -595,6 +599,9 @@ mod tests {
         let row_locations = locations.clone();
         let before = locations.borrow().len();
         state.update(cx, |state, cx| {
+            state.clear_source_block_overlay(cx);
+            state.clear_range_highlights(cx);
+            state.cancel_range_reveal();
             if task_marker.is_some_and(|marker| {
                 state.set_source_task_row_overlay(
                     marker,
@@ -607,14 +614,11 @@ mod tests {
                 accepted.set(true);
                 return;
             }
-            let block_locations = locations.clone();
-            assert!(state.set_source_block_overlay(
-                projected_match,
-                transparent_black(),
-                transparent_black(),
-                move |bounds, _, _| block_locations.borrow_mut().push((false, bounds)),
-                cx,
-            ));
+            let range = state.rendered_text().range_for_source(projected_match).unwrap();
+            state.set_range_highlights([
+                gpui_kit::base::text::RangeHighlight::new(range.clone(), transparent_black())
+            ], cx).unwrap();
+            state.reveal_range(range, cx).unwrap();
         });
         for _ in 0..2 {
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -710,9 +714,9 @@ mod tests {
     #[test]
     fn task_continuation_find_targets_exact_rows_in_hosted_render_and_split() {
         let source = format!(
-            "- [ ] First row\n\n  continuation α\n- [x] Second row\n\n  continuation β\n- [ ] Soft row\n  continuation γ {}\n\noutside",
+            "- [ ] First row\n\n  continuation α\n- [x] Second row\n\n  continuation β\n- [ ] Soft row\n  continuation γ {}\n\noutside\n\nrepeated 文\n\nrepeated 文",
             "wrap ".repeat(180),
-        );
+        ).replace('\n', "\r\n");
         let (projected, map) = image_upload::project_note_preview_with_source_map(&source, "current", false);
         let tasks = TaskMarkers::new(&source, &projected, &map);
         let first_marker_start = projected.find("[ ]").unwrap();
@@ -726,9 +730,12 @@ mod tests {
             let mut app = gpui_test::TestAppContext::single();
             app.update(gpui_kit::init);
             let source_projection = projected.clone();
+            let locations = Rc::new(RefCell::new(Vec::new()));
+            let host_locations = locations.clone();
             let handle = app.open_window(size(px(960.), px(620.)), move |_, cx| HostedTaskFindPreview {
                 preview: cx.new(|cx| TextViewState::markdown(&source_projection, cx)),
                 mode,
+                locations: host_locations,
             });
             let mut cx = gpui_test::VisualTestContext::from_window(handle.into(), &app);
             cx.run_until_parked();
@@ -738,6 +745,13 @@ mod tests {
             let targets = state.read_with(&cx, |state, _| {
                 let rendered = state.rendered_text();
                 assert_eq!(rendered.source(), projected);
+                let repeats = source.match_indices("repeated 文").map(|(start, text)| {
+                    visible_match_ranges(&source, start..start + text.len(), &projected, &rendered, &map)
+                        .expect("each Unicode occurrence maps independently")
+                }).collect::<Vec<_>>();
+                assert_eq!(repeats.len(), 2);
+                assert!(repeats[0].0.end < repeats[1].0.start);
+                assert!(repeats[0].1.end < repeats[1].1.start);
                 [
                     "First row",
                     "continuation α",
@@ -777,7 +791,6 @@ mod tests {
                 ],
             );
 
-            let locations = Rc::new(RefCell::new(Vec::new()));
             let render_match = |needle: &str, cx: &mut gpui_test::VisualTestContext| {
                 let (_, visible, marker) = targets.iter().find(|(target, _, _)| *target == needle).unwrap();
                 let installed_as_row = install_find_overlay(
@@ -795,14 +808,14 @@ mod tests {
             let (first_label_row, first_label) = render_match("First row", &mut cx);
             let (first_later_paragraph_row, first_later_paragraph) = render_match("continuation α", &mut cx);
             assert!(first_label_row);
-            assert!(!first_later_paragraph_row, "later task paragraphs retain the whole-block fallback");
-            assert!(first_later_paragraph.size.height > first_label.size.height);
+            assert!(!first_later_paragraph_row, "later task paragraphs use the exact rendered range");
+            assert!(first_later_paragraph.origin.y > first_label.origin.y);
 
             let (second_label_row, second_label) = render_match("Second row", &mut cx);
             let (second_later_paragraph_row, second_later_paragraph) = render_match("continuation β", &mut cx);
             assert!(second_label_row);
-            assert!(!second_later_paragraph_row, "later task paragraphs retain the whole-block fallback");
-            assert!(second_later_paragraph.size.height > second_label.size.height);
+            assert!(!second_later_paragraph_row, "later task paragraphs use the exact rendered range");
+            assert!(second_later_paragraph.origin.y > second_label.origin.y);
             assert_ne!(first_label.origin.y, second_label.origin.y, "adjacent tasks keep distinct rows");
 
             let (soft_label_row, soft_label) = render_match("Soft row", &mut cx);

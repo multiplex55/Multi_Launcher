@@ -27,6 +27,7 @@ pub(super) enum UtilityKind {
     PastePlaybackSettings,
     FileSearch,
     FolderSize,
+    BatchRename,
     FileLock,
     #[cfg(windows)]
     FileOperationsCenter,

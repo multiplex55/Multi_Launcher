@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn task_softbreak_find_mapping_uses_only_the_renderer_supported_row() {
+    fn task_softbreak_find_mapping_keeps_later_paragraphs_out_of_checkbox_rows() {
         let source = "- [ ] First\n  soft α\n\n  later α\n- [x] Second\n  soft β\n\n  later β\n\noutside";
         let (projected, map) = project_note_preview_with_source_map(source, "current", false);
         let marks = TaskMarkers::new(source, &projected, &map);
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(
             marks.marker_for_visible_match(&later_first_source, &later_first_visible, None),
             None,
-            "later task paragraphs must retain the whole-block fallback",
+            "later task paragraphs use their own rendered Find ranges",
         );
         let (later_second_source, later_second_visible) = map_match("later β");
         assert_eq!(
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(
             marks.marker_for_visible_match(&outside_source, &outside_visible, None),
             None,
-            "an ordinary paragraph must keep the whole-block Find fallback",
+            "an ordinary paragraph must not target a task row",
         );
     }
 }

@@ -56,3 +56,5 @@ Each editor owns one retained Table form with the stock title, default size, sta
 ### Details, Backlinks and Find reconciliation
 
 Checked Details links and Alias mutations use retained drafts and the shared owner. The Backlinks panel exposes Related Notes, Mentions and Todos, with exact targets and stock pagination. Windows pointer and keyboard replay verified rich Todo links in attached and native Notes, the dirty Todo Pop Out and Dock round trip, and full source visibility at the second Find result in Split. The matched captures still show differences in attached placement, menu density and preview typography. [Paired Windows evidence](../evidence/visual/note-editor/README.md#corrected-find-and-repeated-todo-transfer)
+
+Find now highlights and reveals exact visible rendered ranges in later ordinary paragraphs and task continuations. Hosted tests cover repeated Unicode text and CRLF in Render and Split. Folded source-only matches retain their existing behavior. Paired native visual replay remains open. [Verification](../VALIDATION_LOG.md#batch-rename-hosting-and-note-find)

@@ -358,10 +358,18 @@ struct PreviewReceipt {
 pub(super) struct BatchRenameView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
+    pub(super) owner: utility_mount::MountOwner,
+    pub(super) host_mount: utility_mount::MountReceipt,
+    pub(super) host: AnyWindowHandle,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) presentation_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
     pub(super) resize_focus: FocusHandle,
     focus: FocusHandle,
-    root: WeakEntity<RootWindow>,
-    admission: Arc<RestartAdmission>,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) admission: Arc<RestartAdmission>,
     root_path: Option<ExplicitDirectoryRoot>,
     recursive: bool,
     protect: bool,
@@ -372,7 +380,7 @@ pub(super) struct BatchRenameView {
     filter: Entity<InputState>,
     _subscriptions: [Subscription; 1],
     scroll: UniformListScrollHandle,
-    picker: Option<Arc<AtomicBool>>,
+    pub(super) picker: Option<Arc<AtomicBool>>,
     worker: CoordinatorSlot,
     confirmation: Option<Confirmation>,
     confirmation_revision: u64,
@@ -391,6 +399,10 @@ enum Confirmation {
 }
 
 impl BatchRenameView {
+    pub(super) fn host_close_blocked(&self) -> bool {
+        self.picker.is_some() || self.confirmation.is_some() || self.rehosting
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
@@ -413,7 +425,17 @@ impl BatchRenameView {
             let _ = app;
         })
         .detach();
+        let owner = utility_mount::MountOwner::default();
+        let host_mount = owner.attach();
         Self {
+            owner,
+            host_mount,
+            host: window.window_handle(),
+            native: checked_active_dialog_owner(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            presentation_error: None,
+            geometry_error: None,
             open: true,
             mount,
             root,
@@ -456,7 +478,42 @@ impl BatchRenameView {
     }
 
     fn current(&self, mount: MountIdentity) -> bool {
-        self.open && self.mount == mount && !self.admission.is_fenced()
+        self.open && !self.rehosting && self.host_mount.is_current() && self.mount == mount && !self.admission.is_fenced()
+    }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.host_mount.is_current() && self.popout == popout && self.host.window_id() == id
+    }
+
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.host_mount = self.owner.attach();
+        self.mount.generation = self.mount.generation.wrapping_add(1).max(1);
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.confirmation = None;
+        // A pending preview is bound to the old mount. Rebuild it for the new mount.
+        if self.review.is_some() {
+            self.request_preview(cx);
+        }
+    }
+
+    pub(super) fn request_rehost(&mut self, target: bool, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.picker.is_some() || self.confirmation.is_some()
+            || self.admission.is_fenced() || self.popout == target || !self.host_mount.is_current() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source, foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
+            visibility_revision: revision,
+        });
+        self.rehosting = true;
+        let mount = self.host_mount.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_batch_rename_rehost(target, gesture, mount, cx));
+        }).detach();
+        cx.notify();
     }
 
     fn clear_scan(&mut self) {
@@ -471,7 +528,8 @@ impl BatchRenameView {
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
+        self.owner.retire();
         self.open = false;
         if let Some(picker) = self.picker.take() {
             picker.store(false, Ordering::Release);
@@ -522,7 +580,7 @@ impl BatchRenameView {
 
     fn confirm_operation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) {
         if self.confirmation_revision != revision || !self.current(mount) || !self.root.upgrade().is_some_and(|root|
-            root.read(cx).floating_workspace.is_mounted(KEY, mount)
+            root.read(cx).batch_rename_view.as_ref().is_some_and(|view| view.read(cx).mount == mount && view.read(cx).host_mount.is_current())
         ) { return; }
         self.submit_confirmation(mount, revision, cx);
     }
@@ -653,23 +711,21 @@ impl BatchRenameView {
         };
         let root = root.read(cx);
         let host = window.window_handle();
-        if !root.floating_workspace.is_mounted(KEY, self.mount)
-            || root
-                .root_window
-                .is_none_or(|w| w.window_id() != host.window_id())
+        if !self.host_mount.is_current() || self.host.window_id() != host.window_id()
         {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window)
             .ok()
             .flatten()
-            .filter(|n| Some(*n) == root.native_window)
+            .filter(|n| Some(*n) == self.native)
         else {
             self.error = Some("Activate Batch Renamer before choosing a folder.".into());
             cx.notify();
             return;
         };
         let visibility = root.root_visibility.clone();
+        let popout = self.popout;
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let Some(permit) = self.admission.admit() else {
             return;
@@ -689,7 +745,7 @@ impl BatchRenameView {
                     &worker_visibility,
                     revision,
                     Some(native),
-                    false,
+                    popout,
                 )
             {
                 return None;
@@ -718,12 +774,12 @@ impl BatchRenameView {
                         &visibility,
                         revision,
                         Some(native),
-                        false,
+                        popout,
                     )
                     || !view.root.upgrade().is_some_and(|root| {
-                        let root = root.read(cx);
-                        root.native_window == Some(native)
-                            && root.floating_workspace.is_mounted(KEY, mount)
+                        let _ = root.read(cx);
+                        view.native == Some(native)
+                            && view.host_mount.is_current()
                     })
                 {
                     return;
@@ -787,7 +843,7 @@ impl BatchRenameView {
             };
             let _ = weak.update(cx, |view, cx| {
                 let pending = view.pending.as_ref().map(|p| p.generation());
-                if !issued.current(view.open, view.mount, pending) || view.admission.is_fenced() {
+                if !view.open || !view.pending.as_ref().is_some_and(|current| Rc::ptr_eq(current, &ticket)) || pending != Some(issued.generation) || view.admission.is_fenced() {
                     return;
                 }
                 view.pending = None;
@@ -1469,6 +1525,9 @@ impl Render for BatchRenameView {
             .min_h(px(0.))
             .min_w(px(0.))
             .p_2()
+            .when_some(self.presentation_error.as_ref().or(self.geometry_error.as_ref()), |row, error| {
+                row.child(Label::new(error.clone()))
+            })
             .child(
                 div()
                     .id("rename-body")
@@ -1490,6 +1549,9 @@ impl Render for BatchRenameView {
                     .justify_between()
                     .items_center()
                     .pr_5()
+                    .when(self.popout, |row| row.child(Button::new("rename-dock").label("Dock")
+                        .disabled(self.rehosting || self.picker.is_some() || self.confirmation.is_some())
+                        .on_click(cx.listener(|view, _, _, cx| view.request_rehost(false, cx)))))
                     .child(Button::new("rename-close").label("Close").on_click(
                         move |_, window, app| {
                             let root = root.clone();
@@ -1515,6 +1577,21 @@ impl Render for BatchRenameView {
 }
 
 impl RootWindow {
+    pub(super) fn sync_batch_rename_workspace_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let mount = self.root_window.and_then(|host| {
+            let view = self.batch_rename_view.as_ref()?.read(cx);
+            view.is_mounted_in(host.window_id(), false).then_some(view.mount)
+        });
+        let Some(mount) = mount else {
+            self.floating_workspace.unmount(KEY);
+            return None;
+        };
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_preserving_focus(KEY, mount);
+        }
+        Some(mount)
+    }
+
     #[inline(never)]
     pub(super) fn open_batch_rename_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
@@ -1525,6 +1602,7 @@ impl RootWindow {
         {
             return;
         }
+        if self.batch_rename_popup.is_some() { self.reveal_hosted_popup::<BatchRenameView>(window, cx); return; }
         let mount = if let Some(view) = &self.batch_rename_view {
             view.update(cx, |view, cx| {
                 if !view.open {
@@ -1533,6 +1611,10 @@ impl RootWindow {
                         generation: next,
                         session_epoch: next,
                     };
+                    view.host_mount = view.owner.attach();
+                    view.host = window.window_handle();
+                    view.native = checked_active_dialog_owner(window).ok().flatten();
+                    view.popout = false; view.rehosting = false;
                     view.open = true;
                     cx.notify();
                 }
@@ -1550,15 +1632,22 @@ impl RootWindow {
                 Some(cx.new(|cx| BatchRenameView::new(root, admission, worker, mount, window, cx)));
             mount
         };
-        if !self.floating_workspace.is_mounted(KEY, mount) {
-            self.floating_workspace.mount(KEY, mount);
-        }
+        self.sync_batch_rename_workspace_mount(cx);
         if !runtime(&self.batch_rename_coordinator).journal_ready {
             if let Some(view) = &self.batch_rename_view {
                 view.update(cx, |view, cx| view.watch_runtime(None, cx));
             }
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
+        let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("batch-rename").ok().is_some_and(|key|
+            self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
+                == multi_launcher::settings::RememberedPresentation::Popout);
+        if prefers_popup {
+            if let Some(view) = self.batch_rename_view.clone() {
+                let weak = view.downgrade();
+                cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_rehost(true, cx)); }).detach();
+            }
+        }
         cx.notify();
     }
 
@@ -1568,7 +1657,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+        if !self.batch_rename_view.as_ref().is_some_and(|view| { let view = view.read(cx); view.mount == mount && view.is_mounted_in(window.window_handle().window_id(), view.popout) && !view.rehosting && view.picker.is_none() }) {
             return;
         }
         if let Some(view) = &self.batch_rename_view {
@@ -1576,6 +1665,9 @@ impl RootWindow {
                 view.retire();
                 cx.notify();
             });
+        }
+        if self.batch_rename_popup.take().is_some() {
+            window.remove_window();
         }
         self.floating_workspace.unmount(KEY);
         self.focus_focused_floating_window(window, cx);
@@ -1593,7 +1685,7 @@ impl RootWindow {
         };
         let mount = view.mount;
         if !view.owns_focus(window, cx)
-            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !view.is_mounted_in(window.window_handle().window_id(), view.popout)
             || window.has_active_dialog(cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
@@ -1622,7 +1714,8 @@ pub(super) fn render_frame(
     if !view.open {
         return None;
     }
-    let mount = view.mount;
+    if root.sync_batch_rename_workspace_mount(cx).is_none() { return None; }
+    let mount = root.batch_rename_view.as_ref()?.read(cx).mount;
     Some(
         AttachedFrame {
             root: cx.weak_entity(),
@@ -1668,6 +1761,7 @@ fn build_frame(
 ) -> Option<AnyElement> {
     let view = root.batch_rename_view.clone()?;
     let resize_focus = view.read(cx).resize_focus.clone();
+    let rehost_view = view.clone();
     let available = root
         .root_body_viewport
         .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
@@ -1692,6 +1786,18 @@ fn build_frame(
         .child(floating_workspace::pointer_region(
             title_drag, movement, fitted, cx,
         ))
+        .child(Button::new("batch-rename-popout").label("Pop Out")
+            .disabled(view.read(cx).rehosting || view.read(cx).picker.is_some() || view.read(cx).confirmation.is_some())
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let view = rehost_view.downgrade();
+                window.defer(cx, move |window, app| {
+                    let _ = view.update(app, |view, cx| {
+                        if view.current(mount) && view.is_mounted_in(window.window_handle().window_id(), false) {
+                            view.request_rehost(true, cx);
+                        }
+                    });
+                });
+            })))
         .child(
             Button::new("batch-rename-close")
                 .label("×")
@@ -1772,6 +1878,41 @@ fn build_frame(
 mod tests {
     use super::RuleKind;
     use multi_launcher::batch_rename::{CaseConversion, RenameRule};
+
+    #[test]
+    fn batch_rename_host_transfer_rotates_authority_and_preserves_draft() {
+        use super::*;
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+        });
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let slot = Arc::new(Mutex::new(None));
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            BatchRenameView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), slot, mount, window, cx)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            view.root_path = Some(ExplicitDirectoryRoot::new(std::env::temp_dir()).unwrap());
+            view.recursive = true;
+            view.confirmation = Some(Confirmation::Undo { mount, transaction_id: "test".into() });
+            view.request_rehost(true, cx);
+            assert!(!view.rehosting, "confirmation blocks a host transfer");
+            view.dismiss_confirmation(cx);
+            let old = view.host_mount.clone();
+            let host = window.window_handle();
+            view.replace_mount(host, None, cx);
+            assert!(!old.is_current());
+            assert!(!view.current(mount));
+            assert!(view.recursive && view.root_path.is_some());
+            view.focus(window, cx);
+            assert!(view.owns_focus(window, cx), "the destination owns focus after Dock");
+            let destination = view.host_mount.clone();
+            view.replace_mount(host, None, cx);
+            assert!(!destination.is_current(), "rollback also revokes destination authority");
+            assert!(view.recursive && view.root_path.is_some());
+        }).unwrap();
+    }
 
     #[test]
     fn batch_rename_recovery_status_blocks_new_apply() {
@@ -1857,6 +1998,7 @@ mod tests {
         let reopened = MountIdentity { generation: 2, session_epoch: 2 };
         handle.update(&mut app, |view, _, cx| {
             view.open = true;
+            view.host_mount = view.owner.attach();
             view.mount = reopened;
             view.confirmation_revision += 1;
             view.confirmation = Some(Confirmation::Undo { mount: reopened, transaction_id: id });

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-GitLab and the local branch matched at `7f7b83024f79950fd7ecf60f2b6f15f692816963` before current changes. Batch Rename now retains its journal and Activity Center across pane lifetime, with frozen mount/revision-bound confirmation and shared guarded Apply/Undo/Recovery. Escape dismisses confirmation. Disposable hosted tests passed for stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Native host integration and Pop Out/Dock remain pending.
+GitLab and the local branch matched at `7f7b83024f79950fd7ecf60f2b6f15f692816963` before current changes. Batch Rename now retains its journal and Activity Center across pane lifetime, with frozen mount/revision-bound confirmation and shared guarded Apply/Undo/Recovery. Escape dismisses confirmation. Disposable hosted tests passed for stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Checked native host integration is implemented. Native Pop Out/Dock replay remains pending.
 
 Saved documents use guarded direct process launch for nonblank arguments and shell association for blank arguments. Omni, History and Dashboard retain current authority checks. Stale rows and favorite aliases remain rejected. Native verification remains pending. See [verification](VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).
 
@@ -57,3 +57,11 @@ Historical MUX continuation details are in the [archived status](archive/STATUS-
 Prior checkpoint `d8b01d2b1` was pushed and verified on GitLab. The egui File Search fixture now uses a 1600 × 1800 viewport to expose the Include field while preserving focus assertions. Targeted standard-stack Nextest passed 1/1.
 
 GPUI Batch Rename now supports all seven stock typed rules, ordered Add/Remove/Move and editing, bounded padding and case toggling with stable identity. Changes invalidate preview; preview uses the shared read-only engine. Independent re-review cleared the slice and focused Nextest passed 57/57. See the [verification receipt](VALIDATION_LOG.md#batch-rename-rules-and-file-search-fixture). Native verification remains pending. Guarded Apply/Undo is the next candidate. Preserve the ordered native activation and FileOps gates.
+
+## Batch Rename hosting and Note Find checkpoint
+
+Batch Rename retains its view, draft and journal through checked host transfers. Picker and confirmation ownership block transfer. Native close requests Dock. Host errors are visible and scan tickets retain identity. Review cleared the implementation. Note Find now highlights and reveals exact later rendered ranges, preserving task and folded fallback behavior. Hosted Unicode, CRLF and repeated-text tests passed. See [verification](VALIDATION_LOG.md#batch-rename-hosting-and-note-find). Native replay and visual acceptance remain pending.
+
+## Batch Rename native replay
+
+Checked Pop Out and Dock now preserve the retained view and use mount-aware deferred focus. The initial native replay exposed a RootWindow update panic and the guarded replay exposed a missing root focus dispatch. Both fixes were reviewed. The final stable build and hosted transfer test passed. Paired disposable replay verified distinct GPUI native hosting and return of the Suffix rule row after Dock. Exact suffix text and broader visual and transaction gates remain unverified. See [native verification](VALIDATION_LOG.md#batch-rename-native-replay). Preserve the foundational activation and FileOps queue.
