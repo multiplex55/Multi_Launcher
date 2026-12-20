@@ -5390,3 +5390,11 @@ Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --l
 The elevated command `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(folder_operation) | test(diff::file_ops) | test(typed_cached_controls_pause_and_resume_the_retained_driver) | test(hotfolder)'` passed 78/78, exit 0, UUID `56ca3eae-4d00-47ea-b80c-eea67d78d7b3`. Build 1m48s, execution 8.206s. Hot Folder tests use disposable catalog and driver state without file actions.
 
 Following review corrections, compilation initially failed with E0308 for mutable modal context. The corrected selection `test(folder_operation) | test(diff::file_ops)` passed 19/19, exit 0, UUID `af72339a-828b-46d5-baad-dd4afaf5fc13`. Build 1m18s, execution 1.141s. Disposable tests cover stale and retired confirmation, cancellation and partial outcomes using injected trash behavior. Independent reviews cleared the corrections. Native, visual and actual Recycle Bin verification remain pending.
+
+## Hot Folder action authoring and Explorer Tabs folder picker
+
+Reviews cleared. Hot Folder typed action switching preserves the full original rule and unsupported external actions. Review corrected stale Rename inputs on same-kind switches and the legal extension bound of 4096. Tests exercise actual editor states. Explorer Tabs tests cover canonical picker snapshots, exact unique-entry revalidation, draft and mount ownership, keyboard and Escape, close/remount retirement and hosted stale or duplicate requests.
+
+Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(explorer_tabs) | test(saved_folder_picker)'` passed 127/127, exit 0, UUID `9d6df73c-ab04-45a2-ab46-3f301ef089b4`. Build 16m58s, execution 9.742s.
+
+After warning cleanup for explicit subscription drop and redundant Copy drop, the same command with `-E 'test(explorer_tabs_hosted_close_retires_picker_and_preserves_draft) | test(editor_action_switch_resets_only_when_entering_rename)'` passed 2/2, exit 0, UUID `bebf0355-1073-4efb-8ed0-d1523c3e1204`. Build 1.37s, execution 0.760s. An initial exact-name filter selected zero tests and exited 4. Native and visual checks and external Hot Folder dispatch remain pending.

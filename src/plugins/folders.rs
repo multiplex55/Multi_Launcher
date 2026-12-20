@@ -90,10 +90,20 @@ pub(crate) fn folder_picker_within_limits(entries: &[FolderEntry]) -> bool {
 }
 
 #[derive(Clone)]
-pub(crate) struct SavedFoldersSnapshot {
+pub struct SavedFoldersSnapshot {
     path: std::path::PathBuf,
-    pub version: u64,
-    pub entries: Arc<Vec<FolderEntry>>,
+    pub(crate) version: u64,
+    pub(crate) entries: Arc<Vec<FolderEntry>>,
+}
+
+impl SavedFoldersSnapshot {
+    pub fn entries(&self) -> &[FolderEntry] {
+        &self.entries
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
 }
 
 fn bounded_picker_entries(entries: &[FolderEntry]) -> anyhow::Result<Vec<FolderEntry>> {
@@ -104,7 +114,7 @@ fn bounded_picker_entries(entries: &[FolderEntry]) -> anyhow::Result<Vec<FolderE
 }
 
 /// Capture a coherent, bounded view of the folder owner's last-good state.
-pub(crate) fn saved_folders_snapshot(path: &str) -> anyhow::Result<SavedFoldersSnapshot> {
+pub fn saved_folders_snapshot(path: &str) -> anyhow::Result<SavedFoldersSnapshot> {
     {
         let _transaction = folders_transaction_guard();
         if let Some(live) = LIVE_FOLDERS.get_existing(path) {
@@ -140,7 +150,7 @@ pub(crate) fn saved_folders_snapshot(path: &str) -> anyhow::Result<SavedFoldersS
     })
 }
 
-pub(crate) fn revalidate_saved_folder(
+pub fn revalidate_saved_folder(
     path: &str,
     snapshot: &SavedFoldersSnapshot,
     index: usize,

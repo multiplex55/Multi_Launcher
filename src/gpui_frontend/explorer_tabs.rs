@@ -2,6 +2,7 @@
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
+use multi_launcher::plugins::folders::{self, FolderEntry, SavedFoldersSnapshot};
 use multi_launcher::{
     commands::ExplorerTabsCommand,
     explorer_tabs::{
@@ -46,7 +47,7 @@ pub(super) fn provider_is_current(
     .any(|(name, current)| name == ExplorerTabsManager.name() && current == *action)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Draft {
     name: String,
     folders: Vec<String>,
@@ -115,6 +116,11 @@ enum Intent {
     Discard,
     Cancel,
     Add,
+    OpenPicker,
+    RefreshPicker(u64),
+    ClosePicker(u64),
+    PickFolder(u64, usize),
+    MovePicker(u64, isize),
     Remove(usize),
     Move(usize, usize),
     Reload,
@@ -123,6 +129,101 @@ enum Intent {
     ConfirmDelete(FolderListId),
     Run(FolderListId),
     CancelRun(u64),
+}
+
+struct SavedFolderPicker {
+    incarnation: u64,
+    basis: PickerBasis,
+    query: Entity<InputState>,
+    _subscription: Subscription,
+    scroll: gpui_kit::UniformListScrollHandle,
+    snapshot: Option<SavedFoldersSnapshot>,
+    selected: Option<usize>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PickerBasis {
+    draft: Draft,
+    baseline: Option<FolderListId>,
+    revision: u64,
+}
+
+impl PickerBasis {
+    fn append(
+        &self,
+        current: &mut Draft,
+        baseline: Option<FolderListId>,
+        revision: u64,
+        path: &str,
+        snapshot: &SavedFoldersSnapshot,
+        index: usize,
+    ) -> Result<(), String> {
+        if self.draft != *current || self.baseline != baseline || self.revision != revision {
+            return Err("The draft changed; refresh the picker".into());
+        }
+        if current.folders.len() >= 32 {
+            return Err("A list can contain at most 32 folders".into());
+        }
+        let folder = checked_picker_folder(path, snapshot, index)?;
+        current.folders.push(folder.as_str().to_owned());
+        Ok(())
+    }
+}
+
+fn folder_matches(entry: &FolderEntry, query: &str) -> bool {
+    entry.label.to_lowercase().contains(query)
+        || entry.path.to_lowercase().contains(query)
+        || entry
+            .alias
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains(query)
+}
+
+fn picker_position(matches: &[usize], selected: Option<usize>, delta: isize) -> Option<usize> {
+    if matches.is_empty() || delta == 0 {
+        return None;
+    }
+    let position = match selected.and_then(|index| matches.iter().position(|value| *value == index))
+    {
+        Some(current) => current.saturating_add_signed(delta).min(matches.len() - 1),
+        None if delta < 0 => matches.len() - 1,
+        None => 0,
+    };
+    Some(matches[position])
+}
+
+fn picker_current(current: Option<u64>, captured: u64) -> bool {
+    current == Some(captured)
+}
+
+fn checked_picker_folder(
+    path: &str,
+    snapshot: &SavedFoldersSnapshot,
+    index: usize,
+) -> Result<FolderPath, String> {
+    let selected = snapshot
+        .entries()
+        .get(index)
+        .ok_or("Saved folder is unavailable")?;
+    if snapshot
+        .entries()
+        .iter()
+        .filter(|entry| *entry == selected)
+        .count()
+        != 1
+    {
+        return Err("This saved folder is ambiguous".into());
+    }
+    let current = folders::saved_folders_snapshot(path).map_err(|error| error.to_string())?;
+    if current.version() != snapshot.version() || current.entries() != snapshot.entries() {
+        return Err("Saved folders changed; refresh the picker".into());
+    }
+    let entry = folders::revalidate_saved_folder(path, snapshot, index)
+        .map_err(|error| error.to_string())?;
+    FolderPath::parse(&entry.path).map_err(|error| format!("Invalid folder path: {error:?}"))
 }
 
 #[derive(Default)]
@@ -338,8 +439,12 @@ impl ListMutation {
 
 impl Editor {
     fn watch(field: &Entity<InputState>, cx: &mut Context<ExplorerTabsView>) -> Subscription {
-        cx.subscribe(field, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        cx.subscribe(field, |view, source, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && (view.editor.name == source
+                    || view.editor.folders.iter().any(|field| field == &source))
+            {
+                view.draft_revision = view.draft_revision.wrapping_add(1);
                 cx.notify();
             }
         })
@@ -407,8 +512,10 @@ pub(super) struct ExplorerTabsView {
     profile: AppDataRoot,
     store: Option<FolderListStore>,
     editor: Editor,
+    picker: Option<SavedFolderPicker>,
     notice: Option<String>,
     revision: u64,
+    draft_revision: u64,
     loading: bool,
     saving: bool,
     starting: bool,
@@ -435,8 +542,10 @@ impl ExplorerTabsView {
             focus: cx.focus_handle(),
             store: None,
             editor: Editor::new(None, window, cx),
+            picker: None,
             notice: None,
             revision: 0,
+            draft_revision: 0,
             loading: false,
             saving: false,
             starting: false,
@@ -452,7 +561,8 @@ impl ExplorerTabsView {
             Some("Explorer Tabs has an active or pending operation.")
         } else if self.saving {
             Some("Explorer Tabs is saving a folder list.")
-        } else if self.editor.dirty(cx) || self.editor.decision.0.is_some() {
+        } else if self.editor.dirty(cx) || self.editor.decision.0.is_some() || self.picker.is_some()
+        {
             Some("Explorer Tabs has an unsaved list draft.")
         } else {
             None
@@ -803,6 +913,64 @@ impl ExplorerTabsView {
         }
     }
 
+    fn open_picker(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = Editor::field("", 256, window, cx);
+        let subscription = cx.subscribe(&query, |view, entity, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && view
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.query.entity_id() == entity.entity_id())
+            {
+                if let Some(picker) = &mut view.picker {
+                    picker.selected = None;
+                }
+                view.revision = view.revision.wrapping_add(1);
+                cx.notify();
+            }
+        });
+        let (snapshot, error) = match folders::saved_folders_snapshot(path) {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        self.picker = Some(SavedFolderPicker {
+            incarnation: self.revision,
+            basis: PickerBasis {
+                draft: self.editor.draft(cx),
+                baseline: self.editor.baseline.as_ref().map(SavedFolderList::id),
+                revision: self.draft_revision,
+            },
+            query: query.clone(),
+            _subscription: subscription,
+            scroll: gpui_kit::UniformListScrollHandle::new(),
+            snapshot,
+            selected: None,
+            error,
+        });
+        query.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn retire_picker(&mut self) {
+        self.picker = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn picker_matches(&self, cx: &App) -> Vec<usize> {
+        let Some(picker) = &self.picker else {
+            return Vec::new();
+        };
+        let query = picker.query.read(cx).value().to_lowercase();
+        picker.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
+            snapshot
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| folder_matches(entry, &query))
+                .map(|(index, _)| index)
+                .collect()
+        })
+    }
+
     fn act(
         &mut self,
         receipt: Receipt,
@@ -815,6 +983,14 @@ impl ExplorerTabsView {
             || self.loading
             || self.starting
             || window.has_active_dialog(cx)
+            || (self.picker.is_some()
+                && !matches!(
+                    intent,
+                    Intent::RefreshPicker(_)
+                        | Intent::ClosePicker(_)
+                        | Intent::PickFolder(..)
+                        | Intent::MovePicker(..)
+                ))
             || (matches!(
                 intent,
                 Intent::Save | Intent::ConfirmDelete(_) | Intent::Reorder(..) | Intent::Run(_)
@@ -823,6 +999,110 @@ impl ExplorerTabsView {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
+        match intent {
+            Intent::OpenPicker
+                if self.picker.is_none()
+                    && self.editor.folders.len() < 32
+                    && self.editor.decision.0.is_none() =>
+            {
+                self.open_picker(folders::FOLDERS_FILE, window, cx);
+                cx.notify();
+                return;
+            }
+            Intent::ClosePicker(id)
+                if picker_current(self.picker.as_ref().map(|p| p.incarnation), id) =>
+            {
+                self.picker = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            Intent::RefreshPicker(id)
+                if picker_current(self.picker.as_ref().map(|p| p.incarnation), id) =>
+            {
+                let draft = self.editor.draft(cx);
+                let baseline = self.editor.baseline.as_ref().map(SavedFolderList::id);
+                let picker = self.picker.as_mut().unwrap();
+                picker.incarnation = self.revision;
+                picker.basis = PickerBasis {
+                    draft,
+                    baseline,
+                    revision: self.draft_revision,
+                };
+                picker.selected = None;
+                match folders::saved_folders_snapshot(folders::FOLDERS_FILE) {
+                    Ok(snapshot) => {
+                        picker.snapshot = Some(snapshot);
+                        picker.error = None;
+                    }
+                    Err(error) => {
+                        picker.snapshot = None;
+                        picker.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            Intent::MovePicker(id, delta)
+                if picker_current(self.picker.as_ref().map(|p| p.incarnation), id) =>
+            {
+                let matches = self.picker_matches(cx);
+                let picker = self.picker.as_mut().unwrap();
+                picker.selected = picker_position(&matches, picker.selected, delta);
+                if let Some(position) = picker
+                    .selected
+                    .and_then(|index| matches.iter().position(|value| *value == index))
+                {
+                    picker
+                        .scroll
+                        .scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
+                }
+                cx.notify();
+                return;
+            }
+            Intent::PickFolder(id, index)
+                if picker_current(self.picker.as_ref().map(|p| p.incarnation), id) =>
+            {
+                let picker = self.picker.as_ref().unwrap();
+                let mut draft = self.editor.draft(cx);
+                let result = if !self.picker_matches(cx).contains(&index) {
+                    Err("Saved folder is unavailable".into())
+                } else {
+                    picker
+                        .snapshot
+                        .as_ref()
+                        .ok_or_else(|| "Saved folders are unavailable".to_owned())
+                        .and_then(|snapshot| {
+                            picker.basis.append(
+                                &mut draft,
+                                self.editor.baseline.as_ref().map(SavedFolderList::id),
+                                self.draft_revision,
+                                folders::FOLDERS_FILE,
+                                snapshot,
+                                index,
+                            )
+                        })
+                };
+                match result {
+                    Ok(()) => {
+                        let field = Editor::field(
+                            draft.folders.last().map_or("", String::as_str),
+                            32767,
+                            window,
+                            cx,
+                        );
+                        self.editor.subscriptions.push(Editor::watch(&field, cx));
+                        self.editor.folders.push(field);
+                        self.picker = None;
+                        self.focus.focus(window, cx);
+                    }
+                    Err(error) => self.picker.as_mut().unwrap().error = Some(error),
+                }
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let editor = &mut self.editor;
         match intent {
             Intent::Save => {
@@ -870,7 +1150,7 @@ impl ExplorerTabsView {
             }
             Intent::Remove(index) if index < editor.folders.len() => {
                 editor.folders.remove(index);
-                editor.subscriptions.remove(index + 1);
+                drop(editor.subscriptions.remove(index + 1));
             }
             Intent::Move(from, to) if from < editor.folders.len() && to < editor.folders.len() => {
                 editor.folders.swap(from, to);
@@ -996,6 +1276,114 @@ impl Render for ExplorerTabsView {
         } else {
             body
         };
+        if let Some(picker) = &self.picker {
+            let incarnation = picker.incarnation;
+            let receipt = self.receipt();
+            let query = picker.query.clone();
+            let key_query = query.clone();
+            let matches = self.picker_matches(cx);
+            let count = matches.len();
+            let snapshot = picker.snapshot.clone();
+            let selected = picker.selected;
+            let owner = cx.weak_entity();
+            let rows =
+                gpui_kit::uniform_list("explorer-tabs-saved-folders", count, move |range, _, _| {
+                    range
+                        .filter_map(|position| {
+                            let index = *matches.get(position)?;
+                            let entry = snapshot.as_ref()?.entries().get(index)?;
+                            let label = format!(
+                                "{}{} — {}",
+                                entry.label,
+                                entry
+                                    .alias
+                                    .as_ref()
+                                    .map(|alias| format!(" ({alias})"))
+                                    .unwrap_or_default(),
+                                entry.path
+                            );
+                            let owner = owner.clone();
+                            Some(
+                                div().h(px(30.)).flex().items_center().min_w(px(0.)).child(
+                                    Button::new(("explorer-tabs-saved-folder", index))
+                                        .small()
+                                        .label(label)
+                                        .selected(selected == Some(index))
+                                        .tooltip(entry.path.clone())
+                                        .on_click(move |_, window, app| {
+                                            let _ = owner.update(app, |view, cx| {
+                                                view.act(
+                                                    receipt,
+                                                    Intent::PickFolder(incarnation, index),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&picker.scroll)
+                .w_full()
+                .h(px(30. * count.min(6) as f32))
+                .flex_shrink_0();
+            return body
+                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers != Modifiers::default()
+                        || !key_query.read(cx).focus_handle(cx).is_focused(window)
+                    {
+                        return;
+                    }
+                    let intent = match event.keystroke.key.as_str() {
+                        "down" => Some(Intent::MovePicker(incarnation, 1)),
+                        "up" => Some(Intent::MovePicker(incarnation, -1)),
+                        "pagedown" => Some(Intent::MovePicker(incarnation, 8)),
+                        "pageup" => Some(Intent::MovePicker(incarnation, -8)),
+                        "enter" if !event.is_held => view
+                            .picker
+                            .as_ref()
+                            .and_then(|p| p.selected)
+                            .map(|index| Intent::PickFolder(incarnation, index)),
+                        _ => None,
+                    };
+                    if let Some(intent) = intent {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        view.act(receipt, intent, window, cx);
+                    }
+                }))
+                .child(Label::new("Saved folders"))
+                .child(Label::new("Search label, alias or path"))
+                .child(
+                    Input::new(&query).aria_label("Search saved folders by label, alias or path"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(self.button(
+                            "refresh-saved-folders",
+                            "Refresh",
+                            Intent::RefreshPicker(incarnation),
+                            cx,
+                        ))
+                        .child(self.button(
+                            "cancel-saved-folders",
+                            "Cancel",
+                            Intent::ClosePicker(incarnation),
+                            cx,
+                        )),
+                )
+                .when_some(picker.error.clone(), |body, error| {
+                    body.child(Label::new(error))
+                })
+                .when(count == 0 && picker.snapshot.is_some(), |body| {
+                    body.child(Label::new("No matching saved folders"))
+                })
+                .child(rows);
+        }
         if let Some(Replacement::Delete(id)) = self.editor.decision.0
             && !self.editor.dirty(cx)
         {
@@ -1131,10 +1519,23 @@ impl Render for ExplorerTabsView {
                 );
         }
         body.child(
-            div().flex().flex_shrink_0().child(
-                self.button("add-folder", "Add folder", Intent::Add, cx)
+            div()
+                .flex()
+                .flex_shrink_0()
+                .gap_1()
+                .child(
+                    self.button("add-folder", "Add folder", Intent::Add, cx)
+                        .disabled(self.editor.folders.len() >= 32),
+                )
+                .child(
+                    self.button(
+                        "add-saved-folder",
+                        "Add saved folder",
+                        Intent::OpenPicker,
+                        cx,
+                    )
                     .disabled(self.editor.folders.len() >= 32),
-            ),
+                ),
         )
         .child(
             div()
@@ -1187,6 +1588,7 @@ impl RootWindow {
         let mount = if let Some(view) = &self.explorer_tabs_view {
             view.update(cx, |view, cx| {
                 if !view.open {
+                    view.retire_picker();
                     let next = view.mount.generation.wrapping_add(1).max(1);
                     view.mount = MountIdentity {
                         generation: next,
@@ -1234,6 +1636,7 @@ impl RootWindow {
                 return;
             }
             view.update(cx, |view, cx| {
+                view.retire_picker();
                 view.open = false;
                 view.loading = false;
                 view.starting = false;
@@ -1276,6 +1679,14 @@ impl RootWindow {
             EscapeAction::CancelDecision => {
                 owner.update(cx, |view, cx| {
                     view.editor.decision.cancel();
+                    view.revision = view.revision.wrapping_add(1);
+                    view.focus.focus(window, cx);
+                    cx.notify();
+                });
+            }
+            EscapeAction::Close if view.picker.is_some() => {
+                owner.update(cx, |view, cx| {
+                    view.picker = None;
                     view.revision = view.revision.wrapping_add(1);
                     view.focus.focus(window, cx);
                     cx.notify();
@@ -1458,6 +1869,135 @@ mod tests {
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+
+    #[test]
+    fn explorer_tabs_hosted_close_retires_picker_and_preserves_draft() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("folders.json");
+        std::fs::write(&catalog, "[]").unwrap();
+        let profile = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(
+                &Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark,
+                cx,
+            );
+        });
+        let mount = MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| ExplorerTabsView {
+            open: true,
+            mount,
+            resize_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
+            root: WeakEntity::new_invalid(),
+            admission: Arc::new(RestartAdmission::default()),
+            profile,
+            store: None,
+            editor: Editor::new(None, window, cx),
+            picker: None,
+            notice: None,
+            revision: 0,
+            draft_revision: 0,
+            loading: false,
+            saving: false,
+            starting: false,
+            job: Box::new(ExplorerTabsJob::default()),
+            run: None,
+        });
+        handle
+            .update(&mut app, |view, window, cx| {
+                view.editor.name = Editor::field("Unsaved", 128, window, cx);
+                view.editor
+                    .folders
+                    .push(Editor::field(r"C:\existing", 32767, window, cx));
+                let draft = view.editor.draft(cx);
+                view.open_picker(catalog.to_str().unwrap(), window, cx);
+                let receipt = view.receipt();
+                let picker_id = view.picker.as_ref().unwrap().incarnation;
+                view.retire_picker();
+                view.open = false;
+                view.mount = MountIdentity {
+                    generation: 2,
+                    session_epoch: 2,
+                };
+                view.open = true;
+                assert!(view.picker.is_none());
+                assert!(!picker_current(
+                    view.picker.as_ref().map(|p| p.incarnation),
+                    picker_id
+                ));
+                assert!(!receipt.accepts(view.open, view.receipt()));
+                assert_eq!(view.editor.draft(cx), draft);
+                assert!(view.editor.dirty(cx));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn saved_folder_picker_preserves_draft_and_rejects_stale_or_ambiguous_records() {
+        use super::{
+            PickerBasis, checked_picker_folder, folder_matches, folders, picker_current,
+            picker_position,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("folders.json");
+        let path = path.to_str().unwrap();
+        let entries = vec![
+            folders::FolderEntry {
+                label: "Same".into(),
+                alias: Some("Work".into()),
+                path: r"C:\first".into(),
+            },
+            folders::FolderEntry {
+                label: "Same".into(),
+                alias: None,
+                path: r"C:\second".into(),
+            },
+        ];
+        std::fs::write(path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let snapshot = folders::saved_folders_snapshot(path).unwrap();
+        assert!(folder_matches(&entries[0], "work"));
+        assert!(folder_matches(&entries[1], "second"));
+        assert!(!folder_matches(&entries[1], "work"));
+        assert_eq!(picker_position(&[1, 4, 7], Some(1), 1), Some(4));
+        assert_eq!(picker_position(&[1, 4, 7], None, -1), Some(7));
+        assert!(!picker_current(None, 5));
+        assert!(!picker_current(Some(6), 5));
+        assert!(picker_current(Some(6), 6));
+        let mut draft = Draft {
+            name: "Unsaved".into(),
+            folders: vec![r"C:\existing".into()],
+        };
+        let basis = PickerBasis {
+            draft: draft.clone(),
+            baseline: None,
+            revision: 4,
+        };
+        assert!(
+            basis
+                .append(&mut draft, None, 5, path, &snapshot, 1)
+                .is_err()
+        );
+        assert_eq!(draft.folders, vec![r"C:\existing"]);
+        basis
+            .append(&mut draft, None, 4, path, &snapshot, 1)
+            .unwrap();
+        assert_eq!(draft.name, "Unsaved");
+        assert_eq!(draft.folders, vec![r"C:\existing", r"C:\second"]);
+        std::fs::write(path, serde_json::to_vec(&entries[..1]).unwrap()).unwrap();
+        assert!(checked_picker_folder(path, &snapshot, 0).is_err());
+        let duplicates = vec![entries[0].clone(), entries[0].clone()];
+        std::fs::write(path, serde_json::to_vec(&duplicates).unwrap()).unwrap();
+        let duplicate_snapshot = folders::saved_folders_snapshot(path).unwrap();
+        assert!(checked_picker_folder(path, &duplicate_snapshot, 1).is_err());
+        assert_eq!(draft.folders.len(), 2);
+    }
 
     struct FixtureDriver {
         running: bool,

@@ -472,7 +472,7 @@ impl RenameRuleSet {
 /// to a single filename leaf. Hot Folder uses only prefix/suffix edits, but
 /// keeping this transformation here makes its filename validation consistent
 /// with previews and batch rename execution.
-pub(crate) fn transform_filename_with_prefix_suffix(
+pub fn transform_filename_with_prefix_suffix(
     original_name: &OsStr,
     prefix: &str,
     suffix: &str,

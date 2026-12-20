@@ -4,7 +4,8 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     commands::HotFolderCommand,
     hotfolder::{
-        HotFolderRule, HotFolderRulesSnapshot, RuleAction, RuleTrigger, RuleId,
+        HotFolderRule, HotFolderRulesSnapshot, RuleAction, RuleTrigger, RuleId, HotFolderEventKind,
+        ActionCapability, relative_path_beneath, evaluate_rule_conditions,
         StrongActionConfirmation, HotFolderExternalActionAdapter, HotFolderExternalActionRequest,
         HotFolderExternalActionOutcome, HotFolderTerminalStatus, HotFolderExecutionPhase,
     },
@@ -69,6 +70,9 @@ struct Receipt {
 enum Intent {
     New,
     Choose,
+    ChooseDestination,
+    ChooseSample,
+    TestSample,
     Save,
     Cancel,
     Reload,
@@ -81,6 +85,15 @@ struct Editor {
     name: Entity<InputState>,
     prefix: Entity<InputState>,
     suffix: Entity<InputState>,
+    glob: Entity<InputState>,
+    extensions: Entity<InputState>,
+    interval: Entity<InputState>,
+    observations: Entity<InputState>,
+    timeout: Entity<InputState>,
+    sample: Option<PathBuf>,
+    sample_event: HotFolderEventKind,
+    sample_result: Option<SampleResult>,
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,14 +152,35 @@ impl Editor {
                 InputState::new(window, cx).default_value(value).validate(move |value, _| value.chars().count() <= limit)
             })
         };
-        Self {
+        let mut editor = Self {
             mode,
             expected_revision,
             name: field(128usize, rule.name.clone()),
             prefix: field(64, prefix),
             suffix: field(64, suffix),
+            glob: field(128, rule.filter.glob.clone().unwrap_or_default()),
+            extensions: field(4096, rule.filter.extensions.join(", ")),
+            interval: field(20, rule.settle.sample_interval_ms.to_string()),
+            observations: field(3, rule.settle.stable_observations.to_string()),
+            timeout: field(20, rule.settle.timeout_ms.to_string()),
+            sample: None,
+            sample_event: HotFolderEventKind::Created,
+            sample_result: None,
+            _subscriptions: Vec::new(),
             rule,
+        };
+        for input in [&editor.name, &editor.prefix, &editor.suffix, &editor.glob, &editor.extensions,
+            &editor.interval, &editor.observations, &editor.timeout] {
+            editor._subscriptions.push(cx.subscribe(input, |view: &mut HotFolderView, source, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && view.editor.as_ref().is_some_and(|editor|
+                    [&editor.name, &editor.prefix, &editor.suffix, &editor.glob, &editor.extensions,
+                     &editor.interval, &editor.observations, &editor.timeout].into_iter().any(|field| *field == source)) {
+                    if let Some(editor) = &mut view.editor { editor.sample_result = None; }
+                    cx.notify();
+                }
+            }));
         }
+        editor
     }
 
     fn draft(&self, cx: &App) -> HotFolderRule {
@@ -154,8 +188,102 @@ impl Editor {
             self.prefix.read(cx).value().to_string(),
             self.suffix.read(cx).value().to_string(),
         ));
-        edited_rule(self.rule.clone(), self.name.read(cx).value().to_string(), rename)
+        let rule = edited_rule(self.rule.clone(), self.name.read(cx).value().to_string(), rename);
+        apply_editor_fields(rule, &self.glob.read(cx).value().to_string(), &self.extensions.read(cx).value().to_string(),
+            &self.interval.read(cx).value().to_string(), &self.observations.read(cx).value().to_string(),
+            &self.timeout.read(cx).value().to_string())
     }
+
+    fn select_action(&mut self, choice: NativeActionChoice, window: &mut Window, cx: &mut Context<HotFolderView>) {
+        let entering_rename = choice == NativeActionChoice::Rename && !matches!(self.rule.action, RuleAction::Rename { .. });
+        select_native_action(&mut self.rule, choice);
+        if entering_rename {
+            self.prefix.update(cx, |input, cx| input.set_value("", window, cx));
+            self.suffix.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+}
+
+fn apply_editor_fields(mut rule: HotFolderRule, glob: &str, extensions: &str, interval: &str, observations: &str, timeout: &str) -> HotFolderRule {
+    rule.filter.glob = (!glob.trim().is_empty()).then(|| glob.trim().to_owned());
+    rule.filter.extensions = extensions.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    rule.settle.sample_interval_ms = interval.trim().parse().unwrap_or(0);
+    rule.settle.stable_observations = observations.trim().parse().unwrap_or(0);
+    rule.settle.timeout_ms = timeout.trim().parse().unwrap_or(0);
+    rule
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerTarget { Root, Destination, Sample }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeActionChoice { Copy, Move, Rename }
+
+fn select_native_action(rule: &mut HotFolderRule, choice: NativeActionChoice) {
+    let destination = match &rule.action {
+        RuleAction::Copy { destination } | RuleAction::Move { destination } => destination.clone(),
+        _ => PathBuf::new(),
+    };
+    if matches!((&rule.action, choice),
+        (RuleAction::Copy { .. }, NativeActionChoice::Copy) |
+        (RuleAction::Move { .. }, NativeActionChoice::Move) |
+        (RuleAction::Rename { .. }, NativeActionChoice::Rename)) { return; }
+    rule.action = match choice {
+        NativeActionChoice::Copy => RuleAction::Copy { destination },
+        NativeActionChoice::Move => RuleAction::Move { destination },
+        NativeActionChoice::Rename => RuleAction::Rename { prefix: String::new(), suffix: String::new() },
+    };
+}
+
+#[derive(Clone, PartialEq)]
+struct SampleRequest {
+    mount: MountIdentity,
+    rule: HotFolderRule,
+    sample: PathBuf,
+    event: HotFolderEventKind,
+}
+
+impl SampleRequest {
+    fn matches(&self, mount: MountIdentity, rule: &HotFolderRule, sample: Option<&PathBuf>, event: HotFolderEventKind) -> bool {
+        self.mount == mount && self.rule == *rule && Some(&self.sample) == sample && self.event == event
+    }
+}
+
+struct SampleResult {
+    request: SampleRequest,
+    description: String,
+}
+
+fn evaluate_native_sample(request: SampleRequest) -> SampleResult {
+    let condition = (|| -> Result<String, String> {
+        let root = std::fs::canonicalize(&request.rule.watched_root).map_err(|_| "Watched root is unavailable".to_owned())?;
+        if !std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) { return Err("Watched root is not a directory".into()); }
+        let sample = std::fs::canonicalize(&request.sample).map_err(|_| "Sample is unavailable".to_owned())?;
+        let relative = relative_path_beneath(&root, &sample).ok_or("Sample is outside the watched root")?;
+        let metadata = std::fs::metadata(&sample).map_err(|_| "Sample metadata is unavailable".to_owned())?;
+        if !metadata.is_file() { return Err("Sample is not a file".into()); }
+        evaluate_rule_conditions(&request.rule, request.event, &relative)
+            .map_err(str::to_owned)?;
+        let filename = sample.file_name().ok_or("Sample has no filename")?;
+        let plan = match &request.rule.action {
+            RuleAction::Copy { destination } => format!("Copy to {}", destination.join(filename).display()),
+            RuleAction::Move { destination } => format!("Move to {}", destination.join(filename).display()),
+            RuleAction::Rename { prefix, suffix } => {
+                let next = multi_launcher::batch_rename::transform_filename_with_prefix_suffix(filename, prefix, suffix)
+                    .map_err(|_| "Rename plan is invalid".to_owned())?;
+                format!("Rename to {}", sample.with_file_name(next).display())
+            }
+            _ => "External action unavailable in GPUI".into(),
+        };
+        Ok(format!("Sample matches · {} bytes · {plan}", metadata.len()))
+    })();
+    let capability = match HotFolderCapabilityInputs::empty().evaluate_rule(&request.rule, &NativeActions) {
+        ActionCapability::Supported { .. } => "Action available".to_owned(),
+        ActionCapability::Unsupported { reason } | ActionCapability::Unavailable { reason } |
+        ActionCapability::Invalid { reason } => reason.to_owned(),
+    };
+    let description = format!("{} · {capability}", condition.unwrap_or_else(|error| error));
+    SampleResult { request, description }
 }
 
 struct NativeActions;
@@ -210,7 +338,17 @@ pub(super) struct HotFolderView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     Choose,
+    Sample,
     Control(u64),
+}
+
+#[derive(Clone, Copy)]
+enum EditorChange {
+    Action(NativeActionChoice),
+    Trigger(RuleTrigger),
+    Subfolders,
+    Temporary,
+    SampleEvent(HotFolderEventKind),
 }
 
 #[derive(Clone)]
@@ -250,7 +388,8 @@ impl HotFolderView {
     pub(super) fn restart_blocker(&self, _: &App) -> Option<&'static str> {
         match self.pending {
             Some(Pending::Control(_)) => Some("Hot Folder is waiting for a control request."),
-            Some(Pending::Choose) => Some("Close the Hot Folder directory picker first."),
+            Some(Pending::Choose) => Some("Close the Hot Folder picker first."),
+            Some(Pending::Sample) => Some("Wait for the Hot Folder sample preview."),
             _ if self.preview.is_some() => Some("Cancel the Hot Folder enable confirmation first."),
             _ if self.editor.is_some() => Some("Hot Folder has an unsaved rule draft."),
             _ if self.delete_confirmation.is_some() => Some("Cancel the Hot Folder delete confirmation first."),
@@ -429,7 +568,7 @@ impl HotFolderView {
         .detach();
     }
 
-    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else {
             return;
         };
@@ -447,9 +586,15 @@ impl HotFolderView {
         };
         let admission = self.admission.clone();
         let issued = editor.draft(cx);
+        let issued_sample = editor.sample.clone();
+        let issued_event = editor.sample_event;
         let mut picker = rfd::FileDialog::new().set_parent(&*window);
-        if !issued.watched_root.as_os_str().is_empty() {
-            picker = picker.set_directory(&issued.watched_root);
+        let directory = match (&target, &issued.action) {
+            (PickerTarget::Destination, RuleAction::Copy { destination } | RuleAction::Move { destination }) if !destination.as_os_str().is_empty() => destination,
+            _ => &issued.watched_root,
+        };
+        if !directory.as_os_str().is_empty() {
+            picker = picker.set_directory(directory);
         }
         self.pending = Some(Pending::Choose);
         let receipt = self.receipt();
@@ -466,7 +611,7 @@ impl HotFolderView {
             {
                 return None;
             }
-            picker.pick_folder()
+            if target == PickerTarget::Sample { picker.pick_file() } else { picker.pick_folder() }
         });
         cx.spawn_in(window, async move |weak, cx| {
             let _permit = permit;
@@ -487,13 +632,61 @@ impl HotFolderView {
                     return;
                 }
                 if let Some(editor) = &mut view.editor
+                    && editor.sample == issued_sample && editor.sample_event == issued_event
                     && let Some(path) = chosen_path(&issued, &editor.draft(cx), path)
                 {
-                    editor.rule.watched_root = path;
+                    match target {
+                        PickerTarget::Root => editor.rule.watched_root = path,
+                        PickerTarget::Destination => match &mut editor.rule.action {
+                            RuleAction::Copy { destination } | RuleAction::Move { destination } => *destination = path,
+                            _ => {},
+                        },
+                        PickerTarget::Sample => editor.sample = Some(path),
+                    }
+                    editor.sample_result = None;
+                    cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn editor_change(&mut self, receipt: Receipt, change: EditorChange, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || self.pending.is_some() || window.has_active_dialog(cx) { return; }
+        let Some(editor) = &mut self.editor else { return; };
+        match change {
+            EditorChange::Action(choice) => editor.select_action(choice, window, cx),
+            EditorChange::Trigger(trigger) => editor.rule.trigger = trigger,
+            EditorChange::Subfolders => editor.rule.include_subfolders = !editor.rule.include_subfolders,
+            EditorChange::Temporary => editor.rule.include_temporary_files = !editor.rule.include_temporary_files,
+            EditorChange::SampleEvent(event) => editor.sample_event = event,
+        }
+        editor.sample_result = None;
+        self.generation = self.generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn test_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return; };
+        let Some(sample) = editor.sample.clone() else { return; };
+        let request = SampleRequest { mount: self.mount, rule: editor.draft(cx), sample, event: editor.sample_event };
+        let Some(permit) = self.admission.admit() else { return; };
+        let receipt = self.receipt();
+        self.pending = Some(Pending::Sample);
+        let task = cx.background_executor().spawn(async move { evaluate_native_sample(request) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                if !view.finish(receipt, Pending::Sample, window, cx) { return; }
+                if let Some(editor) = &mut view.editor
+                    && result.request.matches(view.mount, &editor.draft(cx), editor.sample.as_ref(), editor.sample_event)
+                {
+                    editor.sample_result = Some(result);
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -529,7 +722,7 @@ impl HotFolderView {
         {
             return;
         }
-        if matches!(intent, Intent::Choose | Intent::Save) && !self.can_publish(window, cx) {
+        if matches!(intent, Intent::Choose | Intent::ChooseDestination | Intent::ChooseSample | Intent::TestSample | Intent::Save) && !self.can_publish(window, cx) {
             self.notice =
                 Some("Activate Hot Folder Manager and check that the plugin is enabled.".into());
             cx.notify();
@@ -544,7 +737,10 @@ impl HotFolderView {
                     self.editor = Some(Editor::new(snapshot.revision, window, cx));
                 }
             }
-            Intent::Choose => self.choose(window, cx),
+            Intent::Choose => self.choose(PickerTarget::Root, window, cx),
+            Intent::ChooseDestination => self.choose(PickerTarget::Destination, window, cx),
+            Intent::ChooseSample => self.choose(PickerTarget::Sample, window, cx),
+            Intent::TestSample => self.test_sample(window, cx),
             Intent::Save => self.save(window, cx),
             Intent::Cancel => self.editor = None,
             Intent::Reload if self.preview.is_none() => self.control(ControlKind::Reload, |driver| driver.reload(HotFolderCapabilityInputs::empty()), window, cx),
@@ -772,7 +968,7 @@ impl Render for HotFolderView {
         match self.pending {
             Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…")),
             // Keep the issued draft visible behind its modal directory chooser.
-            Some(Pending::Choose) | None => {}
+            Some(Pending::Choose) | Some(Pending::Sample) | None => {}
         }
         if let Some(message) = &self.notice {
             body = body.child(Label::new(message.clone()));
@@ -868,20 +1064,55 @@ impl Render for HotFolderView {
                 )
             };
             let stale = self.snapshot.as_ref().is_none_or(|s| s.revision != editor.expected_revision || s.is_write_blocked());
+            let receipt = self.receipt();
+            let change = |id: &'static str, label: &'static str, change: EditorChange, cx: &mut Context<Self>| {
+                Button::new(id).small().label(label).on_click(cx.listener(move |view, _, window, cx| {
+                    view.editor_change(receipt, change, window, cx);
+                }))
+            };
+            let draft = editor.draft(cx);
             let mut form = body
                 .child(Label::new(if editor.mode == EditorMode::New { "New disabled rule" } else { "Edit rule · saving disables it" }))
                 .child(input(&editor.name, "Rule name"))
                 .child(row("Watched directory", watched))
-                .child(row("Trigger", Label::new(match editor.rule.trigger { RuleTrigger::NewFile => "New file", RuleTrigger::ModifiedFile => "Modified file" })))
-                .child(row("Scope", Label::new(format!("{} · {} · {}", if editor.rule.include_subfolders { "Root and subfolders" } else { "Direct children" }, if editor.rule.include_temporary_files { "temporary files included" } else { "temporary files skipped" }, editor.rule.action.kind_name()))));
+                .child(row("Trigger", div().flex().gap_1()
+                    .child(change("hf-new-trigger", if editor.rule.trigger == RuleTrigger::NewFile { "✓ New file" } else { "New file" }, EditorChange::Trigger(RuleTrigger::NewFile), cx))
+                    .child(change("hf-mod-trigger", if editor.rule.trigger == RuleTrigger::ModifiedFile { "✓ Modified file" } else { "Modified file" }, EditorChange::Trigger(RuleTrigger::ModifiedFile), cx))))
+                .child(row("Scope", div().flex().flex_wrap().gap_1()
+                    .child(change("hf-subfolders", if editor.rule.include_subfolders { "✓ Include subfolders" } else { "Include subfolders" }, EditorChange::Subfolders, cx))
+                    .child(change("hf-temporary", if editor.rule.include_temporary_files { "✓ Include temporary files" } else { "Include temporary files" }, EditorChange::Temporary, cx))))
+                .child(input(&editor.glob, "Filename glob (* and ?)"))
+                .child(input(&editor.extensions, "Extensions (comma separated)"))
+                .child(input(&editor.interval, "Settle interval (ms)"))
+                .child(input(&editor.observations, "Stable observations"))
+                .child(input(&editor.timeout, "Settle timeout (ms)"))
+                .child(row("Action", div().flex().flex_wrap().gap_1()
+                    .child(change("hf-copy", if matches!(editor.rule.action, RuleAction::Copy { .. }) { "✓ Copy" } else { "Copy" }, EditorChange::Action(NativeActionChoice::Copy), cx))
+                    .child(change("hf-move", if matches!(editor.rule.action, RuleAction::Move { .. }) { "✓ Move" } else { "Move" }, EditorChange::Action(NativeActionChoice::Move), cx))
+                    .child(change("hf-rename", if matches!(editor.rule.action, RuleAction::Rename { .. }) { "✓ Rename" } else { "Rename" }, EditorChange::Action(NativeActionChoice::Rename), cx))));
             if matches!(editor.rule.action, RuleAction::Rename { .. }) {
                 form = form.child(input(&editor.prefix, "Rename prefix")).child(input(&editor.suffix, "Rename suffix"));
+            } else if let RuleAction::Copy { destination } | RuleAction::Move { destination } = &editor.rule.action {
+                form = form.child(row("Destination", div().flex().flex_wrap().gap_1()
+                    .child(directory_label(destination.display().to_string()))
+                    .child(self.button("hf-destination", "Choose destination…", Intent::ChooseDestination, cx))));
             } else {
-                form = form.child(row("Action", Label::new(match &editor.rule.action {
-                    RuleAction::Copy { destination } | RuleAction::Move { destination } => format!("{} → {}", editor.rule.action.kind_name(), destination.display()),
-                    _ => editor.rule.action.kind_name().to_owned(),
-                })));
+                form = form.child(Label::new(format!("Preserved external action: {} · unavailable in GPUI", editor.rule.action.kind_name())));
             }
+            form = form.child(row("Sample file", div().flex().flex_wrap().gap_1()
+                .child(directory_label(editor.sample.as_ref().map_or_else(|| "No sample selected".into(), |p| p.display().to_string())))
+                .child(self.button("hf-sample", "Choose sample…", Intent::ChooseSample, cx))))
+                .child(row("Sample event", div().flex().flex_wrap().gap_1()
+                    .child(change("hf-created", if editor.sample_event == HotFolderEventKind::Created { "✓ Created" } else { "Created" }, EditorChange::SampleEvent(HotFolderEventKind::Created), cx))
+                    .child(change("hf-modified", if editor.sample_event == HotFolderEventKind::Modified { "✓ Modified" } else { "Modified" }, EditorChange::SampleEvent(HotFolderEventKind::Modified), cx))
+                    .child(change("hf-renamed", if editor.sample_event == HotFolderEventKind::RenamedTo { "✓ Renamed to" } else { "Renamed to" }, EditorChange::SampleEvent(HotFolderEventKind::RenamedTo), cx))))
+                .child(self.button("hf-test-sample", "Test sample (read only)", Intent::TestSample, cx));
+            if let Some(result) = &editor.sample_result
+                && result.request.matches(self.mount, &draft, editor.sample.as_ref(), editor.sample_event)
+            {
+                form = form.child(Label::new(result.description.clone()));
+            }
+            if let Err(error) = draft.validate() { form = form.child(Label::new(format!("Validation: {error}"))); }
             if stale {
                 form = form.child(Label::new("Stored rules changed or are unavailable. Reload and reopen the rule before saving."))
                     .child(self.button("hotfolder-editor-reload", "Reload", Intent::Reload, cx));
@@ -1456,6 +1687,118 @@ mod tests {
             chosen_path(&rule, &fixture(std::path::Path::new("example")), path),
             None
         );
+    }
+
+    #[test]
+    fn native_action_switches_and_field_roundtrip_preserve_unedited_data() {
+        use super::{apply_editor_fields, select_native_action, NativeActionChoice};
+        use multi_launcher::hotfolder::{InclusiveU64Range, RuleTrigger};
+        let temp = tempfile::tempdir().unwrap();
+        let mut rule = fixture(temp.path());
+        rule.trigger = RuleTrigger::ModifiedFile;
+        rule.include_subfolders = true;
+        rule.include_temporary_files = true;
+        rule.conditions.size_bytes = Some(InclusiveU64Range { min: Some(2), max: None });
+        let id = rule.id.clone();
+        select_native_action(&mut rule, NativeActionChoice::Copy);
+        let destination = temp.path().join("destination");
+        rule.action = RuleAction::Copy { destination: destination.clone() };
+        select_native_action(&mut rule, NativeActionChoice::Move);
+        assert!(matches!(&rule.action, RuleAction::Move { destination: d } if *d == destination));
+        let result = apply_editor_fields(rule.clone(), "*.txt", "txt, md", "300", "4", "12000");
+        assert_eq!(result.id, id);
+        assert_eq!(result.trigger, RuleTrigger::ModifiedFile);
+        assert!(result.include_subfolders && result.include_temporary_files);
+        assert!(result.conditions == rule.conditions);
+        assert_eq!(result.filter.extensions, ["txt", "md"]);
+        assert_eq!(result.settle.sample_interval_ms, 300);
+        assert_eq!(result.settle.stable_observations, 4);
+        assert_eq!(result.settle.timeout_ms, 12000);
+        assert!(apply_editor_fields(rule.clone(), "", "", "bad", "4", "12000").validate().is_err());
+        select_native_action(&mut rule, NativeActionChoice::Rename);
+        assert!(matches!(rule.action, RuleAction::Rename { .. }));
+    }
+
+    #[test]
+    fn editor_action_switch_resets_only_when_entering_rename() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let runtime = Arc::new(Mutex::new(HotFolderRuntimeDriver::new(root, Arc::new(NativeActions))));
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let fixture_path = temp.path().to_owned();
+        let test_runtime = runtime.clone();
+        let _handle = app.open_window(size(px(800.), px(650.)), move |window, cx| {
+            let mut editor = Editor::from_rule(EditorMode::Existing, 1, fixture(&fixture_path), window, cx);
+            editor.select_action(NativeActionChoice::Rename, window, cx);
+            assert!(matches!(editor.draft(cx).action, RuleAction::Rename { prefix, .. } if prefix == "pre-"));
+            editor.select_action(NativeActionChoice::Copy, window, cx);
+            editor.select_action(NativeActionChoice::Move, window, cx);
+            editor.select_action(NativeActionChoice::Rename, window, cx);
+            assert!(matches!(editor.draft(cx).action, RuleAction::Rename { prefix, suffix } if prefix.is_empty() && suffix.is_empty()));
+            editor.prefix.update(cx, |input, cx| input.set_value("new-", window, cx));
+            editor.select_action(NativeActionChoice::Rename, window, cx);
+            assert!(matches!(editor.draft(cx).action, RuleAction::Rename { prefix, .. } if prefix == "new-"));
+            let extensions = (0..64).map(|i| format!("{i:02}{}", "x".repeat(30))).collect::<Vec<_>>();
+            editor.extensions.update(cx, |input, cx| input.set_value(extensions.join(", "), window, cx));
+            assert_eq!(editor.draft(cx).filter.extensions, extensions);
+            HotFolderView {
+                open: true, mount: MountIdentity { generation: 1, session_epoch: 1 },
+                resize_focus: cx.focus_handle(), focus: cx.focus_handle(), root: WeakEntity::new_invalid(),
+                admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,
+                preview: None, paused: false, snapshot: None, editor: Some(editor),
+                delete_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
+            }
+        });
+        let mut driver = runtime.lock().unwrap();
+        driver.shutdown_and_reap();
+        driver.join_reaper().unwrap();
+    }
+
+    #[test]
+    fn external_action_is_preserved_until_explicit_selection() {
+        use super::{edited_rule, select_native_action, NativeActionChoice};
+        let mut rule = fixture(std::path::Path::new("example"));
+        let fingerprint = serde_json::from_value(serde_json::json!("0".repeat(64))).unwrap();
+        rule.action = RuleAction::MkMacro { macro_id: 42, configuration_fingerprint: fingerprint };
+        let original = rule.action.clone();
+        let mut draft = edited_rule(rule, "Changed".into(), Some(("ignored".into(), "".into())));
+        assert!(draft.action == original);
+        select_native_action(&mut draft, NativeActionChoice::Copy);
+        assert!(matches!(draft.action, RuleAction::Copy { .. }));
+    }
+
+    #[test]
+    fn sample_preview_is_read_only_and_rejects_outside_or_stale_requests() {
+        use super::{evaluate_native_sample, HotFolderEventKind, MountIdentity, SampleRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("watch");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let sample = root.join("sample.txt");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&sample, b"unchanged").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        let mut rule = fixture(temp.path());
+        rule.watched_root = root;
+        rule.action = RuleAction::Move { destination: destination.clone() };
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let request = SampleRequest { mount, rule: rule.clone(), sample: sample.clone(), event: HotFolderEventKind::Created };
+        assert!(request.matches(mount, &rule, Some(&sample), HotFolderEventKind::Created));
+        assert!(!request.matches(MountIdentity { generation: 2, ..mount }, &rule, Some(&sample), HotFolderEventKind::Created));
+        assert!(!request.matches(mount, &rule, Some(&outside), HotFolderEventKind::Created));
+        assert!(!request.matches(mount, &rule, Some(&sample), HotFolderEventKind::Modified));
+        let mut changed = rule.clone();
+        changed.name.push('!');
+        assert!(!request.matches(mount, &changed, Some(&sample), HotFolderEventKind::Created));
+        let result = evaluate_native_sample(request.clone());
+        assert!(result.description.contains("Sample matches"));
+        let result = evaluate_native_sample(SampleRequest { sample: outside, ..request });
+        assert!(result.description.contains("outside"));
+        assert_eq!(std::fs::read(sample).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
     }
 
     #[test]

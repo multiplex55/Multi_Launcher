@@ -36,7 +36,7 @@ pub use model::{
     MAX_WATCHED_ROOTS, MetadataConditionResult, READY_LEASE_TIMEOUT_MS, RuleAction, RuleId,
     RuleTrigger, SettlePolicy, evaluate_rule_conditions,
 };
-pub(crate) use runtime::relative_path_beneath;
+pub use runtime::relative_path_beneath;
 pub use runtime::{
     HotFolderCandidateId, HotFolderDiagnostic, HotFolderDiagnosticKind, HotFolderEnableRequest,
     HotFolderFileEvidence, HotFolderLeaseDisposition, HotFolderReadyCandidate, HotFolderReadyLease,

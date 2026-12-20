@@ -2121,7 +2121,7 @@ fn allocate_candidate_id(core: &mut RuntimeCore) -> Option<HotFolderCandidateId>
     Some(HotFolderCandidateId(id))
 }
 
-pub(crate) fn relative_path_beneath(root: &Path, path: &Path) -> Option<PathBuf> {
+pub fn relative_path_beneath(root: &Path, path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }

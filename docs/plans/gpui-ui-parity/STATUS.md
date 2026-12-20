@@ -1,5 +1,12 @@
 # GPUI parity continuation status
 
+## Hot Folder action authoring and Explorer Tabs folder picker
+
+Base `7f67edead` matched GitLab. Hot Folder authoring supports typed Copy, Move and Rename, scope, trigger, filters, settling and extension controls, and checked destination selection. The full original rule and unsupported external actions are preserved. The read-only preview uses canonical sample metadata and condition, transform and capability checks without dispatch. Stale or unmounted receipts are rejected; enablement retains strong confirmation.
+
+Explorer Tabs adds searchable saved-folder selection with canonical snapshots and exact unique-entry revalidation against the current draft and mount. Labels, aliases, paths, ordering and dirty state are retained. Keyboard and Escape handling, close/remount retirement and hosted stale or duplicate requests are covered.
+
+Reviews cleared after correcting stale Rename inputs on same-kind switches and the extension bound of 4096. Focused verification passed 127/127 and the final warning-cleanup checks passed 2/2. [Receipts](VALIDATION_LOG.md#hot-folder-action-authoring-and-explorer-tabs-folder-picker). Native and visual verification and external Hot Folder dispatch remain pending. Coordinator acceptance remains pending.
 ## Hot Folder editing and Explorer Tabs saved-list operations
 
 Base `d3e5fa53a` (GitLab verified). Hot Folder edits clone the full original rule and preserve untouched fields. Edits and undo explicitly disable the rule. Delete confirmation checks snapshot, ID and revision, rejects stale or unknown state, and preserves the manager on Cancel or Escape. Only acknowledged deletion permits undo.
