@@ -385,16 +385,12 @@ impl Render for FolderSizeView {
         if show_report {
             panel = panel.child(Label::new(format!("{} · {}", session_status_label(snapshot.status()),
                 if self.report_recursive { "Including subfolders" } else { "Top folder only" })));
-            if let Some(progress) = snapshot.progress().filter(|_| snapshot.result().is_none() || snapshot.status() == FolderSizeSessionStatus::Cancelled) {
-                panel = panel.child(Label::new(format!("{} bytes · {} files · {} directories scanned · {} inaccessible · {} excluded",
-                    progress.total_logical_bytes(), progress.files_seen(), progress.directories_scanned(), progress.inaccessible_entries(),
-                    progress.reparse_entries_excluded() + progress.cloud_placeholders_excluded())));
-            }
-            if let Some(result) = snapshot.result().filter(|_| snapshot.result_is_current()) {
-                let summary = result.summary();
-                panel = panel.child(Label::new(format!("{} bytes · {} files · {} directories scanned · {} inaccessible · {} excluded · {} issues",
-                    result.total_logical_bytes(), summary.files_seen(), summary.directories_scanned(), summary.inaccessible_entries(),
-                    summary.reparse_entries_excluded() + summary.cloud_placeholders_excluded(), summary.issue_count())));
+            if let Some(projection) = self.report_ui.report.projection()
+                .filter(|projection| self.session.publication_guard().is_current(projection.key())) {
+                let counts = projection.counts();
+                panel = panel.child(Label::new(format!("{} bytes · {} entries · {} files · {} directories scanned · {} inaccessible · {} excluded · {} issues",
+                    projection.total_logical_bytes(), counts.entries(), counts.files(), counts.scanned(), counts.inaccessible(),
+                    counts.reparse() + counts.cloud(), counts.issues())).id("folder-size-report-summary"));
             }
             if let Some(error) = snapshot.error() { panel = panel.child(Label::new(format!("Scan failed: {error}"))); }
             // Dock stages the attached mount while the native window is still retiring.

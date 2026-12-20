@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::folder_size::report::{FolderSizeProjection, FolderSizeReport, KindFilter, ProjectionKey, SortColumn, SortDirection};
-use multi_launcher::folder_size::FolderSizeEntryKind;
+use multi_launcher::folder_size::{FolderSizeEntryKind, FolderSizeIssueKind, FolderSizeStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { Table, Treemap, Both }
@@ -13,15 +13,18 @@ pub(super) struct ReportUi {
     mode: Mode,
     width: f32,
     scroll: gpui_kit::ListState,
+    details_open: bool,
+    details_scroll: gpui_kit::ScrollHandle,
     tile_generation: Option<u64>,
     tile_focus: HashMap<usize, FocusHandle>,
     pub(super) menu: Option<super::actions::Menu>,
     pub(super) menu_serial: u64,
 }
-impl ReportUi { pub(super) fn reset_host(&mut self) { self.width = 0.0; self.tile_focus.clear(); self.menu = None; self.menu_serial = self.menu_serial.wrapping_add(1); } }
+impl ReportUi { pub(super) fn reset_host(&mut self) { self.width = 0.0; self.tile_focus.clear(); self.menu = None; self.menu_serial = self.menu_serial.wrapping_add(1); self.details_scroll = gpui_kit::ScrollHandle::new(); } }
 impl Default for ReportUi {
     fn default() -> Self { Self { report: FolderSizeReport::default(), mode: Mode::Table, width: 0.0,
         scroll: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(260.0)),
+        details_open: false, details_scroll: gpui_kit::ScrollHandle::new(),
         tile_generation: None, tile_focus: HashMap::new(), menu: None, menu_serial: 0 } }
 }
 
@@ -65,11 +68,24 @@ impl Receipt {
 
 #[cfg(test)]
 mod tests {
-    use super::{report_receipt_current, retain_mounted_focus, Mode, ReportUi};
+    use super::{issue_lines, report_receipt_current, retain_mounted_focus, Mode, ReportUi};
     use multi_launcher::batch_rename::ExplicitDirectoryRoot;
     use multi_launcher::folder_size::report::KindFilter;
     use multi_launcher::folder_size::FolderSizeSession;
+    use multi_launcher::folder_size::FolderSizeIssueKind;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn issue_details_preserve_path_kind_message_and_truncation() {
+        let issues = vec![
+            (Some(std::path::PathBuf::from("example")), FolderSizeIssueKind::Inaccessible, "access denied".into()),
+            (None, FolderSizeIssueKind::ResourceLimit, "entry limit".into()),
+        ];
+        let (lines, notice) = issue_lines(&issues, true);
+        assert_eq!(lines, ["example: access denied", "Resource limit: entry limit"]);
+        assert_eq!(notice, Some("Some issue details were omitted by the scanner."));
+        assert_eq!(issue_lines(&[], false), (Vec::new(), None));
+    }
 
     #[test]
     fn tile_focus_cache_keeps_only_mounted_rows() {
@@ -100,6 +116,8 @@ mod tests {
         ui.report.sync(&view, Some(&root), Some(&root));
         ui.report.sync_visible_rows();
         let key = ui.report.projection().unwrap().key();
+        let publication = session.publication_guard();
+        assert!(publication.is_current(key));
         let row = ui.report.visible_rows().unwrap()[0];
         assert!(ui.report.select(key.generation(), row));
         for mode in [Mode::Treemap, Mode::Both, Mode::Table] {
@@ -112,6 +130,7 @@ mod tests {
         assert!(!report_receipt_current(&ui.report, key, None, KindFilter::All, Some(row)));
         assert!(!report_receipt_current(&ui.report, key, None, KindFilter::Folders, Some(row)));
         session.refresh(root.clone(), true).unwrap();
+        assert!(!publication.is_current(key));
         let next = loop {
             let view = session.view();
             if view.result_is_current() && view.generation() != key.generation() { break view; }
@@ -233,7 +252,80 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
     } else {
         view.report_ui.tile_focus.clear();
     }
-    panel.child(outputs).children(menu).into_any_element()
+    let details = render_details(view, cx, &receipt);
+    panel.child(details).child(outputs).children(menu).into_any_element()
+}
+
+fn issue_label(kind: FolderSizeIssueKind) -> &'static str {
+    match kind {
+        FolderSizeIssueKind::Inaccessible => "Inaccessible",
+        FolderSizeIssueKind::UnsupportedIdentity => "Unsupported identity",
+        FolderSizeIssueKind::ReparsePointExcluded => "Reparse point excluded",
+        FolderSizeIssueKind::RootChanged => "Root changed",
+        FolderSizeIssueKind::ParentChanged => "Parent changed",
+        FolderSizeIssueKind::PathEscapedRoot => "Path escaped root",
+        FolderSizeIssueKind::InvalidEntry => "Invalid entry",
+        FolderSizeIssueKind::ResourceLimit => "Resource limit",
+        FolderSizeIssueKind::AccountingOverflow => "Accounting overflow",
+    }
+}
+
+fn issue_text(path: Option<&std::path::Path>, kind: FolderSizeIssueKind, message: &str) -> String {
+    match path {
+        Some(path) => format!("{}: {message}", path.display()),
+        None => format!("{}: {message}", issue_label(kind)),
+    }
+}
+
+fn issue_lines(issues: &[(Option<std::path::PathBuf>, FolderSizeIssueKind, String)], truncated: bool) -> (Vec<String>, Option<&'static str>) {
+    let lines = issues.iter().map(|(path, kind, message)| issue_text(path.as_deref(), *kind, message)).collect();
+    (lines, truncated.then_some("Some issue details were omitted by the scanner."))
+}
+
+#[inline(never)]
+fn render_details(view: &FolderSizeView, cx: &mut Context<FolderSizeView>, receipt: &Receipt) -> AnyElement {
+    if !view.session.publication_guard().is_current(receipt.key) {
+        return Empty.into_any_element();
+    }
+    let Some(projection) = view.report_ui.report.projection().filter(|p| p.key() == receipt.key) else {
+        return Empty.into_any_element();
+    };
+    let issued = receipt.clone();
+    let mut section = div().flex().flex_col().gap_1().child(
+        Button::new("folder-size-scan-details").label(if view.report_ui.details_open { "Hide scan details" } else { "Scan details" })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if issued.current(view, window, cx) && view.session.publication_guard().is_current(issued.key) {
+                    view.report_ui.details_open = !view.report_ui.details_open;
+                    cx.notify();
+                }
+            })));
+    if view.report_ui.details_open {
+        let counts = projection.counts();
+        let mut body = div().id("folder-size-scan-details-body").flex().flex_col().gap_1()
+            .max_h(px(160.0)).overflow_y_scroll().track_scroll(&view.report_ui.details_scroll)
+            .child(Label::new(format!("{} files · {} directories seen · {} enumerated", counts.files(), counts.directories(), counts.scanned())).id("folder-size-details-counts"))
+            .child(Label::new(format!("Skipped: {} reparse, {} cloud, {} inaccessible", counts.reparse(), counts.cloud(), counts.inaccessible())).id("folder-size-details-skipped"));
+        if let Some(admitted) = counts.directories_admitted() {
+            body = body.child(Label::new(format!("{admitted} directories admitted")).id("folder-size-details-admitted"));
+        }
+        if let Some(status) = projection.status() {
+            body = body.child(Label::new(match status {
+                FolderSizeStatus::Complete => "Result complete.",
+                FolderSizeStatus::Partial => "Partial result: incomplete branches are marked below.",
+                FolderSizeStatus::Cancelled => "Cancelled: showing verified entries only.",
+                FolderSizeStatus::Failed => "Failed: verified subtotal is retained.",
+            }).id("folder-size-details-status"));
+        }
+        let (issues, notice) = issue_lines(projection.issues(), counts.issues_truncated());
+        if let Some(notice) = notice {
+            body = body.child(Label::new(notice).id("folder-size-details-truncated"));
+        }
+        for (index, issue) in issues.into_iter().enumerate() {
+            body = body.child(Label::new(issue).id(("folder-size-issue", index)));
+        }
+        section = section.child(body);
+    }
+    section.into_any_element()
 }
 
 #[inline(never)]

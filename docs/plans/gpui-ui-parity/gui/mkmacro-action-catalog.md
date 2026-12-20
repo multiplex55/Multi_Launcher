@@ -8,3 +8,7 @@ G19 owns `mkmacro-action-catalog`, titled Add Action. The current [MkMacro](mkma
 | MK-ACTION-CATALOG-02 | A configurable descriptor stages only its typed child draft. Current Apply belongs to the Action Editor. Cancel preserves macro and catalog, and invalid/unsupported/retired requests do not alter the draft. |
 
 Select `configurable_catalog_selection_is_transactional_and_keeps_catalog_state`, `cancelling_catalog_editor_preserves_macro_and_catalog` and `native_catalog_opens_editor_and_commits_one_action`. The paired replay verifies independent GPUI Add Action and native rehost, the retained Delay filter, Timing → Delay, and child Cancel returning to the catalog. Broader action search, remaining descriptors and selection scopes remain open. [Paired Windows evidence](../evidence/visual/mkmacro/README.md#gpui-independent-child-hosts)
+
+### Window state actions
+
+Minimize, Maximize and Restore open distinct typed drafts with stock defaults. WindowMoveResize uses the typed action editor. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)

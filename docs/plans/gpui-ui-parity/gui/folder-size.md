@@ -33,3 +33,7 @@ The ordinary toolbar now groups scan controls, checked effects and Include subfo
 The Windows replay verified Reveal in Explorer from the anchored row menu after Dock. Explorer selected exactly the synthetic 5-byte file. Native Copy remains pending an isolated clipboard. [Validation](../VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal)
 
 The Scan, Refresh and Cancel controls now have matched staged, completed and active Windows behavior. GPUI retains the canonical queued refresh and frozen subtotal. Fresh native dimensions and the separate stock cancellation banner remain open. [Paired evidence](../evidence/visual/folder-size/README.md#paired-scan-refresh-and-cancel)
+
+### Scan details
+
+The current publication supplies expandable, bounded scan issue details and entry/issue counts. Path-bearing issues use the stock path and message, while pathless issues show the kind. Retired publications cannot supply details. Native and visual verification remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)

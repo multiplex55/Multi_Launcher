@@ -49,8 +49,7 @@ enum Selection {
 }
 
 fn window_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload, count: usize) -> bool {
-    matches!(payload, action_draft::Payload::Window { kind: current, wait, .. }
-        if *current == kind && count == if wait.is_some() { 6 } else { 4 })
+    payload.window_picker_shape() == Some((kind, count))
 }
 
 impl Slot {
@@ -121,6 +120,36 @@ impl Slot {
 mod window_slot_tests {
     use super::{action_draft::{Kind, Payload}, window_slot_matches};
 
+    #[::core::prelude::v1::test]
+    fn picker_rejects_retired_and_rehosted_native_mounts() {
+        use super::{picker_mount_current, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let original = owner.attach();
+        assert!(picker_mount_current(&original, &original));
+        let rehosted = owner.attach();
+        assert!(!picker_mount_current(&original, &original));
+        assert!(!picker_mount_current(&rehosted, &original));
+        assert!(picker_mount_current(&rehosted, &rehosted));
+        assert!(!picker_mount_current(&rehosted, &MountOwner::default().attach()));
+        owner.retire();
+        assert!(!picker_mount_current(&rehosted, &rehosted));
+    }
+
+    #[::core::prelude::v1::test]
+    fn move_state_picker_rejects_changed_kind_and_field_shape() {
+        use multi_launcher::mkmacro::MkWindowState;
+        let movement = Payload::from_action(Kind::WindowMoveResize.default_action()).unwrap();
+        assert!(window_slot_matches(Kind::WindowMoveResize, &movement, 8));
+        assert!(!window_slot_matches(Kind::WindowMoveResize, &movement, 4));
+        assert!(!window_slot_matches(Kind::WindowMinimize, &movement, 8));
+
+        let mut state = Payload::from_action(Kind::WindowMinimize.default_action()).unwrap();
+        assert!(window_slot_matches(Kind::WindowMinimize, &state, 4));
+        assert!(state.select_window_state(MkWindowState::Maximize));
+        assert!(!window_slot_matches(Kind::WindowMinimize, &state, 4));
+        assert!(window_slot_matches(Kind::WindowMaximize, &state, 4));
+    }
+
     #[test]
     fn window_picker_rejects_changed_action_or_field_shape() {
         let activate = Payload::from_action(Kind::WindowActivate.default_action()).unwrap();
@@ -144,10 +173,13 @@ struct Destination {
     fields: Vec<Entity<InputState>>,
 }
 
+fn picker_mount_current(current: &utility_mount::MountReceipt, expected: &utility_mount::MountReceipt) -> bool {
+    current.is_current() && current.matches(expected)
+}
+
 impl Destination {
     fn current(&self, picker: EntityId, pane: &Pane, app: &App) -> bool {
-        pane.mount.is_current()
-            && pane.mount.matches(&self.mount)
+        picker_mount_current(&pane.mount, &self.mount)
             && pane.host.window_id() == self.host.window_id()
             && pane.receipt == self.receipt
             && pane.picker_parent_interactive(app)
@@ -204,11 +236,11 @@ pub(super) struct Picker {
 
 impl Pane {
     pub(super) fn window_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Editor { payload: action_draft::Payload::Window { kind, wait, .. }, fields, .. }) = &self.editor else {
+        let Some(Editor { payload, fields, .. }) = &self.editor else {
             return Empty.into_any_element();
         };
+        let Some((kind, _)) = payload.window_picker_shape() else { return Empty.into_any_element(); };
         let enabled = self.interactive(cx);
-        let kind = *kind;
         let mut form = div().id("mkmacro-window-action").flex().flex_col().gap_2()
             .child(Label::new("Window").id("mkmacro-window-action-title"))
             .children([(0, "Executable"), (1, "Title contains"), (2, "Title regex"), (3, "Class")]
@@ -224,10 +256,81 @@ impl Pane {
             form = form.child(Label::new("Title regex takes precedence over Title contains.")
                 .id("mkmacro-window-action-regex-help").text_sm());
         }
-        if wait.is_some() {
+        if matches!(payload, action_draft::Payload::Window { wait: Some(_), .. }) {
             form = form.child(Self::click_input(fields, 4, "Timeout (ms)", 165., enabled))
                 .child(Label::new("0 = wait forever").id("mkmacro-window-action-timeout-help").text_sm())
                 .child(Self::click_input(fields, 5, "Poll (ms)", 165., enabled));
+        }
+        if matches!(payload, action_draft::Payload::WindowMoveResize(_)) {
+            form = form.child(self.window_move_pair_fields(true, enabled, cx))
+                .child(self.window_move_pair_fields(false, enabled, cx));
+        }
+        if let Some(state) = payload.window_state() {
+            let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+            let draft = editor.comment.entity_id();
+            let receipt = self.receipt;
+            let mount = self.mount.clone();
+            let owner = cx.weak_entity();
+            form = form.child(Label::new("Window state").id("mkmacro-window-state-label"))
+                .child(div().flex().gap_1().children([
+                    ("mkmacro-window-minimize", "Minimize", multi_launcher::mkmacro::MkWindowState::Minimize),
+                    ("mkmacro-window-maximize", "Maximize", multi_launcher::mkmacro::MkWindowState::Maximize),
+                    ("mkmacro-window-restore", "Restore", multi_launcher::mkmacro::MkWindowState::Restore),
+                ].into_iter().map(|(id, label, choice)| {
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    Button::new(id).label(label).selected(state == choice).disabled(!enabled)
+                        .on_click(move |_, window, app| {
+                            let _ = owner.update(app, |pane, cx| {
+                                if pane.receipt != receipt || !mount.matches(&pane.mount)
+                                    || !pane.in_host(window) || !pane.interactive(cx) { return; }
+                                let Some(editor) = pane.editor.as_mut() else { return; };
+                                if editor.comment.entity_id() != draft { return; }
+                                if editor.payload.window_state() == Some(state)
+                                    && editor.payload.select_window_state(choice) {
+                                    editor.error = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                })));
+        }
+        form.into_any_element()
+    }
+
+    fn window_move_pair_fields(&self, moving: bool, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let fields = &editor.fields;
+        let start = if moving { 4 } else { 6 };
+        let active = !fields[start].read(cx).value().is_empty() || !fields[start + 1].read(cx).value().is_empty();
+        let receipt = self.receipt;
+        let mount = self.mount.clone();
+        let draft = editor.comment.entity_id();
+        let owner = cx.weak_entity();
+        let button = Button::new(if moving { "mkmacro-window-move-toggle" } else { "mkmacro-window-resize-toggle" })
+            .label(if moving { "Move" } else { "Resize" }).selected(active).disabled(!enabled)
+            .on_click(move |_, window, app| {
+                let _ = owner.update(app, |pane, cx| {
+                    if pane.receipt != receipt || !mount.matches(&pane.mount)
+                        || !pane.in_host(window) || !pane.interactive(cx) { return; }
+                    let Some(editor) = pane.editor.as_mut() else { return; };
+                    if editor.comment.entity_id() != draft
+                        || !matches!(editor.payload, action_draft::Payload::WindowMoveResize(_)) { return; }
+                    let active = !editor.fields[start].read(cx).value().is_empty()
+                        || !editor.fields[start + 1].read(cx).value().is_empty();
+                    let values = if active { ["", ""] } else if moving { ["0", "0"] } else { ["1200", "800"] };
+                    for (field, value) in editor.fields[start..start + 2].iter().zip(values) {
+                        field.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                    editor.error = None;
+                    cx.notify();
+                });
+            });
+        let mut form = div().flex().flex_col().gap_1().child(button);
+        if active {
+            let labels = if moving { ["X", "Y"] } else { ["Width", "Height"] };
+            form = form.child(Self::click_input(fields, start, labels[0], 120., enabled))
+                .child(Self::click_input(fields, start + 1, labels[1], 120., enabled));
         }
         form.into_any_element()
     }

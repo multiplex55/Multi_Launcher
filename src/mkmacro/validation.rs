@@ -700,45 +700,8 @@ fn analyze_document_with_context(
                 MkAction::WindowState { matcher: x, .. } => matcher(x, m.id, sid, &mut out),
                 MkAction::WindowMoveResize(p) => {
                     matcher(&p.matcher, m.id, sid, &mut out);
-                    match (p.x, p.y) {
-                        (Some(_), Some(_)) | (None, None) => {}
-                        _ => push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "incomplete_window_move",
-                            "Move requires both X and Y",
-                        ),
-                    }
-                    match (p.width, p.height) {
-                        (Some(w), Some(h)) => {
-                            if w == 0 || h == 0 {
-                                push(
-                                    &mut out,
-                                    m.id,
-                                    sid,
-                                    "invalid_window_resize",
-                                    "Resize Width and Height must be at least 1",
-                                );
-                            }
-                        }
-                        (None, None) => {}
-                        _ => push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "incomplete_window_resize",
-                            "Resize requires both Width and Height",
-                        ),
-                    }
-                    if p.x.is_none() && p.y.is_none() && p.width.is_none() && p.height.is_none() {
-                        push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "empty_window_move_resize",
-                            "Enable Move or Resize",
-                        );
+                    for (code, message) in window_move_resize_errors(p) {
+                        push(&mut out, m.id, sid, code, message);
                     }
                 }
                 MkAction::ImageFind(p) | MkAction::ImageClick(p) => {
@@ -2431,6 +2394,25 @@ mod optional_wait_validation_tests {
 pub struct MatcherValidationError {
     pub code: &'static str,
     pub message: String,
+}
+
+/// Validate the optional move and resize pairs without accessing a native window.
+pub fn window_move_resize_errors(p: &MkWindowMoveResizePayload) -> Vec<(&'static str, &'static str)> {
+    let mut errors = Vec::new();
+    if p.x.is_some() != p.y.is_some() {
+        errors.push(("incomplete_window_move", "Move requires both X and Y"));
+    }
+    match (p.width, p.height) {
+        (Some(w), Some(h)) if w == 0 || h == 0 =>
+            errors.push(("invalid_window_resize", "Resize Width and Height must be at least 1")),
+        (Some(_), None) | (None, Some(_)) =>
+            errors.push(("incomplete_window_resize", "Resize requires both Width and Height")),
+        _ => {}
+    }
+    if p.x.is_none() && p.y.is_none() && p.width.is_none() && p.height.is_none() {
+        errors.push(("empty_window_move_resize", "Enable Move or Resize"));
+    }
+    errors
 }
 
 /// Checks matcher configuration without a window snapshot or GUI dependency.

@@ -566,7 +566,7 @@ impl Pane {
                 )
             })
             .collect();
-        if matches!(editor.payload, action_draft::Payload::Window { .. }) {
+        if editor.payload.window_picker_shape().is_some() {
             for (index, other) in [(1, 2), (2, 1)] {
                 self.click_matcher_observers.push(cx.subscribe_in(
                     &editor.fields[index],
@@ -580,7 +580,7 @@ impl Pane {
                             return;
                         }
                         let Some(editor) = pane.editor.as_mut() else { return; };
-                        if !matches!(editor.payload, action_draft::Payload::Window { .. })
+                        if editor.payload.window_picker_shape().is_none()
                             || source.entity_id() != editor.fields[index].entity_id()
                         {
                             return;
@@ -2842,7 +2842,7 @@ impl Pane {
                             "This legacy action is unavailable for editing; its saved payload is preserved.",
                         ))
                         .into_any_element()
-                } else if matches!(delay.payload, action_draft::Payload::Window { .. }) {
+                } else if delay.payload.window_picker_shape().is_some() {
                     self.window_action_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::LauncherCommand(_)) {
                     self.launcher_command_fields(cx)

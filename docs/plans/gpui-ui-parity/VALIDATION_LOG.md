@@ -1,5 +1,10 @@
 # Validation log
 
+## Folder Size scan details and MkMacro window state
+
+Static reviews cleared after stock issue wording and count corrections. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(folder_size) | test(mkmacro::action_draft) | test(mkmacro::children::window_picker) | test(window_matcher) | test(mkmacro::validation)'` passed 167/167, exit 0, with 11277 skipped. Run `511afaf7-d362-4e91-92c6-87baf91e15f5` took 7m19s to build and 10.982s to execute. Log `gpui-folder-move-state-verification.log`.
+
+Tests cover current publication details and retirement, typed window move/resize and state defaults, optional fields, validation, and guarded picker delivery. Native and visual verification remains pending. Read-only inspection confirmed PID 28184 held the stable executable. Its ownership was unknown and it was preserved. No native build or launch ran.
 ## Interrupted File Operations and MkMacro clipboard write
 
 Base `c2a734ccd` matched GitLab. Reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(file_operations_center) | test(transfer_jobs_durable_order_restart_and_explicit_discard) | test(shutdown_settles_unstarted_history_request) | test(mkmacro::action_draft) | test(clipboard_write)'` passed 62/62, exit 0, run `63b7d12f-775c-4569-a8a5-0b62d2414656`. Build 14m19s, execution 3.796s. Initial test attribute recursion was corrected and shared diagnostics narrowly exposed.

@@ -90,11 +90,37 @@ use multi_launcher::mkmacro::{
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
     MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload, MkPromptInputPayload,
     MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
-    MkTextPayload, MkValue, MkValueSource, MkWriteClipboardTextPayload, MkWaitOptions, MkWindowMatcher, MkWindowPayload, ScreenRect,
+    MkTextPayload, MkValue, MkValueSource, MkWriteClipboardTextPayload, MkWaitOptions, MkWindowMatcher, MkWindowPayload, MkWindowMoveResizePayload, MkWindowState, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_wait_options, validate_window_matcher,
     variables::validate_variable_name,
 };
+
+fn window_matcher_values(matcher: &MkWindowMatcher) -> Vec<String> {
+    vec![matcher.process.clone().unwrap_or_default(), matcher.title.clone().unwrap_or_default(),
+        matcher.title_regex.clone().unwrap_or_default(), matcher.class.clone().unwrap_or_default()]
+}
+
+fn compose_window_matcher(original: &MkWindowMatcher, fields: &[&str]) -> Result<MkWindowMatcher, &'static str> {
+    if fields.len() != 4 { return Err("Window fields changed."); }
+    fn update(original: &mut Option<String>, text: &str) -> bool {
+        if original.as_deref().unwrap_or_default() == text { return false; }
+        *original = if text.is_empty() { None } else { Some(text.to_owned()) };
+        true
+    }
+    let mut matcher = original.clone();
+    update(&mut matcher.process, fields[0]);
+    let title_changed = update(&mut matcher.title, fields[1]);
+    let regex_changed = update(&mut matcher.title_regex, fields[2]);
+    update(&mut matcher.class, fields[3]);
+    if title_changed && matcher.title.is_some() { matcher.title_regex = None; }
+    else if regex_changed && matcher.title_regex.is_some() { matcher.title = None; }
+    validate_window_matcher(&matcher).map_err(|error| match error.code {
+        "invalid_regex" => "Window title regex is invalid.",
+        _ => "Enter at least one non-whitespace window criterion.",
+    })?;
+    Ok(matcher)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct StepSettings {
@@ -174,6 +200,10 @@ pub(super) enum Kind {
     WindowActivate,
     WindowClose,
     WindowWait,
+    WindowMoveResize,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
     SetVariable,
     UnsetVariable,
     PromptInput,
@@ -203,7 +233,7 @@ pub(super) const WRITE_CLIPBOARD_DESCRIPTION: &str = "Write literal text or a St
 pub(super) const READ_CLIPBOARD_DESCRIPTION: &str = "Read the current clipboard text into a String variable";
 
 impl Kind {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 37] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -237,6 +267,10 @@ impl Kind {
         Self::WindowActivate,
         Self::WindowClose,
         Self::WindowWait,
+        Self::WindowMoveResize,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -273,6 +307,10 @@ impl Kind {
             Self::WindowActivate => 30,
             Self::WindowClose => 31,
             Self::WindowWait => 32,
+            Self::WindowMoveResize => 33,
+            Self::WindowMinimize => 34,
+            Self::WindowMaximize => 35,
+            Self::WindowRestore => 36,
         }
     }
     pub fn name(self) -> &'static str {
@@ -299,6 +337,10 @@ impl Kind {
             Self::WindowActivate => "Activate Window",
             Self::WindowClose => "Close Window",
             Self::WindowWait => "Wait for Window",
+            Self::WindowMoveResize => "Move / Resize Window",
+            Self::WindowMinimize => "Minimize Window",
+            Self::WindowMaximize => "Maximize Window",
+            Self::WindowRestore => "Restore Window",
             Self::SetVariable => "Set Variable",
             Self::UnsetVariable => "Unset Variable",
             Self::Return => "Return",
@@ -336,6 +378,12 @@ impl Kind {
             MkAction::WindowActivate(_) => Some(Self::WindowActivate),
             MkAction::WindowClose(_) => Some(Self::WindowClose),
             MkAction::WindowWait(_) => Some(Self::WindowWait),
+            MkAction::WindowMoveResize(_) => Some(Self::WindowMoveResize),
+            MkAction::WindowState { state, .. } => Some(match state {
+                MkWindowState::Minimize => Self::WindowMinimize,
+                MkWindowState::Maximize => Self::WindowMaximize,
+                MkWindowState::Restore => Self::WindowRestore,
+            }),
             MkAction::SetVariable { .. } => Some(Self::SetVariable),
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             MkAction::PromptInput(_) => Some(Self::PromptInput),
@@ -364,6 +412,18 @@ impl Kind {
                     _ => MkAction::WindowWait(payload),
                 }
             }
+            Self::WindowMoveResize => MkAction::WindowMoveResize(MkWindowMoveResizePayload {
+                matcher: MkWindowMatcher { title: Some("Window".into()), ..Default::default() },
+                x: Some(0), y: Some(0), width: None, height: None,
+            }),
+            Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore => MkAction::WindowState {
+                matcher: MkWindowMatcher { title: Some("Window".into()), ..Default::default() },
+                state: match self {
+                    Self::WindowMinimize => MkWindowState::Minimize,
+                    Self::WindowMaximize => MkWindowState::Maximize,
+                    _ => MkWindowState::Restore,
+                },
+            },
             Self::Delay => MkAction::Delay(MkDelayPayload::default()),
             Self::WaitUntil => MkAction::WaitUntil {
                 condition: MkCondition::All { conditions: vec![] },
@@ -448,7 +508,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
-            Self::WindowActivate | Self::WindowClose | Self::WindowWait => "Windows",
+            Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable | Self::PromptInput | Self::ReadClipboardText | Self::WriteClipboardText => "Variables",
@@ -956,6 +1016,8 @@ pub(super) enum Payload {
     While(multi_launcher::mkmacro::MkCondition),
     WaitUntil { condition: MkCondition, wait: MkWaitOptions },
     Window { kind: Kind, matcher: MkWindowMatcher, wait: Option<MkWaitOptions> },
+    WindowMoveResize(MkWindowMoveResizePayload),
+    WindowState { kind: Kind, matcher: MkWindowMatcher, state: MkWindowState },
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -1050,6 +1112,8 @@ impl Payload {
                 kind, matcher: payload.matcher, wait: payload.wait,
             },
             MkAction::WindowClose(matcher) => Self::Window { kind, matcher, wait: None },
+            MkAction::WindowMoveResize(payload) => Self::WindowMoveResize(payload),
+            MkAction::WindowState { matcher, state } => Self::WindowState { kind, matcher, state },
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             MkAction::SetVariable { name, value } => Self::SetVariable { name, value },
@@ -1103,6 +1167,17 @@ impl Payload {
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
             Self::If(_) | Self::While(_) => Vec::new(),
+            Self::WindowMoveResize(payload) => {
+                let mut values = window_matcher_values(&payload.matcher);
+                values.extend([
+                    payload.x.map(|v| v.to_string()).unwrap_or_default(),
+                    payload.y.map(|v| v.to_string()).unwrap_or_default(),
+                    payload.width.map(|v| v.to_string()).unwrap_or_default(),
+                    payload.height.map(|v| v.to_string()).unwrap_or_default(),
+                ]);
+                values
+            }
+            Self::WindowState { matcher, .. } => window_matcher_values(matcher),
             Self::Window { matcher, wait, .. } => {
                 let mut values = vec![
                     matcher.process.clone().unwrap_or_default(),
@@ -1151,6 +1226,34 @@ impl Payload {
                 MkValueSource::Variable { name } | MkValueSource::Literal(MkValue::String(name)) => name.clone(),
                 _ => String::new(),
             }],
+        }
+    }
+
+    pub fn window_picker_shape(&self) -> Option<(Kind, usize)> {
+        match self {
+            Self::Window { kind, wait, .. } => Some((*kind, if wait.is_some() { 6 } else { 4 })),
+            Self::WindowMoveResize(_) => Some((Kind::WindowMoveResize, 8)),
+            Self::WindowState { kind, .. } => Some((*kind, 4)),
+            _ => None,
+        }
+    }
+
+    pub fn window_state(&self) -> Option<MkWindowState> {
+        match self { Self::WindowState { state, .. } => Some(*state), _ => None }
+    }
+
+    pub fn select_window_state(&mut self, selected: MkWindowState) -> bool {
+        match self {
+            Self::WindowState { kind, state, .. } if *state != selected => {
+                *state = selected;
+                *kind = match selected {
+                    MkWindowState::Minimize => Kind::WindowMinimize,
+                    MkWindowState::Maximize => Kind::WindowMaximize,
+                    MkWindowState::Restore => Kind::WindowRestore,
+                };
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1275,7 +1378,7 @@ impl Payload {
                     | Kind::If
                     | Kind::While
                     | Kind::WaitUntil
-                    | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait
+                    | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
                     | Kind::UnsetVariable
                     | Kind::PromptInput
@@ -1405,29 +1508,36 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::WindowMoveResize(original) => {
+                if fields.len() != 8 { return Err("Window move fields changed."); }
+                let matcher = compose_window_matcher(&original.matcher, &fields[..4])?;
+                let signed = |s: &str| -> Result<Option<i32>, &'static str> {
+                    if s.is_empty() { Ok(None) } else {
+                        s.trim().parse().map(Some).map_err(|_| "Enter signed whole numbers for X and Y.")
+                    }
+                };
+                let size = |s: &str| -> Result<Option<u32>, &'static str> {
+                    if s.is_empty() { Ok(None) } else {
+                        s.trim().parse().map(Some).map_err(|_| "Enter whole numbers for Width and Height.")
+                    }
+                };
+                let payload = MkWindowMoveResizePayload {
+                    matcher, x: signed(fields[4])?, y: signed(fields[5])?,
+                    width: size(fields[6])?, height: size(fields[7])?,
+                };
+                if let Some((_, message)) = multi_launcher::mkmacro::validation::window_move_resize_errors(&payload).first() {
+                    return Err(*message);
+                }
+                Ok(MkAction::WindowMoveResize(payload))
+            }
+            Self::WindowState { matcher, state, .. } => {
+                let matcher = compose_window_matcher(matcher, fields)?;
+                Ok(MkAction::WindowState { matcher, state: *state })
+            }
             Self::Window { kind, matcher, wait } => {
                 let expected = if wait.is_some() { 6 } else { 4 };
                 if fields.len() != expected { return Err("Window fields changed."); }
-                // Preserve explicitly empty optional fields until the corresponding input is edited.
-                fn update(original: &mut Option<String>, text: &str) -> bool {
-                    if original.as_deref().unwrap_or_default() == text { return false; }
-                    *original = if text.is_empty() { None } else { Some(text.to_owned()) };
-                    true
-                }
-                let mut matcher = matcher.clone();
-                update(&mut matcher.process, fields[0]);
-                let title_changed = update(&mut matcher.title, fields[1]);
-                let regex_changed = update(&mut matcher.title_regex, fields[2]);
-                update(&mut matcher.class, fields[3]);
-                if title_changed && matcher.title.is_some() {
-                    matcher.title_regex = None;
-                } else if regex_changed && matcher.title_regex.is_some() {
-                    matcher.title = None;
-                }
-                validate_window_matcher(&matcher).map_err(|error| match error.code {
-                    "invalid_regex" => "Window title regex is invalid.",
-                    _ => "Enter at least one non-whitespace window criterion.",
-                })?;
+                let matcher = compose_window_matcher(matcher, &fields[..4])?;
                 let wait = if wait.is_some() {
                     let timeout_ms = fields[4].trim().parse::<u64>().map_err(|_| "Enter a whole timeout in milliseconds.")?;
                     let poll_interval_ms = fields[5].trim().parse::<u64>().map_err(|_| "Enter a whole polling interval in milliseconds.")?;
@@ -2561,7 +2671,7 @@ mod tests {
                     | Kind::If
                 | Kind::While
                 | Kind::WaitUntil
-                | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait
+                | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                 | Kind::SetVariable
                 | Kind::UnsetVariable
                 | Kind::PromptInput
@@ -2973,5 +3083,92 @@ mod tests {
                 value: MkValue::Point(MkPoint { x: -100, y: 200 }),
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod window_move_state_tests {
+    use super::{Kind, Payload};
+    use super::super::action_edit_matches;
+    use multi_launcher::mkmacro::{MkAction, MkWindowMatcher, MkWindowMoveResizePayload, MkWindowState};
+
+    #[::core::prelude::v1::test]
+    fn stock_window_move_state_defaults_and_state_selection() {
+        let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
+        let movement = MkAction::WindowMoveResize(MkWindowMoveResizePayload {
+            matcher: matcher.clone(), x: Some(0), y: Some(0), width: None, height: None,
+        });
+        assert_eq!(Kind::WindowMoveResize.default_action(), movement);
+        assert_eq!(Kind::of(&movement), Some(Kind::WindowMoveResize));
+        let draft = Payload::from_action(movement.clone()).unwrap();
+        assert_eq!(draft.window_picker_shape(), Some((Kind::WindowMoveResize, 8)));
+        assert_eq!(draft.compose(draft.values().iter().map(String::as_str).collect::<Vec<_>>()), Ok(movement));
+        for (kind, state) in [
+            (Kind::WindowMinimize, MkWindowState::Minimize),
+            (Kind::WindowMaximize, MkWindowState::Maximize),
+            (Kind::WindowRestore, MkWindowState::Restore),
+        ] {
+            let action = MkAction::WindowState { matcher: matcher.clone(), state };
+            assert!(Kind::ALL.contains(&kind));
+            assert_eq!(kind.category(), "Windows");
+            assert_eq!(kind.default_action(), action);
+            assert_eq!(Kind::of(&action), Some(kind));
+            let mut draft = Payload::from_action(action.clone()).unwrap();
+            assert_eq!(draft.window_picker_shape(), Some((kind, 4)));
+            let fields = draft.values();
+            assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action.clone()));
+            let next = if state == MkWindowState::Restore { MkWindowState::Minimize } else { MkWindowState::Restore };
+            assert!(draft.select_window_state(next));
+            assert!(!draft.select_window_state(next));
+            let edited = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            assert_eq!(edited, MkAction::WindowState { matcher: matcher.clone(), state: next });
+            assert!(action_edit_matches(&action, &edited));
+            assert!(!action_edit_matches(&Kind::WindowClose.default_action(), &edited));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_move_resize_roundtrips_optional_pairs_and_preserves_untouched_matcher() {
+        let matcher = MkWindowMatcher {
+            process: Some(String::new()), title: Some("Example".into()),
+            title_regex: Some("^Example$".into()), class: None,
+        };
+        for moving in [false, true] {
+            for resizing in [false, true] {
+                if !moving && !resizing { continue; }
+                let original = MkAction::WindowMoveResize(MkWindowMoveResizePayload {
+                    matcher: matcher.clone(), x: moving.then_some(-120), y: moving.then_some(42),
+                    width: resizing.then_some(1920), height: resizing.then_some(1080),
+                });
+                let draft = Payload::from_action(original.clone()).unwrap();
+                let mut fields = draft.values();
+                assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(original));
+                fields[3] = "Class".into();
+                let edited = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+                assert!(matches!(edited, MkAction::WindowMoveResize(ref p)
+                    if p.matcher == (MkWindowMatcher { class: Some("Class".into()), ..matcher.clone() })
+                    && p.x == moving.then_some(-120) && p.y == moving.then_some(42)
+                    && p.width == resizing.then_some(1920) && p.height == resizing.then_some(1080)));
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_move_resize_validates_pairs_bounds_and_redacts_matcher_errors() {
+        let draft = Payload::from_action(Kind::WindowMoveResize.default_action()).unwrap();
+        assert!(draft.compose(["", "Window", "", "", "", "", "", ""]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "0", "", "", ""]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "", "", "1", ""]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "", "", "0", "1"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "2147483648", "0", "", ""]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "", "", "4294967296", "1"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "-2147483648", "2147483647", "4294967295", "1"]).is_ok());
+        let error = draft.compose(["", "", "private[", "", "0", "0", "", ""]).unwrap_err();
+        assert!(!error.contains("private"));
+        assert!(draft.compose(["", " ", "", "", "0", "0", "", ""]).is_err());
+        assert!(draft.compose(["", "Window"]).is_err());
+        let state = Payload::from_action(Kind::WindowRestore.default_action()).unwrap();
+        assert!(state.compose(["", "", "private[", ""]).is_err());
+        assert!(state.compose(["", "Window", "", ""]).is_ok());
     }
 }

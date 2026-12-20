@@ -64,6 +64,9 @@ fn add_macro(document: &mut MkMacroDocument) -> Option<u64> {
 }
 
 fn action_edit_matches(original: &MkAction, replacement: &MkAction) -> bool {
+    if matches!((original, replacement), (MkAction::WindowState { .. }, MkAction::WindowState { .. })) {
+        return true;
+    }
     match (
         action_draft::Kind::of(original),
         action_draft::Kind::of(replacement),

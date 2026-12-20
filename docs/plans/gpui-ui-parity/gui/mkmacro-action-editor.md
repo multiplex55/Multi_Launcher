@@ -25,3 +25,7 @@ WriteClipboardText retains typed literal and reference values. The actual prior 
 ### Window action drafts
 
 WindowActivate, WindowClose and WindowWait use typed drafts with stock defaults and exact matcher fields. Shared validation covers regex and optional wait with redacted diagnostics. Edited-field bounds preserve untouched legacy values. Help explains regex precedence. Tests used no real window effects. Native and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
+### Move, resize and window state
+
+Typed WindowMoveResize and distinct Minimize, Maximize and Restore drafts preserve optional fields. Shared validation governs Apply and the checked matcher picker. Native and visual verification remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)

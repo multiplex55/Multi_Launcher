@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Folder Size scan details and MkMacro window state
+
+G10 Folder Size shows bounded scan issues from the current publication, with stock path or kind wording and entry/issue counts. Retired publications cannot supply details. G19 adds typed WindowMoveResize and distinct Minimize, Maximize and Restore drafts, preserving optional fields and using shared validation and guarded matcher selection. Static reviews cleared.
+
+Focused Nextest passed 167/167. Native and visual evidence remains pending. Read-only inspection confirmed PID 28184 held the stable executable. Its ownership was unknown and it was preserved. No native build or launch ran. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
+
 ## Calendar authoring and MkMacro window actions
 
 Base `f0e8aa0b7` matched GitLab. Calendar ordinary create, edit, delete and duplicate use checked writes. Shared stock recurrence scope transforms bind the exact selected occurrence. Preimage checks and atomic writes preserve unknown metadata. The retained modal preserves draft fields, dirty state and Cancel. Semantic and index IDs remain stable. The opener avoids reentry and pending leases settle across retired mounts.
