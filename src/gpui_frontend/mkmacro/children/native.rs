@@ -532,7 +532,7 @@ impl Pane {
         id: WindowId,
         cx: &mut Context<Self>,
     ) {
-        if !self.mounted(id, true) || !self.interactive(cx) {
+        if !self.mounted(id, true) || !self.dialog_interactive(cx) {
             return;
         }
         let Some(manager) = self.manager.upgrade() else { return; };

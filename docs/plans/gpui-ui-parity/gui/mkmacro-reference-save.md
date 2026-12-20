@@ -1,5 +1,7 @@
 # Save Captured Reference Image
 
+GPUI retains captured pixels in memory until explicit Save Reference, which uses the shared atomic PNG writer. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Native capture remains pending.
+
 G19 owns `mkmacro-reference-save`. A completed current Reference Capture reaches the [Action Editor](mkmacro-action-editor.md)-owned Naming decision. The capture workflow owns pending pixels and exact token. The current stable editor destination owns retargeting.
 
 | Criterion | Source-backed behavior |

@@ -17,6 +17,25 @@ use multi_launcher::image_crop::crop_rgba;
 const KEY_PREFIX: &str = "screenshot-editor";
 const MAX_RETAINED_IMAGE_PIXELS: u64 = 16_777_216;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScreenshotPaletteShortcut {
+    Thickness(f32),
+    Color(usize),
+}
+
+fn screenshot_palette_shortcut(key: &str) -> Option<ScreenshotPaletteShortcut> {
+    match key {
+        "[" => Some(ScreenshotPaletteShortcut::Thickness(-1.0)),
+        "]" => Some(ScreenshotPaletteShortcut::Thickness(1.0)),
+        "1" => Some(ScreenshotPaletteShortcut::Color(0)),
+        "2" => Some(ScreenshotPaletteShortcut::Color(1)),
+        "3" => Some(ScreenshotPaletteShortcut::Color(2)),
+        "4" => Some(ScreenshotPaletteShortcut::Color(3)),
+        "5" => Some(ScreenshotPaletteShortcut::Color(4)),
+        _ => None,
+    }
+}
+
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 960.0,
     height: 680.0,
@@ -2935,10 +2954,15 @@ impl AttachedFrame {
             }
             let key = event.keystroke.key.as_str();
             let command = modifiers.control || modifiers.platform;
+            let shortcut = if modifiers == Modifiers::default() {
+                screenshot_palette_shortcut(key)
+            } else {
+                None
+            };
             let redo =
                 command && ((key == "y" && !modifiers.shift) || (key == "z" && modifiers.shift));
             let undo = command && key == "z" && !modifiers.shift;
-            if !redo && !undo {
+            if !redo && !undo && shortcut.is_none() {
                 return;
             }
             let handled =
@@ -2951,7 +2975,15 @@ impl AttachedFrame {
                     }) {
                         return false;
                     }
-                    editor.apply_history(redo, window, cx);
+                    match shortcut {
+                        Some(ScreenshotPaletteShortcut::Thickness(amount)) => {
+                            editor.adjust_thickness(amount, cx);
+                        }
+                        Some(ScreenshotPaletteShortcut::Color(index)) => {
+                            editor.set_color(index, cx);
+                        }
+                        None => editor.apply_history(redo, window, cx),
+                    }
                     true
                 });
             if handled {
@@ -2989,6 +3021,17 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screenshot_palette_shortcuts_match_stock_colors_and_thickness() {
+        use super::{screenshot_palette_shortcut, ScreenshotPaletteShortcut};
+
+        assert_eq!(screenshot_palette_shortcut("["), Some(ScreenshotPaletteShortcut::Thickness(-1.0)));
+        assert_eq!(screenshot_palette_shortcut("]"), Some(ScreenshotPaletteShortcut::Thickness(1.0)));
+        for (index, key) in ["1", "2", "3", "4", "5"].iter().enumerate() {
+            assert_eq!(screenshot_palette_shortcut(key), Some(ScreenshotPaletteShortcut::Color(index)));
+        }
+        assert_eq!(screenshot_palette_shortcut("6"), None);
+    }
     use super::{
         ActiveTool, Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS,
         MountIdentity, Pos2, Rect, ScreenshotImageClipboardSink, bgra_for_render_image,

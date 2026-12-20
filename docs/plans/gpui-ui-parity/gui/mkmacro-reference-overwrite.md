@@ -1,5 +1,7 @@
 # Reference Image Already Exists
 
+Captured reference collisions offer Replace Existing, Save As and Cancel. Decisions bind the current source, destination and editor receipt before publication. Native interaction remains pending.
+
 G19 owns `mkmacro-reference-overwrite`. A current [Action Editor](mkmacro-action-editor.md) Select PNG or nested Import PNG starts the typed import. A managed filename collision opens this owned decision with the exact pending source/destination.
 
 | Criterion | Source-backed behavior |

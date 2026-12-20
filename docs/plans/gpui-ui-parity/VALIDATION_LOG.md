@@ -1,5 +1,13 @@
 # Validation log
 
+## MkMacro reference capture and Screenshot Editor shortcuts
+
+Focused Nextest exited 0 with 103/103 passed across 3 binaries and 11370 skipped. Build took 6m54s and tests 12.248s. Log `gpui-reference-capture-keys-verification.log`.
+
+The command was `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(screenshot_editor) | test(image_assets) | test(reference_capture) | test(mkmacro::children::region) | test(visual_capture_workflow) | test(mkmacro::action_draft)'`.
+
+No native build or real capture ran. Native, visual and formal acceptance remain pending, along with image search testing.
+
 ## Screen Draw exports and MkMacro image actions
 
 Static review corrected selector retirement and image import/collision authority. Initial compilation exited 101 for catalog length and button ID errors. The corrected run exited 0 with 343/343 passed across 3 binaries and 11126 skipped. Build took 13m14s and tests 23.901s. Run fd34f55c-b23a-420a-a661-0b61a6277b2e logged to gpui-image-screen-verification-final.log.

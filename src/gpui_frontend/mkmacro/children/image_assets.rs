@@ -5,12 +5,36 @@ use std::path::PathBuf;
 pub(super) struct PendingImageImport {
     offer: ImageCollisionOffer,
     basis: EditorDraftReceipt,
+    preview: Option<CapturePreview>,
+    collision: bool,
+}
+
+#[derive(Clone)]
+struct CapturePreview {
+    name: Entity<InputState>,
+    texture: Arc<gpui::RenderImage>,
+}
+
+#[derive(Clone)]
+enum ImageSource {
+    File(PathBuf),
+    Capture(Arc<image::RgbaImage>),
+}
+
+impl ImageSource {
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (Self::Capture(a), Self::Capture(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ImageCollisionOffer {
     token: Arc<()>,
-    source: PathBuf,
+    source: ImageSource,
     image: MkImageRef,
     mount: utility_mount::MountReceipt,
     native: Option<NativeWindow>,
@@ -20,7 +44,7 @@ struct ImageCollisionOffer {
 impl ImageCollisionOffer {
     fn matches(&self, current: &Self) -> bool {
         Arc::ptr_eq(&self.token, &current.token)
-            && self.source == current.source
+            && self.source.same_source(&current.source)
             && self.image == current.image
             && self.mount.matches(&current.mount)
             && self.native == current.native
@@ -34,12 +58,69 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     #[test]
+    fn reference_capture_blocks_deferred_apply_until_save_or_cancel() {
+        assert!(super::image_apply_allowed(false, false, false));
+        assert!(!super::image_apply_allowed(true, false, false));
+        assert!(!super::image_apply_allowed(false, true, false));
+        assert!(!super::image_apply_allowed(false, false, true));
+        assert!(!super::image_apply_allowed(false, true, true));
+    }
+
+    #[test]
+    fn reference_capture_preview_preserves_pixels_and_rejects_replaced_frame() {
+        let frame = Arc::new(image::RgbaImage::from_pixel(
+            2,
+            1,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let source = super::ImageSource::Capture(frame.clone());
+        assert!(source.same_source(&source.clone()));
+        assert!(!source.same_source(&super::ImageSource::Capture(Arc::new((*frame).clone()))));
+        let preview = super::capture_thumbnail(&frame).unwrap();
+        assert_eq!(preview.get_pixel(0, 0).0, [30, 20, 10, 255]);
+        assert_eq!(frame.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert!(super::capture_thumbnail(&image::RgbaImage::new(0, 0)).is_none());
+    }
+
+    #[test]
+    fn reference_capture_collision_keeps_original_until_explicit_replace() {
+        use multi_launcher::mkmacro::{ImageImportChoice, ImageImportResult, MkMacroStore};
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let image = MkImageRef::new("reference.png").unwrap();
+        let path = store.image_path(&image).unwrap();
+        let original = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let replacement = image::RgbaImage::from_pixel(1, 1, image::Rgba([4, 5, 6, 255]));
+        assert!(super::capture_thumbnail(&original).is_some());
+        assert!(!path.exists());
+        let save = |pixels, choice| {
+            store
+                .write_captured_png(pixels, image.clone(), choice)
+                .unwrap()
+        };
+        save(&original, ImageImportChoice::SaveAs(image.clone()));
+        assert_eq!(
+            save(&replacement, ImageImportChoice::SaveAs(image.clone())),
+            ImageImportResult::Collision {
+                image: image.clone()
+            }
+        );
+        assert_eq!(
+            save(&replacement, ImageImportChoice::Cancel),
+            ImageImportResult::Cancelled
+        );
+        assert_eq!(store.validate_image_ref(&image).unwrap(), original);
+        save(&replacement, ImageImportChoice::ReplaceExisting);
+        assert_eq!(store.validate_image_ref(&image).unwrap(), replacement);
+    }
+
+    #[test]
     fn image_collision_offer_rejects_stale_target_source_and_mount() {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let offer = ImageCollisionOffer {
             token: Arc::new(()),
-            source: PathBuf::from("source.png"),
+            source: super::ImageSource::File(PathBuf::from("source.png")),
             image: MkImageRef::new("target.png").unwrap(),
             mount: mount.clone(),
             native: None,
@@ -50,7 +131,7 @@ mod tests {
         changed.token = Arc::new(());
         assert!(!offer.matches(&changed));
         changed = offer.clone();
-        changed.source = PathBuf::from("other.png");
+        changed.source = super::ImageSource::File(PathBuf::from("other.png"));
         assert!(!offer.matches(&changed));
         changed = offer.clone();
         changed.image = MkImageRef::new("other.png").unwrap();
@@ -85,20 +166,196 @@ impl PendingImageImport {
                         .enumerate()
                         .all(|(index, (field, (id, value)))| {
                             field.entity_id() == *id
-                                && (index == 10 || field.read(cx).value() == *value)
+                                && ((index == 10 && self.preview.is_none())
+                                    || field.read(cx).value() == *value)
                                 && !field.read(cx).has_active_composition()
                         })
             })
     }
 }
 
+fn capture_thumbnail(frame: &image::RgbaImage) -> Option<image_025::RgbaImage> {
+    if frame.width() == 0 || frame.height() == 0 {
+        return None;
+    }
+    let scale = (480.0 / f64::from(frame.width()))
+        .min(240.0 / f64::from(frame.height()))
+        .min(1.0);
+    let thumbnail = image::imageops::thumbnail(
+        frame,
+        (f64::from(frame.width()) * scale).round().max(1.) as u32,
+        (f64::from(frame.height()) * scale).round().max(1.) as u32,
+    );
+    crate::gpui_frontend::screenshot_editor::bgra_for_render_image(&thumbnail)
+}
+
+fn image_apply_allowed(selecting: bool, publishing: bool, preview: bool) -> bool {
+    !selecting && !publishing && !preview
+}
+
 impl Pane {
+    pub(super) fn reference_pending(&self) -> bool {
+        self.pending_image_import
+            .as_ref()
+            .is_some_and(|pending| pending.preview.is_some())
+    }
+
+    pub(super) fn image_apply_allowed(&self) -> bool {
+        image_apply_allowed(
+            self.selecting_region(),
+            self.image_picker.is_some(),
+            self.reference_pending(),
+        )
+    }
+
+    pub(super) fn retire_stale_image_offer(&mut self, cx: &App) {
+        if self.pending_image_import.as_ref().is_some_and(|pending| {
+            self.rehosting
+                || !pending.current(self, cx)
+                || self.native_host != pending.offer.native
+                || !self.root.upgrade().is_some_and(|root| {
+                    root.read(cx)
+                        .root_visibility
+                        .request_revision
+                        .load(Ordering::Acquire)
+                        == pending.offer.revision
+                })
+        }) {
+            self.pending_image_import = None;
+        }
+    }
+
+    pub(super) fn capture_image_reference(
+        &mut self,
+        rect: multi_launcher::mkmacro::ScreenRect,
+        basis: EditorDraftReceipt,
+        revision: u64,
+        permit: crate::gpui_restart::EffectPermit,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let admission = root.restart_admission.clone();
+        let visibility = root.root_visibility.clone();
+        let mount = self.mount.clone();
+        let host = self.host;
+        let native = self.native_host;
+        let popout = self.popout;
+        let token = Arc::new(());
+        self.image_picker = Some(token.clone());
+        let worker_mount = mount.clone();
+        let worker_admission = admission.clone();
+        let worker_visibility = visibility.clone();
+        let task = cx.background_executor().spawn(async move {
+            let cancelled = || {
+                !worker_mount.is_current()
+                    || worker_admission.is_fenced()
+                    || !json_utility::native_host_current(
+                        &worker_visibility,
+                        revision,
+                        native,
+                        popout,
+                    )
+            };
+            if cancelled() {
+                return None;
+            }
+            #[cfg(windows)]
+            let result = {
+                use multi_launcher::mkmacro::{ScreenCaptureBackend, WindowsScreenCaptureBackend};
+                WindowsScreenCaptureBackend::system()
+                    .capture_rect(rect, &cancelled)
+                    .ok()
+            };
+            #[cfg(not(windows))]
+            let result: Option<image::RgbaImage> = None;
+            result.and_then(|frame| {
+                let preview = capture_thumbnail(&frame)?;
+                Some((Arc::new(frame), preview))
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let Some(view) = weak.upgrade() else { return };
+            let _ = update_kit_window_content(host, &view, cx, |pane, window, cx| {
+                if !pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    return;
+                }
+                pane.image_picker = None;
+                cx.notify();
+                if !image_mount_current(&mount, &pane.mount)
+                    || !pane.in_host(window)
+                    || pane.native_host != native
+                    || !pane.interactive(cx)
+                    || admission.is_fenced()
+                    || !json_utility::native_host_current(&visibility, revision, native, popout)
+                    || !pane
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+                {
+                    return;
+                }
+                let Some((pixels, thumbnail)) = result else {
+                    if let Some(editor) = pane.editor.as_mut() {
+                        editor.error = Some("Unable to capture the selected image.".into());
+                    }
+                    return;
+                };
+                let Ok(image) = MkImageRef::new("reference.png") else {
+                    return;
+                };
+                let name = cx.new(|cx| {
+                    InputState::new(window, cx).default_value(image.filename().to_owned())
+                });
+                pane.pending_image_import = Some(PendingImageImport {
+                    offer: ImageCollisionOffer {
+                        token: token.clone(),
+                        source: ImageSource::Capture(pixels),
+                        image,
+                        mount: mount.clone(),
+                        native,
+                        revision,
+                    },
+                    basis,
+                    preview: Some(CapturePreview {
+                        name,
+                        texture: Arc::new(gpui::RenderImage::new(vec![image_025::Frame::new(
+                            thumbnail,
+                        )])),
+                    }),
+                    collision: false,
+                });
+            });
+            let _ = view.update(cx, |pane, cx| {
+                if pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    pane.image_picker = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn image_asset_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.interactive(cx);
         let draft = self
             .editor
             .as_ref()
             .map(|editor| editor.comment.entity_id());
+        let capture_mount = self.mount.clone();
         let mut form = div()
             .id("mkmacro-image-assets")
             .flex()
@@ -108,12 +365,35 @@ impl Pane {
                 div()
                     .flex()
                     .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("mkmacro-image-capture")
+                            .label("Capture Reference Image")
+                            .small()
+                            .disabled(!enabled || self.pending_image_import.is_some())
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                if image_mount_current(&capture_mount, &pane.mount)
+                                    && pane
+                                        .editor
+                                        .as_ref()
+                                        .map(|editor| editor.comment.entity_id())
+                                        == draft
+                                    && pane.pending_image_import.is_none()
+                                {
+                                    pane.begin_region_operation(true, true, window, cx);
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("mkmacro-image-refresh")
                             .label("Refresh Images")
                             .small()
                             .disabled(!enabled)
-                            .on_click(cx.listener(|pane, _, _, cx| pane.refresh_image_assets(cx))),
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                if pane.interactive(cx) {
+                                    pane.refresh_image_assets(cx);
+                                }
+                            })),
                     )
                     .child(
                         Button::new("mkmacro-image-import")
@@ -160,32 +440,48 @@ impl Pane {
             .as_ref()
             .filter(|pending| pending.current(self, cx))
         {
-            form = form
-                .child(Label::new(format!(
+            let enabled = self.dialog_interactive(cx);
+            if let Some(preview) = &pending.preview {
+                form = form
+                    .child(gpui::img(preview.texture.clone()).w_full().h(px(140.)))
+                    .child(
+                        Input::new(&preview.name)
+                            .aria_label("Reference PNG filename")
+                            .disabled(!enabled),
+                    );
+            }
+            if pending.collision {
+                form = form.child(Label::new(format!(
                     "{} already exists. Edit the PNG filename for Save As.",
                     pending.offer.image.filename()
-                )))
-                .child(
-                    div().flex().gap_2().children(
-                        [
-                            ("replace", "Replace Existing"),
-                            ("save-as", "Save As"),
-                            ("cancel", "Cancel"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (choice, label))| {
-                            let offer = pending.offer.clone();
-                            Button::new(("mkmacro-image-collision", index as u64))
-                                .label(label)
-                                .small()
-                                .disabled(!enabled)
-                                .on_click(cx.listener(move |pane, _, window, cx| {
-                                    pane.resolve_image_collision(&offer, choice, window, cx)
-                                }))
-                        }),
-                    ),
-                );
+                )));
+            }
+            form = form.child(
+                div().flex().gap_2().children(
+                    [
+                        ("replace", "Replace Existing"),
+                        ("save-as", "Save As"),
+                        ("cancel", "Cancel"),
+                    ]
+                    .into_iter()
+                    .filter(|(choice, _)| pending.collision || *choice != "replace")
+                    .enumerate()
+                    .map(|(index, (choice, label))| {
+                        let offer = pending.offer.clone();
+                        Button::new(("mkmacro-image-collision", index as u64))
+                            .label(if !pending.collision && choice == "save-as" {
+                                "Save Reference"
+                            } else {
+                                label
+                            })
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                pane.resolve_image_collision(&offer, choice, window, cx)
+                            }))
+                    }),
+                ),
+            );
         }
         form.into_any_element()
     }
@@ -317,7 +613,13 @@ impl Pane {
                 pane.image_picker = None;
                 if current {
                     if let Some(source) = selected {
-                        pane.start_image_import(source, None, basis.clone(), cx);
+                        pane.start_image_import(
+                            ImageSource::File(source),
+                            None,
+                            basis.clone(),
+                            None,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -344,7 +646,8 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.interactive(cx) || !self.in_host(window) || self.native_host != offer.native {
+        if !self.dialog_interactive(cx) || !self.in_host(window) || self.native_host != offer.native
+        {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -374,7 +677,7 @@ impl Pane {
             return;
         }
         let choice = match choice {
-            "replace" => (
+            "replace" if pending.collision => (
                 pending.offer.image.clone(),
                 ImageImportChoice::ReplaceExisting,
             ),
@@ -382,7 +685,15 @@ impl Pane {
                 let Some(editor) = self.editor.as_ref() else {
                     return;
                 };
-                let name = editor.fields[10].read(cx).value().to_string();
+                let field = pending
+                    .preview
+                    .as_ref()
+                    .map(|preview| &preview.name)
+                    .unwrap_or(&editor.fields[10]);
+                if field.read(cx).has_active_composition() {
+                    return;
+                }
+                let name = field.read(cx).value().to_string();
                 let Ok(image) = MkImageRef::new(name) else {
                     if let Some(editor) = self.editor.as_mut() {
                         editor.error = Some("Enter a valid PNG filename for Save As.".into());
@@ -399,15 +710,16 @@ impl Pane {
             return;
         };
         let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
-        self.pending_image_import = None;
-        self.start_image_import(source, Some(choice), basis, cx);
+        let preview = pending.preview.clone();
+        self.start_image_import(source, Some(choice), basis, preview, cx);
     }
 
     fn start_image_import(
         &mut self,
-        source: PathBuf,
+        source: ImageSource,
         choice: Option<(MkImageRef, ImageImportChoice)>,
         basis: EditorDraftReceipt,
+        preview: Option<CapturePreview>,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -451,9 +763,15 @@ impl Pane {
             {
                 return None;
             }
-            let result = match choice {
-                Some((target, choice)) => store.import_png_to(&worker_source, target, choice),
-                None => store.import_png(&worker_source),
+            let result = match (&worker_source, choice) {
+                (ImageSource::File(path), Some((target, choice))) => {
+                    store.import_png_to(path, target, choice)
+                }
+                (ImageSource::File(path), None) => store.import_png(path),
+                (ImageSource::Capture(pixels), Some((target, choice))) => {
+                    store.write_captured_png(pixels, target, choice)
+                }
+                (ImageSource::Capture(_), None) => return None,
             };
             Some(result.map(|result| (result, store.image_refs())))
         });
@@ -485,6 +803,7 @@ impl Pane {
                 if current {
                     match result {
                         Some(Ok((ImageImportResult::Imported(image), images))) => {
+                            pane.pending_image_import = None;
                             pane.image_refresh = Rc::new(());
                             if let Ok(images) = images {
                                 pane.image_assets = images;
@@ -511,6 +830,8 @@ impl Pane {
                                     revision,
                                 },
                                 basis: basis.clone(),
+                                preview,
+                                collision: true,
                             });
                         }
                         Some(Ok((ImageImportResult::Cancelled, _))) | None => {}

@@ -1,5 +1,7 @@
 # MkMacro Action Editor
 
+Reference capture retains the selected region's pixels for naming and preview. Unsaved previews block competing edits and Apply until saved or cancelled. Closing the editor cancels the preview. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Image search testing and native acceptance remain pending.
+
 The [direct-open authoring checkpoint](../VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) adds typed OpenFolder/OpenUrl defaults, roundtrip and validation. The native folder picker checks the current mount, draft, input and attempt. Interactive and Apply are review-backed. Focused tests passed, with no real launch. Native and visual acceptance remain pending.
 
 The [paired Run Program replay](../VALIDATION_LOG.md#paired-run-program-authoring-replay-2026-12-19) observed step authoring and Save in both frontends and GPUI Cancel. Stock Cancel and saved Program conversion remain pending. No program executed.

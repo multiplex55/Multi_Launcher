@@ -147,6 +147,7 @@ mod visual_preview_tests {
 }
 
 pub(super) struct RegionPick {
+    reference: Option<(EditorDraftReceipt, u64, crate::gpui_restart::EffectPermit)>,
     token: Rc<()>,
     mount: utility_mount::MountReceipt,
     receipt: Receipt,
@@ -190,7 +191,15 @@ impl RegionPick {
             })
             && pane.editor.as_ref().is_some_and(|editor| {
                 editor.comment.entity_id() == self.draft
-                    && (if let Some(fields) = &self.visual_preview {
+                    && (if let Some((basis, revision, _)) = &self.reference {
+                        basis.matches(editor, &editor.fields, cx)
+                            && editor.fields.iter().all(|field| !field.read(cx).has_active_composition())
+                            && pane.root.upgrade().is_some_and(|root| {
+                                let root = root.read(cx);
+                                !root.restart_admission.is_fenced()
+                                    && root.root_visibility.request_revision.load(Ordering::Acquire) == *revision
+                            })
+                    } else if let Some(fields) = &self.visual_preview {
                         matches!(
                             editor.payload,
                             action_draft::Payload::Screenshot(_)
@@ -283,6 +292,12 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_region_operation(select, false, window, cx);
+    }
+
+    pub(super) fn begin_region_operation(
+        &mut self, select: bool, reference: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if !self.interactive(cx)
             || !self.in_host(window)
             || !self.mount.is_current()
@@ -334,7 +349,8 @@ impl Pane {
                 || (matches!(
                     editor.payload,
                     action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
-                ) && (editor.fields[4].read(cx).value().as_str() == "Rectangle" || !select))
+                ) && (editor.fields[4].read(cx).value().as_str() == "Rectangle" || !select
+                    || (reference && matches!(editor.payload, action_draft::Payload::Image { .. }))))
         }) else {
             return;
         };
@@ -374,7 +390,7 @@ impl Pane {
         }) {
             return;
         }
-        let visual_monitor = if matches!(
+        let visual_monitor = if !reference && matches!(
             editor.payload,
             action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
         ) && editor.fields[4].read(cx).value().as_str() == "Monitor"
@@ -488,6 +504,13 @@ impl Pane {
             return;
         }
         let draft = editor.comment.entity_id();
+        let capture = if reference {
+            if !matches!(editor.payload, action_draft::Payload::Image { .. }) { return; }
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else { return };
+            Some((EditorDraftReceipt::capture(editor, &editor.fields, cx),
+                root.root_visibility.request_revision.load(Ordering::Acquire), permit))
+        } else { None };
         self.region_pick = None;
         let overlay = root
             .read(cx)
@@ -508,7 +531,7 @@ impl Pane {
         } else {
             match rect {
                 Some(rect) => overlay.preview(rect),
-                None => match overlay.select() {
+                None => match if reference { overlay.select_reference() } else { overlay.select() } {
                     Ok(operation) => operation,
                     Err(error) => {
                         self.region_error(error, cx);
@@ -520,6 +543,7 @@ impl Pane {
         let token = Rc::new(());
         let host = self.host;
         let pick = RegionPick {
+            reference: capture,
             token: token.clone(),
             mount: self.mount.clone(),
             receipt: self.receipt,
@@ -609,7 +633,11 @@ impl Pane {
         match result {
             Ok(Some(rect)) if pick.selecting => {
                 self.region_capture_error = None;
-                self.set_region(&pick, rect, window, cx);
+                if let Some((basis, revision, permit)) = pick.reference {
+                    self.capture_image_reference(rect, basis, revision, permit, cx);
+                } else {
+                    self.set_region(&pick, rect, window, cx);
+                }
             }
             Err(error) => self.region_error(error, cx),
             _ => {}

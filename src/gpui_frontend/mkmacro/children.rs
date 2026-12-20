@@ -1058,6 +1058,7 @@ impl Pane {
     }
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
+        self.pending_image_import = None;
         self.key_capture = None;
         let popup = self.popout.then_some(self.host);
         self.region_pick = None;
@@ -1093,7 +1094,8 @@ impl Pane {
     }
 
     fn deliver(&self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.in_host(window) || !self.interactive(cx) {
+        if !self.in_host(window) || !self.dialog_interactive(cx)
+            || (!matches!(&action, Action::Close) && self.reference_pending()) {
             return;
         }
         if let Some(review) = &self.review {
@@ -1156,6 +1158,7 @@ impl Pane {
                         let shown = pane.read(cx);
                         pane.entity_id() == entity && shown.mount.matches(&mount)
                             && shown.host == source_host && !shown.rehosting
+                            && (!matches!(&action, Action::Apply(..)) || shown.image_apply_allowed())
                             && (if receipt.catalog() {
                                 manager.child == Child::Catalog
                             } else {
@@ -1323,6 +1326,10 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
+        !self.reference_pending() && self.dialog_interactive(cx)
+    }
+
+    fn dialog_interactive(&self, cx: &App) -> bool {
         child_interaction_allowed(self.folder_picker.is_some() || self.image_picker.is_some(), || {
             if let Some(review) = &self.review {
                 return review.live(self);
@@ -3155,7 +3162,7 @@ impl Pane {
                     .label("Apply")
                     .when(compact, |button| button.small().h(px(28.)))
                     .disabled(disabled || invalid)
-                    .tab_stop(!invalid)
+                    .tab_stop(!disabled && !invalid)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if pane.mount.matches(&shown) && pane.in_host(window) && pane.interactive(cx) {
                             pane.apply(None, window, cx);
@@ -3173,7 +3180,7 @@ impl Pane {
                     })
                     .when(compact, |button| button.small().h(px(28.)))
                     .tab_stop(true)
-                    .disabled(disabled)
+                    .disabled(!self.dialog_interactive(cx))
                     .on_click(
                         cx.listener(move |pane, _, window, cx| {
                             if pane.mount.matches(&shown) {
@@ -3525,7 +3532,7 @@ impl Frame {
         let view = self.view.downgrade();
         let mount = self.mount;
         let title = self.view.read(cx).title();
-        let active = self.view.read(cx).interactive(cx);
+        let active = self.view.read(cx).dialog_interactive(cx);
         let drag = div()
             .id("mkmacro-child-title-drag")
             .flex()
@@ -3621,7 +3628,7 @@ impl Frame {
         let key = self.key;
         let mount = self.mount;
         let title = self.view.read(cx).title();
-        let active = self.view.read(cx).interactive(cx);
+        let active = self.view.read(cx).dialog_interactive(cx);
         let title_row = self.title(cx);
         let body = self.body(cx);
         let element_id = if key == CATALOG_KEY {
@@ -3728,6 +3735,7 @@ impl Pane {
 impl Render for Pane {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_stale_image_offer(cx);
         if self.key_capture.is_some_and(|draft| {
             !self.interactive(cx) || !self.in_host(window)
                 || !window.is_window_active() || window.has_active_dialog(cx)
@@ -3799,7 +3807,7 @@ impl Render for Pane {
                         cx.notify();
                         return;
                     }
-                    if pane.interactive(cx) && !pane.composing_review_text(cx)
+                    if pane.dialog_interactive(cx) && !pane.composing_review_text(cx)
                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     {
                         pane.escape_editor(window, cx);
@@ -3853,7 +3861,7 @@ impl Render for Pane {
                     && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held
                     && !pane.composing_review_text(cx)
-                    && pane.interactive(cx)
+                    && pane.dialog_interactive(cx)
                     && !window.has_active_dialog(cx)
                 {
                     pane.escape_editor(window, cx);

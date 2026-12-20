@@ -116,13 +116,21 @@ impl RegionAuthoringOverlay {
     }
 
     pub fn select(&self) -> Result<RegionOverlayOperation, String> {
+        self.select_for(RectanglePurpose::SearchRegion)
+    }
+
+    pub fn select_reference(&self) -> Result<RegionOverlayOperation, String> {
+        self.select_for(RectanglePurpose::ReferenceImageCapture)
+    }
+
+    fn select_for(&self, purpose: RectanglePurpose) -> Result<RegionOverlayOperation, String> {
         #[cfg(windows)]
         {
             use crate::mkmacro::{ScreenCaptureBackend, WindowsScreenCaptureBackend};
             let desktop = WindowsScreenCaptureBackend::system()
                 .virtual_desktop()
                 .map_err(|error| error.message)?;
-            let id = self.0.begin_rectangle_pick(RectanglePurpose::SearchRegion, desktop);
+            let id = self.0.begin_rectangle_pick(purpose, desktop);
             Ok(RegionOverlayOperation { overlay: self.0.clone(), id })
         }
         #[cfg(not(windows))]
@@ -276,7 +284,7 @@ impl RegionOverlayOperation {
         // terminal events from earlier, retired operations without delivering them.
         let event = self.overlay.poll().into_iter().find(|event| event_operation_id(event) == self.id)?;
         match event {
-            VisualOverlayEvent::RectangleConfirmed { purpose: RectanglePurpose::SearchRegion, rect, .. } => Some(Ok(Some(rect))),
+            VisualOverlayEvent::RectangleConfirmed { purpose: RectanglePurpose::SearchRegion | RectanglePurpose::ReferenceImageCapture, rect, .. } => Some(Ok(Some(rect))),
             VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Some(Ok(None)),
             VisualOverlayEvent::Error { error, .. } => Some(Err(error.message)),
             _ => Some(Err("The rectangle overlay returned an unexpected response.".into())),

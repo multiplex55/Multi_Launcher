@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## MkMacro reference capture and Screenshot Editor shortcuts
+
+G19 captures a selected region asynchronously into an in-memory preview with a dedicated name. Save Reference and explicit Replace, Save As or Cancel decisions use guarded receipts and the shared atomic PNG writer. Unsaved previews block competing edits and Apply. Closing the editor cancels the preview. Image search testing remains pending.
+
+G18 adds palette shortcuts 1–5 and bracket thickness adjustment with bounds, focus and modal guards. Undo and redo remain available.
+
+Focused Nextest passed 103/103. Native, visual and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts)
+
 ## Screen Draw exports and MkMacro image actions
 
 G22 supports full and regional Copy, File and Screenshot Editor exports with stock background modes and Finish/Resume. Selector cancellation and terminal retirement protect subsequent requests. Editor handoff is single-use. Controls fit the compact toolbar.

@@ -1,5 +1,7 @@
 # Screenshot Editor
 
+Keys 1–5 select stock palette colors. Brackets adjust thickness within the existing bounds. Keyboard routing respects editor focus, text input, modifiers and modal state, and retains undo and redo. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Native interaction remains pending.
+
 G18 owns `screenshot-editor`. An accepted capture opens the retained annotation utility when the configured editor policy permits it. The capture/delivery owner supplies RGBA and destination context. The editor owns markup, crop, history and explicit output.
 
 | Criterion | Source-backed behavior |
