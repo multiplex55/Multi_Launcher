@@ -274,3 +274,9 @@ Focused Hot Folder verification passed 65/65 after correction. Reviews cleared. 
 G20 connects GPUI preparation and dispatch to shared binding resolution and checked action handoffs. KeepOpen ownership and restart admission are fenced. Applications and eligible launcher results supply dynamic rows. Other dynamic sources, automatic ExecuteFirst, Designer and native acceptance remain pending.
 
 G19 connects nested condition region, window, point and color pickers with exact leaf and editor ownership. Nested image import and capture remain pending. Static reviews cleared after corrections. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)
+
+## Nested image assets and radial source projection
+
+G19 now routes nested image import and capture through managed asset persistence and collision handling. The exact nested target and outer editor receipt remain fenced through completion. Static review corrected the top-level filename exception for nested offers.
+
+G20 projects retained dynamic catalogs including dashboard status rows. Clipboard and window rows carry paired source identities and revisions. Window, clipboard, macro, note and snippet dispatch still require checked owner handoffs. Automatic query execution and Designer remain pending. Static re-review cleared the paired snapshot correction. Focused Nextest passed 60/60 after a test compilation correction. Native, visual and formal acceptance remain pending. [Receipt](VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)

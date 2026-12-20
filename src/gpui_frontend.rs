@@ -23035,7 +23035,7 @@ pub(crate) fn run_foundation_window(
     #[cfg(windows)]
     let radial_runtime = radial_runtime::Runtime::start(
         &invocation, startup_settings, radial_document, &app_data_root,
-        startup_sequences.as_deref(), event_tx.clone(),
+        startup_sequences.as_deref(), dashboard_source.clone(), mkmacro_runtime_lifetime.source.clone(), event_tx.clone(),
     );
     application().with_assets(LauncherAssets).run(move |cx| {
         init(cx);

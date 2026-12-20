@@ -92,3 +92,7 @@ Completion requires every editor and child, not merely successful macro executio
 ## Nested condition pickers
 
 Region, window, point and color pickers bind the exact nested condition fields and editor ownership. Static review cleared after correcting typed pixel targets and matcher slices. Nested image import and capture and native and visual acceptance remain pending. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](../VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)
+
+## Nested image assets
+
+Nested image import and capture use the shared managed asset and collision workflow. The target receipt fences the nested leaf and outer editor through asynchronous completion. Static review restricted the filename exception to top-level imports. Focused Nextest passed 60/60. Native interaction and visual acceptance remain pending. [Receipt](../VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)

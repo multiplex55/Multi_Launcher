@@ -410,8 +410,13 @@ impl WindowCatalog {
     /// Return the last published snapshot and request one refresh if it is stale.
     /// This method never waits for native enumeration.
     pub fn snapshot_and_refresh(&self) -> Arc<Vec<WindowDescriptor>> {
+        self.snapshot_and_refresh_with_generation().0
+    }
+
+    /// Capture the published rows and their generation under the same lock.
+    pub fn snapshot_and_refresh_with_generation(&self) -> (Arc<Vec<WindowDescriptor>>, u64) {
         let Ok(mut state) = self.state.lock() else {
-            return Arc::new(Vec::new());
+            return (Arc::new(Vec::new()), 0);
         };
         if !state.shutting_down
             && !state.terminal
@@ -421,7 +426,7 @@ impl WindowCatalog {
         {
             self.schedule(&mut state);
         }
-        Arc::clone(&state.windows)
+        (Arc::clone(&state.windows), state.generation)
     }
 
     pub fn snapshot(&self) -> Arc<Vec<WindowDescriptor>> {
@@ -941,8 +946,9 @@ mod tests {
         assert!(matches!(started_rx.try_recv(), Err(TryRecvError::Empty)));
         release_tx.send(vec![window("Editor", 42)]).unwrap();
         repaint_rx.recv().unwrap();
-        assert_eq!(catalog.snapshot().as_slice(), [window("Editor", 42)]);
-        assert_eq!(catalog.generation(), 1);
+        let (rows, generation) = catalog.snapshot_and_refresh_with_generation();
+        assert_eq!(rows.as_slice(), [window("Editor", 42)]);
+        assert_eq!(generation, 1);
     }
 
     #[test]

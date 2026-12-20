@@ -49,6 +49,8 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 
+mod sources;
+
 const FIRST_COMMAND: u64 = 1 << 63;
 
 enum Work {
@@ -104,6 +106,7 @@ impl Lease {
 }
 
 pub(super) struct Runtime {
+    sources: sources::Sources,
     controller: RadialController,
     document: Arc<RadialDocument>,
     default_menu: MenuId,
@@ -125,6 +128,8 @@ impl Runtime {
         document: Arc<RadialDocument>,
         root: &AppDataRoot,
         sequences: Option<&[crate::PasteSequenceHotkeyRoute]>,
+        dashboard: Arc<super::dashboard::Source>,
+        macros: super::mkmacro::named::StoreSource,
         wake: Sender<()>,
     ) -> Self {
         let enabled = settings.radial.enabled;
@@ -152,6 +157,7 @@ impl Runtime {
             let _ = controller.set_tooltip_preferences(TooltipPreferences::from(&settings.radial));
         }
         Self {
+            sources: sources::Sources::start(enabled, dashboard, macros, root.path(), wake.clone()),
             controller,
             document,
             default_menu,
@@ -186,7 +192,9 @@ impl Runtime {
         self.lease = Lease::default();
         self.pending.clear();
         self.external.clear();
-        self.controller.shutdown_checked()
+        let controller = self.controller.shutdown_checked();
+        let sources = self.sources.shutdown();
+        controller.and(sources)
     }
 
     pub(super) fn drain(
@@ -726,10 +734,14 @@ impl Runtime {
 
 impl RootWindow {
     fn radial_catalog(
-        &self,
+        &mut self,
         query: &str,
         generation: u64,
     ) -> (PersistedActionCatalog, DynamicSnapshots) {
+        let needs_windows = self.radial_runtime.document.menus.iter().flat_map(|menu| &menu.rings)
+            .flat_map(|ring| &ring.cells).any(|cell| matches!(cell.content,
+                CellContent::Dynamic { source: multi_launcher::radial::model::DynamicSource::Windows }));
+        let windows = needs_windows.then(|| self.shared_window_catalog());
         let catalog = &self.search_catalog;
         let context = ActionTargetResolverContext::new(
             &catalog.folder_aliases_lc,
@@ -743,6 +755,8 @@ impl RootWindow {
             applications: entries.iter().map(dynamic_candidate).collect(),
             ..Default::default()
         };
+        self.project_radial_sources(&mut snapshots, &mut entries, &context,
+            windows.as_ref().map(|owner| owner.window_catalog()));
         entries.extend(catalog.commands.iter().map(resolve));
         // Stock authoring persists the full action, including its display text.
         // Direct controls stay available when their search provider is hidden.
@@ -843,6 +857,10 @@ impl RootWindow {
                     }
                 }
                 Work::Dispatch(request) => {
+                    if !self.radial_identity_current(&request.binding) {
+                        self.launcher_search_error = Some("The radial target is no longer available.".into());
+                        continue;
+                    }
                     let Some(permit) = admit_dispatch(
                         &request,
                         self.radial_runtime.document.revision,
@@ -1175,6 +1193,7 @@ mod tests {
         let default_menu = document.menus[0].id.clone();
         let (wake, receiver) = std::sync::mpsc::channel();
         let mut runtime = Runtime {
+            sources: sources::Sources::default(),
             controller: RadialController::new(document.clone(), false, wake.clone()),
             document,
             default_menu: default_menu.clone(),

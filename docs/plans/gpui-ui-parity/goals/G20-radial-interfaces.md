@@ -89,3 +89,7 @@ Actual tests include `layered_scene_preserves_frame_identity_and_frontmost_hit_p
 ## R2 runtime bridge
 
 GPUI preparation and dispatch use shared binding resolution, frozen action handoffs, KeepOpen token ownership and restart fencing. Dynamic application and eligible launcher rows are supported. Other dynamic sources, automatic ExecuteFirst, Designer and native acceptance remain pending. Static review cleared after corrections. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](../VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)
+
+## Retained dynamic source projection
+
+Retained sources now project favorites, recent, clipboard, snippets, notes, macros, windows and dashboard rows. Clipboard and window snapshots pair rows with their revisions. Static re-review cleared the identity correction. Window, clipboard, macro, note and snippet execution remains unavailable pending checked owner handoffs. Automatic ExecuteFirst and Designer remain pending. Focused Nextest passed 60/60. Native acceptance remains pending. [Receipt](../VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)

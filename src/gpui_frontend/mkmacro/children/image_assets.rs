@@ -7,6 +7,8 @@ pub(super) struct PendingImageImport {
     basis: EditorDraftReceipt,
     preview: Option<CapturePreview>,
     collision: bool,
+    target: Option<condition::VisualTarget>,
+    name: Option<Entity<InputState>>,
 }
 
 #[derive(Clone)]
@@ -56,6 +58,14 @@ impl ImageCollisionOffer {
 mod tests {
     use super::{ImageCollisionOffer, MkImageRef, utility_mount};
     use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn nested_image_offer_rejects_outer_filename_changes() {
+        assert!(super::image_offer_allows_field_change(10, false, false));
+        assert!(!super::image_offer_allows_field_change(10, false, true));
+        assert!(!super::image_offer_allows_field_change(10, true, false));
+        assert!(!super::image_offer_allows_field_change(9, false, false));
+    }
 
     #[test]
     fn reference_capture_blocks_deferred_apply_until_save_or_cancel() {
@@ -153,9 +163,14 @@ fn image_mount_current(
     receipt.is_current() && receipt.matches(current)
 }
 
+fn image_offer_allows_field_change(index: usize, has_preview: bool, is_nested: bool) -> bool {
+    index == 10 && !has_preview && !is_nested
+}
+
 impl PendingImageImport {
     fn current(&self, pane: &Pane, cx: &App) -> bool {
         image_mount_current(&self.offer.mount, &pane.mount)
+            && self.target.as_ref().is_none_or(|target| target.image_field(pane, cx).is_some())
             && pane.editor.as_ref().is_some_and(|editor| {
                 editor.comment.entity_id() == self.basis.draft
                     && editor.fields.len() == self.basis.fields.len()
@@ -166,7 +181,7 @@ impl PendingImageImport {
                         .enumerate()
                         .all(|(index, (field, (id, value)))| {
                             field.entity_id() == *id
-                                && ((index == 10 && self.preview.is_none())
+                                && (image_offer_allows_field_change(index, self.preview.is_some(), self.target.is_some())
                                     || field.read(cx).value() == *value)
                                 && !field.read(cx).has_active_composition()
                         })
@@ -194,6 +209,36 @@ fn image_apply_allowed(selecting: bool, publishing: bool, preview: bool) -> bool
 }
 
 impl Pane {
+    pub(super) fn condition_image_pending(&self, node: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.pending_image_import.as_ref().filter(|pending| {
+            pending.target.as_ref().is_some_and(|target| target.node_id() == node)
+                && pending.current(self, cx)
+        })?;
+        let enabled = self.dialog_interactive(cx);
+        let mut form = div().id(("condition-image-pending", node)).flex().flex_col().gap_2();
+        if let Some(preview) = &pending.preview {
+            form = form.child(gpui::img(preview.texture.clone()).w_full().h(px(140.)))
+                .child(Input::new(&preview.name).aria_label("Reference PNG filename").disabled(!enabled));
+        }
+        if let Some(name) = &pending.name {
+            form = form.child(Input::new(name).aria_label("Reference PNG filename").disabled(!enabled));
+        }
+        if pending.collision {
+            form = form.child(Label::new(format!("{} already exists.", pending.offer.image.filename())));
+        }
+        for (index, (choice, label)) in [("replace", "Replace Existing"), ("save-as", "Save As"), ("cancel", "Cancel")]
+            .into_iter().filter(|(choice, _)| pending.collision || *choice != "replace").enumerate()
+        {
+            let offer = pending.offer.clone();
+            form = form.child(Button::new(("condition-image-choice", index as u64))
+                .label(if !pending.collision && choice == "save-as" { "Save Reference" } else { label })
+                .small().disabled(!enabled).on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.resolve_image_collision(&offer, choice, window, cx);
+                })));
+        }
+        Some(form.into_any_element())
+    }
+
     pub(super) fn reference_pending(&self) -> bool {
         self.pending_image_import
             .as_ref()
@@ -231,6 +276,7 @@ impl Pane {
         basis: EditorDraftReceipt,
         revision: u64,
         permit: crate::gpui_restart::EffectPermit,
+        target: Option<condition::VisualTarget>,
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.root.upgrade() else {
@@ -300,6 +346,7 @@ impl Pane {
                         .editor
                         .as_ref()
                         .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+                    || target.as_ref().is_some_and(|target| target.image_field(pane, cx).is_none())
                 {
                     return;
                 }
@@ -332,6 +379,8 @@ impl Pane {
                         )])),
                     }),
                     collision: false,
+                    target: target.clone(),
+                    name: None,
                 });
             });
             let _ = view.update(cx, |pane, cx| {
@@ -527,9 +576,18 @@ impl Pane {
     }
 
     fn import_image_asset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_image_asset_for(None, window, cx);
+    }
+
+    pub(super) fn import_image_asset_for(
+        &mut self, target: Option<condition::VisualTarget>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if !self.in_host(window) || !self.interactive(cx) {
             return;
         }
+        if target.as_ref().is_some_and(|target| target.image_field(self, cx).is_none())
+            || self.pending_image_import.is_some() || self.image_picker.is_some()
+        { return; }
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
@@ -609,7 +667,8 @@ impl Pane {
                     && pane
                         .editor
                         .as_ref()
-                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx));
+                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+                    && target.as_ref().is_none_or(|target| target.image_field(pane, cx).is_some());
                 pane.image_picker = None;
                 if current {
                     if let Some(source) = selected {
@@ -618,6 +677,7 @@ impl Pane {
                             None,
                             basis.clone(),
                             None,
+                            target.clone(),
                             cx,
                         );
                     }
@@ -689,7 +749,12 @@ impl Pane {
                     .preview
                     .as_ref()
                     .map(|preview| &preview.name)
-                    .unwrap_or(&editor.fields[10]);
+                    .or(pending.name.as_ref())
+                    .or_else(|| match &pending.target {
+                        Some(target) => target.image_field(self, cx),
+                        None => editor.fields.get(10),
+                    });
+                let Some(field) = field else { return; };
                 if field.read(cx).has_active_composition() {
                     return;
                 }
@@ -711,7 +776,8 @@ impl Pane {
         };
         let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
         let preview = pending.preview.clone();
-        self.start_image_import(source, Some(choice), basis, preview, cx);
+        let target = pending.target.clone();
+        self.start_image_import(source, Some(choice), basis, preview, target, cx);
     }
 
     fn start_image_import(
@@ -720,12 +786,14 @@ impl Pane {
         choice: Option<(MkImageRef, ImageImportChoice)>,
         basis: EditorDraftReceipt,
         preview: Option<CapturePreview>,
+        target: Option<condition::VisualTarget>,
         cx: &mut Context<Self>,
     ) {
         if !self
             .editor
             .as_ref()
             .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+            || target.as_ref().is_some_and(|target| target.image_field(self, cx).is_none())
         {
             return;
         }
@@ -798,7 +866,8 @@ impl Pane {
                     && pane
                         .editor
                         .as_ref()
-                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx));
+                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+                    && target.as_ref().is_none_or(|target| target.image_field(pane, cx).is_some());
                 pane.image_picker = None;
                 if current {
                     match result {
@@ -808,12 +877,10 @@ impl Pane {
                             if let Ok(images) = images {
                                 pane.image_assets = images;
                             }
-                            if let Some(field) = pane
-                                .editor
-                                .as_ref()
-                                .and_then(|editor| editor.fields.get(10))
-                                .cloned()
-                            {
+                            if let Some(target) = &target {
+                                target.apply_image(pane, image.filename().to_owned(), window, cx);
+                            } else if let Some(field) = pane.editor.as_ref()
+                                .and_then(|editor| editor.fields.get(10)).cloned() {
                                 field.update(cx, |input, cx| {
                                     input.set_value(image.filename(), window, cx)
                                 });
@@ -824,14 +891,18 @@ impl Pane {
                                 offer: ImageCollisionOffer {
                                     token: token.clone(),
                                     source: source.clone(),
-                                    image,
+                                    image: image.clone(),
                                     mount: mount.clone(),
                                     native,
                                     revision,
                                 },
                                 basis: basis.clone(),
-                                preview,
+                                preview: preview.clone(),
                                 collision: true,
+                                target: target.clone(),
+                                name: target.as_ref().filter(|_| preview.is_none()).map(|_| cx.new(|cx| {
+                                    InputState::new(window, cx).default_value(image.filename().to_owned())
+                                })),
                             });
                         }
                         Some(Ok((ImageImportResult::Cancelled, _))) | None => {}

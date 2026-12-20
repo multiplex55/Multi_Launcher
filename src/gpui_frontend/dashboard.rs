@@ -545,8 +545,8 @@ impl Source {
                         break;
                     }
                     system_worker.refresh(&slots, generation, dashboard_enabled, &system_snapshot, &active, &wake);
-                    clipboard_watch.refresh(dashboard_enabled
-                        && slots.iter().any(|slot| slot.widget.clipboard_count().is_some()), &sender, &active);
+                    clipboard_watch.refresh(pinned_choices_subscribers.load(Ordering::Acquire) > 0
+                        || (dashboard_enabled && slots.iter().any(|slot| slot.widget.clipboard_count().is_some())), &sender, &active);
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
                     });
@@ -697,6 +697,14 @@ impl Source {
         let (revision, observed) = snapshot.pinned_favorites_stamp?;
         let favorites = snapshot.pinned_favorites.clone()?;
         (observed == self.pinned_favorites_epoch.load(Ordering::Acquire)).then_some((revision, favorites))
+    }
+
+    pub(super) fn radial_clipboard_rows(&self) -> Option<((u64, u64), Arc<Vec<String>>)> {
+        self.current_clipboard_history().map(|snapshot| snapshot.rows_with_version())
+    }
+
+    pub(super) fn radial_data_snapshot(&self) -> Option<Arc<multi_launcher::dashboard::DashboardDataSnapshot>> {
+        self.system_snapshot.snapshot()
     }
 
     fn claim(&self, predicate: impl FnOnce(&Snapshot) -> bool) -> bool {

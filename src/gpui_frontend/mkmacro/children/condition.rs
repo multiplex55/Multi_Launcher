@@ -725,6 +725,8 @@ fn visual_picker_revision_current(
 }
 
 impl VisualTarget {
+    pub(super) fn node_id(&self) -> u64 { self.route.node }
+
     fn capture(pane: &Pane, route: &Route, fields: &[Entity<InputState>], kind: VisualPickerKind,
         revision: &Rc<std::cell::Cell<u64>>, cx: &App) -> Self {
         Self {
@@ -786,6 +788,21 @@ impl VisualTarget {
     pub(super) fn position_target(&self, pane: &Pane, cx: &App) -> Option<ClickTarget> {
         self.picker_fields(pane, cx)?;
         self.leaf(pane, cx)?.0.target()
+    }
+
+    pub(super) fn image_field<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a Entity<InputState>> {
+        let (draft, fields) = self.leaf(pane, cx)?;
+        if !draft.is_image() { return None; }
+        fields.get(10)
+    }
+
+    pub(super) fn apply_image(&self, pane: &mut Pane, filename: String, window: &mut Window, cx: &mut Context<Pane>) {
+        let Some(field) = self.image_field(pane, cx) else { return; };
+        let id = field.entity_id();
+        let expected = field.read(cx).value().to_string();
+        pane.edit_condition(&self.route, Edit::VisualField {
+            index: 10, field: id, expected, value: filename,
+        }, window, cx);
     }
 
     pub(super) fn all_fields<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a [Entity<InputState>]> {
@@ -930,7 +947,17 @@ impl Pane {
             _ => {}
         }
         if draft.is_image() {
+            let target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
             panel = panel.child(field(10, "Managed PNG filename"))
+                .child(Button::new(("condition-import-image", route.node)).label("Import PNG")
+                    .small().disabled(!enabled).on_click(cx.listener({
+                        let target = target.clone();
+                        move |pane, _, window, cx| pane.import_image_asset_for(Some(target.clone()), window, cx)
+                    })))
+                .child(Button::new(("condition-capture-image", route.node)).label("Capture Reference Image")
+                    .small().disabled(!enabled).on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.begin_condition_image_capture(target.clone(), window, cx);
+                    })))
                 .child(Button::new(("condition-refresh-images", route.node)).label("Refresh reference images")
                     .small().disabled(!enabled).on_click(cx.listener({
                         let route = route.clone();
@@ -938,6 +965,9 @@ impl Pane {
                             if route.current(pane, window, cx) { pane.refresh_image_assets(cx); }
                         }
                     })));
+            if let Some(pending) = self.condition_image_pending(route.node, cx) {
+                panel = panel.child(pending);
+            }
             for (index, image) in self.image_assets.iter().enumerate() {
                 let selected = image.filename().to_owned();
                 let route = route.clone();
@@ -1421,6 +1451,25 @@ fn visual_image_offer_current(
 ) -> bool {
     offered_mount.is_current() && offered_mount.matches(current_mount)
         && Rc::ptr_eq(offered_generation, current_generation)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn nested_image_target_retains_managed_filename_as_field_ten() {
+    let draft = visual::Draft::from_condition(MkCondition::ImageSearch {
+        search: multi_launcher::mkmacro::MkImageSearchCondition {
+            image: multi_launcher::mkmacro::MkImageRef::new("nested.png").unwrap(),
+            region: multi_launcher::mkmacro::SearchRegion::Window {
+                matcher: Default::default(),
+            },
+            tolerance: 0,
+            alpha: multi_launcher::mkmacro::AlphaPolicy::Ignore,
+            return_point: multi_launcher::mkmacro::ReturnPoint::TopLeft,
+        },
+        found: true,
+    }).unwrap();
+    assert!(draft.is_image());
+    assert_eq!(draft.values()[10], "nested.png");
 }
 
 #[cfg(test)]

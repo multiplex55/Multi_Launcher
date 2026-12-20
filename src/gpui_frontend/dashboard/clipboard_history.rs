@@ -44,6 +44,12 @@ pub(super) struct Snapshot {
     stamp: (u64, u64),
 }
 
+impl Snapshot {
+    pub(super) fn rows_with_version(&self) -> ((u64, u64), Arc<Vec<String>>) {
+        (self.stamp, self.rows.clone())
+    }
+}
+
 pub(super) struct Watch {
     path: PathBuf,
     epoch: Arc<AtomicU64>,
@@ -147,7 +153,7 @@ impl CopyOrigin {
 }
 
 impl Source {
-    fn current_clipboard_history(&self) -> Option<Snapshot> {
+    pub(super) fn current_clipboard_history(&self) -> Option<Snapshot> {
         let published = self.clipboard_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let stamp = (self.clipboard_epoch.load(Ordering::Acquire), clipboard_version());
         published.as_ref().filter(|snapshot| snapshot.stamp == stamp).cloned()
@@ -422,6 +428,9 @@ mod tests {
         };
         let first = wait(&|snapshot| snapshot.slots.len() == 1);
         let painted = source.current_clipboard_history().unwrap();
+        let (stamp, rows) = source.radial_clipboard_rows().unwrap();
+        assert_eq!(stamp, painted.stamp);
+        assert!(Arc::ptr_eq(&rows, &painted.rows));
         let origin = CopyOrigin {
             source: source.clone(), selection: Selection { painted, index: 0 },
             slot: first.slots[0].identity.clone(), generation: first.generation, epoch: 1, revision: 1,
@@ -459,6 +468,9 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(!origin.current());
+        let (new_stamp, new_rows) = refreshed.selection.painted.rows_with_version();
+        assert_ne!(new_stamp, stamp);
+        assert_eq!(new_rows.as_slice(), rows.as_slice());
         assert_eq!(origin.copy(&backend, &|| origin.current()), GuardedHistoryOutcome::Stale);
         assert_ne!(preview(&replacement), replacement);
         save_atomic_replaceable(&path, br#"{"slots":[{"id":"same","widget":"clipboard_snippets","row":0,"col":0,"settings":{"show_system":false}}]}"#).unwrap();

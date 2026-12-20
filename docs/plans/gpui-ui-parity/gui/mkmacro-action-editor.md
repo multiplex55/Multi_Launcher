@@ -67,4 +67,6 @@ Find Pixel and Check Pixel use typed drafts with stock defaults and edited-field
 
 ## Nested visual condition pickers
 
-Nested visual conditions use the shared region, window, point and color picker paths. Receipts bind the leaf fields, revision, mount and editor. Static review covered typed pixel targets and matcher field slices. Nested image import and capture and native and visual acceptance remain pending.
+Nested visual conditions use the shared region, window, point and color picker paths. Receipts bind the leaf fields, revision, mount and editor. Static review covered typed pixel targets and matcher field slices. Native and visual acceptance remain pending.
+
+Nested image imports and reference capture reuse managed asset persistence and collision handling. Completion checks the exact nested leaf and outer editor receipt before applying the filename.

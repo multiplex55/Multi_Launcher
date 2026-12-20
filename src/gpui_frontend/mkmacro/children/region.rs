@@ -191,8 +191,12 @@ impl RegionPick {
                     .is_some_and(|editor| editor.entity_id() == cx.entity_id())
             })
             && if let Some(target) = &self.condition {
-                target.picker_fields(pane, cx).is_some_and(|fields| {
-                    fields.len() == self.fields.len() && fields.iter().zip(&self.fields)
+                (if self.reference.is_some() {
+                    target.all_fields(pane, cx)
+                } else {
+                    target.picker_fields(pane, cx)
+                }).is_some_and(|fields| {
+                    fields.len() >= self.fields.len() && fields.iter().zip(&self.fields)
                         .all(|(field, (issued, _))| field == issued)
                 })
             } else { pane.editor.as_ref().is_some_and(|editor| {
@@ -623,6 +627,18 @@ impl Pane {
     pub(super) fn begin_condition_region_picker(
         &mut self, target: condition::VisualTarget, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        self.begin_condition_region_operation(target, false, window, cx);
+    }
+
+    pub(super) fn begin_condition_image_capture(
+        &mut self, target: condition::VisualTarget, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.begin_condition_region_operation(target, true, window, cx);
+    }
+
+    fn begin_condition_region_operation(
+        &mut self, target: condition::VisualTarget, reference: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if !self.interactive(cx) || !self.in_host(window) || !self.mount.is_current()
             || self.field_host != self.host.window_id() || !window.is_window_active()
             || self.position_picker.is_some() || window.has_active_dialog(cx)
@@ -638,7 +654,11 @@ impl Pane {
         if root.read(cx).ocr_session.is_some() {
             self.region_error(crate::gpui_frontend::ocr_selection::WAIT.into(), cx); return;
         }
-        let Some(fields) = target.picker_fields(self, cx).filter(|fields| fields.len() == 4).map(|fields| {
+        let target_fields = if reference {
+            if target.image_field(self, cx).is_none() { return; }
+            target.all_fields(self, cx)
+        } else { target.picker_fields(self, cx) };
+        let Some(fields) = target_fields.filter(|fields| fields.len() >= 4).map(|fields| {
             std::array::from_fn(|index| {
                 let field = fields[index].clone();
                 let value = field.read(cx).value().to_string();
@@ -647,13 +667,20 @@ impl Pane {
         }) else { return; };
         let Some(editor) = self.editor.as_ref() else { return; };
         let overlay = root.read(cx).mkmacro_region_overlay.get_or_init(Default::default);
-        let operation = match overlay.select() {
+        let reference = if reference {
+            if self.pending_image_import.is_some() || self.image_picker.is_some() { return; }
+            let root = root.read(cx);
+            let Some(permit) = root.restart_admission.admit() else { return; };
+            Some((EditorDraftReceipt::capture(editor, &editor.fields, cx),
+                root.root_visibility.request_revision.load(Ordering::Acquire), permit))
+        } else { None };
+        let operation = match if reference.is_some() { overlay.select_reference() } else { overlay.select() } {
             Ok(operation) => operation,
             Err(error) => { self.region_error(error, cx); return; }
         };
         let token = Rc::new(());
         let pick = RegionPick {
-            condition: Some(target), reference: None, token: token.clone(),
+            condition: Some(target), reference, token: token.clone(),
             mount: self.mount.clone(), receipt: self.receipt, host: self.host, native,
             draft: editor.comment.entity_id(), fields, visual_monitor: None,
             visual_preview: None, monitor_generation: None, operation, selecting: true,
@@ -696,7 +723,7 @@ impl Pane {
             Ok(Some(rect)) if pick.selecting => {
                 self.region_capture_error = None;
                 if let Some((basis, revision, permit)) = pick.reference {
-                    self.capture_image_reference(rect, basis, revision, permit, cx);
+                    self.capture_image_reference(rect, basis, revision, permit, pick.condition.clone(), cx);
                 } else {
                     self.set_region(&pick, rect, window, cx);
                 }

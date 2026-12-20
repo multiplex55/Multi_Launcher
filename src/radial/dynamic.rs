@@ -160,6 +160,11 @@ pub enum RuntimeTargetIdentity {
     ClipboardEntry {
         catalog_version: u64,
     },
+    /// GPUI's watched clipboard publication also has a file-change epoch.
+    ClipboardSnapshot {
+        epoch: u64,
+        catalog_version: u64,
+    },
     Todo {
         catalog_version: u64,
     },

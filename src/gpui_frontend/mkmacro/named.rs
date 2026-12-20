@@ -20,6 +20,10 @@ pub(in crate::gpui_frontend) struct StoreSource {
 }
 
 impl StoreSource {
+    pub(in crate::gpui_frontend) fn snapshot(&self) -> Option<Arc<MkMacroDocument>> {
+        self.store.get().map(|store| store.snapshot())
+    }
+
     pub(super) fn bind(&self, wake: Sender<()>) {
         let _ = self.publication.wake.set(wake);
     }

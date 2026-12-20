@@ -5570,3 +5570,11 @@ The initial focused build exited 101 before tests with E0425 at region.rs:561. T
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial::bindings) | test(radial::dynamic) | test(radial_actions) | test(gpui_frontend::invocation) | test(mkmacro::children::condition) | test(condition_visual) | test(position_picker) | test(window_picker) | test(mkmacro::children::region)'` passed 149/149 across three binaries, with 11378 skipped. Build took 6m16s, tests 10.738s, total 421829ms. Run `cb587dc2-3c15-40a1-91dd-b32027a2d2e4`, exit 0 with `VERIFY_EXIT=0`. Log `gpui-radial-bridge-picker-verification-fixed.log`.
 
 Static reviews cleared after corrections to KeepOpen ownership, restart admission, typed pixel targets and matcher field slices. The focused tests cover shared binding and handoff checks and nested picker ownership. Native, visual and formal acceptance remain pending. No native build or interaction ran.
+
+## Nested image assets and radial source projection
+
+The initial focused build exited 101 before tests with E0283 at clipboard_history.rs:473. The ambiguous as_ref assertion was corrected to compare slices.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial::dynamic) | test(window_catalog) | test(dashboard::clipboard_history) | test(mkmacro::children::condition) | test(mkmacro::children::image_assets) | test(mkmacro::children::region)'` passed 60/60 across three binaries, with 11472 skipped. Build took 7m11s and tests 4.368s. Run `bd120251-191b-4eca-aaff-fc8a70483d59` exited 0 with an explicit exit marker. Log `gpui-radial-dynamic-nested-image-verification-fixed.log`.
+
+Static review cleared the nested filename exception and paired clipboard and window identity corrections. Checked dispatch for additional radial sources, automatic query execution and Designer remain pending. Native interaction, visual and formal acceptance remain pending.
