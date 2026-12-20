@@ -5352,3 +5352,13 @@ Direct pinned Todo queries use checked stock rows and unique current IDs. The ha
 Search/Replace supports path filtering, Path/Match Count sorting, virtual lists with original indices, and visible-only bulk approval and clearing. Hidden approvals and the inspected file are retained. Callbacks check mount, generation and view revision. Approval changes invalidate previews. Disposable tests leave source files unchanged. Review cleared.
 
 The elevated focused Nextest selection for pinned query results, pinned results properties, duplicate Todo labels and Search/Replace initially failed compilation due to missing test imports. The corrected run passed 50/50, exit 0, UUID fa04d602-5c4a-4670-8b01-0eb711f6c7f2, build 1m36s and execution 3.650s. Native and visual checks remain pending.
+
+## Search/Replace hosting and Downloads Triage
+
+Search/Replace retains its view, results, approvals and preview across checked native hosting. Preview completion checks session, revision and restart admission. Deferred title actions and native Dock validate mount and window ownership. Dock restores root focus. Picker guards and presentation errors are surfaced. Downloads Triage adds canonical root persistence, Windows Downloads reset, search, filters, grouping and sorting. Original row indices preserve selection. View changes retire Inspect and ZIP receipts, and Refresh is blocked during root selection. Reviews cleared.
+
+Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(search_replace) | test(downloads_triage)'` initially failed with E0599 for the test profile constructor. The corrected run passed 52/52, exit 0, UUID 716fe469-c49c-4d98-bcde-463545bdc453, build 6m31s and execution 3.821s. After the restart fence correction, the exact hosted transfer test passed 1/1, UUID 2e65d26c-e5d6-4e71-acec-43005702ada0, build 45.29s and execution 0.279s.
+
+`cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher` passed in 9m13s, exit 0. SHA256 11074C069C7825C0D1B306188437411FB8543F46F92A688F0003FE0DB32E9762.
+
+Paired disposable profiles disabled both Paste shortcuts. GPUI Pop Out created a separate Search/Replace window. Typing alpha into the focused pattern and Dock restored the attached tree. Accessibility omitted the input value and capture was cropped to 402 × 252, leaving exact text and approval retention unproven. Egui Pop Out created Search and Replace — 0 with only the titlebar accessible. No Apply ran. Both sample.txt hashes remained B79EFFD9EC7C1424C08C7BD1006914D268219D2BDE87A1FE7483842ADB05FB7C. Owned processes closed and no GPUI panic was observed. Native exact retention, paired visual acceptance and Downloads mutations remain pending.

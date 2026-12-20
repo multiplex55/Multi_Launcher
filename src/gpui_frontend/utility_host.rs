@@ -1379,6 +1379,74 @@ impl HostedUtility for super::batch_rename::BatchRenameView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::search_replace::SearchReplaceView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::SearchReplace;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "search-replace";
+    const TITLE: &'static str = "Search and Replace";
+    const INITIAL: (f32, f32) = (900.0, 620.0);
+    const MINIMUM: (f32, f32) = (560.0, 360.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.search_replace_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.search_replace_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.search_replace_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.search_replace_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.search_replace_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout { root.floating_workspace.unmount(search_replace::KEY); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.search_replace_view.as_ref().is_some_and(|view| destination.matches(&view.read(cx).host_mount))
+            && root.sync_search_replace_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(search_replace::KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_search_replace_workspace_mount(cx);
+        cx.notify();
+    }
+    fn retire(root: &mut RootWindow, _: &mut Context<RootWindow>) { root.floating_workspace.unmount(search_replace::KEY); }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn close_blocked(&self, _: &App) -> bool { self.host_close_blocked() }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.search_replace_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.is_mounted_in(id, true) && view.native == native
+                && root.search_replace_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.is_mounted_in(id, true) {
+            self.request_rehost(false, cx);
+            return false;
+        }
+        true
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.host_mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { super::search_replace::SearchReplaceView::focus(self, window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::folder_size::FolderSizeView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FolderSize;
     const PANEL: Option<Panel> = Some(Panel::FolderSizeDialog);
@@ -2755,7 +2823,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if kind == utility_mount::UtilityKind::BatchRename { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3102,6 +3170,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::MkMacroRecordingReview => &mut root.mkmacro_recording_review.retiring,
         utility_mount::UtilityKind::BatchRename => &mut root.batch_rename_retiring,
+        utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
@@ -4200,6 +4269,10 @@ impl RootWindow {
     }
     pub(super) fn start_batch_rename_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<batch_rename::BatchRenameView>(popout, gesture, source, None, None, cx);
+    }
+
+    pub(super) fn start_search_replace_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<search_replace::SearchReplaceView>(popout, gesture, source, None, None, cx);
     }
 
     fn start_hosted_rehost<T: HostedUtility>(

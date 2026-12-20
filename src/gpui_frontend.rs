@@ -3377,6 +3377,8 @@ struct RootWindow {
     duplicate_finder_retiring: Vec<RetiringHashWindow>,
     #[cfg(windows)]
     zip_extractor_retiring: Vec<RetiringHashWindow>,
+    search_replace_popup: Option<utility_mount::UtilityPopup>,
+    search_replace_retiring: Vec<RetiringHashWindow>,
     batch_rename_popup: Option<utility_mount::UtilityPopup>,
     batch_rename_retiring: Vec<RetiringHashWindow>,
     folder_size_popup: Option<utility_mount::UtilityPopup>,
@@ -18454,6 +18456,8 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.mkmacro_recording_review.retiring));
         if let Some(popup) = self.mkmacro_recording_review.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.file_search_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_search.extend(std::mem::take(&mut self.search_replace_retiring));
+        if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
         if let Some(popup) = self.batch_rename_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.folder_size_retiring));
@@ -21789,6 +21793,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::SearchReplace => self.search_replace_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&view.host_mount) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::BatchRename => self.batch_rename_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.host_mount) && receipt.is_current()
@@ -23413,6 +23421,8 @@ pub(crate) fn run_foundation_window(
                 duplicate_finder_retiring: Vec::new(),
                 #[cfg(windows)]
                 zip_extractor_retiring: Vec::new(),
+                search_replace_popup: None,
+                search_replace_retiring: Vec::new(),
                 batch_rename_popup: None,
                 batch_rename_retiring: Vec::new(),
                 folder_size_popup: None,
@@ -24970,6 +24980,7 @@ pub(crate) fn run_foundation_window(
                                 let operations_requested = false;
                                 let duplicate_finder_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DuplicateFinder).and_then(|_| root.duplicate_finder_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
+                                let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
                                 let paste_sequences_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasteSequences)
                                     .map(|(receipt, _)| receipt);
@@ -25212,6 +25223,26 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = duplicate_finder_view {
                                     root.raise_duplicate_finder_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| tool.focus_dock_destination(window, cx));
+                                } else if let Some(receipt) = search_replace_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_search_replace_workspace_mount(cx)
+                                        && root.floating_workspace.raise(search_replace::KEY)
+                                        && let Some(view) = root.search_replace_view.clone()
+                                    {
+                                        utility_focus_delivered = view.update(cx, |view, cx| {
+                                            if !receipt.matches(&view.host_mount) || !view.is_mounted_in(host, false) {
+                                                return false;
+                                            }
+                                            view.focus(window, cx);
+                                            view.owns_focus(window, cx)
+                                        }) && receipt.is_current()
+                                            && root.floating_workspace.is_mounted(search_replace::KEY, mount)
+                                            && root.floating_workspace.focused_window() == Some(search_replace::KEY)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx);
+                                        cx.notify();
+                                    }
                                 } else if let Some(receipt) = batch_rename_receipt {
                                     search_focus_selected = false;
                                     let host = window.window_handle().window_id();

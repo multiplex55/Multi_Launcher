@@ -257,9 +257,17 @@ pub(super) struct SearchReplaceView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
-    focus: FocusHandle,
-    root: WeakEntity<RootWindow>,
-    admission: Arc<RestartAdmission>,
+    pub(super) focus: FocusHandle,
+    pub(super) owner: utility_mount::MountOwner,
+    pub(super) host_mount: utility_mount::MountReceipt,
+    pub(super) host: AnyWindowHandle,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) presentation_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) admission: Arc<RestartAdmission>,
     scope: Scope,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
@@ -344,7 +352,11 @@ impl SearchReplaceView {
             }
         })
         .detach();
+        let owner = utility_mount::MountOwner::default();
+        let host_mount = owner.attach();
         Self {
+            owner, host_mount, host: window.window_handle(), native: checked_active_dialog_owner(window).ok().flatten(),
+            popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             open: true,
             mount,
             root,
@@ -374,6 +386,39 @@ impl SearchReplaceView {
         }
     }
 
+    pub(super) fn host_close_blocked(&self) -> bool { self.picker.is_some() || self.rehosting }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.host_mount.is_current() && self.popout == popout && self.host.window_id() == id
+    }
+
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.host_mount = self.owner.attach();
+        self.mount.generation = self.mount.generation.wrapping_add(1).max(1);
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        cx.notify();
+    }
+
+    pub(super) fn request_rehost(&mut self, target: bool, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.picker.is_some()
+            || self.admission.is_fenced() || self.popout == target || !self.host_mount.is_current() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source, foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
+            visibility_revision: revision,
+        });
+        self.rehosting = true;
+        let mount = self.host_mount.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_search_replace_rehost(target, gesture, mount, cx));
+        }).detach();
+        cx.notify();
+    }
+
     fn invalidate(&mut self, message: &str) {
         if let Some(ticket) = self.pending.take() {
             ticket.cancel();
@@ -389,7 +434,8 @@ impl SearchReplaceView {
         self.matches_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
+        self.owner.retire();
         self.open = false;
         if let Some(lease) = self.picker.take() {
             lease.store(false, Ordering::Release);
@@ -409,7 +455,7 @@ impl SearchReplaceView {
     }
 
     fn current(&self, mount: MountIdentity) -> bool {
-        self.open && self.mount == mount && !self.admission.is_fenced()
+        self.open && !self.rehosting && self.host_mount.is_current() && self.mount == mount && !self.admission.is_fenced()
     }
 
     fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -421,23 +467,21 @@ impl SearchReplaceView {
         };
         let root = root.read(cx);
         let host = window.window_handle();
-        if !root.floating_workspace.is_mounted(KEY, self.mount)
-            || root
-                .root_window
-                .is_none_or(|w| w.window_id() != host.window_id())
+        if !self.is_mounted_in(host.window_id(), self.popout)
         {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window)
             .ok()
             .flatten()
-            .filter(|n| Some(*n) == root.native_window)
+            .filter(|n| Some(*n) == self.native)
         else {
             self.error = Some("Activate Search and Replace before choosing a folder.".into());
             cx.notify();
             return;
         };
         let visibility = root.root_visibility.clone();
+        let popout = self.popout;
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let Some(permit) = self.admission.admit() else {
             return;
@@ -460,7 +504,7 @@ impl SearchReplaceView {
                     &worker_visibility,
                     revision,
                     Some(native),
-                    false,
+                    popout,
                 )
             {
                 return None;
@@ -489,12 +533,11 @@ impl SearchReplaceView {
                         &visibility,
                         revision,
                         Some(native),
-                        false,
+                        popout,
                     )
                     || !view.root.upgrade().is_some_and(|root| {
-                        let root = root.read(cx);
-                        root.native_window == Some(native)
-                            && root.floating_workspace.is_mounted(KEY, mount)
+                        let _ = root.read(cx);
+                        view.is_mounted_in(host.window_id(), popout) && view.native == Some(native)
                     })
                 {
                     return;
@@ -581,7 +624,9 @@ impl SearchReplaceView {
             };
             let _ = weak.update(cx, |view, cx| {
                 let pending = view.pending.as_ref().map(|t| t.generation());
-                if !issued.current(view.open, view.mount, pending) || view.admission.is_fenced() {
+                // A search belongs to the retained session across a host transfer.
+                let same_session = issued.mount.session_epoch == view.mount.session_epoch;
+                if !view.open || !same_session || pending != Some(issued.generation) || view.admission.is_fenced() {
                     return;
                 }
                 view.pending = None;
@@ -647,7 +692,7 @@ impl SearchReplaceView {
             let outcome = task.await;
             let _ = weak.update(cx, |view, cx| {
                 view.preview_running = false;
-                if view.current(mount) && view.revision == revision {
+                if view.open && !view.admission.is_fenced() && view.mount.session_epoch == mount.session_epoch && view.revision == revision {
                     if let Some(review) = &mut view.review {
                         match outcome {
                             Ok(candidate) => review.candidate = Some(candidate),
@@ -1134,9 +1179,7 @@ impl Render for SearchReplaceView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let pending = view.pending.as_ref().map(|ticket| ticket.generation());
                         let owned = view.current(mount)
-                            && view.root.upgrade().is_some_and(|root| {
-                                root.read(cx).floating_workspace.is_mounted(KEY, mount)
-                            });
+                            && view.host_mount.is_current();
                         if rendered.current(owned, view.mount, pending) {
                             view.invalidate("Search canceled. No files were changed.");
                             cx.notify();
@@ -1160,6 +1203,7 @@ impl Render for SearchReplaceView {
             .min_h(px(0.))
             .min_w(px(0.))
             .p_2()
+            .when_some(self.presentation_error.as_ref().or(self.geometry_error.as_ref()), |row, error| row.child(Label::new(error.clone())))
             .child(self.toolbar(cx))
             .child(body)
             .child(
@@ -1169,6 +1213,9 @@ impl Render for SearchReplaceView {
                     .justify_between()
                     .items_center()
                     .pr_5()
+                    .when(self.popout, |row| row.child(Button::new("replace-dock").label("Dock").disabled(self.rehosting || self.picker.is_some()).on_click(cx.listener(move |view, _, window, cx| {
+                        if view.current(mount) && view.is_mounted_in(window.window_handle().window_id(), true) { view.request_rehost(false, cx); }
+                    }))))
                     .child(Button::new("replace-close").label("Close").on_click(
                         move |_, window, app| {
                             let root = root.clone();
@@ -1185,6 +1232,22 @@ impl Render for SearchReplaceView {
 }
 
 impl RootWindow {
+    pub(super) fn sync_search_replace_workspace_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let mount = self.root_window.and_then(|host| {
+            let view = self.search_replace_view.as_ref()?.read(cx);
+            view.is_mounted_in(host.window_id(), false).then_some(view.mount)
+        });
+        let Some(mount) = mount else {
+            self.floating_workspace.unmount(KEY);
+            return None;
+        };
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_preserving_focus(KEY, mount);
+        }
+        Some(mount)
+    }
+
+
     #[inline(never)]
     pub(super) fn open_search_replace_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
@@ -1195,6 +1258,7 @@ impl RootWindow {
         {
             return;
         }
+        if self.search_replace_popup.is_some() { self.reveal_hosted_popup::<SearchReplaceView>(window, cx); return; }
         let mount = if let Some(view) = &self.search_replace_view {
             view.update(cx, |view, cx| {
                 if !view.open {
@@ -1203,6 +1267,10 @@ impl RootWindow {
                         generation: next,
                         session_epoch: next,
                     };
+                    view.host_mount = view.owner.attach();
+                    view.host = window.window_handle();
+                    view.native = checked_active_dialog_owner(window).ok().flatten();
+                    view.popout = false; view.rehosting = false;
                     view.open = true;
                     cx.notify();
                 }
@@ -1219,20 +1287,18 @@ impl RootWindow {
                 Some(cx.new(|cx| SearchReplaceView::new(root, admission, mount, window, cx)));
             mount
         };
-        if !self.floating_workspace.is_mounted(KEY, mount) {
-            self.floating_workspace.mount(KEY, mount);
-        }
+        self.sync_search_replace_workspace_mount(cx);
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
     }
 
-    fn close_search_replace_view(
+    pub(super) fn close_search_replace_view(
         &mut self,
         mount: MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+        if !self.search_replace_view.as_ref().is_some_and(|view| { let view = view.read(cx); view.mount == mount && view.is_mounted_in(window.window_handle().window_id(), view.popout) && !view.rehosting && view.picker.is_none() }) {
             return;
         }
         if let Some(view) = &self.search_replace_view {
@@ -1241,6 +1307,7 @@ impl RootWindow {
                 cx.notify();
             });
         }
+        if self.search_replace_popup.take().is_some() { window.remove_window(); }
         self.floating_workspace.unmount(KEY);
         self.focus_focused_floating_window(window, cx);
         cx.notify();
@@ -1257,7 +1324,7 @@ impl RootWindow {
         };
         let mount = view.mount;
         if !view.owns_focus(window, cx)
-            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !view.is_mounted_in(window.window_handle().window_id(), view.popout)
             || window.has_active_dialog(cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
@@ -1281,7 +1348,8 @@ pub(super) fn render_frame(
     if !view.open {
         return None;
     }
-    let mount = view.mount;
+    if root.sync_search_replace_workspace_mount(cx).is_none() { return None; }
+    let mount = root.search_replace_view.as_ref()?.read(cx).mount;
     Some(
         AttachedFrame {
             root: cx.weak_entity(),
@@ -1327,6 +1395,7 @@ fn build_frame(
 ) -> Option<AnyElement> {
     let view = root.search_replace_view.clone()?;
     let resize_focus = view.read(cx).resize_focus.clone();
+    let rehost_view = view.clone();
     let available = root
         .root_body_viewport
         .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
@@ -1351,6 +1420,16 @@ fn build_frame(
         .child(floating_workspace::pointer_region(
             title_drag, movement, fitted, cx,
         ))
+        .child(Button::new("search-replace-popout").label("Pop Out")
+            .disabled(view.read(cx).rehosting || view.read(cx).picker.is_some())
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let view = rehost_view.downgrade();
+                window.defer(cx, move |window, app| {
+                    let _ = view.update(app, |view, cx| {
+                        if view.current(mount) && view.is_mounted_in(window.window_handle().window_id(), false) { view.request_rehost(true, cx); }
+                    });
+                });
+            })))
         .child(
             Button::new("search-replace-close")
                 .label("×")
@@ -1431,6 +1510,59 @@ fn build_frame(
 mod tests {
     use super::{provider_is_current, search_providers};
     use std::collections::{HashMap, HashSet};
+    #[test]
+    fn search_replace_host_transfer_preserves_draft_and_revokes_old_mount() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("example.txt"), "needle needle").unwrap();
+        let mut scope = Scope { root: Some(ExplicitDirectoryRoot::new(temp.path().to_owned()).unwrap()), ..Default::default() };
+        let worker = SearchCoordinator::new().unwrap();
+        let ticket = worker.submit(scope.request("needle").unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let result = loop {
+            if let Some(result) = ticket.try_recv().unwrap() { break result; }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        worker.shutdown().unwrap();
+        let mut review = Review::accept(result, ticket.generation()).unwrap();
+        let id = review.result.matched_files()[0].matches()[0].id().clone();
+        assert!(review.approve(0, 0, &id, true));
+        review.candidate = Some(preview(&review.result, &review.approved, "replacement".into(), ReplacementMode::Literal, 1).unwrap());
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+        });
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            SearchReplaceView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), mount, window, cx)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            view.scope.recursive = true;
+            view.scope.regex = true;
+            view.review = Some(review);
+            let old = view.host_mount.clone();
+            view.picker = Some(Arc::new(AtomicBool::new(true)));
+            view.request_rehost(true, cx);
+            assert!(!view.rehosting);
+            view.picker = None;
+            let host = window.window_handle();
+            view.replace_mount(host, None, cx);
+            assert!(!old.is_current());
+            assert!(!view.current(mount));
+            assert!(view.scope.recursive && view.scope.regex);
+            assert!(view.review.as_ref().unwrap().approved.contains(&id));
+            assert!(view.review.as_ref().unwrap().candidate.is_some());
+            view.focus(window, cx);
+            assert!(view.owns_focus(window, cx));
+            let destination = view.host_mount.clone();
+            view.replace_mount(host, None, cx);
+            assert!(!destination.is_current());
+            assert!(view.scope.recursive && view.scope.regex);
+        }).unwrap();
+    }
+
     #[test]
     fn search_replace_requires_the_exact_enabled_provider_result() {
         let enabled = HashSet::from(["search_replace".to_owned()]);

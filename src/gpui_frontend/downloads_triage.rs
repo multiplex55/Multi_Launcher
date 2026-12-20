@@ -2,7 +2,7 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::{
-    downloads_triage::{Scan, is_zip, scan_profile},
+    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_root},
     file_operations::ScanCancellation,
     file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, recheck_source_metadata},
     platform::app_data::AppDataRoot,
@@ -17,9 +17,95 @@ fn current_row(
     generation: u64,
     row_generation: u64,
     index: usize,
-    visible: std::ops::Range<usize>,
+    visible: impl IntoIterator<Item = usize>,
 ) -> bool {
-    open && generation == row_generation && visible.contains(&index)
+    open && generation == row_generation && visible.into_iter().any(|item| item == index)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Unreviewed,
+    Reviewed,
+    Incomplete,
+    Large,
+    Installer,
+    Archive,
+    SameSize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    #[default]
+    Type,
+    Modified,
+    Size,
+    Origin,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RowSort {
+    #[default]
+    Name,
+    Modified,
+    Size,
+}
+
+fn group_label(row: &multi_launcher::downloads_triage::Row, group: Group, now: Option<i64>) -> String {
+    match group {
+        Group::Type => format!("{:?}", row.category()),
+        Group::Modified => {
+            let modified = row.entry().metadata().modified;
+            match now.and_then(|n| n.checked_sub(modified)).filter(|age| modified > 0 && *age >= 0) {
+                Some(age) if age < 86_400 * 10_000_000_i64 => "Last 24 hours".into(),
+                Some(age) if age < 7 * 86_400 * 10_000_000_i64 => "Last 7 days".into(),
+                Some(age) if age < 30 * 86_400 * 10_000_000_i64 => "Last 30 days".into(),
+                Some(_) => "Older".into(),
+                None => "Age unknown".into(),
+            }
+        }
+        Group::Size => match row.entry().metadata().byte_len {
+            None => "Folders".into(),
+            Some(n) if n >= 100 * 1024 * 1024 => "100 MiB or more".into(),
+            Some(_) => "Under 100 MiB".into(),
+        },
+        Group::Origin => match row.origin() {
+            Origin::Unknown => "Origin unknown".into(),
+            Origin::WebHost(host) => host.clone(),
+        },
+    }
+}
+
+fn visible_rows(
+    scan: &Scan, filter: Filter, group: Group, sort: RowSort, query: &str, now: Option<i64>,
+) -> Vec<(String, usize)> {
+    let query = query.to_lowercase();
+    let mut rows: Vec<_> = scan.rows().iter().enumerate().filter(|(_, row)| {
+        let matches = match filter {
+            Filter::All => true,
+            Filter::Unreviewed => !row.reviewed(),
+            Filter::Reviewed => row.reviewed(),
+            Filter::Incomplete => row.incomplete(),
+            Filter::Large => row.large(),
+            Filter::Installer => row.older_installer(),
+            Filter::Archive => row.category() == Category::Archive,
+            Filter::SameSize => row.suspected_same_size(),
+        };
+        matches && row.entry().leaf().as_os_str().to_string_lossy().to_lowercase().contains(&query)
+    }).map(|(index, row)| (group_label(row, group, now), index)).collect();
+    rows.sort_by(|(a_group, a), (b_group, b)| {
+        let a = scan.rows()[*a].entry();
+        let b = scan.rows()[*b].entry();
+        let order = match sort {
+            RowSort::Name => std::cmp::Ordering::Equal,
+            RowSort::Modified => b.metadata().modified.cmp(&a.metadata().modified),
+            RowSort::Size => b.metadata().byte_len.cmp(&a.metadata().byte_len),
+        };
+        a_group.cmp(b_group).then(order)
+            .then_with(|| a.leaf().as_os_str().cmp(b.leaf().as_os_str()))
+    });
+    rows
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +163,7 @@ fn inspect_selection_current(
     expected_generation: u64,
     expected_revision: u64,
     index: usize,
-    visible: std::ops::Range<usize>,
+    visible: impl IntoIterator<Item = usize>,
 ) -> bool {
     current_row(open, generation, expected_generation, index, visible)
         && revision == expected_revision
@@ -106,6 +192,15 @@ pub(super) struct DownloadsTriageView {
     page: usize,
     skipped_page: usize,
     scroll: ScrollHandle,
+    search: Option<Entity<InputState>>,
+    _search_subscription: Option<Subscription>,
+    query_text: String,
+    filter: Filter,
+    group: Group,
+    sort: RowSort,
+    picker: Option<Arc<AtomicBool>>,
+    preferences_write: Arc<std::sync::Mutex<()>>,
+    now: Option<i64>,
 }
 
 impl DownloadsTriageView {
@@ -137,10 +232,30 @@ impl DownloadsTriageView {
             page: 0,
             skipped_page: 0,
             scroll: ScrollHandle::new(),
+            search: None,
+            _search_subscription: None,
+            query_text: String::new(),
+            filter: Filter::default(),
+            group: Group::default(),
+            sort: RowSort::default(),
+            picker: None,
+            preferences_write: Arc::new(std::sync::Mutex::new(())),
+            now: None,
         }
     }
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            let search = cx.new(|cx| InputState::new(window, cx));
+            self._search_subscription = Some(cx.subscribe(&search, |view: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.query_text = input.read(cx).value().to_string();
+                    view.set_page(0);
+                    cx.notify();
+                }
+            }));
+            self.search = Some(search);
+        }
         if !self.open {
             self.open = true;
             self.refresh(cx);
@@ -328,6 +443,9 @@ impl DownloadsTriageView {
 
     pub fn shutdown(&mut self) {
         self.open = false;
+        if let Some(picker) = self.picker.take() {
+            picker.store(false, Ordering::Release);
+        }
         self.retire();
     }
 
@@ -343,7 +461,11 @@ impl DownloadsTriageView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.open || self.cancellation.is_some() {
+        self.refresh_with_root(None, cx);
+    }
+
+    fn refresh_with_root(&mut self, root: Option<Option<PathBuf>>, cx: &mut Context<Self>) {
+        if !self.open || self.cancellation.is_some() || self.picker.is_some() {
             return;
         }
         self.retire();
@@ -358,8 +480,14 @@ impl DownloadsTriageView {
         self.status = "Scanning Downloads…".into();
         let generation = self.generation;
         let profile = self.profile.clone();
+        let preferences_write = self.preferences_write.clone();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
+            let _write = preferences_write.lock().map_err(|_| anyhow::anyhow!("Downloads preferences are unavailable."))?;
+            anyhow::ensure!(!worker_cancel.is_cancelled(), "Downloads scan cancelled.");
+            if let Some(root) = root {
+                set_profile_root(&profile, root.as_deref())?;
+            }
             scan_profile(&profile, &worker_cancel, SystemTime::now())
         });
         let owner = cx.entity().downgrade();
@@ -384,6 +512,10 @@ impl DownloadsTriageView {
                             scan.skipped().len()
                         );
                         this.scan = Some(Arc::new(scan));
+                        this.now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+                            .and_then(|d| d.as_secs().checked_add(11_644_473_600))
+                            .and_then(|s| s.checked_mul(10_000_000))
+                            .and_then(|n| i64::try_from(n).ok());
                     }
                     Err(error) => this.status = format!("Scan failed: {error:#}"),
                 }
@@ -402,20 +534,82 @@ impl DownloadsTriageView {
         }
     }
 
+    fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || self.picker.is_some() || self.cancellation.is_some() {
+            return;
+        }
+        let Some(native) = checked_active_dialog_owner(window).ok().flatten() else {
+            self.status = "Activate the launcher before choosing a folder.".into();
+            cx.notify();
+            return;
+        };
+        let Some(root) = self.root.upgrade() else { return; };
+        let root = root.read(cx);
+        if root.native_window != Some(native) {
+            return;
+        }
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        if !json_utility::native_host_current(&visibility, revision, Some(native), false) {
+            return;
+        }
+        let Some(permit) = self.admission.admit() else { return; };
+        let lease = Arc::new(AtomicBool::new(true));
+        self.picker = Some(lease.clone());
+        let worker_lease = lease.clone();
+        let admission = self.admission.clone();
+        let worker_visibility = visibility.clone();
+        let picker = rfd::FileDialog::new().set_parent(&*window);
+        let task = cx.background_executor().spawn(async move {
+            if !worker_lease.load(Ordering::Acquire) || admission.is_fenced()
+                || current_foreground_identity() != Some(native.identity)
+                || !json_utility::native_host_current(&worker_visibility, revision, Some(native), false)
+            {
+                return None;
+            }
+            Some(picker.pick_folder())
+        });
+        let weak = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await.flatten();
+            let Some(view) = weak.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
+                if !view.picker.as_ref().is_some_and(|current| Arc::ptr_eq(current, &lease)) {
+                    return;
+                }
+                view.picker = None;
+                if view.open && !view.admission.is_fenced()
+                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                    && let Some(path) = result
+                {
+                    view.refresh_with_root(Some(Some(path)), cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn accepts_generation(&self, generation: u64) -> bool {
         self.open && self.generation == generation
     }
 
-    fn visible(&self) -> std::ops::Range<usize> {
+    fn rows(&self) -> Vec<(String, usize)> {
+        self.scan.as_ref().map_or_else(Vec::new, |scan| {
+            visible_rows(scan, self.filter, self.group, self.sort, &self.query_text, self.now)
+        })
+    }
+
+    fn visible(&self) -> Vec<usize> {
         let start = self.page.saturating_mul(PAGE_SIZE);
-        let len = self.scan.as_ref().map_or(0, |scan| scan.rows().len());
-        start..start.saturating_add(PAGE_SIZE).min(len)
+        self.rows().into_iter().skip(start).take(PAGE_SIZE).map(|(_, index)| index).collect()
     }
 
     fn set_page(&mut self, page: usize) {
         self.retire_inspect();
         self.page = page;
-        self.selected = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
     }
 }
@@ -441,8 +635,10 @@ impl Render for DownloadsTriageView {
             .then(|| self.receipt(cx.entity_id()))
             .flatten();
         let zip_receipt = inspect_receipt.as_ref().filter(|receipt| is_zip(&receipt.entry)).cloned();
-        let range = self.visible();
-        let count = self.scan.as_ref().map_or(0, |scan| scan.rows().len());
+        let visible = self.rows();
+        let count = visible.len();
+        let start = self.page.saturating_mul(PAGE_SIZE);
+        let end = start.saturating_add(PAGE_SIZE).min(count);
         let root = self
             .scan
             .as_ref()
@@ -477,12 +673,12 @@ impl Render for DownloadsTriageView {
             .scan
             .as_ref()
             .map(|scan| {
-                scan.rows()
-                    .iter()
-                    .enumerate()
-                    .skip(range.start)
+                visible.iter()
+                    .skip(start)
                     .take(PAGE_SIZE)
-                    .map(|(index, row)| {
+                    .map(|(group, index)| {
+                        let index = *index;
+                        let row = &scan.rows()[index];
                         let label = row.entry().path().display().to_string();
                         let button = Button::new(SharedString::from(format!(
                             "downloads-triage-row-{generation}-{index}"
@@ -510,7 +706,7 @@ impl Render for DownloadsTriageView {
                                 }
                             }
                         }));
-                        div().flex_shrink_0().child(button)
+                        div().flex_shrink_0().child(Label::new(group.clone())).child(button)
                     })
                     .collect::<Vec<_>>()
             })
@@ -530,12 +726,18 @@ impl Render for DownloadsTriageView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .child(Button::new("downloads-triage-root").label("Choose root…").tab_stop(true)
+                        .disabled(self.picker.is_some() || self.cancellation.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.choose_root(window, cx))))
+                    .child(Button::new("downloads-triage-windows-root").label("Use Windows Downloads").tab_stop(true)
+                        .disabled(self.picker.is_some() || self.cancellation.is_some())
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh_with_root(Some(None), cx))))
                     .child(
                         Button::new("downloads-triage-refresh")
                             .track_focus(&self.refresh_focus)
                             .tab_stop(true)
                             .label("Refresh")
-                            .disabled(self.cancellation.is_some())
+                            .disabled(self.cancellation.is_some() || self.picker.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
@@ -577,6 +779,39 @@ impl Render for DownloadsTriageView {
                     ),
             )
             .child(Label::new(self.status.clone()).id("downloads-triage-status"))
+            .children(self.search.as_ref().map(|search| Input::new(search).aria_label("Search names")))
+            .child(div().flex().flex_wrap().gap_2().children([
+                (Filter::All, "All"), (Filter::Unreviewed, "Unreviewed"), (Filter::Reviewed, "Reviewed"),
+                (Filter::Incomplete, "Possibly incomplete"), (Filter::Large, "Large"),
+                (Filter::Installer, "Old installers"), (Filter::Archive, "Archives"), (Filter::SameSize, "Same-size suspects"),
+            ].into_iter().enumerate().map(|(id, (value, label))| {
+                Button::new(SharedString::from(format!("downloads-filter-{id}"))).label(label).selected(self.filter == value)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.filter = value;
+                        view.set_page(0);
+                        cx.notify();
+                    }))
+            })))
+            .child(div().flex().flex_wrap().gap_2().children([
+                (Group::Type, "Type"), (Group::Modified, "Modified age"), (Group::Size, "Size"), (Group::Origin, "Origin"),
+            ].into_iter().enumerate().map(|(id, (value, label))| {
+                Button::new(SharedString::from(format!("downloads-group-{id}"))).label(label).selected(self.group == value)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.group = value;
+                        view.set_page(0);
+                        cx.notify();
+                    }))
+            })))
+            .child(div().flex().flex_wrap().gap_2().child(Label::new("Sort by")).children([
+                (RowSort::Name, "Name"), (RowSort::Modified, "Most recently modified"), (RowSort::Size, "Largest"),
+            ].into_iter().enumerate().map(|(id, (value, label))| {
+                Button::new(SharedString::from(format!("downloads-sort-{id}"))).label(label).selected(self.sort == value)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.sort = value;
+                        view.set_page(0);
+                        cx.notify();
+                    }))
+            })))
             .children(
                 self.inspect_error
                     .as_ref()
@@ -616,18 +851,17 @@ impl Render for DownloadsTriageView {
                         )
                         .child(Label::new(format!(
                             "Entries {}–{} of {count}",
-                            range.start + 1,
-                            range.end
+                            start + 1,
+                            end
                         )))
                         .child(
                             Button::new("downloads-triage-next")
                                 .tab_stop(true)
                                 .label("Next page")
-                                .disabled(range.end >= count)
+                            .disabled(end >= count)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.accepts_generation(generation)
-                                        && this.visible().end
-                                            < this.scan.as_ref().map_or(0, |scan| scan.rows().len())
+                                        && (this.page + 1).saturating_mul(PAGE_SIZE) < this.rows().len()
                                     {
                                         this.set_page(this.page + 1);
                                         cx.notify();
@@ -827,7 +1061,34 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_row, inspect_selection_current};
+    use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
+
+    #[test]
+    fn downloads_triage_filters_keep_original_scan_indices() {
+        use multi_launcher::{
+            downloads_triage::{scan_profile, set_profile_root},
+            file_operations::ScanCancellation,
+            platform::app_data::AppDataRoot,
+        };
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        std::fs::write(root_dir.path().join("alpha.zip"), b"zip").unwrap();
+        std::fs::write(root_dir.path().join("beta.txt"), b"text").unwrap();
+        std::fs::write(root_dir.path().join("partial.crdownload"), b"partial").unwrap();
+        set_profile_root(&profile, Some(root_dir.path())).unwrap();
+        let scan = scan_profile(&profile, &ScanCancellation::new(), std::time::SystemTime::now()).unwrap();
+        let all = visible_rows(&scan, Filter::All, Group::Type, RowSort::Size, "", None);
+        assert_eq!(all.len(), 3);
+        let archives = visible_rows(&scan, Filter::Archive, Group::Type, RowSort::Name, "ALPHA", None);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(scan.rows()[archives[0].1].entry().leaf().as_os_str(), "alpha.zip");
+        assert!(all.iter().any(|(_, index)| *index == archives[0].1));
+        let incomplete = visible_rows(&scan, Filter::Incomplete, Group::Origin, RowSort::Modified, "", None);
+        assert_eq!(incomplete.len(), 1);
+        assert!(!current_row(true, 2, 1, archives[0].1, [archives[0].1]));
+        assert!(visible_rows(&scan, Filter::Reviewed, Group::Size, RowSort::Name, "", None).is_empty());
+    }
 
     #[test]
     fn inspect_checks_exact_directory_identity_and_keeps_zip_file_only() {

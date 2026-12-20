@@ -26,3 +26,5 @@ Use scoped locked fast-dev checks, one focused Nextest batch and an owned Window
 ### ZIP archive handoff from Downloads Triage
 
 GPUI offers Extract ZIP for one observed regular ZIP and uses the retained extractor's exact-open request. Windows verified the attached catalog, handoff to the same existing popup, and a retained Dock return. Preview required an explicit action and the proposed sibling remained absent. [Replay](../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)
+
+Checkpoint evidence and remaining native gates are recorded in [Search/Replace hosting and Downloads Triage](../VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).

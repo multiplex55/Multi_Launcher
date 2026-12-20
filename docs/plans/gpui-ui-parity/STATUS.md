@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Search/Replace hosting and Downloads Triage
+
+Base `c73b20cb7`. Search/Replace retains its view and preview across checked native Pop Out/Dock. Mount and window guards protect deferred actions, root focus is restored on Dock, and picker and restart guards remain active. Hosted tests verify result, approval and candidate retention. Downloads Triage supports root selection and Windows Downloads reset through canonical profile persistence, with search, filters, grouping and sorting. Original row identities and selection survive view changes. Pending Inspect and ZIP receipts are retired when the view changes, and Refresh is blocked during root selection.
+
+Both reviews cleared. Focused Nextest passed 52/52 and the final hosted transfer test passed 1/1. The stable build passed. GPUI Pop Out/Dock was observed, with exact field retention and paired visual comparison still pending. Downloads mutations remain pending. See [verification](VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).
+
 ## Current checkpoint
 
 Base `4c786eb64`. Direct pinned Dashboard Todo queries use checked unique IDs and publication-aware handoff, including the focus epoch. Dialog/View navigation is supported and Fill Query remains independent. Mutation routes remain pending. Search/Replace now filters and sorts result files and supports visible-only bulk approval while retaining hidden approvals and inspected files. Both reviews cleared. Focused Nextest passed 50/50. See [verification](VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results). Native and visual gates remain pending.

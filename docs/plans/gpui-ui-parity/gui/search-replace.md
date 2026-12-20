@@ -16,3 +16,5 @@ G09 owns `search-replace`. The `search_replace` plugin matches trimmed, case-ins
 GPUI now exposes stock literal and regex modes, case sensitivity, capture substitution and advanced filters through the shared preview engine. Changes revoke reviewed revisions. Focused disposable tests passed. Native and visual acceptance remain pending. See [verification](../VALIDATION_LOG.md#dashboard-notes-and-searchreplace-modes).
 
 GPUI supports path filtering, Path/Match Count sorting and visible-only bulk approval and clearing. Hidden approvals and inspected files are retained. Focused disposable tests passed. Native and visual checks remain pending. See [verification](../VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results).
+
+Checkpoint evidence and remaining native gates are recorded in [Search/Replace hosting and Downloads Triage](../VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).

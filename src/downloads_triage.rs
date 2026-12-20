@@ -15,7 +15,7 @@ use std::{
 pub(crate) use store::{DownloadsPreferences, DownloadsStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Category {
+pub enum Category {
     Folder,
     Image,
     Video,
@@ -26,7 +26,7 @@ pub(crate) enum Category {
     Other,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Origin {
+pub enum Origin {
     Unknown,
     WebHost(String),
 }
@@ -34,6 +34,7 @@ pub(crate) enum Origin {
 pub struct Row {
     pub(crate) entry: EntrySnapshot,
     pub(crate) review_proof: [u8; 32],
+    reviewed: bool,
     pub(crate) category: Category,
     pub(crate) incomplete: bool,
     pub(crate) large: bool,
@@ -62,6 +63,13 @@ pub fn is_zip(entry: &EntrySnapshot) -> bool {
 }
 
 impl Row {
+    pub fn category(&self) -> Category { self.category }
+    pub fn origin(&self) -> &Origin { &self.origin }
+    pub fn reviewed(&self) -> bool { self.reviewed }
+    pub fn incomplete(&self) -> bool { self.incomplete }
+    pub fn large(&self) -> bool { self.large }
+    pub fn older_installer(&self) -> bool { self.older_installer }
+    pub fn suspected_same_size(&self) -> bool { self.suspected_same_size }
     /// The exact observed entry, including its held-parent lineage.
     pub fn entry(&self) -> &EntrySnapshot {
         &self.entry
@@ -113,8 +121,23 @@ pub fn scan_profile(
     let preferences = store.preferences();
     let root = proposed_root(preferences.root.as_deref())?;
     let mut current = scan(&root, cancellation, now)?;
+    for row in &mut current.rows {
+        row.reviewed = store.is_reviewed(&row.review_proof);
+    }
     current.suggested_destination = preferences.destination;
     Ok(current)
+}
+
+/// Save a root selection while preserving other profile preferences.
+pub fn set_profile_root(profile: &AppDataRoot, root: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(path) = root {
+        crate::batch_rename::ExplicitDirectoryRoot::new(path.to_path_buf())
+            .map_err(|error| anyhow::anyhow!("Invalid Downloads root: {error:?}"))?;
+    }
+    let mut store = DownloadsStore::open(profile)?;
+    let mut preferences = store.preferences();
+    preferences.root = root.map(Path::to_path_buf);
+    store.set_preferences(&preferences)
 }
 
 /// Use the explicit preference even when that location is unavailable.
@@ -158,6 +181,7 @@ fn classify(raw: DownloadsScan, now: SystemTime) -> Scan {
                     && meta.byte_len.is_some_and(|n| n >= 100 * 1024 * 1024);
                 rows.push(Row {
                     review_proof: downloads_review_key(&entry),
+                    reviewed: false,
                     entry,
                     category,
                     incomplete,
@@ -286,6 +310,26 @@ fn parse_zone(bytes: &[u8]) -> Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn downloads_selected_root_preserves_destination_and_rejects_relative_paths() {
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(profile_dir.path());
+        let mut store = DownloadsStore::open(&profile).unwrap();
+        store.set_preferences(&DownloadsPreferences {
+            root: None,
+            destination: Some(profile_dir.path().to_path_buf()),
+        }).unwrap();
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let prefs = DownloadsStore::open(&profile).unwrap().preferences();
+        assert_eq!(prefs.root.as_deref(), Some(root.path()));
+        assert_eq!(prefs.destination.as_deref(), Some(profile_dir.path()));
+        assert!(set_profile_root(&profile, Some(Path::new("relative"))).is_err());
+        set_profile_root(&profile, None).unwrap();
+        let prefs = DownloadsStore::open(&profile).unwrap().preferences();
+        assert!(prefs.root.is_none());
+        assert_eq!(prefs.destination.as_deref(), Some(profile_dir.path()));
+    }
     #[test]
     fn downloads_read_only_profile_scan_preserves_root_snapshot_and_store() {
         let profile_dir = tempfile::tempdir().unwrap();

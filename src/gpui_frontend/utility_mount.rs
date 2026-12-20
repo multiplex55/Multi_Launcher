@@ -28,6 +28,7 @@ pub(super) enum UtilityKind {
     FileSearch,
     FolderSize,
     BatchRename,
+    SearchReplace,
     FileLock,
     #[cfg(windows)]
     FileOperationsCenter,
