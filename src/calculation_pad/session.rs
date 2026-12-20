@@ -1029,7 +1029,7 @@ impl CalculationPadSession {
         if self.sensitivity_active.as_ref().is_some_and(|basis| !self.sensitivity_matches(basis)) { self.retire_sensitivity(); }
     }
 
-    pub(crate) fn request_sensitivity(&mut self, definition: super::SensitivityDefinition) -> Result<super::SensitivityBasis, String> {
+    pub fn request_sensitivity(&mut self, definition: super::SensitivityDefinition) -> Result<super::SensitivityBasis, String> {
         self.ensure_editable().map_err(|error| error.to_string())?;
         let current = self.current.as_ref().ok_or("No document is open.")?;
         let limits = super::limits::profile_limits(current.options.profile);
@@ -1055,7 +1055,7 @@ impl CalculationPadSession {
         Ok(basis)
     }
 
-    pub(crate) fn poll_sensitivity(&mut self) {
+    pub fn poll_sensitivity(&mut self) {
         self.invalidate_stale_sensitivity();
         let completion = self.sensitivity_worker.as_ref().and_then(|worker| worker.take());
         if let Some((basis, result)) = completion
@@ -1067,7 +1067,7 @@ impl CalculationPadSession {
         }
     }
 
-    pub(crate) fn cancel_sensitivity(&mut self, basis: &super::SensitivityBasis) -> bool {
+    pub fn cancel_sensitivity(&mut self, basis: &super::SensitivityBasis) -> bool {
         if self.sensitivity_active.as_ref() != Some(basis) || self.sensitivity_progress.is_none() { return false; }
         if let Some(worker) = &self.sensitivity_worker { worker.retire(); }
         self.sensitivity_active = None;
@@ -1077,13 +1077,13 @@ impl CalculationPadSession {
         true
     }
 
-    pub(crate) fn sensitivity_definition_changed(&mut self, definition: &super::SensitivityDefinition) {
+    pub fn sensitivity_definition_changed(&mut self, definition: &super::SensitivityDefinition) {
         if self.sensitivity_active.as_ref().is_some_and(|basis| &basis.definition != definition) {
             self.retire_sensitivity();
         }
     }
 
-    pub(crate) fn sensitivity_status(&self) -> super::SensitivityStatus {
+    pub fn sensitivity_status(&self) -> super::SensitivityStatus {
         if self.sensitivity_canceled { return super::SensitivityStatus::Canceled; }
         if let Some(basis) = &self.sensitivity_active {
             if !self.sensitivity_matches(basis) { return super::SensitivityStatus::Outdated; }
@@ -1094,11 +1094,11 @@ impl CalculationPadSession {
         if self.sensitivity_table.is_some() { super::SensitivityStatus::Outdated } else { super::SensitivityStatus::Idle }
     }
 
-    pub(crate) fn active_sensitivity_basis(&self) -> Option<super::SensitivityBasis> {
+    pub fn active_sensitivity_basis(&self) -> Option<super::SensitivityBasis> {
         self.sensitivity_active.clone()
     }
 
-    pub(crate) fn sensitivity_table(&self) -> Option<Arc<super::SensitivityTable>> {
+    pub fn sensitivity_table(&self) -> Option<Arc<super::SensitivityTable>> {
         let basis = self.sensitivity_active.as_ref()?;
         if !self.sensitivity_matches(basis) || self.sensitivity_progress.is_some() || self.sensitivity_failure.is_some() { return None; }
         if self.current.as_ref().and_then(|current| current.view.sensitivity.as_ref()).is_some_and(|settings| settings.definition != basis.definition || settings.input_name != basis.input_name) { return None; }
@@ -1160,7 +1160,7 @@ impl CalculationPadSession {
         }
     }
 
-    pub(crate) fn view_metadata(&self) -> Option<&PadViewMetadata> {
+    pub fn view_metadata(&self) -> Option<&PadViewMetadata> {
         self.current.as_ref().map(|document| &document.view)
     }
 
@@ -1367,7 +1367,7 @@ impl CalculationPadSession {
         self.current.as_ref().is_some_and(|document| document.view != document.baseline.view)
     }
 
-    pub(crate) fn set_view_metadata(&mut self, mut view: PadViewMetadata) -> Result<(), &'static str> {
+    pub fn set_view_metadata(&mut self, mut view: PadViewMetadata) -> Result<(), &'static str> {
         if self.pending.is_some() { return Err("Resolve the pending document transition first."); }
         let current = self.current.as_ref().ok_or("No document is open.")?;
         if let Some(chart) = view.chart.as_mut() {

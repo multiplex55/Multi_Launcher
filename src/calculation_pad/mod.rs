@@ -79,13 +79,14 @@ pub use programmer::ProgrammerError;
 pub use quantity::{CalculatedQuantity, QuantityError};
 pub use vector::CalculationVector;
 pub use document::CalculationSequence;
-pub(crate) use document::{literal_inputs, LiteralInput, watch_name, editor_bindings, editor_loop_header, editor_control_keyword, editor_function_scope, editor_callback_ranges, function_signature_help, is_vector_callback, FUNCTIONS};
+pub use document::{literal_inputs, LiteralInput, watch_name};
+pub(crate) use document::{editor_bindings, editor_loop_header, editor_control_keyword, editor_function_scope, editor_callback_ranges, function_signature_help, is_vector_callback, FUNCTIONS};
 pub use document::rename::RenameScope;
 pub(crate) use document::rename::RenamePlan;
 
-pub(crate) use persistence::{PadViewMetadata, PadInputReference, SensitivitySettings};
+pub use persistence::{PadViewMetadata, PadInputReference, SensitivitySettings};
 pub(crate) use input::{InputConfig, InputControl, InputKind, SampleNumber};
-pub(crate) use sensitivity::{Sampling, SensitivityBasis, SensitivityDefinition, SensitivityRow, SensitivityStatus, SensitivityTable};
+pub use sensitivity::{Sampling, SensitivityBasis, SensitivityDefinition, SensitivityRow, SensitivityStatus, SensitivityTable};
 pub(crate) use chart::{ChartDataset, ChartHit, ChartKind, ChartPoint, ChartScene, ChartSeries, ChartVectorReference, ChartView, ResolvedReferenceLine, ScenePrimitive};
 pub(crate) use chart::scalar_reference_coordinate;
 pub(crate) use chart::default_series_color;
@@ -93,7 +94,7 @@ pub(crate) use chart::distribution::{DistributionBins, DistributionData, Distrib
 pub(crate) use chart::options::ReferenceValue as ChartReferenceValue;
 pub(crate) use chart::options::{AxisBounds as ChartAxisBounds, AxisOptions as ChartAxisOptions, AxisScale as ChartAxisScale, AxisTicks as ChartAxisTicks, ChartOptions, LegendPlacement as ChartLegendPlacement, ReferenceAxis as ChartReferenceAxis, ReferenceLine as ChartReferenceLine, SeriesKey as ChartSeriesKey, SeriesStyle as ChartSeriesStyle, LineStyle as ChartLineStyle, MarkerStyle as ChartMarkerStyle};
 pub(crate) use chart::options::FiniteValue as ChartFiniteValue;
-pub(crate) use sensitivity::{TableExport, export_table, table_header, table_row};
+pub use sensitivity::{TableExport, export_table, table_header, table_row};
 pub(crate) use input::{step_value, slider_values, exact_grid, exact_grid_value, project as project_input};
 pub use persistence::{
     CURRENT_DOCUMENT_FORMAT_VERSION, CURRENT_RECOVERY_FORMAT_VERSION, CalculationPolicy, DocumentOptions, DocumentProfile, DocumentId, LineId,

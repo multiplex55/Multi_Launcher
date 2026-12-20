@@ -317,6 +317,80 @@ impl LauncherPublication {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisteredPath {
+    LocalAbsolute,
+    Relative,
+    Unc,
+}
+
+// Classify the literal Windows target without resolving it. Relative targets
+// retain the launcher's working-directory/PATH behavior and UNC targets may
+// access a network share when launched.
+fn registered_path(target: &str) -> Option<RegisteredPath> {
+    if target.is_empty() || target.trim() != target
+        || target.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*' | '%'))
+    {
+        return None;
+    }
+    let bytes = target.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        #[cfg(windows)]
+        return (multi_launcher::actions::exec::ordinary_local_path_is_admissible(
+            std::path::Path::new(target),
+        )).then_some(RegisteredPath::LocalAbsolute);
+        #[cfg(not(windows))]
+        return None;
+    }
+    if target.contains(':') {
+        return None;
+    }
+    let normalized = target.replace('/', "\\");
+    let (kind, rest) = if let Some(rest) = normalized.strip_prefix("\\\\") {
+        (RegisteredPath::Unc, rest)
+    } else {
+        if normalized.starts_with('\\') {
+            return None;
+        }
+        (RegisteredPath::Relative, normalized.as_str())
+    };
+    let parts: Vec<_> = rest.split('\\').collect();
+    if parts.iter().any(|part| part.is_empty()) || (kind == RegisteredPath::Unc && parts.len() < 3) {
+        return None;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if kind == RegisteredPath::Relative && matches!(*part, "." | "..") && index + 1 < parts.len() {
+            continue;
+        }
+        if part.ends_with(' ') || part.ends_with('.') {
+            return None;
+        }
+        let stem = part.split('.').next()?.trim_end_matches(' ').to_ascii_uppercase();
+        let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || port.is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+        {
+            return None;
+        }
+    }
+    Some(kind)
+}
+
+fn check_registered_path(command: &multi_launcher::commands::ExternalCommand) -> Result<(), String> {
+    match registered_path(&command.target) {
+        Some(RegisteredPath::LocalAbsolute) => {
+            #[cfg(windows)]
+            multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        // The stock launcher resolves these literal strings at launch. There
+        // is no stable local file identity to check without changing that behavior.
+        Some(RegisteredPath::Relative | RegisteredPath::Unc) => Ok(()),
+        None => Err("Registered application path is unsupported".into()),
+    }
+}
+
 fn saved_application(action: &Action) -> Option<multi_launcher::commands::ExternalCommand> {
     #[cfg(windows)]
     {
@@ -325,9 +399,7 @@ fn saved_application(action: &Action) -> Option<multi_launcher::commands::Extern
         (command.target == action.action
             && command.args == action.args
             && multi_launcher::hotfolder::is_registered_process_target(&command)
-            && multi_launcher::actions::exec::ordinary_local_path_is_admissible(
-                std::path::Path::new(&command.target),
-            ))
+            && registered_path(&command.target).is_some())
             .then_some(command)
     }
     #[cfg(not(windows))]
@@ -412,15 +484,10 @@ impl HotFolderExternalActionAdapter for MacroActions {
                 return rejected("Hot Folder authorization changed", HotFolderTerminalStatus::Failure);
             }
             let result = launch_registered_application(&self.launcher, &self.admission, reference, configuration_fingerprint,
-                &|| cancellation.is_cancelled(), |command| {
-                    #[cfg(windows)]
-                    multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).map_err(|e| e.to_string())?;
-                    Ok(())
-                }, |command, current| {
+                &|| cancellation.is_cancelled(), check_registered_path, |command, current| {
                     multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
                         if !current() { return false; }
-                        #[cfg(windows)]
-                        if multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).is_err() { return false; }
+                        if check_registered_path(command).is_err() { return false; }
                         current()
                     })
                         .map(|_| ()).map_err(|e| e.to_string())
@@ -1270,10 +1337,23 @@ impl Render for HotFolderView {
         if let Some(preview) = &self.preview {
             let receipt = self.receipt();
             let id = preview.request_id;
+            let path_notice = match &preview.rule.action {
+                RuleAction::RegisteredLauncherAction { reference, .. } => match reference.target.as_ref() {
+                    Some(multi_launcher::universal_actions::PersistableActionTargetRef::CustomAction { action }) =>
+                        match registered_path(&action.action) {
+                            Some(RegisteredPath::Relative) => Some("The launcher resolves this target using its working directory or the system search path at launch. The resolved file cannot be verified in advance."),
+                            Some(RegisteredPath::Unc) => Some("This target may access a network share at launch. The remote file cannot be verified in advance."),
+                            _ => None,
+                        },
+                    _ => None,
+                },
+                _ => None,
+            };
             return body
                 .child(Label::new(format!("Confirm enabling {}", preview.rule.name)))
                 .child(Label::new(format!("Watching: {}", preview.rule.watched_root.display())))
                 .child(Label::new(format!("Action: {:?}", preview.rule.action)))
+                .when_some(path_notice, |body, notice| body.child(Label::new(notice).w_full().whitespace_normal()))
                 .child(div().flex().gap_1()
                     .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
                     .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
@@ -1915,7 +1995,7 @@ mod tests {
                 assert_eq!(result, Err("stock launch failed".into()));
             }
         }
-        for target in [r"tool.py", r"\\server\share\tool.py", r"C:\Tools\tool.lnk", "https://example.com/tool.py", "C:\\Tools\\bad\n.py"] {
+        for target in [r"C:\Tools\tool.lnk", "https://example.com/tool.py", "C:\\Tools\\bad\n.py"] {
             let row = Action { label: "Tool".into(), desc: "Application".into(), action: target.into(), args: None };
             assert!(saved_application(&row).is_none(), "{target:?}");
         }
@@ -1923,6 +2003,51 @@ mod tests {
             let row = Action { label: "Tool".into(), desc: "Application".into(),
                 action: r"C:\Tools\tool.py".into(), args: Some(args) };
             assert!(saved_application(&row).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_paths_preserve_stock_literal_dispatch_without_resolving() {
+        use super::*;
+        use multi_launcher::actions::exec::launch_uses_process;
+        let publication = LauncherPublication::default();
+        let admission = Arc::new(RestartAdmission::default());
+        let empty = HashMap::new();
+        for (target, kind) in [
+            (r"tool.exe", RegisteredPath::Relative),
+            (r"tool.py", RegisteredPath::Relative),
+            (r".\Tools\tool.cmd", RegisteredPath::Relative),
+            (r"..\Tools\tool.ps1", RegisteredPath::Relative),
+            (r"\\server\share\tool.exe", RegisteredPath::Unc),
+            (r"\\server\share\folder\tool.py", RegisteredPath::Unc),
+        ] {
+            assert_eq!(registered_path(target), Some(kind));
+            for args in [None, Some("  "), Some(r#"--open "two words""#)] {
+                let row = Action { label: "Tool".into(), desc: "Application".into(),
+                    action: target.into(), args: args.map(str::to_owned) };
+                publication.publish(&[row], &empty, &empty);
+                let snapshot = publication.snapshot().unwrap();
+                let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } =
+                    multi_launcher::hotfolder::bind_registered_launcher_action(&snapshot[0]).unwrap() else { panic!("expected launcher binding") };
+                launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint,
+                    &|| false, check_registered_path, |command, current| {
+                        assert!(current());
+                        assert_eq!(command.target, target);
+                        assert_eq!(command.args.as_deref(), args);
+                        assert_eq!(launch_uses_process(&command.target, command.args.as_deref()),
+                            target.ends_with(".exe") || args.is_some_and(|a| !a.trim().is_empty()));
+                        Ok(())
+                    }).unwrap();
+            }
+        }
+        for target in [
+            r"\\?\C:\tool.exe", r"\\.\pipe\tool.exe", r"\tool.exe",
+            r"\\server\tool.exe", r"\\server\\share\tool.exe", r"C:tool.exe",
+            r"tool.exe:stream", r"Tools\NUL.exe", r"Tools\COM1.exe",
+            r"\\server\share\..\tool.exe", "tool\n.exe", "tool.exe ",
+        ] {
+            assert_eq!(registered_path(target), None, "{target:?}");
         }
     }
 

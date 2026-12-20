@@ -183,7 +183,7 @@ pub(crate) fn editor_bindings(source: &str, caret: usize, function_scope: &Edito
     result
 }
 
-pub(crate) fn watch_name(input: &str) -> Option<String> {
+pub fn watch_name(input: &str) -> Option<String> {
     let parsed = parse_assignment_name(input.trim()).ok()?;
     (!is_row_reference_name(&parsed.canonical)
         && (parsed.braced || !is_reserved_name(&parsed.canonical))).then_some(parsed.canonical)
@@ -200,17 +200,17 @@ pub(super) fn integer_literal_token(value: &str) -> bool {
 
 /// A source-backed literal input; the editable range excludes constructor and unit text.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LiteralInput {
+pub struct LiteralInput {
     pub name: String,
     pub line: usize,
     pub value: String,
     pub value_range: Range<usize>,
     pub statement_range: Range<usize>,
     pub source_line: String,
-    pub kind: super::input::InputKind,
+    pub(crate) kind: super::input::InputKind,
 }
 
-pub(crate) fn literal_inputs(source: &str) -> Vec<LiteralInput> {
+pub fn literal_inputs(source: &str) -> Vec<LiteralInput> {
     let mut result = Vec::new();
     let analysis = syntax::SourceAnalysis::new(source);
     let has_loops = loops::contains_loop_in(&analysis);

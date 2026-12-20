@@ -84,16 +84,16 @@ pub fn launch_with_identity(path: &str, args: Option<&str>) -> anyhow::Result<La
     launch_with_identity_if_current(path, args, || true)
 }
 
+/// Whether the stock launcher invokes a process directly for this target.
+pub fn launch_uses_process(path: &str, args: Option<&str>) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        || args.is_some_and(|args| !args.trim().is_empty())
+}
+
 pub fn launch_with_identity_if_current(path: &str, args: Option<&str>, is_current: impl FnOnce() -> bool) -> anyhow::Result<LaunchIdentity> {
+    let use_process = launch_uses_process(path, args);
     let path = Path::new(path);
-    let is_exe = path
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-
-    let has_args = args.map(|a| !a.trim().is_empty()).unwrap_or(false);
-
-    if is_exe || has_args {
+    if use_process {
         let mut command = std::process::Command::new(path);
         if let Some(arg_str) = args {
             let arg_str = arg_str.trim();
@@ -121,6 +121,18 @@ pub fn launch_with_identity_if_current(path: &str, args: Option<&str>, is_curren
                 target: path.to_string_lossy().into_owned(),
             })
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod launch_branch_tests {
+    #[test]
+    fn stock_launch_branch_depends_on_exe_or_nonblank_arguments() {
+        use super::launch_uses_process;
+        assert!(launch_uses_process("tool.EXE", None));
+        assert!(launch_uses_process("tool.py", Some("--flag")));
+        assert!(!launch_uses_process("tool.py", None));
+        assert!(!launch_uses_process("tool.cmd", Some("  ")));
     }
 }
 

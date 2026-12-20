@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Hot Folder registered paths and G15 Sensitivity companion
+
+Base `ed8cea426` matched GitLab. Saved CustomAction admits registered relative/bare and UNC process targets using lexical grammar, preserving literal stock target and arguments and direct/association behavior. The strict local guard remains. Canonical binding, lease, restart and cancellation guard admission. Preview discloses working directory, PATH and network implications. Generic and legacy stock sources remain unsupported.
+
+G15 retains Sensitivity through the Tools opener. Typed input binds LineId and name across revision, reorder and removal. The output chooser is bounded to eight. Canonical metadata and job ownership cover polling, cancellation and current export. Root hosting preserves mount, focus and close ownership. Review corrections cleared.
+
+Focused tests passed 97/97 and the final Sensitivity selection passed 27/27. Corrected GPUI Pop Out/Dock was observed on a disposable profile. Paired visual comparison, native generation/export and diagnosis of the shutdown timeout remain pending. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#hot-folder-registered-paths-and-g15-sensitivity-companion)
+
 ## Hot Folder process targets and Paste Sequences prompt Jump
 
 Base `3b2d1ad76` matched GitLab. Hot Folder saved CustomAction now supports ordinary drive-qualified local regular process targets with exe/com/bat/cmd/ps1/py/sh extensions. Selection shares the stock registered predicate and preserves exact arguments and the stock direct/association helper. Publication lease, restart, fingerprint and file checks guard dispatch. Relative/UNC targets and legacy/generic canonical stock sources remain open.

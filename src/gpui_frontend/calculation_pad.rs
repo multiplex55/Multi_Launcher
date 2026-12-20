@@ -12,6 +12,8 @@ use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::slider::SliderValue;
 #[path = "calculation_pad_dependencies.rs"]
 pub(super) mod dependencies;
+#[path = "calculation_pad_sensitivity.rs"]
+pub(super) mod sensitivity;
 #[path = "calculation_pad_find.rs"]
 mod find;
 #[path = "calculation_pad_folds.rs"]
@@ -243,6 +245,7 @@ enum ConfigMenuAction {
     OutputWatches(bool),
     Examples,
     Dependencies,
+    Sensitivity,
     CopyAll,
     ChangePresentation,
     RememberSource(bool),
@@ -1371,7 +1374,10 @@ impl CalculationPadView {
             while receiver.wait().await {
                 if weak
                     .update(cx, |view, cx| {
-                        if let Some(session) = view.session.as_mut() { session.advance_automatic(); }
+                        if let Some(session) = view.session.as_mut() {
+                            session.advance_automatic();
+                            session.poll_sensitivity();
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -3699,6 +3705,7 @@ impl CalculationPadView {
             ConfigMenuAction::RememberSource(desired) => self.save_recovery_preference(receipt, desired, window, cx),
             ConfigMenuAction::Examples => self.open_reference(window, cx),
             ConfigMenuAction::Dependencies => self.open_dependencies(window, cx),
+            ConfigMenuAction::Sensitivity => self.open_sensitivity(window, cx),
             ConfigMenuAction::CopyAll => {
                 if let Some(basis) = receipt.basis {
                     self.copy(CopyTarget::CanonicalAll, basis, window, cx);
@@ -4355,12 +4362,16 @@ impl CalculationPadView {
             menu = menu.submenu("Tools", window, cx, move |menu, _, _| {
                 let selected = examples_selected.clone();
                 let dependencies = examples_selected.clone();
+                let sensitivity = examples_selected.clone();
                 menu.item(PopupMenuItem::new("Examples & reference")
                     .disabled(!enabled)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Examples))))
                     .item(PopupMenuItem::new("Dependencies…")
                         .disabled(!enabled)
                         .on_click(move |_, _, _| dependencies.set(Some(ConfigMenuAction::Dependencies))))
+                    .item(PopupMenuItem::new("Sensitivity Tables…")
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| sensitivity.set(Some(ConfigMenuAction::Sensitivity))))
             });
             let copy_selected = selected_in_root.clone();
             let host_selected = selected_in_root.clone();

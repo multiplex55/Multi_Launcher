@@ -1,5 +1,15 @@
 # Validation log
 
+## Hot Folder registered paths and G15 Sensitivity companion
+
+Base `ed8cea426` matched GitLab. Review corrections cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(saved_launcher) | test(sensitivity) | test(launch_branch)'` initially required corrections to the test macro and missing Runtime inputs. Final run `2b5cc276-27b7-4115-add8-d5a76d08a69f` passed 97/97, exit 0, build 6m48s, execution 8.526s. Injected launch tests perform no external process or network probes. Clipboard export tests use an injected clipboard.
+
+The first stable build exited 0 in 9m20s, SHA-256 `F13FC36FAC32C3347EC9B428C4E0090DC9B7AC0D250CA63A2A0852016F9D9C2B`. Paired disposable sessions used null Paste shortcuts. GPUI opening Sensitivity crashed on duplicate accessibility ID, while the egui controller click targeted Charts. Owned sessions were confirmed gone. Explicit semantic and per-index IDs corrected repeated, body and virtual rows.
+
+The corrected stable build exited 0 in 1m03s, SHA-256 `0480B06107AE921EFBF10AFB6A7E32726D4B2245FD734565833E6B39DA5F6EC5`. A fresh disposable GPUI profile opened the Sensitivity group by keyboard. Pop Out produced the native Sensitivity Tables window and Dock removed it and restored the embedded group without the duplicate-ID panic. No Generate or clipboard action ran. PID 44580 exited 0. Shutdown stderr reported `timed out waiting on app_will_quit` and observer retirement. The timeout requires diagnosis.
+
+Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(sensitivity)'` passed 27/27, exit 0, run `e202d903-a991-470d-9470-036d40fbcbd3`, build 26.10s, execution 2.816s. Paired visual comparison and native generation/export remain pending, as does shutdown timeout diagnosis. Coordinator acceptance remains pending.
+
 ## Hot Folder saved launcher and Paste Sequences nested Jump
 
 At base `1fbcff393`, reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(paste_sequences::jump) | test(saved_launcher)'` passed 71/71, exit 0, run `5b272ecb-30e4-432b-b30f-c77b06e24677`. Build took 8m34s and execution 7.072s.

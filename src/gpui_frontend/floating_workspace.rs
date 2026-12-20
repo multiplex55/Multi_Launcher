@@ -34,6 +34,7 @@ pub(super) enum FloatingWindowKey {
     NotePrint(super::gpui::EntityId),
     CalculationReference,
     CalculationDependencies,
+    CalculationSensitivity,
     NoteForm(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
@@ -257,6 +258,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::CalculationPad
                 | FloatingWindowKey::CalculationReference
                 | FloatingWindowKey::CalculationDependencies
+                | FloatingWindowKey::CalculationSensitivity
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
                 | FloatingWindowKey::MouseGestureSettings
@@ -1424,6 +1426,40 @@ mod tests {
             CALCULATION_PAD_WINDOW, PreferredWindowSize { width: 900., height: 650. }, None,
         ).unwrap().fitted;
         let key = FloatingWindowKey::CalculationDependencies;
+        let size = PreferredWindowSize { width: 560., height: 500. };
+        workspace.mount(key, mount(2));
+        let first = workspace.fit_client_window(key, size, None).unwrap();
+        assert_eq!((first.fitted.x, first.fitted.y), (pad.x + pad.width + 16., pad.y));
+        let title = PreferredWindowSize { width: 258., height: 42. };
+        assert!(workspace.prepare_title_toggle(key, mount(2), true));
+        let compact = workspace.fit_client_window_with_compact_title(key, size, Some(title)).unwrap();
+        assert_eq!(compact.requested, first.requested);
+        let drag = workspace.reserve_capture(key, mount(2), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, 950., 22., compact.drag_visible_size()));
+        assert!(workspace.update_move(drag, 1170., 152., viewport));
+        let moved = workspace.fit_client_window_with_compact_title(key, size, Some(title)).unwrap();
+        assert_eq!(moved.fitted.x, first.fitted.x + 220.);
+        assert!(workspace.prepare_title_toggle(key, mount(2), false));
+        assert!(!workspace.capture_is_current(drag));
+        workspace.unmount(CALCULATION_PAD_WINDOW);
+        workspace.unmount(key);
+        workspace.mount(key, mount(3));
+        let reopened = workspace.fit_client_window(key, size, None).unwrap();
+        assert_eq!(reopened.requested, moved.requested);
+        assert_eq!(reopened.fitted.x + reopened.fitted.width, viewport.width);
+        assert!(!workspace.capture_is_current(drag));
+    }
+
+    #[test]
+    fn pad_sensitivity_fit_after_pad_and_keep_compact_drag_origin_when_reopened() {
+        let mut workspace = FloatingWorkspace::default();
+        let viewport = AppliedWindowSize { width: 1514., height: 906. };
+        workspace.set_client_viewport(viewport);
+        workspace.mount(CALCULATION_PAD_WINDOW, mount(1));
+        let pad = workspace.fit_client_window(
+            CALCULATION_PAD_WINDOW, PreferredWindowSize { width: 900., height: 650. }, None,
+        ).unwrap().fitted;
+        let key = FloatingWindowKey::CalculationSensitivity;
         let size = PreferredWindowSize { width: 560., height: 500. };
         workspace.mount(key, mount(2));
         let first = workspace.fit_client_window(key, size, None).unwrap();

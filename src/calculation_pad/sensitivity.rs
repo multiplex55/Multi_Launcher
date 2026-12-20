@@ -17,13 +17,13 @@ pub(crate) const MAX_AGGREGATE_WORK: usize = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "mode", content = "value", rename_all = "snake_case")]
-pub(crate) enum Sampling {
+pub enum Sampling {
     Step(String),
     Count(usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SensitivityDefinition {
+pub struct SensitivityDefinition {
     pub input: LineId,
     pub start: String,
     pub end: String,
@@ -31,7 +31,7 @@ pub(crate) struct SensitivityDefinition {
     pub outputs: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SensitivityBasis {
+pub struct SensitivityBasis {
     pub document: DocumentId,
     pub incarnation: DocumentIncarnation,
     pub revision: u64,
@@ -41,20 +41,20 @@ pub(crate) struct SensitivityBasis {
     pub generation: u64,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct SensitivityRow {
+pub struct SensitivityRow {
     pub input: String,
-    pub intended: SampleNumber,
+    pub(crate) intended: SampleNumber,
     pub cells: Vec<Result<CalculationValue, String>>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct SensitivityTable {
+pub struct SensitivityTable {
     pub basis: SensitivityBasis,
-    pub input_kind: super::input::InputKind,
+    pub(crate) input_kind: super::input::InputKind,
     pub rows: Vec<SensitivityRow>,
     pub work_units: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SensitivityStatus {
+pub enum SensitivityStatus {
     Idle,
     Pending { completed: usize, total: usize },
     Ready,
@@ -64,7 +64,7 @@ pub(crate) enum SensitivityStatus {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum TableExport { Table, Csv, Markdown }
+pub enum TableExport { Table, Csv, Markdown }
 
 pub(super) fn output_text(value: &CalculationValue) -> String {
     match value {
@@ -87,7 +87,7 @@ pub(super) fn intended_text(sample: &SampleNumber) -> String {
     format!("{}/{}", number.numer(), number.denom())
 }
 
-pub(crate) fn export_table(table: &SensitivityTable, format: TableExport) -> String {
+pub fn export_table(table: &SensitivityTable, format: TableExport) -> String {
     let mut rows = Vec::with_capacity(table.rows.len() + 1);
     rows.push(table_header(table));
     rows.extend(table.rows.iter().map(table_row));
@@ -110,14 +110,14 @@ pub(crate) fn export_table(table: &SensitivityTable, format: TableExport) -> Str
     }
 }
 
-pub(crate) fn table_header(table: &SensitivityTable) -> Vec<String> {
+pub fn table_header(table: &SensitivityTable) -> Vec<String> {
     let input = match &table.input_kind {
         super::input::InputKind::Quantity { unit } => format!("{} ({unit})", table.basis.input_name),
         _ => table.basis.input_name.clone(),
     };
     std::iter::once(input).chain(table.basis.definition.outputs.iter().cloned()).collect()
 }
-pub(crate) fn table_row(row: &SensitivityRow) -> Vec<String> {
+pub fn table_row(row: &SensitivityRow) -> Vec<String> {
     std::iter::once(intended_text(&row.intended)).chain(row.cells.iter().map(|cell| match cell { Ok(value) => output_text(value), Err(error) => format!("Error: {error}") })).collect()
 }
 

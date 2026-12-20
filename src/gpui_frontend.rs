@@ -3333,6 +3333,7 @@ struct RootWindow {
     multi_manager_paths_uncertain: bool,
     calculation_pad_view: Option<Entity<calculation_pad::CalculationPadView>>,
     dependency_explorer: Option<Entity<calculation_pad::dependencies::Explorer>>,
+    sensitivity_explorer: Option<Entity<calculation_pad::sensitivity::SensitivityView>>,
     calculation_pad_native_host: calculation_pad_host::HostOwner,
     calculation_pad_retiring_windows: Vec<RetiringHashWindow>,
     timer_view: Option<Entity<timer_view::TimerView>>,
@@ -6949,6 +6950,8 @@ impl RootWindow {
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::CalculationDependencies =>
                     self.dependencies_mount(cx) == Some(mount),
+                floating_workspace::FloatingWindowKey::CalculationSensitivity =>
+                    self.sensitivity_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::CalculationReference =>
                     self.reference_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -7321,6 +7324,7 @@ impl RootWindow {
                 }
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::FloatingWindowKey::CalculationDependencies => self.focus_dependencies(false, window, cx),
+                floating_workspace::FloatingWindowKey::CalculationSensitivity => self.focus_sensitivity(false, window, cx),
                 floating_workspace::FloatingWindowKey::CalculationReference => self.focus_reference(false, window, cx),
                 floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.focus_note_form(id, false, window, cx),
@@ -7898,6 +7902,8 @@ impl RootWindow {
         match key {
             floating_workspace::FloatingWindowKey::CalculationDependencies =>
                 self.focus_dependencies(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            floating_workspace::FloatingWindowKey::CalculationSensitivity =>
+                self.focus_sensitivity(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::CalculationReference =>
                 self.focus_reference(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -8694,7 +8700,13 @@ impl RootWindow {
                 calculation_pad::dependencies::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calculation_pad::dependencies::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::CalculationSensitivity if self.sensitivity_can_resize(cx) => Some((
+                calculation_pad::sensitivity::MIN_SIZE,
+                calculation_pad::sensitivity::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, calculation_pad::sensitivity::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::CalculationDependencies => None,
+            floating_workspace::FloatingWindowKey::CalculationSensitivity => None,
             floating_workspace::FloatingWindowKey::CalculationReference if self.reference_can_resize(cx) => Some((
                 calculation_pad::reference::MIN_SIZE,
                 calculation_pad::reference::MAX_SIZE,
@@ -8789,6 +8801,7 @@ impl RootWindow {
             todo_quick_add::FLOATING_KEY => self.todo_quick_add.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::CalculationDependencies => self.dependencies_resize_focused(window, cx),
+            floating_workspace::FloatingWindowKey::CalculationSensitivity => self.sensitivity_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::CalculationReference => self.reference_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
@@ -9102,6 +9115,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::CalculationDependencies
+            | floating_workspace::FloatingWindowKey::CalculationSensitivity
             | floating_workspace::FloatingWindowKey::CalculationReference
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -9180,6 +9194,8 @@ impl RootWindow {
         match self.floating_workspace.focused_window() {
             Some(floating_workspace::FloatingWindowKey::CalculationDependencies) =>
                 self.focus_dependencies(false, window, cx),
+            Some(floating_workspace::FloatingWindowKey::CalculationSensitivity) =>
+                self.focus_sensitivity(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::CalculationReference) =>
                 self.focus_reference(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NotePrint(id)) =>
@@ -10457,6 +10473,12 @@ impl RootWindow {
         if let Some(host) = self.dependencies_native(cx) {
             let native = host.native_window.filter(|native| native_window_is_valid(*native))
                 .ok_or("The Dependency Explorer window is no longer available.")?;
+            child_windows.push(host.window);
+            native_windows.push(native);
+        }
+        if let Some(host) = self.sensitivity_native(cx) {
+            let native = host.native_window.filter(|native| native_window_is_valid(*native))
+                .ok_or("The Sensitivity Tables window is no longer available.")?;
             child_windows.push(host.window);
             native_windows.push(native);
         }
@@ -18283,6 +18305,7 @@ impl RootWindow {
             || self.studio_print_window(cx).is_some()
             || self.reference_native(cx).is_some()
             || self.dependencies_native(cx).is_some()
+            || self.sensitivity_native(cx).is_some()
             || !self.calculation_pad_retiring_windows.is_empty()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
@@ -18369,6 +18392,7 @@ impl RootWindow {
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         retiring_calculation_pad.extend(self.reference_native(cx));
         retiring_calculation_pad.extend(self.dependencies_native(cx));
+        retiring_calculation_pad.extend(self.sensitivity_native(cx));
         if let Some(receipt) = self
             .calculation_pad_native_host
             .get()
@@ -20103,6 +20127,12 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
                 continue;
             }
+            if key == floating_workspace::FloatingWindowKey::CalculationSensitivity
+                && let Some(frame) = self.render_sensitivity(window, cx, metrics, palette)
+            {
+                workspace = workspace.child(frame);
+                continue;
+            }
             if key == floating_workspace::FloatingWindowKey::CalculationReference
                 && let Some(frame) = self.render_reference(window, cx, metrics, palette)
             {
@@ -21809,6 +21839,7 @@ impl RootWindow {
             utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::CalculationDependencies => self.dependencies_destination(receipt, window, cx).is_some(),
+            utility_mount::UtilityKind::CalculationSensitivity => self.sensitivity_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::CalculationReference => self.reference_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NoteForm => self.note_form_dock_current(receipt, window, cx),
@@ -23420,6 +23451,7 @@ pub(crate) fn run_foundation_window(
                 multi_manager_paths_uncertain: false,
                 calculation_pad_view: None,
                 dependency_explorer: None,
+                sensitivity_explorer: None,
                 calculation_pad_native_host: calculation_pad_host::HostOwner::default(),
                 calculation_pad_retiring_windows: Vec::new(),
                 timer_view: None,
@@ -25020,6 +25052,7 @@ pub(crate) fn run_foundation_window(
                                 let diagram_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramStudio).map(|(receipt, _)| receipt);
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let dependency_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationDependencies).map(|(receipt, _)| receipt);
+                                let sensitivity_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationSensitivity).map(|(receipt, _)| receipt);
                                 let reference_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationReference).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
@@ -25107,6 +25140,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(receipt) = dependency_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_dependencies_destination(receipt, window, cx);
+                                } else if let Some(receipt) = sensitivity_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_sensitivity_destination(receipt, window, cx);
                                 } else if let Some(receipt) = reference_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_reference_destination(receipt, window, cx);

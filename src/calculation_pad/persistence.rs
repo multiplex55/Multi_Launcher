@@ -760,28 +760,28 @@ impl std::error::Error for PadStoreError {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PadViewMetadata {
+pub struct PadViewMetadata {
     pub inputs: Vec<PadInputReference>,
     pub watches: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitivity: Option<SensitivitySettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chart: Option<super::ChartDefinition>,
+    pub(crate) chart: Option<super::ChartDefinition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SensitivitySettings {
+pub struct SensitivitySettings {
     pub input_name: String,
     pub definition: super::SensitivityDefinition,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PadInputReference {
+pub struct PadInputReference {
     pub id: LineId,
     pub name: String,
     pub unavailable: bool,
     #[serde(default)]
-    pub config: super::input::InputConfig,
+    pub(crate) config: super::input::InputConfig,
 }
 
 #[derive(Deserialize)]

@@ -38,6 +38,7 @@ pub(super) enum UtilityKind {
     NotePrint,
     CalculationReference,
     CalculationDependencies,
+    CalculationSensitivity,
     NoteForm,
     MarkdownStudio,
     DiagramStudio,
