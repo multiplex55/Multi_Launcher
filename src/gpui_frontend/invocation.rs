@@ -23,6 +23,8 @@ pub(super) struct Owner {
     playback_edit: std::sync::atomic::AtomicU8,
     #[cfg(windows)]
     passive: Mutex<PassiveObserver>,
+    #[cfg(windows)]
+    shared_launcher: AtomicBool,
 }
 
 pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
@@ -193,10 +195,8 @@ impl Owner {
     }
 
     #[cfg(windows)]
-    pub(super) fn start_passive(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
-        if config.launcher_enabled || !config.item_inputs.is_empty() {
-            return Err("Passive invocation configuration contains active routes.".into());
-        }
+    pub(super) fn start_observer(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
+        let shared_launcher = config.launcher_enabled;
         let mut passive = self.passive.lock().map_err(|_| "Passive invocation owner lock poisoned.".to_owned())?;
         if !matches!(*passive, PassiveObserver::Absent) {
             return Err("Passive invocation observer is already installed.".into());
@@ -217,7 +217,7 @@ impl Owner {
         // If the optional route set cannot be prepared, no worker was started
         // and ordinary passive observation is still safe to install.
         let result = if PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok() {
-            LauncherInvocationService::start_playback_observer_checked(
+            LauncherInvocationService::start_with_playback_checked(
                 config, owner, wake, routes, STARTUP_PLAYBACK_ROUTES,
             )
         } else {
@@ -231,20 +231,42 @@ impl Owner {
                 return Err(message);
             }
         }
-        tracing::info!("GPUI passive invocation observer ready");
+        self.shared_launcher.store(shared_launcher, Ordering::Release);
+        tracing::info!(shared_launcher, "GPUI invocation observer ready");
         Ok(())
     }
 
     #[cfg(windows)]
-    pub(super) fn drain_passive(&self) -> bool {
-        let Ok(passive) = self.passive.lock() else { return false; };
-        let PassiveObserver::Live(service) = &*passive else { return false; };
-        let mut changed = false;
-        while service.try_recv().is_some() {
-            // No launcher, radial, recovery, or related-action route is installed here.
-            changed = true;
-        }
-        changed
+    pub(super) fn shared_launcher(&self) -> bool {
+        self.shared_launcher.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn polling_triggers(&self, launcher: &Arc<HotkeyTrigger>) -> Vec<Arc<HotkeyTrigger>> {
+        if self.shared_launcher() { Vec::new() } else { vec![launcher.clone()] }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn restore_polling(&self, turn: &Turn, wake: Sender<()>) -> Result<(), String> {
+        let mut installed = self.installed.lock().map_err(|_| "Hotkey owner lock poisoned.")?;
+        if !self.shared_launcher() { return Ok(()); }
+        let active = installed.as_mut().filter(|active| active.revision == turn.revision && turn.current())
+            .ok_or("Launcher shortcut generation changed during hook retirement.")?;
+        let mut triggers = vec![active.launcher.clone()];
+        triggers.extend(active.quick_help.iter().cloned());
+        let fallback = HotkeyTrigger::prepare_listener(triggers, "gpui-hook-fallback", wake)?;
+        active.listener.stop_checked()?;
+        active.listener = fallback;
+        self.shared_launcher.store(false, Ordering::Release);
+        active.listener.activate();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn with_service<T>(&self, run: impl FnOnce(&LauncherInvocationService) -> T) -> Option<T> {
+        let passive = self.passive.lock().ok()?;
+        let PassiveObserver::Live(service) = &*passive else { return None; };
+        Some(run(service))
     }
 
     pub fn with_generation<T>(&self, generation: u64, claim: impl FnOnce(Hotkey) -> T) -> Option<T> {
@@ -288,6 +310,7 @@ impl Owner {
             if let PassiveObserver::Live(mut service) = previous {
                 service.stop_checked()?;
             }
+            self.shared_launcher.store(false, Ordering::Release);
             tracing::info!("GPUI passive invocation observer retired");
         }
         Ok(())
@@ -398,6 +421,12 @@ fn retire_workers(
 }
 
 impl Turn {
+    #[cfg(windows)]
+    pub(super) fn publish_tap(&self) {
+        if let Ok(mut pending) = self.launcher.open.lock() && self.current() {
+            *pending = true;
+        }
+    }
     pub fn generation(&self) -> u64 { self.revision }
     pub fn hotkey(&self) -> Option<Hotkey> { self.current().then(|| self.launcher.hotkey()) }
     pub fn current(&self) -> bool { self.owner.revision.load(Ordering::Acquire) == self.revision }
@@ -443,6 +472,20 @@ mod tests {
     use super::{Owner, Turn, retire_workers};
     use multi_launcher::hotkey::{parse_hotkey, runtime::HotkeyTrigger};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn shared_launcher_excludes_polling_and_retired_taps_cannot_publish() {
+        let (turn, trigger) = super::test_turn();
+        assert_eq!(turn.owner.polling_triggers(&trigger).len(), 1);
+        turn.owner.shared_launcher.store(true, Ordering::Release);
+        assert!(turn.owner.polling_triggers(&trigger).is_empty());
+        turn.publish_tap();
+        assert!(turn.take());
+        turn.owner.revision.fetch_add(1, Ordering::AcqRel);
+        turn.publish_tap();
+        assert!(!trigger.take());
+    }
 
     #[test]
     fn passive_invocation_shutdown_drains_both_workers_and_preserves_failures() {

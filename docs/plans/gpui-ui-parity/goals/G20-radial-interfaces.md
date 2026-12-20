@@ -1,6 +1,8 @@
 # G20 — Radial runtime and Radial Designer
 
-**Status: not started.** All four checkpoints are not started. Use the initiative's single branch. egui remains the default; GPUI is explicitly selected and uses native presentation.
+**Status: in implementation.** Runtime R1 has scoped automated evidence. R2, Designer, native evidence and formal acceptance remain pending. Use the initiative's single branch. egui remains the default and GPUI is explicitly selected.
+
+R1 binds the persisted radial document and routes to one active invocation. Hook admission preserves passive playback and legacy polling uses the authoritative shared route. Controller wake, session, notice, feedback, Show/Close and failure fallback are connected. Preparation is refused and retired until the R2 GPUI preparation, deferred and dispatch bridge is available. Startup uses one validated document and sequence snapshot with disabled and invalid safeguards. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)
 
 ## Objective and dependencies
 

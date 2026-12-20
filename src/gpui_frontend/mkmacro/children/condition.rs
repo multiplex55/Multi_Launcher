@@ -1,6 +1,8 @@
 use super::*;
+#[path = "condition_visual.rs"]
+mod visual;
 use multi_launcher::mkmacro::{
-    DiagnosticSeverity, MkCompareOp, MkCondition, MkPoint, MkValue, MkWindowMatcher,
+    DiagnosticSeverity, MkCompareOp, MkCondition, MkCoordinateTarget, MkPoint, MkValue, MkWindowMatcher,
     validate_authored_condition,
 };
 
@@ -30,6 +32,11 @@ enum NodeKind {
         empty: EmptyCriteria,
         _observers: [Subscription; 4],
     },
+    Visual {
+        draft: visual::Draft,
+        fields: Vec<Entity<InputState>>,
+        found: bool,
+    },
     Retained(MkCondition),
 }
 
@@ -45,6 +52,9 @@ enum Value {
 enum Kind {
     Variable,
     Window(WindowPredicate),
+    Image,
+    Ocr,
+    Pixel,
     All,
     Any,
     Not,
@@ -94,10 +104,13 @@ const COMPARISONS: [(&str, MkCompareOp); 10] = [
     ("Regex", MkCompareOp::Regex),
 ];
 
-const KINDS: [(&str, Kind); 6] = [
+const KINDS: [(&str, Kind); 9] = [
     ("Variable comparison", Kind::Variable),
     ("Window exists", Kind::Window(WindowPredicate::Exists)),
     ("Window active", Kind::Window(WindowPredicate::Active)),
+    ("Search image now", Kind::Image),
+    ("Search text now", Kind::Ocr),
+    ("Pixel matches", Kind::Pixel),
     ("ALL", Kind::All),
     ("ANY", Kind::Any),
     ("NOT", Kind::Not),
@@ -123,6 +136,23 @@ impl Kind {
                 title: Some("Window".into()),
                 ..Default::default()
             }),
+            Self::Image => MkCondition::ImageSearch {
+                search: multi_launcher::mkmacro::MkImageSearchCondition {
+                    image: Default::default(), region: Default::default(), tolerance: 0,
+                    alpha: Default::default(), return_point: Default::default(),
+                },
+                found: true,
+            },
+            Self::Ocr => MkCondition::OcrTextSearch {
+                search: multi_launcher::mkmacro::MkOcrSearchCondition {
+                    search: multi_launcher::mkmacro::MkOcrSearchSpec { text: "Text".into(), ..Default::default() },
+                },
+                found: true,
+            },
+            Self::Pixel => MkCondition::PixelResult {
+                target: MkCoordinateTarget::Screen { point: MkPoint::default() },
+                color: "#000000".into(), tolerance: 0,
+            },
             Self::All => MkCondition::All { conditions: vec![] },
             Self::Any => MkCondition::Any { conditions: vec![] },
             Self::Not => MkCondition::Not {
@@ -358,9 +388,22 @@ impl Node {
             MkCondition::WindowActive { matcher } => {
                 Self::window_kind(id, WindowPredicate::Active, matcher, window, cx)
             }
+            condition @ (MkCondition::ImageSearch { .. } | MkCondition::OcrTextSearch { .. } | MkCondition::PixelResult { .. }) => {
+                let found = match &condition {
+                    MkCondition::ImageSearch { found, .. } | MkCondition::OcrTextSearch { found, .. } => *found,
+                    _ => true,
+                };
+                Self::visual_kind(condition, found, window, cx)
+            }
             other => NodeKind::Retained(other),
         };
         Self { id, kind }
+    }
+
+    fn visual_kind(condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
+        let Some(draft) = visual::Draft::from_condition(condition) else { unreachable!("visual condition required") };
+        let fields = draft.values().into_iter().map(|value| input(value, window, cx)).collect();
+        NodeKind::Visual { draft, fields, found }
     }
 
     fn window_kind(
@@ -387,6 +430,7 @@ impl Node {
             NodeKind::Not(_) => Some(Kind::Not),
             NodeKind::Variable { .. } => Some(Kind::Variable),
             NodeKind::Window { predicate, .. } => Some(Kind::Window(*predicate)),
+            NodeKind::Visual { draft, .. } => Some(if draft.is_pixel() { Kind::Pixel } else if draft.is_image() { Kind::Image } else { Kind::Ocr }),
             NodeKind::Retained(_) => None,
         }
     }
@@ -447,6 +491,8 @@ impl Node {
             out.extend(value.inputs().iter().cloned());
         } else if let NodeKind::Window { fields, .. } = &self.kind {
             out.extend(fields.iter().cloned());
+        } else if let NodeKind::Visual { fields, .. } = &self.kind {
+            out.extend(fields.iter().cloned());
         }
         for child in self.children() {
             child.collect_inputs(out);
@@ -473,6 +519,10 @@ impl Node {
                 *field = adopted;
             }
             *_observers = observe_matcher(self.id, fields, window, cx);
+        } else if let NodeKind::Visual { fields, .. } = &mut self.kind {
+            for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
+                *field = adopted;
+            }
         }
         for child in self.children_mut() {
             child.adopt_inputs(inputs, window, cx);
@@ -497,6 +547,11 @@ impl Node {
                 condition: Box::new(child.compose(cx)?),
             }),
             NodeKind::Retained(condition) => Ok(condition.clone()),
+            NodeKind::Visual { draft, fields, found } => {
+                let values = fields.iter().map(|field| read_input(field, cx)).collect::<Result<Vec<_>, _>>()?;
+                let values = values.iter().map(String::as_str).collect::<Vec<_>>();
+                validate_leaf(draft.compose(&values, *found).map_err(str::to_owned)?)
+            }
             NodeKind::Window {
                 predicate, fields, empty, ..
             } => {
@@ -658,9 +713,119 @@ enum Edit {
         expected: bool,
         selected: bool,
     },
+    VisualField { index: usize, field: EntityId, expected: String, value: String },
+    VisualFound { field: EntityId, expected: bool, selected: bool },
+    VisualTarget { field: EntityId, expected: super::super::action_draft::ClickTarget, selected: super::super::action_draft::ClickTarget },
 }
 
 impl Pane {
+    fn condition_visual_fields(
+        &self, draft: &visual::Draft, fields: &[Entity<InputState>], found: bool,
+        route: &Route, enabled: bool, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::super::action_draft::ClickTarget;
+        let fill = appearance::to_hsla(appearance::current(cx).palette.window_surface);
+        let mut panel = div().id(("mkmacro-condition-visual", route.node)).flex().flex_col().gap_1();
+        let field = |index: usize, label: &'static str| {
+            div().id(("condition-visual-field", index as u64)).flex().flex_col().gap_1()
+                .child(Label::new(label).id("condition-visual-label").text_size(px(13.)))
+                .child(div().w(px(280.)).max_w_full()
+                    .child(condition_input(&fields[index], label, enabled).bg(fill)))
+        };
+        if let Some(target) = draft.target() {
+            let mut choices = div().flex().flex_wrap().gap_1();
+            for choice in [ClickTarget::Screen, ClickTarget::ActiveWindow, ClickTarget::MatchedWindow] {
+                let route = route.clone();
+                let field = fields[0].entity_id();
+                choices = choices.child(Button::new(("condition-pixel-target", choice as u64))
+                    .label(choice.label()).small().disabled(!enabled || choice == target)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.edit_condition(&route, Edit::VisualTarget { field, expected: target, selected: choice }, window, cx);
+                    })));
+            }
+            panel = panel.child(Label::new(format!("Target: {}", target.label())).id("condition-pixel-target-label"))
+                .child(choices);
+            if target != ClickTarget::Retained {
+                panel = panel.child(field(0, "X")).child(field(1, "Y"));
+                if target == ClickTarget::MatchedWindow {
+                    for (index, label) in [(3, "Executable"), (4, "Title contains"), (5, "Title regex"), (6, "Class")] {
+                        panel = panel.child(field(index, label));
+                    }
+                }
+            }
+            return panel.child(field(7, "Color (#RRGGBB)")).child(field(8, "Tolerance (0–255)")).into_any_element();
+        }
+        panel = panel.child(visual_choices(fields, 4, "Search region",
+            &["Desktop", "Monitor", "Rectangle", "Window", "Client Area"], route, enabled, cx));
+        match fields[4].read(cx).value().as_str() {
+            "Monitor" => panel = panel.child(field(5, "Monitor index")),
+            "Rectangle" => {
+                for (index, label) in [(0, "X"), (1, "Y"), (2, "Width"), (3, "Height")] {
+                    panel = panel.child(field(index, label));
+                }
+            }
+            "Window" | "Client Area" => {
+                for (index, label) in [(6, "Executable"), (7, "Title contains"), (8, "Title regex"), (9, "Class")] {
+                    panel = panel.child(field(index, label));
+                }
+            }
+            _ => {}
+        }
+        if draft.is_image() {
+            panel = panel.child(field(10, "Managed PNG filename"))
+                .child(Button::new(("condition-refresh-images", route.node)).label("Refresh reference images")
+                    .small().disabled(!enabled).on_click(cx.listener({
+                        let route = route.clone();
+                        move |pane, _, window, cx| {
+                            if route.current(pane, window, cx) { pane.refresh_image_assets(cx); }
+                        }
+                    })));
+            for (index, image) in self.image_assets.iter().enumerate() {
+                let selected = image.filename().to_owned();
+                let route = route.clone();
+                let mount = self.mount.clone();
+                let generation = self.image_refresh.clone();
+                let field = fields[10].entity_id();
+                let expected = fields[10].read(cx).value().to_string();
+                panel = panel.child(Button::new(("condition-reference-image", index as u64))
+                    .label(selected.clone()).small().disabled(!enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if visual_image_offer_current(&mount, &pane.mount, &generation, &pane.image_refresh)
+                            && pane.image_assets.iter().any(|image| image.filename() == selected) {
+                            pane.edit_condition(&route, Edit::VisualField {
+                                index: 10, field, expected: expected.clone(), value: selected.clone(),
+                            }, window, cx);
+                        }
+                    })));
+            }
+            panel = panel.child(field(11, "Color tolerance"))
+                .child(visual_choices(fields, 12, "Alpha", &["Compare", "Ignore"], route, enabled, cx))
+                .child(visual_choices(fields, 13, "Return point", &["Center", "Top Left"], route, enabled, cx));
+        } else {
+            panel = panel.child(field(10, "Text or template"))
+                .child(visual_choices(fields, 11, "OCR language", &["Auto", "Language tag"], route, enabled, cx));
+            if fields[11].read(cx).value().as_str() == "Language tag" {
+                panel = panel.child(field(12, "Language tag"));
+            }
+            panel = panel.child(visual_choices(fields, 13, "Match mode", &["Contains", "Whole word phrase", "Regex"], route, enabled, cx))
+                .child(visual_choices(fields, 14, "Case sensitive", &["No", "Yes"], route, enabled, cx))
+                .child(visual_choices(fields, 15, "Occurrence", &["First", "Nth"], route, enabled, cx));
+            if fields[15].read(cx).value().as_str() == "Nth" {
+                panel = panel.child(field(16, "Occurrence number"));
+            }
+        }
+        let field = fields[0].entity_id();
+        let mut expected_choices = div().flex().gap_1();
+        for (label, selected) in [("Found", true), ("Not found", false)] {
+            let route = route.clone();
+            expected_choices = expected_choices.child(Button::new(("condition-found", selected as u64))
+                .label(label).small().disabled(!enabled || found == selected)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.edit_condition(&route, Edit::VisualFound { field, expected: found, selected }, window, cx);
+                })));
+        }
+        panel.child(Label::new("Expected").id("condition-expected-label")).child(expected_choices).into_any_element()
+    }
     pub(super) fn compact_block_form(&self) -> bool {
         self.compact_repeat_form()
             || self
@@ -749,6 +914,23 @@ impl Pane {
                 }
                 *value = selected;
             }
+            Edit::VisualField { index, field, expected, value } => {
+                let NodeKind::Visual { fields, .. } = &node.kind else { return; };
+                let Some(input) = fields.get(index) else { return; };
+                if input.entity_id() != field || input.read(cx).value().as_str() != expected
+                    || input.read(cx).has_active_composition() { return; }
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            Edit::VisualFound { field, expected, selected } => {
+                let NodeKind::Visual { fields, found, draft } = &mut node.kind else { return; };
+                if draft.is_pixel() || fields[0].entity_id() != field || *found != expected { return; }
+                *found = selected;
+            }
+            Edit::VisualTarget { field, expected, selected } => {
+                let NodeKind::Visual { fields, draft, .. } = &mut node.kind else { return; };
+                if fields[0].entity_id() != field || draft.target() != Some(expected) { return; }
+                draft.select_target(selected);
+            }
         }
         editor.error = None;
         if removing {
@@ -812,7 +994,7 @@ impl Pane {
                 )
                 .into_any_element();
         }
-        if let Some(kind @ (Kind::Variable | Kind::Window(_))) = node.kind() {
+        if let Some(kind @ (Kind::Variable | Kind::Window(_) | Kind::Image | Kind::Ocr | Kind::Pixel)) = node.kind() {
             panel = panel
                 .py(px(6.))
                 .pl_1()
@@ -835,6 +1017,9 @@ impl Pane {
                 ));
         }
         match &node.kind {
+            NodeKind::Visual { draft: visual, fields, found } => {
+                panel = panel.child(self.condition_visual_fields(visual, fields, *found, &route, enabled, cx));
+            }
             NodeKind::Window { fields, empty, .. } => {
                 for (label, field) in ["Executable", "Title contains", "Title regex", "Class"]
                     .into_iter()
@@ -1068,6 +1253,67 @@ impl Pane {
         }
         panel.into_any_element()
     }
+}
+
+fn visual_image_offer_current(
+    offered_mount: &utility_mount::MountReceipt, current_mount: &utility_mount::MountReceipt,
+    offered_generation: &Rc<()>, current_generation: &Rc<()>,
+) -> bool {
+    offered_mount.is_current() && offered_mount.matches(current_mount)
+        && Rc::ptr_eq(offered_generation, current_generation)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_image_offer_rejects_refresh_and_rehost() {
+    let owner = utility_mount::MountOwner::default();
+    let mount = owner.attach();
+    let generation = Rc::new(());
+    assert!(visual_image_offer_current(&mount, &mount, &generation, &generation));
+    assert!(!visual_image_offer_current(&mount, &mount, &generation, &Rc::new(())));
+    let replacement = owner.attach();
+    assert!(!visual_image_offer_current(&mount, &replacement, &generation, &generation));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_condition_validation_rejects_invalid_ocr_and_pixel_targets() {
+    use multi_launcher::mkmacro::{MkOcrMatchMode, MkOcrOccurrence, MkOcrSearchCondition, MkOcrSearchSpec};
+    let search = MkOcrSearchSpec {
+        text: "[".into(), match_mode: MkOcrMatchMode::Regex,
+        occurrence: MkOcrOccurrence::Nth(0), ..Default::default()
+    };
+    assert!(validate_leaf(MkCondition::OcrTextSearch {
+        search: MkOcrSearchCondition { search }, found: true,
+    }).is_err());
+    assert!(validate_leaf(MkCondition::PixelResult {
+        target: MkCoordinateTarget::WindowClient { matcher: Default::default(), point: Default::default() },
+        color: "#000000".into(), tolerance: 0,
+    }).is_err());
+}
+
+fn visual_choices(
+    fields: &[Entity<InputState>], index: usize, label: &'static str, options: &'static [&'static str],
+    route: &Route, enabled: bool, cx: &mut Context<Pane>,
+) -> AnyElement {
+    let field = fields[index].entity_id();
+    let expected = fields[index].read(cx).value().to_string();
+    let mut choices = div().flex().flex_wrap().gap_1();
+    for (option, &value) in options.iter().enumerate() {
+        let route = route.clone();
+        let expected = expected.clone();
+        let selected = expected == value;
+        choices = choices.child(Button::new(("condition-visual-option", option as u64))
+            .label(value).small().disabled(!enabled || selected)
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                pane.edit_condition(&route, Edit::VisualField {
+                    index, field, expected: expected.clone(), value: value.into(),
+                }, window, cx);
+            })));
+    }
+    div().id(("condition-visual-choice", index as u64)).flex().flex_col().gap_1()
+        .child(Label::new(label).id("condition-visual-choice-label").text_size(px(13.)))
+        .child(choices).into_any_element()
 }
 
 fn condition_value_input(input: Input, width: f32) -> AnyElement {

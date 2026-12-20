@@ -106,6 +106,14 @@ pub(super) fn radial_settings_reserved_hotkeys(
 fn read_route_reservations_with_bindings(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings, bindings: &[SequenceHotkeyBinding],
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    let radial = read_radial_reservations(root, settings)?;
+    validate_route_reservations(root, settings, &radial, bindings)
+}
+
+fn validate_route_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    radial: &crate::RadialDocument, bindings: &[SequenceHotkeyBinding],
+) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
     let mut effective = settings.clone();
     let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), settings.hotkey(),
         settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord);
@@ -113,10 +121,9 @@ fn read_route_reservations_with_bindings(
         effective.help_hotkey = None;
     }
     let settings = &effective;
-    let radial = read_radial_reservations(root, settings)?;
     let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
         .map_err(|error| Error::Validation(error.to_string()))?;
-    crate::resolve_hotkey_route_reservations(settings, &radial, macros.as_ref(), Some(bindings))
+    crate::resolve_hotkey_route_reservations(settings, radial, macros.as_ref(), Some(bindings))
 }
 
 fn read_radial_reservations(
@@ -191,16 +198,32 @@ fn check_recorder_reservations(
     Ok(())
 }
 
-pub(super) fn startup_playback_candidates(
+pub(super) fn startup_sequences(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    document: &crate::RadialDocument, radial_usable: bool,
+) -> Result<Vec<crate::PasteSequenceHotkeyRoute>, Error> {
+    if settings.radial.enabled && !radial_usable {
+        return Err(Error::Validation("The radial document could not be validated.".into()));
+    }
+    if !settings.radial.enabled && !crate::paste_sequence_enabled(settings) {
+        return Ok(Vec::new());
+    }
+    let bindings = saved_bindings(root.path(), settings)?;
+    let (_, routes, _) = validate_route_reservations(root, settings, document, &bindings)?;
+    Ok(routes)
+}
+
+#[cfg(test)]
+fn startup_playback_candidates(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
 ) -> Result<Vec<invocation::PlaybackShortcutRoute>, Error> {
     if settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence"))
     { return Ok(Vec::new()); }
-    let (_, routes, _) = read_route_reservations(root, settings)?;
+    let routes = startup_sequences(root, settings, &crate::RadialDocument::starter(), true)?;
     Ok(supported_playback_routes(&routes, settings))
 }
 
-fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], settings: &Settings) -> Vec<invocation::PlaybackShortcutRoute> {
+pub(super) fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], settings: &Settings) -> Vec<invocation::PlaybackShortcutRoute> {
     use crate::PasteSequenceHotkeyAction::{Cancel, Next, Start};
     let physical_paste = parse_hotkey("Ctrl+V");
     routes.iter().filter_map(|route| {
@@ -790,7 +813,7 @@ impl Runtime {
                 }
             }))
         });
-        let mut triggers = vec![launcher.clone()];
+        let mut triggers = self.owner.polling_triggers(&launcher);
         triggers.extend(quick_help.iter().cloned());
         let listener =
             HotkeyTrigger::prepare_listener(triggers, "gpui-prepared", self.wake.clone())
@@ -853,6 +876,11 @@ impl Runtime {
                         return Err(Error::StaleGeneration);
                     }
                     let (launcher, fingerprint) = self.reservations(&proposed)?;
+                    if self.owner.shared_launcher() && launcher != active.1 {
+                        return Err(Error::Validation(
+                            "Disable shared radial tap/hold and restart before changing the launcher shortcut.".into(),
+                        ));
+                    }
                     if self.owner.playback_replacement_fenced() || self.owner.playback_edit_blocked() {
                         return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
                     }
@@ -1344,6 +1372,34 @@ mod tests {
         assert!(super::check_recorder_reservations(&settings, &chord, &reserved).unwrap_err().contains("Paste Sequence"));
         chord.key = MkKey::Function(9);
         assert!(super::check_recorder_reservations(&settings, &chord, &reserved).is_ok());
+    }
+
+    #[::core::prelude::v1::test]
+    fn startup_reserves_the_migrated_document_without_reloading_a_different_snapshot() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::radial::model::{TriggerDefinition, TriggerId, TriggerScope};
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = true;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        let mut document = crate::RadialDocument::starter();
+        let original = super::startup_sequences(&root, &settings, &document, true).unwrap();
+        assert!(original.iter().any(|route| route.action == crate::PasteSequenceHotkeyAction::Cancel));
+        document.custom_triggers.push(TriggerDefinition {
+            id: TriggerId::new("migrated-end"),
+            chord: "Alt+End".into(),
+            menu_id: document.default_menu_id.clone(),
+            scope: TriggerScope::Global,
+        });
+        let routes = super::startup_sequences(&root, &settings, &document, true).unwrap();
+        assert!(routes.iter().all(|route| route.action != crate::PasteSequenceHotkeyAction::Cancel));
+        let playback = super::supported_playback_routes(&routes, &settings);
+        assert!(playback.iter().all(|(shortcut, _)| *shortcut != super::invocation::PlaybackShortcut::Cancel));
+        assert!(super::startup_sequences(&root, &settings, &document, false).is_err());
+        settings.radial.enabled = false;
+        let passive = super::startup_sequences(&root, &settings, &document, false).unwrap();
+        assert!(passive.iter().any(|route| route.action == crate::PasteSequenceHotkeyAction::Cancel));
     }
 
     #[test]

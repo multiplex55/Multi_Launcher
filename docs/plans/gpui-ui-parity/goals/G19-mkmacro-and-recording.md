@@ -2,6 +2,8 @@
 
 **Status: in implementation.** MkMacro authoring, the shared recording and playback owner, Review Apply and Delay-only trial playback, and live Record/Pause/Resume/Stop for Review have scoped evidence. Overall G19 acceptance is pending. See the [current resume point](../PROGRESS.md#current-resume-point) and [paired live recording evidence](../VALIDATION_LOG.md#mkmacro-live-recording-controls). Work on the initiative's single branch; egui remains the no-argument default and GPUI remains native and opt-in.
 
+Nested Image/OCR/Pixel conditions use typed fields, the managed existing-asset list and exact mount/generation ownership. Wait Image/Text/Disappear stock presets and the Visual catalog are available. Native nested pickers, import and capture remain pending. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)
+
 ## Objective and dependencies
 
 Recreate the complete macro authoring family and Screen Recorder, including every editor, picker, prompt, review, controller, inspector, package/library/template workflow, help surface, and capture child. The result must author and run the same macro documents and recordings through the existing engines. A step list with only common actions is not feature parity.

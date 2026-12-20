@@ -4864,11 +4864,12 @@ fn main() -> anyhow::Result<()> {
     actions_timer.finish("startup.action_load");
     if frontend == gpui_frontend::Frontend::Gpui {
         let radial_store = RadialStore::new(&app_data_root).map_err(anyhow::Error::msg)?;
-        let (mut radial_document, radial_loaded) = match radial_store.reload() {
-            Ok(document) => (document, true),
+        let (mut radial_document, radial_loaded, radial_usable) = match radial_store.reload() {
+            Ok(document) => (document, true, true),
             Err(error) => {
                 tracing::warn!(%error, "using retained starter radial definition");
-                (radial_store.snapshot().map_err(anyhow::Error::msg)?, false)
+                let usable = matches!(error, multi_launcher::radial::store::StoreError::Candidate(_));
+                (radial_store.snapshot().map_err(anyhow::Error::msg)?, false, usable)
             }
         };
         if startup_settings_diagnostic.is_none() && radial_loaded {
@@ -4943,7 +4944,7 @@ fn main() -> anyhow::Result<()> {
                 &startup_recovery,
             ),
             #[cfg(windows)]
-            inert_invocation_config(&settings, &radial_document, 0),
+            (Arc::clone(&radial_document), radial_usable),
             launcher_hotkey,
             launcher_hotkey_display,
             settings.help_hotkey.clone(),

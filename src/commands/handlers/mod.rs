@@ -54,7 +54,7 @@ pub(crate) use multi_manager::handle_multi_manager;
 pub(crate) use note_link::{handle_link, handle_note};
 pub(crate) use paste_sequence::handle_paste_sequence;
 pub use pinboard::handle_pinboard;
-pub(crate) use radial::handle_radial;
+pub use radial::handle_radial;
 pub(crate) use recording::handle_recording;
 pub use screen_draw::handle_screen_draw;
 pub(crate) use screenshot::handle_screenshot;

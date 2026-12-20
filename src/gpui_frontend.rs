@@ -150,6 +150,8 @@ mod gesture_settings;
 mod gesture_query;
 mod invocation;
 #[cfg(windows)]
+mod radial_runtime;
+#[cfg(windows)]
 mod invocation_reconfigure;
 mod tempfile_search;
 mod tempfile_clear;
@@ -2368,6 +2370,8 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
 
 #[derive(Clone, Debug, PartialEq)]
 enum InstalledSearchRoute {
+    #[cfg(windows)]
+    Radial,
     MarkdownStudio,
     DiagramStudio,
     HashOpen,
@@ -2468,6 +2472,8 @@ fn classify_installed_search_command(
     };
 
     match command {
+        #[cfg(windows)]
+        Command::Radial(_) => Ok(InstalledSearchRoute::Radial),
         Command::HashGenerator(HashGeneratorCommand::Open) => Ok(InstalledSearchRoute::HashOpen),
         Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => {
             Ok(InstalledSearchRoute::ScreenDrawToolbar)
@@ -3066,6 +3072,8 @@ fn toggle_coordinate_hud_probe(
 struct RootWindow {
     root_window: Option<AnyWindowHandle>,
     invocation: Arc<invocation::Owner>,
+    #[cfg(windows)]
+    radial_runtime: radial_runtime::Runtime,
     root_visibility: RootVisibility,
     query: Entity<InputState>,
     enabled_plugins: Option<HashSet<String>>,
@@ -10182,6 +10190,10 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
         stopwatch_search::active_restart_blocker()?;
+        #[cfg(windows)]
+        if !self.radial_runtime.idle() {
+            return Err("Close the active radial menu before restarting.".into());
+        }
         let transfers = self.transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
         if transfers.active.is_some() || !transfers.queued.is_empty() {
             return Err("Finish or cancel File Operations transfers before restarting.".into());
@@ -15757,6 +15769,15 @@ impl RootWindow {
         };
         let InstalledSearchInvocation { invocation, route } = installed_invocation;
         match route {
+            #[cfg(windows)]
+            InstalledSearchRoute::Radial => {
+                if let Command::Radial(command) = invocation.command
+                    && let Err(error) = self.radial_runtime.command(&command)
+                {
+                    self.launcher_search_error = Some(error);
+                    cx.notify();
+                }
+            }
             InstalledSearchRoute::HashOpen | InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help => {
                 let _ = self.dispatch_search_utility(
                     InstalledSearchInvocation { invocation, route }, operation, window, cx,
@@ -22706,7 +22727,7 @@ impl gpui_kit::AssetSource for LauncherAssets {
 pub(crate) fn run_foundation_window(
     startup_settings: &multi_launcher::settings::Settings,
     data_startup_diagnostics: Vec<multi_launcher::persistence::SafeStartupDiagnostic>,
-    #[cfg(windows)] passive_invocation: multi_launcher::hotkey::launcher_invocation::InvocationConfig,
+    #[cfg(windows)] radial_startup: (Arc<crate::RadialDocument>, bool),
     hotkey: Hotkey,
     launcher_hotkey_display: String,
     configured_help_hotkey: Option<String>,
@@ -22836,11 +22857,15 @@ pub(crate) fn run_foundation_window(
     let root_for_quit_callback = Rc::clone(&root_for_quit);
     let app_data_root_for_hotkey = app_data_root.clone();
     #[cfg(windows)]
-    let playback_candidates = invocation_reconfigure::startup_playback_candidates(&app_data_root, startup_settings)
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "GPUI playback shortcuts could not be validated");
-            Vec::new()
-        });
+    let (radial_document, radial_usable) = radial_startup;
+    #[cfg(windows)]
+    let startup_sequences = invocation_reconfigure::startup_sequences(
+        &app_data_root, startup_settings, &radial_document, radial_usable,
+    ).map_err(|error| tracing::warn!(%error, "GPUI invocation routes could not be validated")).ok();
+    #[cfg(windows)]
+    let playback_candidates = invocation_reconfigure::supported_playback_routes(
+        startup_sequences.as_deref().unwrap_or_default(), startup_settings,
+    );
     #[cfg(not(windows))]
     let playback_candidates = {
         let _ = startup_settings;
@@ -23001,9 +23026,10 @@ pub(crate) fn run_foundation_window(
     #[cfg(windows)]
     let mkmacro_commands = mkmacro_runtime_lifetime.clone();
     #[cfg(windows)]
-    if let Err(error) = invocation.start_passive(passive_invocation, event_tx.clone()) {
-        tracing::warn!(%error, "GPUI passive invocation observer unavailable");
-    }
+    let radial_runtime = radial_runtime::Runtime::start(
+        &invocation, startup_settings, radial_document, &app_data_root,
+        startup_sequences.as_deref(), event_tx.clone(),
+    );
     application().with_assets(LauncherAssets).run(move |cx| {
         init(cx);
         note_editor::register_source_font(cx);
@@ -23050,6 +23076,10 @@ pub(crate) fn run_foundation_window(
             let mut pin_shutdown = None;
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
+                    #[cfg(windows)]
+                    if let Err(error) = root.radial_runtime.shutdown() {
+                        root.restart_failure.borrow_mut().replace(error);
+                    }
                     root.search_catalog.providers.browser_tabs.retire();
                     root.search_catalog.providers.network.retire();
                     root.search_catalog.providers.layout.retire();
@@ -23267,6 +23297,8 @@ pub(crate) fn run_foundation_window(
             let root = cx.new(move |cx| RootWindow {
                 root_window: None,
                 invocation: Arc::clone(&invocation_for_root),
+                #[cfg(windows)]
+                radial_runtime,
                 root_visibility: visibility_for_root.clone(),
                 query,
                 enabled_plugins: enabled_plugins.clone(),
@@ -24422,7 +24454,7 @@ pub(crate) fn run_foundation_window(
                     }
                 }))
             });
-            let mut triggers = vec![Arc::clone(&trigger)];
+            let mut triggers = invocation_for_run.polling_triggers(&trigger);
             triggers.extend(quick_help_trigger.iter().map(Arc::clone));
             let listener = match HotkeyTrigger::prepare_listener(
                 triggers,
@@ -24519,12 +24551,20 @@ pub(crate) fn run_foundation_window(
                     if mkmacro_commands.source.take_publication() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.refresh_named_mkmacro_publication(cx));
                     }
-                    let passive_changed = invocation_for_run.drain_passive();
                     let Some(turn) = invocation_for_run.turn() else { break; };
                     let Some(_operation) = restart_admission_for_hotkey.admit() else {
                         turn.clear_quick_help();
                         break;
                     };
+                    let passive_changed = root_view.update(&mut *cx, |root, cx| {
+                        let visible = root.root_visibility.visible.load(Ordering::Acquire);
+                        let (changed, error) = root.radial_runtime.drain(&root.invocation, &turn, visible);
+                        if let Some(error) = error {
+                            root.launcher_search_error = Some(error);
+                            cx.notify();
+                        }
+                        changed
+                    });
                     mkmacro::drain_recorder_shortcuts(&root_view, cx);
                     if let Some(pending) = mkmacro_commands.take_launcher_command() {
                         let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {

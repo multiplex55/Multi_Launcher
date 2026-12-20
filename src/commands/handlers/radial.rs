@@ -3,7 +3,7 @@ use crate::commands::{
 };
 use crate::radial::control::{RadialControlRequest, RadialMenuSelector};
 
-pub(crate) fn handle_radial<H>(
+pub fn handle_radial<H>(
     host: &mut H,
     command: &RadialCommand,
 ) -> Result<CommandOutcome, CommandError>

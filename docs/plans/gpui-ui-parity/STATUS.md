@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Radial runtime R1 and MkMacro visual conditions
+
+G20 R1 connects the persisted radial document and routes to a single active invocation. Hook admission preserves passive playback, and legacy polling uses only the authoritative shared route. Controller wake, session, notice, feedback, Show/Close and failure fallback are wired. Preparation is refused and retired until the R2 GPUI preparation, deferred and dispatch bridge is available. Startup uses one validated document and sequence snapshot with disabled and invalid safeguards. R2, Designer, native evidence and formal acceptance remain pending.
+
+G19 adds nested Image/OCR/Pixel conditions with typed fields, the managed existing-asset list and exact mount/generation ownership. Wait Image/Text/Disappear stock presets and the Visual catalog are available. Native nested pickers, import and capture remain pending. Focused verification passed 157/157 and the final runtime snapshot passed 94/94. No native or stable build ran. [Receipts](VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)
+
 ## Radial startup restoration and MkMacro Pixel actions
 
 G06 reads the persisted radial startup document and uses the gated shared startup migration in the GPUI path. Settings submenu restore requires an exact confirmation receipt bound to the mount and generation. The shared persisted receipt uses version compare-and-swap, and asynchronous restart reconciles the permit and session. Inert invocation uses the actual document. Live radial runtime, Designer, skin and menu editing remain pending.

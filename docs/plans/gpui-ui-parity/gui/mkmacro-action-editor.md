@@ -1,5 +1,9 @@
 # MkMacro Action Editor
 
+## Nested visual conditions
+
+Image/OCR/Pixel conditions use direct typed fields and the managed existing-asset list. Child results require the exact current mount and generation. Wait Image/Text/Disappear use stock presets. Native nested pickers, import and capture remain pending. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)
+
 ## OCR action authoring
 
 Find OCR, Click OCR and Read OCR use typed drafts with stock modes and bounds. Region and window selection are checked against the current draft. Installed language discovery and refresh run asynchronously, with errors and stale generations handled. Shared validation governs Apply. Recognition effects and native acceptance remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)

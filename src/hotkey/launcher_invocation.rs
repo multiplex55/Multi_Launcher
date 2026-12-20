@@ -1514,6 +1514,17 @@ impl LauncherInvocationService {
                 "Playback shortcuts require a passive invocation observer.".into(),
             ));
         }
+        Self::start_with_playback_checked(config, owner, wake, routes, route_generation)
+    }
+
+    /// Share the invocation hook with playback routes reserved by the frontend.
+    pub fn start_with_playback_checked(
+        config: InvocationConfig,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+        routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
+        route_generation: u64,
+    ) -> Result<Self, InvocationStartError> {
         let reducer = playback_shortcuts::PlaybackShortcutReducer::new(routes, |_| false)
             .map_err(|error| InvocationStartError::Unavailable(error.into()))?;
         let bridge = std::sync::Arc::new(playback_shortcuts::PlaybackShortcutBridge::new(

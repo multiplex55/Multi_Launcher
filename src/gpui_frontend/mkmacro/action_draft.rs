@@ -132,6 +132,80 @@ pub(super) mod pixel_draft;
 
 pub(super) fn ocr_region(action: &MkAction) -> Option<&SearchRegion> { ocr_draft::region(action) }
 
+#[derive(Clone, Copy)]
+pub(super) enum VisualWaitPreset {
+    Image(bool),
+    Text(bool),
+}
+
+impl VisualWaitPreset {
+    pub(super) const ALL: [Self; 4] = [Self::Image(true), Self::Image(false), Self::Text(true), Self::Text(false)];
+
+    pub(super) fn index(self) -> u64 {
+        match self { Self::Image(true) => 0, Self::Image(false) => 1, Self::Text(true) => 2, Self::Text(false) => 3 }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Image(true) => "Wait for Image",
+            Self::Image(false) => "Wait for Image to Disappear",
+            Self::Text(true) => "Wait for Text",
+            Self::Text(false) => "Wait for Text to Disappear",
+        }
+    }
+
+    pub(super) fn matches_query(self, query: &str) -> bool {
+        self.name().to_ascii_lowercase().contains(query)
+            || (matches!(self, Self::Text(_)) && "ocr".contains(query))
+    }
+
+    pub(super) fn action(self) -> MkAction {
+        use multi_launcher::mkmacro::{MkImageSearchCondition, MkOcrSearchCondition, MkOcrSearchSpec};
+        let (condition, poll_interval_ms) = match self {
+            Self::Image(found) => (MkCondition::ImageSearch {
+                search: MkImageSearchCondition {
+                    image: Default::default(), region: Default::default(), tolerance: 0,
+                    alpha: Default::default(), return_point: Default::default(),
+                }, found,
+            }, 100),
+            Self::Text(found) => (MkCondition::OcrTextSearch {
+                search: MkOcrSearchCondition {
+                    search: MkOcrSearchSpec { text: "Text".into(), ..Default::default() },
+                }, found,
+            }, 250),
+        };
+        MkAction::WaitUntil { condition, wait: MkWaitOptions { timeout_ms: 5_000, poll_interval_ms } }
+    }
+}
+
+#[cfg(test)]
+mod visual_wait_preset_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn stock_visual_wait_presets_preserve_result_and_timing() {
+        for preset in VisualWaitPreset::ALL {
+            let MkAction::WaitUntil { condition, wait } = preset.action() else { panic!("expected wait") };
+            match (preset, condition) {
+                (VisualWaitPreset::Image(expected), MkCondition::ImageSearch { search, found }) => {
+                    assert_eq!(found, expected);
+                    assert!(search.image.is_empty());
+                    assert_eq!(search.region, SearchRegion::Desktop);
+                    assert_eq!(wait.poll_interval_ms, 100);
+                }
+                (VisualWaitPreset::Text(expected), MkCondition::OcrTextSearch { search, found }) => {
+                    assert_eq!(found, expected);
+                    assert_eq!(search.search.text, "Text");
+                    assert_eq!(wait.poll_interval_ms, 250);
+                }
+                _ => panic!("wrong preset condition"),
+            }
+            assert_eq!(wait.timeout_ms, 5_000);
+            assert!(preset.matches_query("wait for"));
+        }
+    }
+}
+
 use multi_launcher::mkmacro::{
     MkScreenshotPayload, MkScreenshotDestination, MkScreenshotFormat, MkFileCollisionPolicy,
     SearchRegion, WaitForVisualChange, MkImagePayload, MkImageRef, MkImageOutputs, MkImageNotFoundPolicy,
@@ -168,7 +242,7 @@ fn parse_optional_number<T: std::str::FromStr>(value: &str) -> Result<Option<T>,
     }
 }
 
-fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>, wait: Option<&WaitForVisualChange>) -> Vec<String> {
+pub(super) fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>, wait: Option<&WaitForVisualChange>) -> Vec<String> {
     let rect = match region {
         SearchRegion::Rectangle { rect } => *rect,
         _ => ScreenRect::new(0, 0, 100, 100),

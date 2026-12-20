@@ -1,5 +1,9 @@
 # MkMacro Action Catalog
 
+## Visual conditions and waits
+
+The Visual catalog includes Wait Image, Wait Text and Wait Disappear stock presets. Nested Image/OCR/Pixel conditions stage typed fields and use the managed existing-asset list. Native nested pickers, import and capture remain pending. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)
+
 ## OCR actions
 
 Find OCR, Click OCR and Read OCR open typed drafts with stock modes and bounds. Their configuration is checked in the [Action Editor](mkmacro-action-editor.md). Recognition effects remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)

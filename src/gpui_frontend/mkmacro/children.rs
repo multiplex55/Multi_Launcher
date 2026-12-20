@@ -299,6 +299,7 @@ enum CoordinateSelector {
 
 enum Action {
     Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
+    OpenVisualWait(action_draft::VisualWaitPreset, CatalogOffer, utility_mount::MountReceipt),
     InsertElse(else_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     InsertLoop(action_draft::Kind, repeat_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     Close,
@@ -1140,7 +1141,7 @@ impl Pane {
         let mount = self.mount.clone();
         let entity = cx.entity_id();
         let offered = match &action {
-            Action::Open(_, offer, shown) | Action::InsertElse(_, offer, shown)
+            Action::Open(_, offer, shown) | Action::OpenVisualWait(_, offer, shown) | Action::InsertElse(_, offer, shown)
                 | Action::InsertLoop(_, _, offer, shown) => {
                 if !shown.is_current() || !shown.matches(&mount) { return; }
                 Some(offer.clone())
@@ -1195,7 +1196,7 @@ impl Pane {
                 {
                     return;
                 }
-                if matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _))
+                if matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _))
                     && (!window.is_window_active()
                         || window.has_active_dialog(cx)
                         || window.has_active_prompt()
@@ -1204,7 +1205,7 @@ impl Pane {
                     return;
                 }
                 let catalog_choice = receipt.catalog()
-                    && matches!(&action, Action::Open(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _));
+                    && matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _));
                 if catalog_choice {
                     let Some(offer) = offered.as_ref() else { return; };
                     if !offer.current(manager) {
@@ -1222,6 +1223,14 @@ impl Pane {
                 match action {
                     Action::Open(kind, _, _) => {
                         manager.begin_action(None, kind, window, cx);
+                    }
+                    Action::OpenVisualWait(preset, _, _) => {
+                        if manager.preserves_numeric_text(cx) { return; }
+                        let source = CatalogSource { entity, mount: mount.clone() };
+                        manager.begin_action_payload(
+                            None, preset.action(), step_fields::Common { repeat: 1, delay: 0 },
+                            action_draft::StepSettings::default(), None, Some(source), window, cx,
+                        );
                     }
                     Action::InsertElse(intent, _, _) => {
                         let before = manager.draft.revision().clone();
@@ -1520,6 +1529,7 @@ impl Pane {
                     (5, "Variables"),
                     (3, "Logic"),
                     (7, "Windows"),
+                    (8, "Visual"),
                 ]
                     .into_iter()
                     .filter_map(|(index, heading)| {
@@ -1529,6 +1539,10 @@ impl Pane {
                         let end_repeat = logic && repeat_form::repeat_catalog_matches(&query, true);
                         let end_while = logic && repeat_form::while_catalog_matches(&query, true);
                         let show_else = logic && else_authoring::catalog_matches(&query);
+                        let visual_presets = if heading == "Visual" {
+                            action_draft::VisualWaitPreset::ALL.into_iter()
+                                .filter(|preset| preset.matches_query(&query)).collect::<Vec<_>>()
+                        } else { Vec::new() };
                         let else_intent = if show_else && !actions_disabled {
                             self.manager.upgrade().and_then(|owner| owner.read(cx).else_intent())
                         } else {
@@ -1543,7 +1557,7 @@ impl Pane {
                                     _ => kind.matches_query(&query),
                                 })
                             .collect::<Vec<_>>();
-                        if actions.is_empty() && !end_if && !end_repeat && !end_while && !show_else {
+                        if actions.is_empty() && visual_presets.is_empty() && !end_if && !end_repeat && !end_while && !show_else {
                             return None;
                         }
                         let else_position = actions.iter().position(|kind| {
@@ -1620,6 +1634,17 @@ impl Pane {
                                     }
                                 }))
                         }).collect();
+                        for preset in visual_presets {
+                            let offer = self.catalog_offer.clone();
+                            let mount = self.mount.clone();
+                            entries.push(Button::new(("mkmacro-visual-wait-preset", preset.index()))
+                                .label(preset.name()).disabled(actions_disabled).tab_stop(!actions_disabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    if let Some(offer) = offer.clone() {
+                                        pane.deliver(Action::OpenVisualWait(preset, offer, mount.clone()), window, cx);
+                                    }
+                                })));
+                        }
                         if end_while {
                             entries.push(Button::new("mkmacro-catalog-end-while")
                                 .label("End While").small().h(px(28.)).disabled(true).tab_stop(false));

@@ -1,5 +1,13 @@
 # Validation log
 
+## Radial runtime R1 and MkMacro visual conditions
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(launcher_invocation) | test(invocation_reconfigure) | test(gpui_frontend::invocation) | test(condition_visual) | test(mkmacro::children::condition) | test(mkmacro::action_draft) | test(visual_wait)'` exited 0 with 157/157 passed and 11361 skipped. Build 5m14s, tests 9.604s. Run `1605e60c-370b-48b3-b55a-925c022962e6`, log `gpui-radial-runtime-conditions-verification.log`.
+
+Final snapshot: `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(launcher_invocation) | test(invocation_reconfigure) | test(gpui_frontend::invocation) | test(startup_reserves_the_migrated_document)'` exited 0 with 94/94 passed and 11425 skipped. Build 1m02s, tests 6.076s. Run `d98a8fbd-5b0f-4dfe-aec7-817d94e45c71`, log `gpui-radial-runtime-snapshot-verification.log`.
+
+These receipts cover scoped automated behavior. Native, visual and formal acceptance remain pending. No native or stable build ran.
+
 ## Radial startup restoration and MkMacro Pixel actions
 
 The focused command was `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pixel) | test(mkmacro::action_draft) | test(mkmacro::children::region) | test(position_picker) | test(window_picker) | test(radial) | test(submenu_migration) | test(settings_navigation)'`. The initial compile exited 101 because the backend lacked read_pixel. After correction the final run exited 0 with 1002/1002 passed across three binaries, 10508 skipped. Build 6m02s, test execution 83.168s, run ID `70e82bfa-cbf7-4204-8d46-60c36da1ea8d`. Log: `gpui-pixel-restore-verification-final.log`.
