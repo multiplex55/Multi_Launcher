@@ -93,3 +93,8 @@ Complete this goal only after the registry, child windows, settings, and require
 ## Designer query and Stopwatch checkpoint
 
 Stopwatch rows are sorted and display live elapsed time. Pause, Resume and Stop check the exact occurrence and state. Properties support refresh modes and throttling. Native controls, visual and formal acceptance remain pending.
+
+
+## Context Links checkpoint
+
+Context Links uses shared Note and Todo owners, preserves tag counts, ordering and limits, and fills the exact tag query without execution. Version guards and visibility hooks protect delivery. Source review cleared corrections. Combined verification and the separate stack diagnostic are recorded in the [receipt](../VALIDATION_LOG.md#designer-file-search-and-context-links). Native, visual and formal acceptance remain pending.

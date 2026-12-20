@@ -20,6 +20,7 @@ mod browser_tabs;
 mod calendar;
 pub(super) use calendar::OpenOrigin as CalendarOpenOrigin;
 mod todo;
+mod context_links;
 mod tempfiles;
 mod weather;
 pub(super) use weather::WeatherOrigin;
@@ -99,6 +100,7 @@ pub(super) enum Widget {
     QueryList(QueryListConfig),
     FrequentCommands(FrequentCommandsConfig),
     Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
+    ContextLinks,
     Tempfiles(TempfilesConfig),
     Weather(WeatherSiteConfig),
     QuickTools {
@@ -144,6 +146,7 @@ pub(super) struct UiState {
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
     todo: todo::UiState,
+    context_links: context_links::UiState,
     calendar: calendar::UiState,
     tempfiles: tempfiles::UiState,
     stopwatch: stopwatch::UiState,
@@ -355,6 +358,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 ),
                 "frequent_commands" => Widget::FrequentCommands(frequent_commands::configured(&slot.settings)),
                 "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
+                "context_links" => Widget::ContextLinks,
                 "tempfiles" => Widget::Tempfiles(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -778,11 +782,12 @@ impl RootWindow {
         self.dashboard_source.settings.enabled
             && self.dashboard_source.settings.show_when_query_empty
             && self.dashboard_source.snapshot().is_some_and(|layout| {
-                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_)))
+                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::ContextLinks))
             })
     }
 
     pub(super) fn refresh_dashboard_recent_notes(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.refresh_dashboard_context_links(cx);
         let Some(layout) = self.dashboard_source.snapshot() else { return; };
         let configs: Vec<_> = layout.slots.iter().filter_map(|slot| match &slot.widget {
             Widget::RecentNotes(config) => Some((slot.identity.clone(), config.clone())),
@@ -1203,7 +1208,7 @@ impl RootWindow {
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
-                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_)
+                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_) | Widget::ContextLinks
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1286,6 +1291,12 @@ impl RootWindow {
                     card = card.child(todo::TodoCard::new(
                         cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision, jump.clone(),
                     ));
+                }
+                Widget::ContextLinks => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_context_links_tile(slot, snapshot.generation, epoch, revision, cx)));
                 }
                 Widget::Tempfiles(config) => {
                     live_slots.insert(slot.identity.clone());

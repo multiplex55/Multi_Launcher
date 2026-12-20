@@ -546,6 +546,7 @@ pub(in crate::gpui_frontend) struct QueryReveal {
     command: Command,
     permit: EffectPermit,
     calculator_fallback: Option<super::super::calculator_search::RadialProjection>,
+    file: Option<(Option<FrozenBinding>, super::super::file_search::ScopedReceipt)>,
 }
 
 impl QueryReveal {
@@ -580,12 +581,111 @@ fn empty_calculator_fallback(error: &str, rows_empty: bool) -> bool {
     rows_empty && error == "No executable first launcher result is available"
 }
 
+fn file_test_admitted(live: bool, configuration: bool, foreground: bool, fenced: bool) -> bool {
+    live && configuration && foreground && !fenced
+}
+
+#[derive(Clone)]
+struct QueryDestination {
+    epoch: u64,
+    revision: u64,
+    previous_query: String,
+}
+
+impl QueryDestination {
+    fn capture(root: &RootWindow, cx: &App) -> Self {
+        Self { epoch: root.search_command_epoch,
+            revision: root.root_visibility.request_revision.load(Ordering::Acquire),
+            previous_query: root.query.read(cx).value().to_string() }
+    }
+
+    fn matches(&self, epoch: u64, revision: u64, query: &str) -> bool {
+        self.epoch == epoch && self.revision == revision && self.previous_query == query
+    }
+
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.matches(root.search_command_epoch, root.root_visibility.request_revision.load(Ordering::Acquire),
+            root.query.read(cx).value().as_str())
+    }
+}
+
 impl RootWindow {
+    fn designer_file_enabled(&self) -> bool {
+        let effective = super::super::plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+        );
+        super::super::file_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    fn test_designer_file_query(
+        &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let destination = QueryDestination::capture(self, cx);
+        let worker_query = query.clone();
+        let worker_configuration = configuration.clone();
+        let live = receipt.live.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !live.load(Ordering::Acquire) || !worker_configuration.current() {
+                return Err("The Designer test changed.".to_owned());
+            }
+            super::super::file_search::project_radial_typed_search(&worker_query)
+                .ok_or_else(|| "The File Search query or directory is unavailable.".to_owned())
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let projection = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !file_test_admitted(receipt.live.load(Ordering::Acquire), configuration.current(),
+                    current_foreground_identity() == Some(native.identity), root.restart_admission.is_fenced())
+                    || !destination.current(root, cx) {
+                    return;
+                }
+                let scoped = match projection {
+                    Ok(scoped) => scoped,
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                let (selection, row) = match root.freeze_designer_file_first(&query, &scoped) {
+                    Ok(frozen) => frozen,
+                    Err(error) if error == "No executable first launcher result is available"
+                        && root.designer_file_projection_empty(&query, &scoped) => {
+                        let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                        let command = Command::Query(QueryCommand::Set { query, argument: None });
+                        let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                            designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
+                            previous_query: destination.previous_query.clone(), action, command, permit,
+                            calculator_fallback: None, file: Some((None, scoped)) };
+                        if root.designer_query_current(&reveal, window, cx) {
+                            root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                        }
+                        return;
+                    }
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search")
+                    || !scoped.matches(&query, &row.action) { return; }
+                let FrozenBinding::Runtime { selected_action, action_id, .. } = &selection.binding else { return; };
+                if selected_action != &row.action || *action_id != multi_launcher::universal_actions::action_ids::RESULT_EXECUTE { return; }
+                let Ok(command) = multi_launcher::commands::parse_action(&row.action) else { return; };
+                if !matches!(&command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))) { return; }
+                let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                    designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
+                    previous_query: destination.previous_query.clone(), action: row.action, command, permit,
+                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)) };
+                if root.designer_query_current(&reveal, window, cx) {
+                    root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                }
+            });
+        }).detach();
+    }
+
     fn test_designer_calculator_query(
         &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
         receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
         permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        let destination = QueryDestination::capture(self, cx);
         let settings = self.search_catalog.calculator_settings.clone();
         let worker_query = query.clone();
         let worker_configuration = configuration.clone();
@@ -601,7 +701,8 @@ impl RootWindow {
             let projection = task.await;
             let _ = root.update_in(cx, |root, window, cx| {
                 if !receipt.live.load(Ordering::Acquire) || !configuration.current()
-                    || current_foreground_identity() != Some(native.identity) || root.restart_admission.is_fenced() {
+                    || current_foreground_identity() != Some(native.identity) || root.restart_admission.is_fenced()
+                    || !destination.current(root, cx) {
                     return;
                 }
                 let projection = match projection {
@@ -614,10 +715,10 @@ impl RootWindow {
                     Err(error) if empty_calculator_fallback(&error, projection.rows.is_empty()) => {
                         let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
                         let command = Command::Query(QueryCommand::Set { query, argument: None });
-                        let reveal = QueryReveal { foreground: native.identity, revision: root.root_visibility.request_revision.load(Ordering::Acquire),
-                            designer, host, receipt, configuration, epoch: root.search_command_epoch,
-                            previous_query: root.query.read(cx).value().to_string(), action, command, permit,
-                            calculator_fallback: Some(projection) };
+                        let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                            designer, host, receipt, configuration, epoch: destination.epoch,
+                            previous_query: destination.previous_query.clone(), action, command, permit,
+                            calculator_fallback: Some(projection), file: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -631,9 +732,9 @@ impl RootWindow {
                 };
                 let Ok(command) = multi_launcher::commands::parse_action(&row.action) else { return; };
                 if !super::super::calculator_search::radial_command_matches(&identity, &row.action, &command) { return; }
-                let reveal = QueryReveal { foreground: native.identity, revision: root.root_visibility.request_revision.load(Ordering::Acquire),
-                    designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: root.search_command_epoch,
-                    previous_query: root.query.read(cx).value().to_string(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None };
+                let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                    designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
+                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None };
                 if !root.designer_query_current(&reveal, window, cx) { return; }
                 let admission = root.restart_admission.clone();
                 let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt.live.load(Ordering::Acquire)
@@ -698,7 +799,42 @@ impl RootWindow {
             || checked_native_window(window).map_err(Stale)? != self.native_window {
             return Err(Stale("The Designer test destination changed.".into()));
         }
-        if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
+        if let Some((binding, scoped)) = &reveal.file {
+            let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
+                return Err(Stale("The File Search test binding changed.".into()));
+            };
+            if !self.designer_file_enabled()
+                || !scoped.matches(query, scoped.action()) {
+                return Err(Stale("The File Search test changed.".into()));
+            }
+            if binding.is_none() {
+                if !self.freeze_designer_file_first(query, scoped).is_err_and(|error| error == "No executable first launcher result is available")
+                    || !self.designer_file_projection_empty(query, scoped) {
+                    return Err(Stale("The empty File Search result changed.".into()));
+                }
+            } else {
+            let binding = binding.as_ref().ok_or_else(|| Stale("The File Search binding changed.".into()))?;
+            let (selection, row) = self.freeze_designer_file_first(query, scoped).map_err(Stale)?;
+            if &selection.binding != binding
+                || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search")
+                || row.action != reveal.action || !scoped.matches(query, &row.action)
+                || !matches!(&selection.binding, FrozenBinding::Runtime { selected_action, action_id, .. }
+                    if selected_action == &row.action && *action_id == multi_launcher::universal_actions::action_ids::RESULT_EXECUTE) {
+                return Err(Stale("The first File Search result changed.".into()));
+            }
+            let live = reveal.receipt.live.clone();
+            let configuration = reveal.configuration.clone();
+            let admission = self.restart_admission.clone();
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                live.load(Ordering::Acquire) && configuration.current() && !admission.is_fenced());
+            let receipt = super::super::file_search::checked_file_search_receipt(binding, scoped.clone(), current)
+                .map_err(|error| Stale(error.to_string()))?;
+            self.claim_search_command_epoch();
+            return self.open_radial_file_search(receipt, window, cx)
+                .map_err(|error| QueryDeliveryError::Dispatched(error.to_string()));
+            }
+        }
+        if reveal.file.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
             if let Some(projection) = &reveal.calculator_fallback {
                 let result = self.freeze_radial_calculator_first(query, projection);
                 if !result.is_err_and(|error| error == "No executable first launcher result is available") {
@@ -735,6 +871,12 @@ impl RootWindow {
 
         let configuration = QueryConfigurationWitness::capture(self);
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
+            if super::super::file_search::typed_query(query) && self.designer_file_enabled() {
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_file_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
             if super::super::calculator_search::eligible_query(query) {
                 let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
                 self.test_designer_calculator_query(designer, designer_host, native, receipt.clone(), query.clone(),
@@ -799,7 +941,7 @@ impl RootWindow {
                 foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
                 designer, host: designer_host, receipt: receipt.clone(), configuration,
                 epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
-                action, command, permit, calculator_fallback: None,
+                action, command, permit, calculator_fallback: None, file: None,
             };
             return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
                 .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
@@ -875,6 +1017,25 @@ mod tests {
         assert!(empty_calculator_fallback("No executable first launcher result is available", true));
         assert!(!empty_calculator_fallback("No executable first launcher result is available", false));
         assert!(!empty_calculator_fallback("History changed during read-only search", true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_test_requires_live_configuration_designer_foreground_and_open_admission() {
+        assert!(file_test_admitted(true, true, true, false));
+        assert!(!file_test_admitted(false, true, true, false));
+        assert!(!file_test_admitted(true, false, true, false));
+        assert!(!file_test_admitted(true, true, false, false));
+        assert!(!file_test_admitted(true, true, true, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn delayed_designer_projection_cannot_replace_a_changed_launcher_destination() {
+        let issued = QueryDestination { epoch: 7, revision: 11, previous_query: "original".into() };
+        assert!(issued.matches(7, 11, "original"));
+        assert!(!issued.matches(8, 11, "original"));
+        assert!(!issued.matches(7, 12, "original"));
+        assert!(!issued.matches(7, 11, "new query"));
+        assert!(!issued.matches(8, 12, "new query"));
     }
 
     #[::core::prelude::v1::test]

@@ -1,5 +1,12 @@
 # GPUI parity continuation status
 
+## Designer File Search and Context Links checkpoint
+
+G20 Designer ExecuteFirst supports File Search with checked workspace Start/SetMode and scoped completion receipts. File Search and Calculator capture baseline authority before projection, including epoch, query and visibility. Valid empty results use the existing fallback. G23 Context Links shares Note and Todo owners, preserves tag counts, ordering and limits, and fills the exact tag query without execution. Version guards and visibility hooks protect delivery.
+
+Source reviews cleared the corrections. Combined default-stack verification passed 832/834; two egui Quick Notes tests overflowed the stack. Both passed separately with process-local stack enlargement. Default-stack failure remains open. Native, visual and formal acceptance remain pending. Coordinator acceptance is open. Stable executable last observed as PID 28184. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-file-search-and-context-links)
+
+
 ## Radial Todo and typed style checkpoint
 
 G20 adds read-only terminal Todo direct/edit and Links projections using stock provider ranking and filtering. Exact owner, snapshot and ID guard checked native host reveal and action dispatch. Cross-catalog links require the note; attribution occurs once. Direct edit opens the existing editor and introduces no mutation routes.

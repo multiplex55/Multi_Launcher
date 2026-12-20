@@ -266,11 +266,9 @@ impl RootWindow {
         foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
         window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
         anyhow::ensure!(current() && super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search request changed.");
-        let FrozenBinding::Runtime { selected_action, action_id, .. } = &binding else { anyhow::bail!("The radial File Search target changed."); };
-        anyhow::ensure!(selected_action == receipt.action() && *action_id == multi_launcher::universal_actions::action_ids::RESULT_EXECUTE, "The radial File Search target changed.");
+        let receipt = super::file_search::checked_file_search_receipt(&binding, receipt, current.clone())?;
         let command = multi_launcher::commands::parse_action(receipt.action()).map_err(|error| anyhow::anyhow!(error.to_string()))?;
         anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))), "The radial File Search command changed.");
-        let receipt = receipt.with_radial_authority(current.clone());
         if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) && window.is_window_active() {
             return self.open_radial_file_search(receipt, window, cx);
         }

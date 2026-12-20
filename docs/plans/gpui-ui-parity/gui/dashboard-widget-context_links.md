@@ -9,3 +9,8 @@ G23 owns `dashboard-widget-context_links`. `ContextLinksWidget` renders this reg
 Use synthetic tagged records. Select `note_list_supports_hash_and_at_tags` and `list_filters_by_tags_and_text` for downstream query semantics.
 
 Native and GPUI remain pending.
+
+
+## Shared owner integration
+
+Context Links reads shared Note and Todo owners with version guards and visibility hooks. Tag counts, stable ordering and limits are preserved. Actions fill the exact tag query without executing it. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-file-search-and-context-links)

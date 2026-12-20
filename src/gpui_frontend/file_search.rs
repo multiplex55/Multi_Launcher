@@ -3070,6 +3070,25 @@ impl ScopedReceipt {
     fn current(&self) -> bool { self.radial_current.as_ref().is_none_or(|current| current()) }
 }
 
+pub(super) fn checked_file_search_receipt(
+    binding: &multi_launcher::radial::dynamic::FrozenBinding,
+    receipt: ScopedReceipt,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> anyhow::Result<ScopedReceipt> {
+    use multi_launcher::radial::dynamic::FrozenBinding;
+    use multi_launcher::universal_actions::action_ids::RESULT_EXECUTE;
+    let FrozenBinding::Runtime { selected_action, action_id, .. } = binding else {
+        anyhow::bail!("The File Search target changed.");
+    };
+    anyhow::ensure!(current() && selected_action == receipt.action() && *action_id == RESULT_EXECUTE,
+        "The File Search target changed.");
+    let command = multi_launcher::commands::parse_action(receipt.action())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))),
+        "The File Search command changed.");
+    Ok(receipt.with_radial_authority(current))
+}
+
 fn typed_file_entry_available(picker_pending: bool, rehosting: bool, current: bool) -> bool {
     current && !picker_pending && !rehosting
 }
@@ -3444,6 +3463,32 @@ mod typed_tests {
     use super::{ProbeOwner, ProbeRequest, ScopedReceipt, TypedIntent, validated_root_matches};
     use multi_launcher::file_search::request::RootScope;
     use std::{collections::HashSet, path::PathBuf};
+
+    #[::core::prelude::v1::test]
+    fn checked_designer_and_radial_file_bindings_require_exact_action_and_live_authority() {
+        use multi_launcher::radial::dynamic::FrozenBinding;
+        use multi_launcher::universal_actions::{action_ids::RESULT_EXECUTE, ActionTarget};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        for query in ["fs content", "fs file owned-fixture-unscoped-term", "fs content owned-fixture-unscoped-term"] {
+            let scoped = super::project_radial_typed_search(query).expect("stock File Search operation");
+            let action = scoped.action().clone();
+            let binding = |selected_action: super::Action| FrozenBinding::Runtime {
+                target: ActionTarget::Generic { action: selected_action.clone() },
+                selected_action, action_id: RESULT_EXECUTE, identity: None,
+            };
+            let live = Arc::new(AtomicBool::new(true));
+            let witness = live.clone();
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || witness.load(Ordering::Acquire));
+            let authorized = super::checked_file_search_receipt(&binding(action.clone()), scoped.clone(), current.clone()).unwrap();
+            assert!(authorized.current());
+            let mut forged = action;
+            forged.desc.push('!');
+            assert!(super::checked_file_search_receipt(&binding(forged), scoped.clone(), current.clone()).is_err());
+            live.store(false, Ordering::Release);
+            assert!(!authorized.current());
+            assert!(super::checked_file_search_receipt(&binding(scoped.action().clone()), scoped, current).is_err());
+        }
+    }
     use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
 
     #[::core::prelude::v1::test]

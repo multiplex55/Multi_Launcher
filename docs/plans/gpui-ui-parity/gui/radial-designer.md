@@ -71,3 +71,8 @@ Target-free Query Set with the launcher visible, HashOpen and Help use existing 
 ## Designer query and Stopwatch checkpoint
 
 Designer query reveal retains source authority through presentation and activation. Stale delivery restores prior visibility; dispatched utility errors remain visible. Immediate utility first results are supported. Async providers, empty fallback and contextual actions remain pending.
+
+
+## File Search ExecuteFirst
+
+Checked File Search projection retains the pre-projection epoch, query and visibility. Workspace Start/SetMode uses the exact scoped receipt. Calculator shares the baseline capture safeguard. Valid empty results retain the existing fallback. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-file-search-and-context-links)

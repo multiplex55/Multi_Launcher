@@ -192,3 +192,8 @@ Explicit Test supports target-free Query Set with the launcher visible, HashOpen
 ## Designer query and Stopwatch checkpoint
 
 Designer query reveal checks source, configuration and epoch before native presentation and activation. Stale delivery restores prior visibility. Immediate Saved, CachedCommand, Help and Hash Generator first results use checked utility dispatch. Async pending providers, empty fallback, contextual and destructive tests remain open.
+
+
+## Designer File Search ExecuteFirst
+
+File Search projection captures the baseline epoch, query and visibility before projection, as does Calculator. Checked workspace Start/SetMode uses the exact scoped receipt. Valid empty results retain the existing fallback. Source review cleared corrections. The combined verification and separate stack diagnostic are recorded in the [receipt](../VALIDATION_LOG.md#designer-file-search-and-context-links). Native, visual and formal acceptance remain pending.

@@ -1695,6 +1695,7 @@ impl RootWindow {
             while wake.wait().await {
                 if root
                     .update(cx, |root, cx| {
+                        root.refresh_dashboard_context_links(cx);
                         root.note_editors.refresh_backlinks(cx);
                         root.note_editors.refresh_preview_todos(&root.todo_owner, cx);
                         if let Some(view) = &root.todo_list_view {

@@ -5724,3 +5724,16 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 ```
 
 Run afea034d-de85-4913-b4d7-5a132bcb2322 passed 367/367 across three binaries, with 11,276 skipped. Build 15m00s, tests 25.541s, VERIFY_EXIT=0. Log gpui-radial-stopwatch-dashboard-verification.log. Independent reviews cleared corrections. Native interaction, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+
+## Designer File Search and Context Links
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(file_search) | test(dashboard::context_links) | test(dashboard::tests) | test(todo_view) | test(quick_notes)'
+```
+
+Run b0db4e8d-2ef7-489d-b7fa-d2133d478cce passed 832/834 across three binaries, skipped 10,822, build 1m58s, tests 70.695s, VERIFY_EXIT=100. The egui tests `launcher_show_owner_passive_quick_notes_keeps_query_focus_and_accepts_unicode` and `launcher_show_owner_overlapping_quick_notes_cancel_without_revival` aborted with stack overflow 0xc00000fd. Log gpui-radial-file-dashboard-context-verification-final.log.
+
+A diagnostic run restricted to those two tests with process-local RUST_MIN_STACK=16777216 passed 2/2, skipped 11,654, build 2.25s, tests 1.834s, VERIFY_EXIT=0. Run fb0d1283-7064-4750-9de6-41c5bd116c9a, log gpui-radial-file-dashboard-context-stack-diagnostic.log. All selected cases passed across the two runs. The diagnostic does not waive the default-stack failure.
+
+Initial compile attempts exited 101 for recursive test attribute expansion and then E0308/E0061; corrected before the combined run. Logs gpui-radial-file-dashboard-context-verification.log and gpui-radial-file-dashboard-context-verification-fixed.log. Source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

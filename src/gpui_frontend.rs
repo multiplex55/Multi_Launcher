@@ -12574,6 +12574,7 @@ impl RootWindow {
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
         self.invalidate_dashboard_actions();
+        self.refresh_dashboard_context_links(cx);
         if self.calendar_results.accept_change(&query, self.launcher_results.generation) {
             self.query_history.synchronize(&query);
             cx.notify();
@@ -26353,6 +26354,7 @@ pub(crate) fn run_foundation_window(
                                 root.cpu_list.resume();
                                 root.resume_network(cx);
                                 root.resume_layout_preview(cx);
+                                root.refresh_dashboard_context_links(cx);
                                 let query = root.query.read(cx).value().to_string();
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)
