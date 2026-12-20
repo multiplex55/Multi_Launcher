@@ -239,6 +239,7 @@ impl Designer {
 
     fn pick_style_resource(&mut self, field: FieldSelection, window: &mut Window, cx: &mut Context<Self>) {
         if !field_current(self, &field) || self.style_picker.is_some() || !self.apply_name(cx) || !field_current(self, &field) { return; }
+        let Some(permit) = self.admission.admit() else { return; };
         let kind = if field.section == "sounds" { MediaKind::Sound } else { MediaKind::Image };
         let picker = rfd::FileDialog::new().set_parent(&*window);
         let token = Arc::new(());
@@ -268,6 +269,7 @@ impl Designer {
         // Closing its host and committing are blocked while the token is set.
         let owner = cx.entity().clone();
         cx.spawn(async move |_, cx| {
+            let _permit = permit;
             let choice = task.await;
                 owner.update(cx, |view, cx| {
                     if !view.style_picker.as_ref().is_some_and(|active| Arc::ptr_eq(active, &token)) { return; }

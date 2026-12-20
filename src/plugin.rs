@@ -1695,25 +1695,46 @@ fn search_filtered_plugins_mapped<'a, R>(
     enabled_caps: Option<&std::collections::HashMap<String, Vec<String>>>,
     mut map: impl FnMut(&str, Action) -> R,
 ) -> Vec<R> {
+    let result = project_filtered_plugins_with_origin(
+        plugins, query, enabled_plugins, enabled_caps,
+        |plugin, query| {
+            let timer = crate::performance::Timer::start_if(crate::performance::enabled());
+            let found = plugin.search(query);
+            timer.finish_plugin(plugin.name());
+            Ok::<_, std::convert::Infallible>(found)
+        },
+    );
+    match result {
+        Ok(rows) => rows.into_iter().map(|(name, action)| map(&name, action)).collect(),
+        Err(never) => match never {},
+    }
+}
+
+/// Route an alternate projection through the same query policy and action
+/// filters as foreground search. A failed projection discards all partial rows.
+pub fn project_filtered_plugins_with_origin<'a, E>(
+    plugins: impl IntoIterator<Item = &'a dyn Plugin>,
+    query: &str,
+    enabled_plugins: Option<&HashSet<String>>,
+    enabled_caps: Option<&std::collections::HashMap<String, Vec<String>>>,
+    mut project: impl FnMut(&dyn Plugin, &str) -> Result<Vec<Action>, E>,
+) -> Result<Vec<(String, Action)>, E> {
     let (filtered_query, filters) = split_action_filters(query);
     let mut results = Vec::new();
-    let perf_enabled = crate::performance::enabled();
     for plugin in plugins {
         let query_plan = plugin_query_plan(plugin, query, &filtered_query);
         if !plugin_matches_search(plugin, query_plan.query_head, enabled_plugins, enabled_caps) {
             continue;
         }
         let name = plugin.name();
-        let timer = crate::performance::Timer::start_if(perf_enabled);
-        let found = plugin.search(query_plan.query);
-        timer.finish_plugin(name);
+        let found = project(plugin, query_plan.query)?;
         results.extend(
             filter_plugin_search_results(found, &filters, query_plan.apply_action_filters)
                 .into_iter()
-                .map(|action| map(name, action)),
+                .map(|action| (name.to_owned(), action)),
         );
     }
-    results
+    Ok(results)
 }
 
 struct PluginQueryPlan<'a> {

@@ -175,6 +175,35 @@ pub(super) fn checked_launch_with(
 }
 
 impl Projection {
+    /// Capture the same ordered History rows without replacing foreground
+    /// search's projection. Keep the snapshot alive for receipt construction.
+    pub(super) fn isolated(query: &str) -> Result<(Vec<Action>, Option<Self>), String> {
+        if let Some(action) = multi_launcher::plugins::history::clear_action(query) {
+            return Ok((vec![action], None));
+        }
+        if multi_launcher::common::strip_prefix_ci(query, "hi").is_none() {
+            return Ok((Vec::new(), None));
+        }
+        let snapshot = multi_launcher::history::with_history(|rows| Arc::new(rows.clone()))
+            .ok_or_else(|| "History snapshot is unavailable".to_owned())?;
+        Ok(Self::project_snapshot(query, snapshot))
+    }
+
+    fn project_snapshot(query: &str, snapshot: Arc<VecDeque<HistoryEntry>>) -> (Vec<Action>, Option<Self>) {
+        let rows: Vec<_> = multi_launcher::plugins::history::project_history_rows(query, &snapshot)
+            .into_iter().map(|row| (row.action, row.index)).collect();
+        let actions = rows.iter().map(|(action, _)| action.clone()).collect();
+        (actions, Some(Self { query: query.to_owned(), snapshot, rows }))
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        multi_launcher::history::with_history(|rows| self.matches_snapshot(rows)).unwrap_or(false)
+    }
+
+    fn matches_snapshot(&self, rows: &VecDeque<HistoryEntry>) -> bool {
+        rows == self.snapshot.as_ref()
+    }
+
     pub(super) fn receipt(
         &self,
         outer: &Action,
@@ -279,6 +308,25 @@ impl Plugin for Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_rows_keep_absolute_indexes_and_reject_stale_snapshots() {
+        let mut first = entry(saved());
+        first.query = "first".into();
+        first.query_lc = "first".into();
+        let mut second = entry(saved());
+        second.query = "second".into();
+        second.query_lc = "second".into();
+        let snapshot = Arc::new(VecDeque::from([first, second]));
+        let (rows, projection) = Projection::project_snapshot("hi second", snapshot.clone());
+        assert_eq!(rows[0].action, "history:1");
+        let projection = projection.unwrap();
+        assert!(projection.matches_snapshot(&snapshot));
+        let mut changed = snapshot.as_ref().clone();
+        changed.pop_front();
+        assert!(!projection.matches_snapshot(&changed));
+        assert_eq!(projection.rows[0].1, 1);
+    }
 
     fn saved() -> Action {
         Action {

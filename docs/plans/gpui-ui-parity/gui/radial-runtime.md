@@ -27,3 +27,7 @@ Window switching uses the captured native foreground identity. Clipboard and sni
 ## ExecuteFirst terminal queries
 
 The isolated resolver ranks terminal local and stateless web results, freezes only the first result and checks its identity before dispatch. Automatic launch completion preserves ordinary launcher state even when the visible query matches. Retained and asynchronous provider adapters remain pending, so ordinary default queries may open manual search. Prompted snippets, macro and note dispatch remain open. Focused verification is running.
+
+## Retained query routing and publication
+
+ExecuteFirst projects retained providers and applies foreground publication checks before ranking. History uses an isolated projection with current-receipt checks. Owners needing additional stateful or asynchronous receipts cannot execute from metadata alone and may fall back to manual search. Prompted snippet, macro and note dispatch and the remaining stateful terminal adapters are open. Native, visual and formal acceptance remain pending. Focused verification is running.

@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 pub mod menu;
+pub mod packages;
 pub mod skin;
 pub mod native_preview;
 

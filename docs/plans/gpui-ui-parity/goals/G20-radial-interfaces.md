@@ -106,3 +106,11 @@ G20 shares skin editing operations with the legacy editor. GPUI supports skin cr
 ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
 
 Focused Nextest passed 277/277 after compilation corrections. [Receipt](../VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native acceptance and full provider coverage remain pending.
+
+## Package workflows and retained query projection
+
+Designer package controls support checked .mlradial and Radify/RM4 previews, reviewed create-new or backup-confirmed replacement, persisted menu and skin export, and explicit sound audition and stop. Session, selection, generation and baseline receipts fence asynchronous delivery. Preview alone leaves the draft unchanged.
+
+ExecuteFirst uses retained provider projections, isolated history and foreground publication gates before ranking. Stateful owners without a usable receipt still require manual search. Active stateful terminal adapters, prompted snippet, macro and note dispatch, embedded/native preview, native and visual verification, and formal acceptance remain pending. Focused verification is running.
+
+Verification recorded 210/214 on the initial broad run and 4/4 on the focused rerun after reviewed fixture corrections. The broad filter was not rerun. See the [receipts](../VALIDATION_LOG.md#radial-package-and-retained-query-verification). Native, visual and formal acceptance remain pending.

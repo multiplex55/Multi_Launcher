@@ -1094,6 +1094,111 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    /// Read-only projection for the radial query surface. Each admitted owner
+    /// must either supply a projection or prove this particular query empty.
+    pub(super) fn retained_projection(
+        &self, plugin: &dyn multi_launcher::plugin::Plugin, query: &str,
+    ) -> Result<Vec<Action>, String> {
+        use multi_launcher::plugin::Plugin;
+        let name = plugin.name();
+        // These providers construct results from immutable configuration and
+        // query text. Stateful providers use their snapshot APIs below.
+        macro_rules! stateless {
+            ($($field:ident),* $(,)?) => {$(
+                if name == Plugin::name(&self.$field) {
+                    return Ok(Plugin::search(&self.$field, query));
+                }
+            )*};
+        }
+        stateless!(
+            hash_generator, settings, help, activity, notification_inbox,
+            json_utility, xml_toolkit, regex_tester, markdown_studio,
+            diagram_studio, qr, table_utility, csv, image_crop, color_picker,
+            screenshot, pinboard, screen_draw, timer, calendar, todo_view,
+            clipboard, tempfile, diff, password_opener,
+            folder_size, batch_rename, search_replace, explorer_tabs,
+            hotfolder, duplicate_finder, multi_manager, dropcalc,
+            base_convert, unit_convert, convert_panel, text_case, emoji,
+            asciiart, lorem,
+        );
+        #[cfg(windows)]
+        stateless!(file_operations, file_lock, zip_extractor, downloads_triage);
+        if let Some(web) = WebProvider::from_name(name) {
+            return Ok(match web {
+                WebProvider::Google => Plugin::search(&multi_launcher::plugins_builtin::WebSearchPlugin, query),
+                WebProvider::Reddit => Plugin::search(&multi_launcher::plugins::reddit::RedditPlugin, query),
+                WebProvider::Runescape => Plugin::search(&multi_launcher::plugins::runescape::RunescapeSearchPlugin, query),
+                WebProvider::Weather => Plugin::search(&multi_launcher::plugins::weather::WeatherPlugin, query),
+                WebProvider::Wikipedia => Plugin::search(&multi_launcher::plugins::wikipedia::WikipediaPlugin, query),
+                WebProvider::Youtube => Plugin::search(&multi_launcher::plugins::youtube::YoutubePlugin, query),
+            });
+        }
+        match name {
+            "favorites" => {
+                let browse = Plugin::search(&multi_launcher::plugins::fav::FavBrowsePlugin, query);
+                if !browse.is_empty() { return Ok(browse); }
+                if ["fav add", "fav rm"].iter().any(|prefix|
+                    multi_launcher::common::strip_prefix_ci(query.trim(), prefix).is_some())
+                    || multi_launcher::common::strip_prefix_ci(query.trim(), "fav ").is_none() {
+                    return Ok(Vec::new());
+                }
+            }
+            "calculator" => {
+                if query.trim().eq_ignore_ascii_case("calc pad") {
+                    return Ok(Plugin::search(&self.calculator, query));
+                }
+                if !super::calculator_search::eligible_query(query) {
+                    return Ok(Vec::new());
+                }
+            }
+            "mouse_gestures" => {
+                if ["mg edit", "mg add", "mg settings"].iter().any(|q| query.trim().eq_ignore_ascii_case(q)) {
+                    return Ok(Plugin::search(&self.mouse_gestures, query));
+                }
+                if !["mg list", "mg find", "mg where", "mg conflicts"].iter().any(|prefix|
+                    multi_launcher::common::strip_prefix_ci(query.trim(), prefix).is_some()) {
+                    return Ok(Vec::new());
+                }
+            }
+            "recording" => return Ok(Plugin::search(&multi_launcher::plugins::recording::RecordingPlugin, query)),
+            "image_compare" => return Ok(Plugin::search(&multi_launcher::plugins::image_compare::ImageComparePlugin, query)),
+            "brightness" => return Ok(Plugin::search(&multi_launcher::plugins::brightness::BrightnessPlugin, query)),
+            "volume" => return Ok(Plugin::search(&multi_launcher::plugins::volume::VolumeDialogPlugin, query)),
+            "ocr" => return Ok(Plugin::search(&multi_launcher::plugins::ocr::OcrPlugin, query)),
+            "data" => return Ok(Plugin::search(&super::data_health_host::HealthProvider, query)),
+            _ => {}
+        }
+        if name == "random" && !query.trim().eq_ignore_ascii_case("password") {
+            return Ok(Vec::new());
+        }
+        let starts = |prefix: &str| multi_launcher::common::strip_prefix_ci(query.trim(), prefix).is_some();
+        // These owners' foreground searches can publish projections, load
+        // stores or sample the system. Only bypass them for queries their
+        // own grammars reject.
+        let empty = match name {
+            "missing" => return super::missing_search::retained_metadata(query),
+            "favorites" | "calculator" => false,
+            "omni_search" => multi_launcher::plugins::omni_search::omni_query_term(query).is_none(),
+            "date_arithmetic" => !starts("date"),
+            "stopwatch" => !starts("sw"),
+            "layout" => !starts("layout"),
+            "data" => !starts("data"),
+            "link" => !starts("link"),
+            "history" => !starts("hi"),
+            // The remaining installed adapters route by explicit prefix.
+            "notes" | "screenshot" | "pinboard" | "screen_draw" | "timer"
+            | "calendar" | "todo" | "mouse_gestures" | "clipboard"
+            | "snippets" | "tempfile" | "browser_tabs" | "sysinfo"
+            | "network" | "clipboard_modify" | "paste_sequence" | "file_search"
+            | "mkmacro" | "macros" | "diff" | "random" | "windows"
+            | "recording" | "image_compare" | "brightness" | "volume"
+            | "ocr" | "folders" | "bookmarks" => false,
+            _ => false,
+        };
+        if empty { Ok(Vec::new()) } else {
+            Err(format!("{name} requires its retained owner projection"))
+        }
+    }
     pub(super) fn note_relationship_request(&self, effective: &str, slot: &TodoOwnerSlot) -> Option<NoteRelationshipRequest> {
         if !note_relationship_query(effective) || self.quick_notes.current_relationship(effective).is_some()
             || self.quick_notes.owner.lock().ok()?.is_none() {
@@ -2482,7 +2587,7 @@ mod tests {
         let rows = vec![SnippetEntry { alias: "alpha".into(), text: "text".into(), hide_contents: false,
             prompt_for_fields: false, fields: Vec::new(), tags: vec!["work".into()] }];
         let enabled = HashSet::from(["snippets".to_owned()]);
-        let projected = super::snippets_named_rows("cs edit tag:work !tag:private -id:unrelated", &rows, Some(&enabled), None);
+        let projected = super::snippets_named_rows("cs edit tag:work !tag:private !id:unrelated", &rows, Some(&enabled), None);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].action, "snippet:edit:alpha");
         let typed_edit = super::snippets_named_rows("cs edit alpha replacement", &rows, Some(&enabled), None);
@@ -2557,11 +2662,11 @@ mod tests {
         assert!(provider.search("cm template custom-owned").is_empty());
         provider.ready.store(true, std::sync::atomic::Ordering::Release);
         let enabled = HashSet::from(["clipboard_modify".to_owned()]);
-        let rows = super::search_routed([&provider as &dyn Plugin], "cm uppercase -id:unrelated", Some(&enabled), None);
+        let rows = super::search_routed([&provider as &dyn Plugin], "cm template custom-owned !id:unrelated", Some(&enabled), None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.action, "clipboard_modify:execute");
         let (effective, used) = provider.projected.lock().unwrap().take().unwrap();
-        assert_eq!(effective.trim(), "cm uppercase");
+        assert_eq!(effective.trim(), "cm template custom-owned");
         assert!(Arc::ptr_eq(&used, &catalog));
         assert_eq!(provider.search("cm template custom-owned")[0].action, "clipboard_modify:execute");
     }

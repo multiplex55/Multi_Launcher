@@ -17,3 +17,7 @@ Edit and Skins open the retained Designer host using the shared authoring sessio
 ## GPUI skin authoring
 
 The retained Designer supports skin creation, duplication, rename, reference-checked deletion, menu assignment and scoped inherited style editing. Managed asset import retains the Designer through picker completion and guards closure and commit. Parent style values resolve through the applicable ancestor layers. Native picker and visual acceptance remain pending. Package, audio and preview workflows remain open.
+
+## GPUI packages and sound
+
+The retained Designer previews .mlradial and legacy Radify/RM4 imports without publication. Reviewed create-new and backup-confirmed replacement use the shared authoring path. Export requires a clean persisted draft and supports all menus, the selected menu or selected skin. Session, selection, generation and baseline receipts reject stale delivery. Sound audition is explicit and can be stopped; lifecycle cleanup retires it. Embedded/native preview and native, visual and formal acceptance remain pending. Focused verification is running.

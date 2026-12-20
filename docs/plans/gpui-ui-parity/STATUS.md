@@ -293,3 +293,11 @@ G20 shares skin editing operations with the legacy editor. GPUI supports skin cr
 ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
 
 Focused Nextest passed 277/277 after compilation corrections. [Receipt](VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native, visual and formal acceptance remain pending.
+
+## G20 package workflows and retained query checkpoint
+
+The GPUI Designer exposes checked package and legacy import previews, reviewed create-new and backup-confirmed replacement, persisted menu/skin export, and explicit sound audition with stop and lifecycle cleanup. Preview and export delivery bind to the current session, selection, generation and baseline. Import preview does not publish changes.
+
+ExecuteFirst uses retained provider projections and foreground publication gates where owner receipts are available. History uses an isolated checked projection. Stateful terminal owners requiring their own receipts still fall back to manual search. Focused verification is running; no new test receipt or acceptance decision is recorded. Prompted snippet, macro and note dispatch, embedded/native preview, native and visual evidence, and formal acceptance remain pending. See the [Designer](gui/radial-designer.md), [runtime](gui/radial-runtime.md) and [G20](goals/G20-radial-interfaces.md) records.
+
+G20 verification update — initial broad run passed 210/214 with four fixture failures. Reviewed corrections passed the four-test focused rerun 4/4. The broad filter was not rerun. See the [actual receipts](VALIDATION_LOG.md#radial-package-and-retained-query-verification). Remaining gates are unchanged.

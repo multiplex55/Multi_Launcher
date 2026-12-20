@@ -7,6 +7,7 @@ use multi_launcher::radial::authoring::{
 use multi_launcher::radial::model::{ActionBinding, CellContent, Control, DynamicSource, InteractionMode, LayoutKind, QueryRunMode, RadialDocument, SubmenuPresentation};
 
 mod appearance;
+mod packages;
 
 pub(super) struct Designer {
     root: WeakEntity<RootWindow>,
@@ -26,6 +27,8 @@ pub(super) struct Designer {
     style_input: Entity<InputState>,
     style_field: Option<appearance::FieldSelection>,
     style_picker: Option<Arc<()>>,
+    packages: packages::PackageControls,
+    admission: Arc<crate::gpui_restart::RestartAdmission>,
 }
 
 impl Designer {
@@ -33,7 +36,7 @@ impl Designer {
         !self.retired
     }
 
-    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, admission: Arc<crate::gpui_restart::RestartAdmission>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut session = RadialAuthoringSession::new(AuthoringSnapshot::new(
             Arc::new(RadialDocument::default()), "",
         ));
@@ -42,7 +45,7 @@ impl Designer {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
         let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -73,7 +76,10 @@ impl Designer {
             // Preserve an in-progress local name edit before an external publication
             // reconciles the selection and advances the draft generation.
             self.apply_name(cx);
-            changed |= self.session.accept_reply(reply);
+            let receipt = self.package_reply_receipt(&reply);
+            let accepted = self.session.accept_reply(reply);
+            changed |= accepted;
+            if accepted { self.finish_package_reply(receipt, cx); }
         }
         if changed { cx.notify(); }
         !self.session.is_closed() || self.style_picker.is_some()
@@ -82,6 +88,7 @@ impl Designer {
     fn retire(&mut self, cx: &mut Context<Self>) {
         if self.retired { return; }
         self.retired = true;
+        self.stop_package_audition();
         self.client.release_resources(self.session.editor_session());
         if let Some(root) = self.root.upgrade() {
             root.update(cx, |root, cx| {
@@ -272,7 +279,7 @@ impl Render for Designer {
         if self.property_receipt != self.session.selection.clone().map(|selection| (selection, self.session.generation)) {
             self.refresh_property_fields(window, cx);
         }
-        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none();
+        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && !self.admission.is_fenced();
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
@@ -515,6 +522,11 @@ impl Render for Designer {
                 cx.notify();
             })));
         }
+        if ready { panel = panel.child(self.package_panel(cx)); }
+        if self.package_review_pending() {
+            panel = panel.child(Button::new("cancel-package-review").label("Cancel import preview")
+                .on_click(cx.listener(|view, _, _, cx| view.cancel_package_review(cx))));
+        }
         panel = panel.child(div().flex().gap_2()
             .child(Button::new("undo").label("Undo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.session.undo(); cx.notify(); } })))
             .child(Button::new("redo").label("Redo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.session.redo(); cx.notify(); } })))
@@ -564,6 +576,7 @@ impl RootWindow {
             return;
         };
         let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(850.), px(680.)), cx)),
             window_min_size: Some(size(px(500.), px(360.))),
@@ -571,7 +584,7 @@ impl RootWindow {
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, app| {
-            let view = app.new(|cx| Designer::new(root, client, skins, window, cx));
+            let view = app.new(|cx| Designer::new(root, client, skins, admission, window, cx));
             let close_view = view.downgrade();
             window.on_window_should_close(app, move |window, app| {
                 let Some(view) = close_view.upgrade() else { return true; };

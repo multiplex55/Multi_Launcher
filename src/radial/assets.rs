@@ -75,7 +75,7 @@ impl ManagedAssetOverlay {
 
 /// Package admission uses the same bounded decoder as runtime preparation so
 /// compressed files cannot defer a decoded image/frame bomb until first use.
-pub(crate) fn validate_packaged_media(
+pub fn validate_packaged_media(
     bytes: &[u8],
     kind: MediaKind,
 ) -> Result<(), AssetDiagnostic> {

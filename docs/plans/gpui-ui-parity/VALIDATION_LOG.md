@@ -5592,3 +5592,15 @@ Focused Nextest passed 277/277 across 3 binaries, with 11,269 skipped. Build too
     cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(skin_editor) | test(asset_picker) | test(radial_runtime) | test(radial::controller) | test(actions::search) | test(external_launch) | test(plugin::)'
 
 The first build exited 101 for E0283 in appearance.rs:200 and E0308 in radial_designer.rs:203. The second exited 101 for E0599 because MenuEditError lacks Display at lines 202 and 206. The conversion, result types and error formatting were corrected before the passing run. Native, visual and formal acceptance and retained/asynchronous provider coverage remain pending.
+
+## Radial package and retained query verification
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(import_export) | test(radial::assets) | test(radial_runtime) | test(history_search) | test(missing_search) | test(search_providers) | test(timer_search) | test(mkmacro::named) | test(plugin::)'
+
+Initial run 46f983dc-bdfc-4b10-ab12-7657473c4b41 exited 100. 210/214 passed, four failed, 11,340 skipped. Build 19m27s, tests 18.904s. Log gpui-radial-package-retained-query-verification.log.
+
+Four fixture corrections used the actual !id grammar for Missing, snippet and clipboard, the custom-owned template, and the Notepad application prefix. Production behavior was unchanged. An unused Designer package panel parameter was removed. Independent review cleared the corrections.
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(missing_query_and_capability_require_exact_route) | test(retained_composition_preserves_canonical_saved_identity) | test(clipboard_provider_projects_cold_custom_catalog_and_effective_filtered_query) | test(snippets_projection_keeps_stock_filters_and_distinguishes_typed_and_named_edits)'
+
+Focused rerun d0d57af9-c875-494a-8a35-2c2f7638cdf4 passed 4/4, 11,550 skipped. Build 1m36s, tests 0.327s. Exit 0 with explicit marker in gpui-radial-package-retained-query-verification-corrected.log. The broad filter was not rerun. Native, visual and formal acceptance remain pending.

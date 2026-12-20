@@ -63,7 +63,7 @@ impl StoreSource {
     }
 }
 
-pub(super) fn is_named_query(query: &str) -> bool {
+pub(in crate::gpui_frontend) fn is_named_query(query: &str) -> bool {
     let (base, _) = multi_launcher::common::query::split_action_filters(query);
     multi_launcher::common::strip_prefix_ci(base.trim(), "mkmacro ").is_some()
 }
@@ -140,7 +140,7 @@ impl multi_launcher::plugin::Plugin for Provider {
 }
 
 impl RootWindow {
-    fn mkmacro_search_enabled(&self) -> bool {
+    pub(in crate::gpui_frontend) fn mkmacro_search_enabled(&self) -> bool {
         self.search_catalog.providers.mkmacro.settings.enabled
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == KEY)
             && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(KEY))

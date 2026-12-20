@@ -29,6 +29,16 @@ pub(super) fn query_is_missing(query: &str) -> bool {
     effective.trim().eq_ignore_ascii_case("check missing")
 }
 
+/// Missing checks start or consult an asynchronous filesystem owner. The
+/// foreground metadata provider itself always returns no rows.
+pub(super) fn retained_metadata(query: &str) -> Result<Vec<Action>, String> {
+    if query.trim().eq_ignore_ascii_case("check missing") {
+        Err("Missing check requires a terminal owner receipt".into())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn unique_custom_index(projection: &MissingProjection, actions: &[Action], action: &Action) -> Option<usize> {
     let mut matches = projection.rows.iter().filter(|row| row.action == *action);
     let row = matches.next()?;
@@ -104,7 +114,8 @@ mod tests {
     #[test]
     fn missing_query_and_capability_require_exact_route() {
         assert!(super::query_is_missing("check missing"));
-        assert!(super::query_is_missing("-id:other check missing"));
+        assert!(super::query_is_missing("!id:other check missing"));
+        assert!(!super::query_is_missing("-id:other check missing"));
         assert!(!super::query_is_missing("check miss"));
         assert!(!super::query_is_missing("check missing extra"));
         let enabled = std::collections::HashSet::from(["missing".to_owned()]);

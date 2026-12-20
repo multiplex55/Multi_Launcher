@@ -94,6 +94,10 @@ fn search_request(raw: &str) -> Option<(Operation, Option<u64>)> {
     Some((operation, id))
 }
 
+pub(super) fn requires_owner(query: &str) -> bool {
+    search_request(query).is_some()
+}
+
 fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
     let Some((operation, id)) = search_request(raw) else {
         return Vec::new();
