@@ -3,7 +3,7 @@ use super::*;
 use crate::file_operations::{TransferEnumerationError, enumerate_transfer_directory_visit};
 
 mod recycle;
-pub(crate) use recycle::{MAX_RECYCLE_SELECTION, recycle_downloads};
+pub use recycle::{MAX_RECYCLE_SELECTION, RecycleReport, recycle_downloads};
 
 const MAX_ROWS: usize = 10_000;
 const MAX_NAME_BYTES: usize = MAX_ROWS * 512;

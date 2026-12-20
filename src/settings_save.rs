@@ -3526,7 +3526,7 @@ mod tests {
         let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
         let registry = SettingsSaveWorkerRegistry::default();
         let (receiver, _) = registry.begin_plugin_membership_save(path.to_string_lossy().into_owned(), baseline,
-            crate::settings::PluginMembershipRequest { plugin: crate::settings::StatelessPlugin::DateArithmetic, enabled: false, reviewed_all_to_explicit: true }, Arc::new(|| false)).unwrap();
+            crate::settings::PluginMembershipRequest { plugin: crate::settings::StatelessPlugin::DateArithmetic.into(), enabled: false, reviewed_all_to_explicit: true }, Arc::new(|| false)).unwrap();
         assert_eq!(receiver.recv().unwrap(), Err(crate::settings::PluginMembershipError::Canceled));
         registry.begin_shutdown();
         registry.join_all_checked().ensure_clean().unwrap();

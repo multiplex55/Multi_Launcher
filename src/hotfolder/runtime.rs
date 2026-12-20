@@ -142,7 +142,7 @@ pub struct StrongActionConfirmation {
 
 impl StrongActionConfirmation {
     /// UI code may create this only after its explicit strong-action prompt.
-    pub(crate) fn from_explicit_confirmation(
+    pub fn from_explicit_confirmation(
         rule_id: RuleId,
         store_revision: u64,
         rule_fingerprint: ConfigurationFingerprint,

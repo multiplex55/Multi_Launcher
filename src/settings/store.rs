@@ -13,7 +13,7 @@ mod omni_preferences;
 pub use omni_preferences::{OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified};
 #[path = "plugin_membership.rs"]
 mod plugin_membership;
-pub use plugin_membership::{StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement};
+pub use plugin_membership::{PluginMembershipTarget, StatelessPlugin, PluginMembershipSnapshot, PluginMembershipRequest, PluginMembershipError, PluginMembershipAcknowledgement};
 #[path = "multi_manager_paths.rs"]
 mod multi_manager_paths;
 pub use multi_manager_paths::{MultiManagerDiagnostics, MultiManagerPaths, MultiManagerPathsSnapshot, MultiManagerPathsAcknowledgement, MultiManagerPathsError};

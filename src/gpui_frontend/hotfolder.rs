@@ -4,10 +4,11 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     commands::HotFolderCommand,
     hotfolder::{
-        HotFolderLoadStatus, HotFolderRule, HotFolderRulesSnapshot, HotFolderRulesStore,
-        RuleAction, RuleTrigger,
+        HotFolderRule, HotFolderRulesSnapshot, RuleAction, RuleTrigger, RuleId,
+        StrongActionConfirmation, HotFolderExternalActionAdapter, HotFolderExternalActionRequest,
+        HotFolderExternalActionOutcome, HotFolderTerminalStatus, HotFolderExecutionPhase,
     },
-    platform::app_data::AppDataRoot,
+    gui::hotfolder_runtime::{HotFolderRuntimeDriver, HotFolderCapabilityInputs, HotFolderEnablePreview, HotFolderRequestStatus},
     plugin::Plugin,
     plugins::hotfolder::HotFolderPlugin,
 };
@@ -106,12 +107,26 @@ impl Editor {
     }
 }
 
-fn add_disabled(
-    store: &HotFolderRulesStore,
-    expected: u64,
-    rule: &HotFolderRule,
-) -> Result<HotFolderRulesSnapshot, multi_launcher::hotfolder::HotFolderStoreError> {
-    store.add_rule(expected, rule.clone())
+struct NativeActions;
+
+impl HotFolderExternalActionAdapter for NativeActions {
+    fn supports(&self, _: &RuleAction) -> bool { false }
+
+    fn dispatch(&self, request: HotFolderExternalActionRequest, _: &multi_launcher::file_operations::ScanCancellation) -> HotFolderExternalActionOutcome {
+        HotFolderExternalActionOutcome {
+            operation_id: request.operation_id,
+            macro_run_id: None,
+            status: HotFolderTerminalStatus::Failure,
+            phase: HotFolderExecutionPhase::Admission,
+            reason: Some("External Hot Folder actions are unavailable in GPUI.".into()),
+        }
+    }
+}
+
+pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool) -> Arc<Mutex<HotFolderRuntimeDriver>> {
+    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(NativeActions), activity);
+    if enabled { let _ = driver.start(HotFolderCapabilityInputs::empty()); }
+    Arc::new(Mutex::new(driver))
 }
 
 fn chosen_path(
@@ -129,7 +144,9 @@ pub(super) struct HotFolderView {
     focus: FocusHandle,
     root: WeakEntity<RootWindow>,
     admission: Arc<RestartAdmission>,
-    store: HotFolderRulesStore,
+    runtime: Arc<Mutex<HotFolderRuntimeDriver>>,
+    preview: Option<HotFolderEnablePreview>,
+    paused: bool,
     snapshot: Option<HotFolderRulesSnapshot>,
     editor: Option<Editor>,
     notice: Option<String>,
@@ -139,16 +156,18 @@ pub(super) struct HotFolderView {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Load,
     Choose,
-    Save,
+    Control(u64),
 }
+
+#[derive(Clone)]
+enum ControlKind { Load, Reload, Resume, Save { expected: u64, issued: HotFolderRule }, Prepare, Confirm, Cancel, Disable }
 
 impl HotFolderView {
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
-        profile: AppDataRoot,
+        runtime: Arc<Mutex<HotFolderRuntimeDriver>>,
         mount: MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -160,7 +179,9 @@ impl HotFolderView {
             mount,
             resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
-            store: HotFolderRulesStore::new(&profile),
+            runtime,
+            preview: None,
+            paused: false,
             snapshot: None,
             editor: None,
             generation: 0,
@@ -173,8 +194,9 @@ impl HotFolderView {
 
     pub(super) fn restart_blocker(&self, _: &App) -> Option<&'static str> {
         match self.pending {
-            Some(Pending::Save) => Some("Hot Folder is saving a disabled rule."),
+            Some(Pending::Control(_)) => Some("Hot Folder is waiting for a control request."),
             Some(Pending::Choose) => Some("Close the Hot Folder directory picker first."),
+            _ if self.preview.is_some() => Some("Cancel the Hot Folder enable confirmation first."),
             _ if self.editor.is_some() => Some("Hot Folder has an unsaved rule draft."),
             _ => None,
         }
@@ -257,28 +279,74 @@ impl HotFolderView {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(permit) = self.admission.admit() else {
-            return;
+        self.control(ControlKind::Load, |driver| driver.ensure_loaded(), window, cx);
+    }
+
+    fn control(&mut self, kind: ControlKind, submit: impl FnOnce(&HotFolderRuntimeDriver) -> Result<u64, &'static str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(permit) = self.admission.admit() else { return; };
+        let result = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = match submit(&result) {
+            Ok(id) => id,
+            Err(error) => { self.notice = Some(error.into()); return; }
         };
-        self.pending = Some(Pending::Load);
+        drop(result);
+        self.pending = Some(Pending::Control(id));
         let receipt = self.receipt();
-        let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move { store.load() });
+        let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let _permit = permit;
-            let report = task.await;
+            let outcome = loop {
+                let status = runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request_status(id);
+                match status {
+                    Ok(HotFolderRequestStatus::Pending) => cx.background_executor().timer(std::time::Duration::from_millis(25)).await,
+                    Ok(HotFolderRequestStatus::Completed(snapshot)) => break Ok((snapshot, true)),
+                    Ok(HotFolderRequestStatus::OutcomeUnavailable(snapshot)) => break Ok((snapshot, false)),
+                    Err(error) => break Err(error),
+                }
+            };
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.finish(receipt, Pending::Load, window, cx) {
+                if !view.finish(receipt, Pending::Control(id), window, cx) { return; }
+                let (snapshot, completed) = match outcome {
+                    Ok(value) => value,
+                    Err(error) => { view.snapshot = None; view.notice = Some(error); return; }
+                };
+                if !completed {
+                    if matches!(kind, ControlKind::Prepare) {
+                        view.preview = snapshot.enable_previews.iter().find(|p| p.request_id == id).cloned();
+                    } else if view.preview.as_ref().is_some_and(|p| !snapshot.enable_previews.iter().any(|current| current.request_id == p.request_id)) {
+                        view.preview = None;
+                    }
+                    view.snapshot = None;
+                    view.notice = Some("Hot Folder request outcome is unavailable. Reload and review the stored rules.".into());
                     return;
                 }
-                view.notice = report.diagnostic;
-                view.snapshot = matches!(
-                    report.status,
-                    HotFolderLoadStatus::Missing
-                        | HotFolderLoadStatus::Loaded
-                        | HotFolderLoadStatus::LoadedWithQuarantinedRows
-                )
-                .then_some(report.snapshot);
+                let result = snapshot.acknowledgements.iter().find(|ack| ack.request_id == id).map(|ack| ack.result.clone());
+                view.paused = snapshot.paused;
+                view.snapshot = if snapshot.loaded { snapshot.store } else { None };
+                match result {
+                    Some(Err(error)) => {
+                        if view.preview.as_ref().is_some_and(|p| !snapshot.enable_previews.iter().any(|current| current.request_id == p.request_id)) { view.preview = None; }
+                        view.notice = Some(error); return;
+                    }
+                    Some(Ok(())) => {}
+                    None => return,
+                }
+                match kind {
+                    ControlKind::Save { expected, issued } => {
+                        if view.editor.as_ref().is_some_and(|e| e.expected_revision == expected && e.draft(cx) == issued) {
+                            view.editor = None;
+                            view.notice = Some("Rule saved disabled. Enable it explicitly after review.".into());
+                        } else {
+                            view.notice = Some("The submitted rule was saved disabled. The draft changed after submission.".into());
+                        }
+                    }
+                    ControlKind::Prepare => { view.preview = snapshot.enable_previews.into_iter().find(|p| p.request_id == id); if view.preview.is_none() { view.notice = Some("Rule enabled.".into()); } }
+                    ControlKind::Confirm => { view.preview = None; view.notice = Some("Rule enabled.".into()); }
+                    ControlKind::Cancel => { view.preview = None; view.notice = Some("Enable canceled.".into()); }
+                    ControlKind::Disable => view.notice = Some("Rule disabled.".into()),
+                    ControlKind::Resume => view.notice = Some("Hot Folder resumed.".into()),
+                    ControlKind::Load | ControlKind::Reload => view.notice = snapshot.error,
+                }
             });
         })
         .detach();
@@ -365,36 +433,8 @@ impl HotFolderView {
             self.notice = Some("Stored rules changed. Cancel the draft and reload.".into());
             return;
         }
-        let Some(permit) = self.admission.admit() else {
-            return;
-        };
-        let store = self.store.clone();
-        let receipt = self.receipt();
-        self.pending = Some(Pending::Save);
-        let task = cx
-            .background_executor()
-            .spawn(async move { (add_disabled(&store, expected, &issued), issued) });
-        cx.spawn_in(window, async move |weak, cx| {
-            let _permit = permit;
-            let (result, issued) = task.await;
-            let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.finish(receipt, Pending::Save, window, cx) { return; }
-                match result {
-                    Ok(snapshot) => {
-                        view.snapshot = Some(snapshot);
-                        if view.editor.as_ref().is_some_and(|e| e.expected_revision == expected && e.draft(cx) == issued) {
-                            view.editor = None;
-                            view.notice = Some("Rule saved disabled. Enable it explicitly after review.".into());
-                        } else {
-                            view.notice = Some("The submitted rule was saved disabled. The draft changed after submission.".into());
-                        }
-                    }
-                    Err(error) => view.notice = Some(error.to_string()),
-                }
-            });
-        }).detach();
+        self.control(ControlKind::Save { expected, issued: issued.clone() }, |driver| driver.save_new(expected, issued, HotFolderCapabilityInputs::empty()), window, cx);
     }
-
     fn act(
         &mut self,
         receipt: Receipt,
@@ -426,9 +466,43 @@ impl HotFolderView {
             Intent::Choose => self.choose(window, cx),
             Intent::Save => self.save(window, cx),
             Intent::Cancel => self.editor = None,
-            Intent::Reload if self.editor.is_none() => self.load(window, cx),
+            Intent::Reload if self.editor.is_none() => self.control(ControlKind::Reload, |driver| driver.reload(HotFolderCapabilityInputs::empty()), window, cx),
             _ => {}
         }
+        cx.notify();
+    }
+
+    fn rule_action(&mut self, receipt: Receipt, revision: u64, id: RuleId, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.preview.is_some() || self.editor.is_some() || window.has_active_dialog(cx) { return; }
+        if !self.snapshot.as_ref().is_some_and(|s| s.revision == revision && !s.is_write_blocked() && s.rules.iter().any(|r| r.id == id && r.enabled == enabled)) { return; }
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = None;
+        if enabled {
+            self.control(ControlKind::Disable, |driver| driver.disable(revision, id, HotFolderCapabilityInputs::empty()), window, cx);
+        } else {
+            self.control(ControlKind::Prepare, |driver| driver.prepare_enable(revision, id, HotFolderCapabilityInputs::empty()), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn preview_action(&mut self, receipt: Receipt, preview_id: u64, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || self.pending.is_some() || window.has_active_dialog(cx) { return; }
+        let Some(preview) = self.preview.as_ref().filter(|p| p.request_id == preview_id).cloned() else { return; };
+        if confirm && (!self.can_publish(window, cx) || !self.snapshot.as_ref().is_some_and(|s| s.revision == preview.expected_revision)) { return; }
+        self.generation = self.generation.wrapping_add(1);
+        if confirm {
+            let confirmation = StrongActionConfirmation::from_explicit_confirmation(preview.rule.id, preview.resulting_revision, preview.fingerprint);
+            self.control(ControlKind::Confirm, |driver| driver.confirm_enable(preview_id, confirmation, HotFolderCapabilityInputs::empty()), window, cx);
+        } else {
+            self.control(ControlKind::Cancel, |driver| driver.cancel_enable(preview_id), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn resume(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || !self.paused || self.pending.is_some() || self.snapshot.is_none() || window.has_active_dialog(cx) { return; }
+        self.generation = self.generation.wrapping_add(1);
+        self.control(ControlKind::Resume, |driver| driver.resume(HotFolderCapabilityInputs::empty()), window, cx);
         cx.notify();
     }
 
@@ -539,16 +613,30 @@ impl Render for HotFolderView {
             .p_2()
             .overflow_y_scroll();
         match self.pending {
-            Some(Pending::Load) => return body.child(Label::new("Loading rules…")),
-            Some(Pending::Save) => return body.child(Label::new("Saving disabled rule…")),
+            Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…")),
             // Keep the issued draft visible behind its modal directory chooser.
             Some(Pending::Choose) | None => {}
         }
         if let Some(message) = &self.notice {
             body = body.child(Label::new(message.clone()));
         }
+        if let Some(preview) = &self.preview {
+            let receipt = self.receipt();
+            let id = preview.request_id;
+            return body
+                .child(Label::new(format!("Confirm enabling {}", preview.rule.name)))
+                .child(Label::new(format!("Watching: {}", preview.rule.watched_root.display())))
+                .child(Label::new(format!("Action: {:?}", preview.rule.action)))
+                .child(div().flex().gap_1()
+                    .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
+                    .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
+        }
         if self.editor.is_none() {
             let mut bar = div().flex().gap_1().flex_shrink_0();
+            if self.paused && self.snapshot.is_some() {
+                let receipt = self.receipt();
+                bar = bar.child(Button::new("hotfolder-resume").small().label("Resume Hot Folder").on_click(cx.listener(move |view, _, window, cx| view.resume(receipt, window, cx))));
+            }
             if self
                 .snapshot
                 .as_ref()
@@ -645,7 +733,14 @@ impl Render for HotFolderView {
                     .flex_shrink_0()
                     .max_h(px(220.))
                     .overflow_y_scroll()
-                    .children(snapshot.rules.iter().map(rule_row)),
+                    .children(snapshot.rules.iter().map(|rule| {
+                        let receipt = self.receipt();
+                        let revision = snapshot.revision;
+                        let id = rule.id.clone();
+                        let enabled = rule.enabled;
+                        div().child(rule_row(rule)).child(Button::new(SharedString::from(format!("hotfolder-toggle-{}", rule.id.as_str()))).small().label(if enabled { "Disable" } else { "Enable" })
+                            .on_click(cx.listener(move |view, _, window, cx| view.rule_action(receipt, revision, id.clone(), enabled, window, cx))))
+                    })),
             );
         }
         body
@@ -653,6 +748,37 @@ impl Render for HotFolderView {
 }
 
 impl RootWindow {
+    pub(super) fn sync_hotfolder_runtime(&mut self, was_enabled: bool, cx: &mut Context<Self>) {
+        let enabled = self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("hotfolder"));
+        if enabled == was_enabled { return; }
+        let driver = self.hotfolder_runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = if enabled { driver.start(HotFolderCapabilityInputs::empty()) } else { driver.stop() };
+        let id = match result {
+            Ok(id) => id,
+            Err(error) => { self.restart_status = Some(format!("Hot Folder runtime: {error}")); return; }
+        };
+        drop(driver);
+        let runtime = self.hotfolder_runtime.clone();
+        cx.spawn(async move |root, cx| {
+            loop {
+                let status = runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request_status(id);
+                let error = match status {
+                    Ok(HotFolderRequestStatus::Pending) => {
+                        cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    Ok(HotFolderRequestStatus::Completed(snapshot)) => snapshot.acknowledgements.into_iter().find(|ack| ack.request_id == id).and_then(|ack| ack.result.err()),
+                    Ok(HotFolderRequestStatus::OutcomeUnavailable(_)) => Some("Runtime request outcome is unavailable. Check Hot Folder status.".into()),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    let _ = root.update(cx, |root, cx| { root.restart_status = Some(format!("Hot Folder runtime: {error}")); cx.notify(); });
+                }
+                break;
+            }
+        }).detach();
+    }
+
     #[inline(never)]
     pub(super) fn open_hotfolder_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
@@ -685,10 +811,10 @@ impl RootWindow {
                 session_epoch: 1,
             };
             let root = cx.weak_entity();
-            let profile = self.app_data_root.clone();
+            let runtime = self.hotfolder_runtime.clone();
             let admission = self.restart_admission.clone();
             self.hotfolder_view =
-                Some(cx.new(|cx| HotFolderView::new(root, admission, profile, mount, window, cx)));
+                Some(cx.new(|cx| HotFolderView::new(root, admission, runtime, mount, window, cx)));
             mount
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
@@ -708,7 +834,7 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.hotfolder_view {
-            if view.read(cx).pending.is_some() {
+            if view.read(cx).pending.is_some() || view.read(cx).preview.is_some() {
                 return;
             }
             view.update(cx, |view, cx| {
@@ -906,11 +1032,15 @@ fn build_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        AppDataRoot, HotFolderRule, HotFolderRulesStore, RuleAction, add_disabled, chosen_path,
+        HotFolderRule, RuleAction, chosen_path,
         new_rule, provider_is_current, search_providers,
     };
-    use multi_launcher::hotfolder::{HOT_FOLDER_RULES_FORMAT_VERSION, HotFolderStoreError};
+    use multi_launcher::{platform::app_data::AppDataRoot, hotfolder::{HOT_FOLDER_RULES_FORMAT_VERSION, HotFolderStoreError, HotFolderRulesStore, HotFolderRulesSnapshot}};
     use std::collections::{HashMap, HashSet};
+
+    fn add_disabled(store: &HotFolderRulesStore, expected: u64, rule: &HotFolderRule) -> Result<HotFolderRulesSnapshot, HotFolderStoreError> {
+        store.add_rule(expected, rule.clone())
+    }
 
     #[test]
     fn only_exact_enabled_hotfolder_opens_manager() {
@@ -1028,5 +1158,66 @@ mod tests {
         ));
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         assert_eq!(store.load().snapshot.quarantined_rows[0].raw, unknown);
+    }
+
+    #[test]
+    fn checked_enable_cancel_and_disable_are_bound_to_the_selected_rule() {
+        use super::{HotFolderCapabilityInputs, HotFolderRuntimeDriver, HotFolderRequestStatus, NativeActions, StrongActionConfirmation};
+        use std::{sync::Arc, time::{Duration, Instant}};
+        fn wait(driver: &HotFolderRuntimeDriver, id: u64) -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(ack) = driver.snapshot().acknowledgements.iter().find(|ack| ack.request_id == id) { return ack.result.clone(); }
+                assert!(Instant::now() < deadline, "Hot Folder request timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.jsonARM")).unwrap();
+        let first = fixture(temp.path());
+        std::fs::create_dir(&first.watched_root).unwrap();
+        let witness = first.watched_root.join("witness.txt");
+        std::fs::write(&witness, b"unchanged").unwrap();
+        let mut second = fixture(temp.path());
+        second.name = "Other rule".into();
+        let mut driver = HotFolderRuntimeDriver::new(root, Arc::new(NativeActions));
+        let inputs = HotFolderCapabilityInputs::empty;
+        wait(&driver, driver.start(inputs()).unwrap()).unwrap();
+        wait(&driver, driver.save_new(0, first.clone(), inputs()).unwrap()).unwrap();
+        wait(&driver, driver.save_new(1, second.clone(), inputs()).unwrap()).unwrap();
+        let preview_id = driver.prepare_enable(2, first.id.clone(), inputs()).unwrap();
+        wait(&driver, preview_id).unwrap();
+        let preview = driver.snapshot().enable_previews.into_iter().find(|p| p.request_id == preview_id).unwrap();
+        assert!(!driver.snapshot().store.unwrap().rules.iter().any(|r| r.enabled));
+        wait(&driver, driver.cancel_enable(preview_id).unwrap()).unwrap();
+        let confirmation = StrongActionConfirmation::from_explicit_confirmation(first.id.clone(), preview.resulting_revision, preview.fingerprint);
+        assert!(wait(&driver, driver.confirm_enable(preview_id, confirmation, inputs()).unwrap()).is_err());
+        let preview_id = driver.prepare_enable(2, first.id.clone(), inputs()).unwrap();
+        wait(&driver, preview_id).unwrap();
+        let preview = driver.snapshot().enable_previews.into_iter().find(|p| p.request_id == preview_id).unwrap();
+        let confirmation = StrongActionConfirmation::from_explicit_confirmation(first.id.clone(), preview.resulting_revision, preview.fingerprint);
+        wait(&driver, driver.confirm_enable(preview_id, confirmation, inputs()).unwrap()).unwrap();
+        let snapshot = driver.snapshot().store.unwrap();
+        assert!(snapshot.rules.iter().find(|r| r.id == first.id).unwrap().enabled);
+        assert!(!snapshot.rules.iter().find(|r| r.id == second.id).unwrap().enabled);
+        assert!(wait(&driver, driver.disable(2, first.id.clone(), inputs()).unwrap()).is_err());
+        wait(&driver, driver.disable(snapshot.revision, first.id, inputs()).unwrap()).unwrap();
+        assert!(!driver.snapshot().store.unwrap().rules.iter().any(|r| r.enabled));
+        let store = driver.repair_store_handle();
+        let original = std::fs::read(store.path()).unwrap();
+        std::fs::write(store.path(), b"invalid document").unwrap();
+        assert!(wait(&driver, driver.reload(inputs()).unwrap()).is_err());
+        assert!(driver.snapshot().paused && driver.snapshot().admission_blocked);
+        std::fs::write(store.path(), original).unwrap();
+        wait(&driver, driver.reload(inputs()).unwrap()).unwrap();
+        wait(&driver, driver.resume(inputs()).unwrap()).unwrap();
+        assert!(!driver.snapshot().paused);
+        let retired = driver.ensure_loaded().unwrap();
+        wait(&driver, retired).unwrap();
+        for _ in 0..64 { wait(&driver, driver.ensure_loaded().unwrap()).unwrap(); }
+        assert!(matches!(driver.request_status(retired).unwrap(), HotFolderRequestStatus::OutcomeUnavailable(_)));
+        assert_eq!(std::fs::read(witness).unwrap(), b"unchanged");
+        driver.shutdown_and_reap();
+        driver.join_reaper().unwrap();
     }
 }

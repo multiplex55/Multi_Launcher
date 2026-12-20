@@ -58,6 +58,32 @@ impl StatelessPlugin {
     }
 }
 
+/// A plugin whose membership can be changed through the checked settings writer.
+/// Runtime owners must separately apply the committed change to stateful plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginMembershipTarget {
+    Stateless(StatelessPlugin),
+    HotFolder,
+}
+
+impl From<StatelessPlugin> for PluginMembershipTarget {
+    fn from(plugin: StatelessPlugin) -> Self { Self::Stateless(plugin) }
+}
+
+impl PluginMembershipTarget {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Stateless(plugin) => plugin.id(),
+            Self::HotFolder => <crate::plugins::hotfolder::HotFolderPlugin as BuiltinIdentity>::ID,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        if id == Self::HotFolder.id() { Some(Self::HotFolder) }
+        else { StatelessPlugin::from_id(id).map(Self::Stateless) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginMembershipSnapshot {
     pub enabled: Option<HashSet<String>>,
@@ -69,7 +95,7 @@ pub struct PluginMembershipSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginMembershipRequest {
-    pub plugin: StatelessPlugin,
+    pub plugin: PluginMembershipTarget,
     pub enabled: bool,
     /// The user reviewed conversion of implicit all-enabled membership to an explicit set.
     pub reviewed_all_to_explicit: bool,
@@ -389,7 +415,7 @@ mod tests {
 
     fn disable(plugin: StatelessPlugin, reviewed: bool) -> PluginMembershipRequest {
         PluginMembershipRequest {
-            plugin,
+            plugin: plugin.into(),
             enabled: false,
             reviewed_all_to_explicit: reviewed,
         }
@@ -407,7 +433,7 @@ mod tests {
             let before = Settings::plugin_membership_snapshot(&path).unwrap();
             let disabled = Settings::save_plugin_membership_checked(&path, &before, disable(plugin, false), || true).unwrap();
             assert_eq!(disabled.snapshot.enabled, Some(HashSet::from(["custom".into()])));
-            let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest { plugin, enabled: true, reviewed_all_to_explicit: false }, || true).unwrap();
+            let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest { plugin: plugin.into(), enabled: true, reviewed_all_to_explicit: false }, || true).unwrap();
             assert!(enabled.snapshot.enabled.unwrap().contains(id));
             let saved = std::fs::read_to_string(&path).unwrap();
             assert!(saved.contains("123456789012345678901"));
@@ -429,7 +455,7 @@ mod tests {
         let members = disabled.snapshot.enabled.as_ref().unwrap();
         assert!(!members.contains("text_case") && members.contains("emoji"));
         let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest {
-            plugin, enabled: true, reviewed_all_to_explicit: false,
+            plugin: plugin.into(), enabled: true, reviewed_all_to_explicit: false,
         }, || true).unwrap();
         let members = enabled.snapshot.enabled.unwrap();
         assert!(members.contains("text_case") && members.contains("emoji"));
@@ -458,7 +484,7 @@ mod tests {
         assert!(proposed.contains(StatelessPlugin::UnitConvert.id()));
         assert_eq!(
             baseline.propose(PluginMembershipRequest {
-                plugin: StatelessPlugin::UnitConvert,
+                plugin: StatelessPlugin::UnitConvert.into(),
                 enabled: true,
                 reviewed_all_to_explicit: true
             }),
@@ -505,7 +531,7 @@ mod tests {
         let blocked = Settings::plugin_membership_snapshot(&path).unwrap();
         assert_eq!(
             blocked.propose(PluginMembershipRequest {
-                plugin: StatelessPlugin::BaseConvert,
+                plugin: StatelessPlugin::BaseConvert.into(),
                 enabled: true,
                 reviewed_all_to_explicit: false
             }),
@@ -630,7 +656,7 @@ mod tests {
             &path,
             &baseline,
             PluginMembershipRequest {
-                plugin: StatelessPlugin::BaseConvert,
+                plugin: StatelessPlugin::BaseConvert.into(),
                 enabled: true,
                 reviewed_all_to_explicit: false,
             },
@@ -650,7 +676,7 @@ mod tests {
                 &other,
                 &baseline,
                 PluginMembershipRequest {
-                    plugin: StatelessPlugin::BaseConvert,
+                    plugin: StatelessPlugin::BaseConvert.into(),
                     enabled: true,
                     reviewed_all_to_explicit: false
                 },

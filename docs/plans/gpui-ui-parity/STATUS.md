@@ -88,3 +88,9 @@ Focused verification and corrections are recorded in [VALIDATION_LOG](VALIDATION
 Base `b2543a530`. Search/Replace retains the app-owned executor and journal, freezes reviewed candidates with mount and revision checks, and exposes progress, cancellation, Restore and Recovery. Returned receipts survive older or failed journal reloads. Interrupted Applying and Restoring receipts remain eligible for checked recovery.
 
 Downloads Triage now supports canonical review marks and guarded single-entry rename. Mutation cancellation and busy-state receipt checks protect Inspect and ZIP. Native verification, successful Downloads rename through the UI, Recycle and full acceptance remain pending. See the [verification receipt](VALIDATION_LOG.md#guarded-replacement-and-downloads-mutations).
+
+## Downloads Recycle and Hot Folder enablement
+
+Base `694149e87` matched GitLab. Downloads shares exact multi-selection across review and Recycle, with singleton rename/inspect. Recycle uses paged confirmation, checked native ownership and the cancellable shared adapter. Review refresh restores only unchanged selected snapshots. Hot Folder now owns the shared runtime, supports checked Enable/Disable, reconciles persisted reloads and tracks request acknowledgements through completion or unavailable outcome. Native Rename/Copy/Move capability is supported. External automation and pause/resume command routing remain open.
+
+Focused Hot Folder verification passed 65/65 after correction. Reviews cleared. Native interaction, actual Recycle and visual acceptance remain pending. See [verification](VALIDATION_LOG.md#downloads-recycle-and-hot-folder-enablement).

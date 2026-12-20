@@ -20,10 +20,10 @@ use windows::Win32::{
 };
 use windows::core::{Error, HRESULT, PCWSTR, PWSTR, implement};
 
-pub(crate) const MAX_RECYCLE_SELECTION: usize = 128;
+pub const MAX_RECYCLE_SELECTION: usize = 128;
 
 #[derive(Debug)]
-pub(crate) struct RecycleReport {
+pub struct RecycleReport {
     pub recycled: usize,
     pub attempted: usize,
     pub stopped: bool,
@@ -296,7 +296,7 @@ fn recycle_one(
     Ok((recycled, stopped, note))
 }
 
-pub(crate) fn recycle_downloads(
+pub fn recycle_downloads(
     selection: &[EntrySnapshot],
     hwnd: usize,
     cancellation: &ScanCancellation,
@@ -348,6 +348,17 @@ mod tests {
         },
     };
     use windows::core::w;
+
+    #[test]
+    fn downloads_recycle_rejects_invalid_owner_before_shell_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.txt");
+        std::fs::write(&path, b"fixture").unwrap();
+        let cancellation = ScanCancellation::new();
+        let entry = inspect_source(&path, &cancellation).unwrap();
+        assert!(recycle_downloads(&[entry], 0, &cancellation).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"fixture");
+    }
 
     struct FixtureOwner(HWND);
 

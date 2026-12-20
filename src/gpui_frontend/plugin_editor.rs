@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use gpui_kit::KeyUpEvent;
 use multi_launcher::settings::{
     PluginMembershipError, PluginMembershipRequest, PluginMembershipSnapshot,
-    PluginCapabilityLeaf, PluginCapabilitySaveRequest, StatelessPlugin, provider_capability_enabled,
+    PluginCapabilityLeaf, PluginCapabilitySaveRequest, PluginMembershipTarget, provider_capability_enabled,
 };
 use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, PluginEditorControlKind};
 pub(super) mod host;
@@ -106,8 +106,8 @@ fn receipt_is_current(
     open && pending && session == expected_session && request == expected_request
 }
 
-fn editable_membership(name: &str) -> Option<StatelessPlugin> {
-    StatelessPlugin::from_id(name)
+fn editable_membership(name: &str) -> Option<PluginMembershipTarget> {
+    PluginMembershipTarget::from_id(name)
 }
 
 pub(super) fn exact_target_installed(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
@@ -147,7 +147,7 @@ struct ExactReveal {
 
 pub(super) fn effective_membership(
     canonical: Option<&HashSet<String>>,
-    pending: Option<StatelessPlugin>,
+    pending: Option<PluginMembershipTarget>,
 ) -> Option<Cow<'_, HashSet<String>>> {
     let Some(pending) = pending else {
         return canonical.map(Cow::Borrowed);
@@ -626,7 +626,7 @@ impl PluginEditorView {
 
     fn toggle_membership(
         &mut self,
-        plugin: StatelessPlugin,
+        plugin: PluginMembershipTarget,
         enabled: bool,
         reviewed: bool,
         session: u64,
@@ -856,6 +856,7 @@ impl PluginEditorView {
                             }; cx.notify(); value
                         });
                         if let Some(disposition) = disposition {
+                            let was_hotfolder_enabled = root.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("hotfolder"));
                             if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; }
                             if let Ok(Some(enabled)) = &disposition && !enabled.contains("sysinfo") {
                                 root.revoke_cpu_list(cx);
@@ -867,6 +868,7 @@ impl PluginEditorView {
                                 root.search_catalog.providers.layout.retire();
                             }
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
+                            root.sync_hotfolder_runtime(was_hotfolder_enabled, cx);
                             root.revoke_data_health(cx);
                             root.renew_plugin_membership_projection(cx); cx.notify();
                             root.recover_plugin_editor_popup(cx);
@@ -1650,7 +1652,8 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, StatelessPlugin, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
+    use multi_launcher::settings::StatelessPlugin;
+    use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
     #[test]
     fn pending_messages_follow_the_actual_operation() {
@@ -1746,7 +1749,7 @@ mod tests {
     fn pending_history_tempfile_timer_fences_only_the_exact_provider() {
         let canonical = HashSet::from(["history".to_owned(), "tempfile".to_owned(), "timer".to_owned()]);
         for (pending, id) in [(StatelessPlugin::History, "history"), (StatelessPlugin::Tempfile, "tempfile"), (StatelessPlugin::Timer, "timer")] {
-            let effective = effective_membership(Some(&canonical), Some(pending)).unwrap();
+            let effective = effective_membership(Some(&canonical), Some(pending.into())).unwrap();
             assert!(!effective.contains(id));
             assert_eq!(effective.len(), 2);
             assert_eq!(canonical.len(), 3);
@@ -1762,7 +1765,7 @@ mod tests {
             "unknown".to_owned(),
         ]);
         let effective =
-            effective_membership(Some(&canonical), Some(StatelessPlugin::BaseConvert)).unwrap();
+            effective_membership(Some(&canonical), Some(StatelessPlugin::BaseConvert.into())).unwrap();
         assert!(
             effective.contains("unknown")
                 && effective.contains("unit_convert")
@@ -1787,7 +1790,7 @@ mod tests {
         assert!(commands.iter().any(|action| action.desc == "Unit convert"));
         assert!(!commands.iter().any(|action| action.desc == "Base Convert"));
         assert!(matches!(effective_membership(Some(&canonical), None), Some(Cow::Borrowed(value)) if value == &canonical));
-        let implicit = effective_membership(None, Some(StatelessPlugin::DateArithmetic)).unwrap();
+        let implicit = effective_membership(None, Some(StatelessPlugin::DateArithmetic.into())).unwrap();
         assert!(!implicit.contains("date_arithmetic") && implicit.contains("base_convert"));
     }
 
@@ -1804,7 +1807,7 @@ mod tests {
         assert!(before.iter().any(|(name, _)| name == "text_case"));
         assert!(sibling.iter().any(|(name, _)| name == "emoji"));
         for current in [None, Some(&canonical)] {
-            let pending = effective_membership(current, Some(StatelessPlugin::TextCase)).unwrap();
+            let pending = effective_membership(current, Some(StatelessPlugin::TextCase.into())).unwrap();
             assert!(!search("case upper hello", &pending).iter().any(|(name, _)| name == "text_case"));
             assert_eq!(search("emoji thumbs", &pending), sibling);
         }
@@ -1816,7 +1819,7 @@ mod tests {
     fn pending_hash_membership_hides_only_the_search_provider() {
         let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
         let canonical = HashSet::from(["hash_generator".to_owned(), "base_convert".to_owned()]);
-        let effective = effective_membership(Some(&canonical), Some(StatelessPlugin::HashGenerator)).unwrap();
+        let effective = effective_membership(Some(&canonical), Some(StatelessPlugin::HashGenerator.into())).unwrap();
         assert!(!effective.contains("hash_generator"));
         assert!(effective.contains("base_convert"));
         assert!(canonical.contains("hash_generator"));

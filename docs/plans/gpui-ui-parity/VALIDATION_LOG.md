@@ -5370,3 +5370,11 @@ Search/Replace hosted tests exercise actual asynchronous confirmation, disposabl
 Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(search_replace) | test(replace_executor) | test(downloads_triage) | test(rename_downloads_entry)'` initially hit borrow errors. Corrected run `0544748f-2c7c-4dbd-ac42-90163f63973c` passed 56/57, build 16m05s, execution 5.051s. The hosted Downloads draft required native window activation. Draft creation was corrected while mutation admission retains active-window, modal, receipt and restart guards.
 
 Exact `test(downloads_triage_hosted_rename_rejects_retired_confirmation_and_occupied_name)` passed 1/1, exit 0, UUID `19f7995e-77a2-42a3-b1e8-d3e03760191f`, build 36.87s, execution 0.280s. Native recovery, successful Downloads rename, Recycle and visual acceptance remain pending.
+
+## Downloads Recycle and Hot Folder enablement
+
+Downloads uses exact shared selections, 50-item confirmation pages and the 128-item limit. Checked HWND, restart admission, cancellation, partial reports and refresh use the existing adapter. Tests cover bounds, stale selections, invalid HWND and unchanged selection restoration. No files were recycled.
+
+Hot Folder uses the app-owned shared driver and typed HotFolder membership. Enable confirms the resulting revision, Disable uses checked runtime dispatch, and reload pauses on invalid persisted rules. Acknowledgements track liveness and eviction with GPUI timer polling. Draft edits and consumed previews are reconciled. External actions fail closed. Startup errors surface when the pane loads.
+
+Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(downloads_triage) | test(downloads_recycle) | test(hotfolder) | test(plugin_membership)'` initially failed compilation with E0308. The corrected run passed 93/94, exit 100, build 15m24s and execution 8.076s. The remaining Hot Folder confirmation used the expected revision instead of the resulting revision. After correction, the elevated selection `test(hotfolder) | test(plugin_membership)` passed 65/65, exit 0, execution 7.037s. Reviews cleared. Native interaction and visual acceptance remain pending.

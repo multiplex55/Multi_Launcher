@@ -30,3 +30,5 @@ GPUI offers Extract ZIP for one observed regular ZIP and uses the retained extra
 Checkpoint evidence and remaining native gates are recorded in [Search/Replace hosting and Downloads Triage](../VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).
 
 GPUI supports canonical review marks and guarded single-entry rename through the shared no-replace operation. Cancellation and mutation-state checks revoke stale Inspect and ZIP authority. Hosted cancellation and stale confirmation tests passed. Successful native rename and Recycle remain pending. [Verification](../VALIDATION_LOG.md#guarded-replacement-and-downloads-mutations)
+
+Checked Recycle now shares selection with review marks and limits confirmation to 128 entries in pages of 50. The shared native adapter validates ownership and reports partial outcomes. Tests covered bounds, stale selection and invalid ownership. Native recycling remains pending. [Verification](../VALIDATION_LOG.md#downloads-recycle-and-hot-folder-enablement)

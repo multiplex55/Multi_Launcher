@@ -4,7 +4,7 @@
 //! leaf is evidence from a single anchored open, never permission to write.
 
 mod downloads_triage;
-pub(crate) use downloads_triage::{MAX_RECYCLE_SELECTION, recycle_downloads};
+pub use downloads_triage::{MAX_RECYCLE_SELECTION, RecycleReport, recycle_downloads};
 pub(crate) use downloads_triage::{
     DownloadsScan, DownloadsScanRow, downloads_review_key, scan_downloads_directory,
 };

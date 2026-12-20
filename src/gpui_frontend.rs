@@ -3128,7 +3128,7 @@ struct RootWindow {
     plugin_editor_initial_entry: Option<plugin_editor::InitialEntry>,
     plugin_editor_popup: Option<utility_mount::UtilityPopup>,
     plugin_editor_retiring: Vec<RetiringHashWindow>,
-    plugin_membership_pending: Option<multi_launcher::settings::StatelessPlugin>,
+    plugin_membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
     plugin_membership_startup_safe: bool,
     plugin_membership_uncertain: bool,
     command_help: CommandHelpState,
@@ -3301,6 +3301,7 @@ struct RootWindow {
     explorer_tabs_view: Option<Entity<explorer_tabs::ExplorerTabsView>>,
     todo_list_view: Option<Entity<todo_list::TodoListView>>,
     hotfolder_view: Option<Entity<hotfolder::HotFolderView>>,
+    hotfolder_runtime: Arc<Mutex<multi_launcher::gui::hotfolder_runtime::HotFolderRuntimeDriver>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
@@ -6219,6 +6220,8 @@ struct AcceptedRestart {
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
     mkmacro_restart_reservation: Option<mkmacro::playback::RestartReservation>,
+    hotfolder_runtime: Arc<Mutex<multi_launcher::gui::hotfolder_runtime::HotFolderRuntimeDriver>>,
+    hotfolder_restart_reservation: multi_launcher::gui::hotfolder_runtime::HotFolderRestartReservation,
 }
 
 async fn wait_for_native_retirement(cx: &mut AsyncApp, windows: &[NativeWindow]) -> bool {
@@ -11094,6 +11097,9 @@ impl RootWindow {
             &self.mkmacro_playback.lifetime,
         )
         .map_err(|error| format!("MkMacro prevents restart: {error}. Stop playback or recording and resolve Recording Review before retrying."))?;
+        let hotfolder_restart_reservation = self.hotfolder_runtime.lock()
+            .map_err(|_| "Hot Folder owner is unavailable".to_owned())?
+            .reserve_frontend_restart()?;
         match mkmacro::playback::shutdown_block_reason(&self.mkmacro_playback.lifetime) {
             Ok(None) => {}
             Ok(Some(reason)) => {
@@ -11244,6 +11250,8 @@ impl RootWindow {
             timer_session,
             gesture_owner: self.gesture_owner.clone(),
             mkmacro_restart_reservation,
+            hotfolder_runtime: self.hotfolder_runtime.clone(),
+            hotfolder_restart_reservation,
         })
     }
 
@@ -11289,11 +11297,15 @@ impl RootWindow {
         let coordinate_shutdown_complete = Arc::clone(&accepted.coordinate_shutdown_complete);
         let gesture_owner = accepted.gesture_owner.clone();
         let mkmacro_restart_reservation = accepted.mkmacro_restart_reservation.take();
+        let hotfolder_runtime = accepted.hotfolder_runtime.clone();
+        let hotfolder_restart_reservation = accepted.hotfolder_restart_reservation.clone();
         let teardown = cx
             .background_executor()
             .spawn(async move {
                 invocation.stop_checked()?;
                 mkmacro::playback::shutdown_for_restart(mkmacro_restart_reservation)?;
+                let _hotfolder_reservation = hotfolder_restart_reservation;
+                hotfolder_runtime.lock().map_err(|_| "Hot Folder owner is unavailable".to_owned())?.shutdown_for_frontend_restart()?;
                 coordinate_controller
                     .lock()
                     .map_err(|_| "the Coordinate HUD controller lock was poisoned".to_owned())?
@@ -22736,6 +22748,8 @@ pub(crate) fn run_foundation_window(
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
     let (activity_center, hash_session) = new_activity_hash_session();
+    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")));
+    let hotfolder_runtime_for_root = hotfolder_runtime.clone();
     let batch_rename_coordinator = batch_rename::start_coordinator(&app_data_root, activity_center.clone());
     let batch_rename_for_root = batch_rename_coordinator.clone();
     let replace_runtime = search_replace::start_replace_runtime(&app_data_root, activity_center.clone());
@@ -23347,6 +23361,7 @@ pub(crate) fn run_foundation_window(
                 explorer_tabs_view: None,
                 todo_list_view: None,
                 hotfolder_view: None,
+                hotfolder_runtime: hotfolder_runtime_for_root.clone(),
                 unused_note_assets: None,
                 diff_sequence: 0,
                 diff_running: Rc::default(),
@@ -26002,6 +26017,11 @@ pub(crate) fn run_foundation_window(
     });
 
     restart_admission.fence();
+    {
+        let mut runtime = hotfolder_runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.shutdown_and_reap();
+        if let Err(error) = runtime.join_reaper() { tracing::error!(%error, "Hot Folder shutdown failed"); }
+    }
     batch_rename::shutdown_coordinator(&batch_rename_coordinator);
     search_replace::shutdown_replace_runtime(&replace_runtime);
     invocation.publish_playback_scope(None);

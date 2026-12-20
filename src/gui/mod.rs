@@ -57,7 +57,7 @@ mod notification_inbox_runtime;
 mod file_operations_center_runtime;
 pub(crate) mod hotfolder_dialog;
 pub(crate) mod hotfolder_dispatch;
-pub(crate) mod hotfolder_runtime;
+pub mod hotfolder_runtime;
 pub mod reverse_restart;
 mod hotkey_directory_dialog;
 #[cfg(windows)]
@@ -4031,7 +4031,7 @@ impl LauncherApp {
         #[cfg(test)]
         let hotfolder_runtime = match init_policy {
             LauncherInitPolicy::Production => {
-                hotfolder_runtime::HotFolderRuntimeDriver::new_with_activity(
+                hotfolder_runtime::HotFolderRuntimeDriver::new_with_activity_and_inbox(
                     data_root.clone(),
                     hotfolder_action_adapter.clone(),
                     activity_center.clone(),
@@ -4043,7 +4043,7 @@ impl LauncherApp {
             }
         };
         #[cfg(not(test))]
-        let hotfolder_runtime = hotfolder_runtime::HotFolderRuntimeDriver::new_with_activity(
+        let hotfolder_runtime = hotfolder_runtime::HotFolderRuntimeDriver::new_with_activity_and_inbox(
             data_root.clone(),
             hotfolder_action_adapter.clone(),
             activity_center.clone(),

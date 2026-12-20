@@ -8,9 +8,62 @@ use multi_launcher::{
     platform::app_data::AppDataRoot,
 };
 use std::time::SystemTime;
+use std::collections::BTreeSet;
+use multi_launcher::file_transfer::{MAX_RECYCLE_SELECTION, RecycleReport, recycle_downloads};
 use multi_launcher::batch_rename::ExplicitDirectoryRoot;
 
 const PAGE_SIZE: usize = 100;
+const RECYCLE_PAGE_SIZE: usize = 50;
+
+struct RecycleConfirmation {
+    generation: u64,
+    revision: u64,
+    entries: Vec<EntrySnapshot>,
+    host: NativeWindow,
+    page: usize,
+}
+
+#[derive(Clone)]
+struct ReviewReceipt {
+    owner: EntityId,
+    generation: u64,
+    revision: u64,
+    entries: Vec<EntrySnapshot>,
+}
+
+enum DownloadsMutation {
+    Rename(EntrySnapshot, TransferLeaf),
+    Review(Vec<EntrySnapshot>, bool),
+}
+
+fn recycle_page_count(count: usize) -> Option<usize> {
+    (1..=MAX_RECYCLE_SELECTION)
+        .contains(&count)
+        .then(|| count.div_ceil(RECYCLE_PAGE_SIZE))
+}
+
+fn restored_selection(scan: &Scan, entries: &[EntrySnapshot]) -> BTreeSet<usize> {
+    let expected: std::collections::HashMap<_, _> = entries.iter()
+        .map(|entry| (entry.path(), entry)).collect();
+    scan.rows().iter().enumerate().filter_map(|(index, row)| {
+        expected.get(&row.entry().path())
+            .is_some_and(|entry| *entry == row.entry()).then_some(index)
+    }).collect()
+}
+
+impl RecycleConfirmation {
+    fn is_current(
+        &self,
+        open: bool,
+        generation: u64,
+        revision: u64,
+        host: Option<NativeWindow>,
+        entries: Option<&[EntrySnapshot]>,
+    ) -> bool {
+        open && self.generation == generation && self.revision == revision
+            && host == Some(self.host) && entries == Some(self.entries.as_slice())
+    }
+}
 
 fn current_row(
     open: bool,
@@ -189,6 +242,8 @@ pub(super) struct DownloadsTriageView {
     scan: Option<Arc<Scan>>,
     status: String,
     selected: Option<usize>,
+    recycle_selected: BTreeSet<usize>,
+    recycle_confirmation: Option<RecycleConfirmation>,
     page: usize,
     skipped_page: usize,
     scroll: ScrollHandle,
@@ -202,7 +257,7 @@ pub(super) struct DownloadsTriageView {
     preferences_write: Arc<std::sync::Mutex<()>>,
     mutation: Option<ScanCancellation>,
     rename_edit: Option<(InspectReceipt, Entity<InputState>)>,
-    restore_selection: Option<PathBuf>,
+    restore_selection: Vec<EntrySnapshot>,
     mutation_notice: Option<String>,
     now: Option<i64>,
 }
@@ -233,6 +288,8 @@ impl DownloadsTriageView {
             scan: None,
             status: String::new(),
             selected: None,
+            recycle_selected: BTreeSet::new(),
+            recycle_confirmation: None,
             page: 0,
             skipped_page: 0,
             scroll: ScrollHandle::new(),
@@ -246,7 +303,7 @@ impl DownloadsTriageView {
             preferences_write: Arc::new(std::sync::Mutex::new(())),
             mutation: None,
             rename_edit: None,
-            restore_selection: None,
+            restore_selection: Vec::new(),
             mutation_notice: None,
             now: None,
         }
@@ -282,6 +339,7 @@ impl DownloadsTriageView {
 
     fn retire_inspect(&mut self) {
         self.rename_edit = None;
+        self.recycle_confirmation = None;
         self.inspect_owner.retire();
         self.selection_revision = self.selection_revision.wrapping_add(1).max(1);
         self.inspect_error = None;
@@ -292,10 +350,11 @@ impl DownloadsTriageView {
     }
 
     fn receipt(&self, owner: EntityId) -> Option<InspectReceipt> {
-        if self.mutation.is_some() {
+        if self.mutation.is_some() || self.recycle_selected.len() != 1 {
             return None;
         }
         let index = self.selected?;
+        if !self.recycle_selected.contains(&index) { return None; }
         if !current_row(
             self.open,
             self.generation,
@@ -316,7 +375,8 @@ impl DownloadsTriageView {
     }
 
     pub fn receipt_is_current(&self, receipt: &InspectReceipt, owner: EntityId) -> bool {
-        self.mutation.is_none() && receipt.owner == owner
+        self.mutation.is_none() && self.recycle_selected.len() == 1
+            && self.recycle_selected.contains(&receipt.index) && receipt.owner == owner
             && inspect_selection_current(
                 self.open,
                 self.generation,
@@ -442,6 +502,7 @@ impl DownloadsTriageView {
 
     fn retire(&mut self) {
         self.retire_inspect();
+        self.recycle_selected.clear();
         self.generation = self.generation.wrapping_add(1).max(1);
         if let Some(cancel) = self.cancellation.take() {
             cancel.cancel();
@@ -455,6 +516,7 @@ impl DownloadsTriageView {
 
     pub fn shutdown(&mut self) {
         self.open = false;
+        self.restore_selection.clear();
         if let Some(cancel) = &self.mutation {
             cancel.cancel();
         }
@@ -515,9 +577,10 @@ impl DownloadsTriageView {
                 this.cancellation = None;
                 match result {
                     Ok(scan) => {
-                        if let Some(path) = this.restore_selection.take() {
-                            this.selected = scan.rows().iter().position(|row| row.entry().path() == path);
-                        }
+                        this.recycle_selected = restored_selection(&scan, &std::mem::take(&mut this.restore_selection));
+                        this.selected = if this.recycle_selected.len() == 1 {
+                            this.recycle_selected.first().copied()
+                        } else { None };
                         let completion = match scan.completion() {
                             DownloadsScanCompletion::Complete => "Complete".to_owned(),
                             DownloadsScanCompletion::Limited => "Limited".to_owned(),
@@ -535,7 +598,10 @@ impl DownloadsTriageView {
                             .and_then(|s| s.checked_mul(10_000_000))
                             .and_then(|n| i64::try_from(n).ok());
                     }
-                    Err(error) => this.status = format!("Scan failed: {error:#}"),
+                    Err(error) => {
+                        this.restore_selection.clear();
+                        this.status = format!("Scan failed: {error:#}");
+                    }
                 }
                 cx.notify();
             });
@@ -544,17 +610,151 @@ impl DownloadsTriageView {
         cx.notify();
     }
 
+    fn selected_entries(&self) -> Option<Vec<EntrySnapshot>> {
+        if !self.open || self.recycle_selected.is_empty() { return None; }
+        let scan = self.scan.as_ref()?;
+        self.recycle_selected.iter()
+            .map(|index| scan.rows().get(*index).map(|row| row.entry().clone()))
+            .collect()
+    }
+
+    fn recycle_entries(&self) -> Option<Vec<EntrySnapshot>> {
+        recycle_page_count(self.recycle_selected.len())?;
+        self.selected_entries()
+    }
+
+    fn review_receipt(&self, owner: EntityId) -> Option<ReviewReceipt> {
+        if self.mutation.is_some() { return None; }
+        Some(ReviewReceipt {
+            owner, generation: self.generation, revision: self.selection_revision,
+            entries: self.selected_entries()?,
+        })
+    }
+
+    fn review_is_current(&self, receipt: &ReviewReceipt, owner: EntityId) -> bool {
+        receipt.owner == owner && receipt.generation == self.generation
+            && receipt.revision == self.selection_revision
+            && self.selected_entries().as_deref() == Some(receipt.entries.as_slice())
+    }
+
+    fn toggle_recycle(&mut self, index: usize, generation: u64, cx: &mut Context<Self>) {
+        if self.mutation.is_some() || !current_row(self.open, self.generation, generation, index, self.visible()) {
+            return;
+        }
+        self.retire_inspect();
+        if !self.recycle_selected.remove(&index) {
+            self.recycle_selected.insert(index);
+        }
+        self.selected = if self.recycle_selected.len() == 1 {
+            self.recycle_selected.first().copied()
+        } else { None };
+        cx.notify();
+    }
+
+    fn select_row(&mut self, index: usize, generation: u64, cx: &mut Context<Self>) {
+        if self.mutation.is_some() || !current_row(self.open, self.generation, generation, index, self.visible()) {
+            return;
+        }
+        if self.recycle_selected.len() == 1 && self.recycle_selected.contains(&index) { return; }
+        self.retire_inspect();
+        self.recycle_selected.clear();
+        self.recycle_selected.insert(index);
+        self.selected = Some(index);
+        cx.notify();
+    }
+
+    fn review_recycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+            || !window.is_window_active() || !inspect_modal_clear(window, cx)
+        {
+            return;
+        }
+        let Ok(Some(host)) = checked_native_window(window) else { return; };
+        let Some(entries) = self.recycle_entries() else { return; };
+        self.selection_revision = self.selection_revision.wrapping_add(1).max(1);
+        self.recycle_confirmation = Some(RecycleConfirmation {
+            generation: self.generation,
+            revision: self.selection_revision,
+            entries,
+            host,
+            page: 0,
+        });
+        cx.notify();
+    }
+
+    fn confirm_recycle(&mut self, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() || !inspect_modal_clear(window, cx)
+            || self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+        {
+            return;
+        }
+        if !self.recycle_confirmation.as_ref().is_some_and(|current| current.revision == revision) {
+            return;
+        }
+        let Some(confirmation) = self.recycle_confirmation.take() else { return; };
+        let entries = self.recycle_entries();
+        if !confirmation.is_current(self.open, self.generation, self.selection_revision,
+            checked_native_window(window).ok().flatten(), entries.as_deref()) {
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self.admission.admit() else { return; };
+        let cancellation = ScanCancellation::new();
+        let worker_cancel = cancellation.clone();
+        self.mutation = Some(cancellation);
+        self.retire_inspect();
+        self.mutation_notice = None;
+        self.status = "Sending selected items to Recycle Bin…".into();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            recycle_downloads(&confirmation.entries, confirmation.host.identity.hwnd, &worker_cancel)
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result: anyhow::Result<RecycleReport> = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.mutation = None;
+                view.mutation_notice = Some(match result {
+                    Ok(report) => {
+                        let mut notice = format!("Recycled {} of {} attempted items.{}", report.recycled, report.attempted,
+                            if report.stopped { " Operation stopped." } else { "" });
+                        for (path, issue) in report.issues {
+                            notice.push_str(&format!("\n{}: {issue}", path.display()));
+                        }
+                        notice
+                    }
+                    Err(error) => format!("Recycle Bin request failed: {error:#}. Refresh to check the folder."),
+                });
+                if view.open { view.refresh(cx); }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn run_mutation(
         &mut self,
-        receipt: InspectReceipt,
-        rename: Option<TransferLeaf>,
-        reviewed: bool,
+        mutation: DownloadsMutation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let current = match &mutation {
+            DownloadsMutation::Rename(entry, _) => self.selected_entries().is_some_and(|entries| entries.as_slice() == std::slice::from_ref(entry)),
+            DownloadsMutation::Review(_, _) => false,
+        };
+        if !current { return; }
+        self.start_mutation(mutation, window, cx);
+    }
+
+    fn run_review(&mut self, receipt: ReviewReceipt, reviewed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.review_is_current(&receipt, cx.entity_id()) { return; }
+        self.start_mutation(DownloadsMutation::Review(receipt.entries, reviewed), window, cx);
+    }
+
+    fn start_mutation(&mut self, mutation: DownloadsMutation, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() || window.has_active_dialog(cx)
             || self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
-            || self.inspect_cancel.is_some() || !self.receipt_is_current(&receipt, cx.entity_id())
+            || self.inspect_cancel.is_some() || window.has_active_prompt()
         {
             return;
         }
@@ -567,32 +767,34 @@ impl DownloadsTriageView {
         self.status = "Updating Downloads…".into();
         let profile = self.profile.clone();
         let write = self.preferences_write.clone();
-        let entry = receipt.entry;
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let _write = write.lock().map_err(|_| anyhow::anyhow!("Downloads preferences are unavailable."))?;
-            if let Some(leaf) = rename {
+            match mutation {
+            DownloadsMutation::Rename(entry, leaf) => {
                 let path = rename_downloads_entry(&entry, &leaf, &worker_cancel)?;
-                Ok((format!("Renamed to {}.", path.display()), None))
-            } else {
-                let path = entry.path();
-                set_profile_reviewed(&profile, &[entry], reviewed, &worker_cancel)?;
-                Ok((if reviewed { "Marked reviewed." } else { "Marked unreviewed." }.to_owned(), Some(path)))
+                Ok((format!("Renamed to {}.", path.display()), Vec::new()))
+            }
+            DownloadsMutation::Review(entries, reviewed) => {
+                set_profile_reviewed(&profile, &entries, reviewed, &worker_cancel)?;
+                Ok((if reviewed { "Marked reviewed." } else { "Marked unreviewed." }.to_owned(), entries))
+            }
             }
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let result: anyhow::Result<(String, Option<PathBuf>)> = task.await;
+            let result: anyhow::Result<(String, Vec<EntrySnapshot>)> = task.await;
             let _ = weak.update(cx, |view, cx| {
                 view.mutation = None;
                 match result {
-                    Ok((notice, path)) => {
+                    Ok((notice, entries)) => {
                         view.mutation_notice = Some(notice);
-                        view.restore_selection = path;
+                        if view.open { view.restore_selection = entries; }
+                        else { view.restore_selection.clear(); }
                     }
                     Err(error) => {
                         view.mutation_notice = Some(format!("Downloads update failed: {error:#}. Refresh to check the current folder."));
-                        view.restore_selection = None;
+                        view.restore_selection.clear();
                     }
                 }
                 if view.open {
@@ -631,7 +833,9 @@ impl DownloadsTriageView {
         }
         let name = input.read(cx).value().to_string();
         match TransferLeaf::new(std::ffi::OsStr::new(&name)) {
-            Ok(leaf) => self.run_mutation(receipt, Some(leaf), false, window, cx),
+            Ok(leaf) if self.receipt_is_current(&receipt, cx.entity_id()) =>
+                self.run_mutation(DownloadsMutation::Rename(receipt.entry, leaf), window, cx),
+            Ok(_) => {},
             Err(error) => {
                 self.mutation_notice = Some(format!("Invalid name: {error}"));
                 cx.notify();
@@ -758,6 +962,7 @@ impl Render for DownloadsTriageView {
             .is_none()
             .then(|| self.receipt(cx.entity_id()))
             .flatten();
+        let review_receipt = self.review_receipt(cx.entity_id());
         let zip_receipt = inspect_receipt.as_ref().filter(|receipt| is_zip(&receipt.entry)).cloned();
         let visible = self.rows();
         let count = visible.len();
@@ -810,27 +1015,18 @@ impl Render for DownloadsTriageView {
                         .accessibility_label(format!("Downloads entry: {label}"))
                         .label(label)
                         .tab_stop(true)
-                        .selected(self.selected == Some(index))
+                        .selected(self.recycle_selected.contains(&index))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if current_row(
-                                this.open,
-                                this.generation,
-                                generation,
-                                index,
-                                this.visible(),
-                            ) && this
-                                .scan
-                                .as_ref()
-                                .is_some_and(|scan| index < scan.rows().len())
-                            {
-                                if this.selected != Some(index) {
-                                    this.retire_inspect();
-                                    this.selected = Some(index);
-                                    cx.notify();
-                                }
-                            }
+                            this.select_row(index, generation, cx);
                         }));
-                        div().flex_shrink_0().child(Label::new(group.clone())).child(button)
+                        let marked = self.recycle_selected.contains(&index);
+                        div().flex_shrink_0()
+                            .child(Button::new(SharedString::from(format!("downloads-recycle-select-{generation}-{index}")))
+                                .label(if marked { "✓" } else { "+" })
+                                .accessibility_label(format!("Select Downloads entry: {}", row.entry().path().display()))
+                                .selected(marked)
+                                .on_click(cx.listener(move |view, _, _, cx| view.toggle_recycle(index, generation, cx))))
+                            .child(Label::new(group.clone())).child(button)
                     })
                     .collect::<Vec<_>>()
             })
@@ -907,23 +1103,27 @@ impl Render for DownloadsTriageView {
             )
             .child(
                 div().flex().flex_wrap().gap_2()
+                    .child(Button::new("downloads-triage-recycle").label(format!("Recycle selected ({})…", self.recycle_selected.len())).tab_stop(true)
+                        .disabled(self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+                            || recycle_page_count(self.recycle_selected.len()).is_none())
+                        .on_click(cx.listener(|view, _, window, cx| view.review_recycle(window, cx))))
                     .child(Button::new("downloads-triage-reviewed").label("Mark reviewed").tab_stop(true)
-                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                        .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
                         .on_click(cx.listener({
-                            let receipt = inspect_receipt.clone();
+                            let receipt = review_receipt.clone();
                             move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
-                                    view.run_mutation(receipt, None, true, window, cx);
+                                    view.run_review(receipt, true, window, cx);
                                 }
                             }
                         })))
                     .child(Button::new("downloads-triage-unreviewed").label("Mark unreviewed").tab_stop(true)
-                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                        .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
                         .on_click(cx.listener({
-                            let receipt = inspect_receipt.clone();
+                            let receipt = review_receipt.clone();
                             move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
-                                    view.run_mutation(receipt, None, false, window, cx);
+                                    view.run_review(receipt, false, window, cx);
                                 }
                             }
                         })))
@@ -938,6 +1138,41 @@ impl Render for DownloadsTriageView {
                             }
                         })))
             )
+            .children(self.recycle_confirmation.as_ref().map(|confirmation| {
+                let revision = confirmation.revision;
+                let page = confirmation.page;
+                let pages = recycle_page_count(confirmation.entries.len()).unwrap_or(1);
+                let paths = confirmation.entries.iter().skip(page * RECYCLE_PAGE_SIZE).take(RECYCLE_PAGE_SIZE)
+                    .map(|entry| Label::new(entry.path().display().to_string())).collect::<Vec<_>>();
+                div().flex().flex_col().gap_2()
+                    .child(Label::new(format!("Send {} selected items to Recycle Bin? Page {} of {}",
+                        confirmation.entries.len(), page + 1, pages)))
+                    .children(paths)
+                    .child(div().flex().gap_2()
+                        .child(Button::new("downloads-recycle-prev").label("Previous").disabled(page == 0)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
+                                    current.page = current.page.saturating_sub(1);
+                                    cx.notify();
+                                }
+                            })))
+                        .child(Button::new("downloads-recycle-next").label("Next").disabled(page + 1 >= pages)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
+                                    current.page = (current.page + 1).min(pages - 1);
+                                    cx.notify();
+                                }
+                            })))
+                        .child(Button::new("downloads-recycle-cancel").label("Cancel")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.recycle_confirmation.as_ref().is_some_and(|c| c.revision == revision) {
+                                    view.recycle_confirmation = None;
+                                    cx.notify();
+                                }
+                            })))
+                        .child(Button::new("downloads-recycle-confirm").label("Send to Recycle Bin")
+                            .on_click(cx.listener(move |view, _, window, cx| view.confirm_recycle(revision, window, cx)))))
+            }))
             .children(self.rename_edit.as_ref().map(|(receipt, input)| {
                 let receipt = receipt.clone();
                 let input = input.clone();
@@ -1242,6 +1477,58 @@ mod tests {
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
 
     #[test]
+    fn downloads_recycle_confirmation_pages_respect_selection_limit() {
+        use super::recycle_page_count;
+        assert_eq!(recycle_page_count(0), None);
+        assert_eq!(recycle_page_count(50), Some(1));
+        assert_eq!(recycle_page_count(51), Some(2));
+        assert_eq!(recycle_page_count(128), Some(3));
+        assert_eq!(recycle_page_count(129), None);
+    }
+
+    #[test]
+    fn downloads_recycle_confirmation_rejects_retired_selection_and_host() {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.txt");
+        std::fs::write(&path, b"fixture").unwrap();
+        let entry = multi_launcher::file_transfer::inspect_source(&path, &ScanCancellation::new()).unwrap();
+        let host = NativeWindow {
+            identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 },
+        };
+        let confirmation = RecycleConfirmation {
+            generation: 4, revision: 5, entries: vec![entry.clone()], host, page: 0,
+        };
+        assert!(confirmation.is_current(true, 4, 5, Some(host), Some(std::slice::from_ref(&entry))));
+        assert!(!confirmation.is_current(false, 4, 5, Some(host), Some(std::slice::from_ref(&entry))));
+        assert!(!confirmation.is_current(true, 6, 5, Some(host), Some(std::slice::from_ref(&entry))));
+        assert!(!confirmation.is_current(true, 4, 6, Some(host), Some(std::slice::from_ref(&entry))));
+        assert!(!confirmation.is_current(true, 4, 5, None, Some(std::slice::from_ref(&entry))));
+        assert!(!confirmation.is_current(true, 4, 5, Some(host), Some(&[])));
+    }
+
+    #[test]
+    fn downloads_review_refresh_restores_only_unchanged_snapshots() {
+        use super::*;
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        std::fs::write(root.path().join("unchanged.txt"), b"one").unwrap();
+        std::fs::write(root.path().join("changed.txt"), b"two").unwrap();
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let before = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        let entries: Vec<_> = before.rows().iter().map(|row| row.entry().clone()).collect();
+        std::fs::write(root.path().join("changed.txt"), b"different length").unwrap();
+        std::fs::write(root.path().join("new.txt"), b"new").unwrap();
+        let after = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        let restored = restored_selection(&after, &entries);
+        assert_eq!(restored.len(), 1);
+        let index = *restored.first().unwrap();
+        assert_eq!(after.rows()[index].entry().leaf().as_os_str(), "unchanged.txt");
+    }
+
+    #[test]
     fn downloads_triage_hosted_rename_rejects_retired_confirmation_and_occupied_name() {
         use super::*;
 
@@ -1253,6 +1540,7 @@ mod tests {
         set_profile_root(&profile, Some(root.path())).unwrap();
         let scan = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
         let index = scan.rows().iter().position(|row| row.entry().leaf().as_os_str() == "alpha.txt").unwrap();
+        let other = scan.rows().iter().position(|row| row.entry().leaf().as_os_str() == "occupied.txt").unwrap();
         let entry = scan.rows()[index].entry().clone();
         let mut app = gpui_test::TestAppContext::single();
         app.update(gpui_kit::init);
@@ -1269,7 +1557,14 @@ mod tests {
             view.open = true;
             view.generation = 1;
             view.scan = Some(Arc::new(scan));
-            view.selected = Some(index);
+            view.select_row(index, 1, cx);
+            view.toggle_recycle(other, 1, cx);
+            let review = view.review_receipt(cx.entity_id()).expect("batch review receipt");
+            assert_eq!(review.entries.len(), 2);
+            assert!(view.review_is_current(&review, cx.entity_id()));
+            assert!(view.receipt(cx.entity_id()).is_none());
+            view.toggle_recycle(other, 1, cx);
+            assert!(!view.review_is_current(&review, cx.entity_id()));
             let receipt = view.receipt(cx.entity_id()).unwrap();
             view.begin_rename(receipt.clone(), window, cx);
             let (_, input) = view.rename_edit.clone().expect("rename confirmation");

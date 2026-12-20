@@ -14,7 +14,7 @@ use crate::hotfolder::{
 use crate::mkmacro::MkMacroDocument;
 use crate::platform::app_data::AppDataRoot;
 use crate::universal_actions::{ActionResolutionContext, ActionSurface, ResolvedActionTarget};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,13 +29,13 @@ const MAX_PENDING_ENABLE_PREVIEWS: usize = 16;
 const DRIVER_IDLE_TICK: Duration = Duration::from_millis(80);
 
 #[derive(Clone)]
-pub(crate) struct HotFolderCapabilityInputs {
-    pub(crate) launcher_targets: Vec<ResolvedActionTarget>,
-    pub(crate) mkmacro_document: MkMacroDocument,
+pub struct HotFolderCapabilityInputs {
+    pub launcher_targets: Vec<ResolvedActionTarget>,
+    pub mkmacro_document: MkMacroDocument,
 }
 
 impl HotFolderCapabilityInputs {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             launcher_targets: Vec::new(),
             mkmacro_document: MkMacroDocument::default(),
@@ -75,7 +75,7 @@ impl HotFolderCapabilityInputs {
         operation(context)
     }
 
-    pub(crate) fn evaluate_rule(
+    pub fn evaluate_rule(
         &self,
         rule: &HotFolderRule,
         adapter: &dyn crate::hotfolder::HotFolderExternalActionAdapter,
@@ -88,39 +88,40 @@ impl HotFolderCapabilityInputs {
 }
 
 #[derive(Clone)]
-pub(crate) struct HotFolderEnablePreview {
-    pub(crate) request_id: u64,
-    pub(crate) rule: HotFolderRule,
-    pub(crate) expected_revision: u64,
-    pub(crate) resulting_revision: u64,
-    pub(crate) fingerprint: ConfigurationFingerprint,
-    pub(crate) capability: ActionCapability,
+pub struct HotFolderEnablePreview {
+    pub request_id: u64,
+    pub rule: HotFolderRule,
+    pub expected_revision: u64,
+    pub resulting_revision: u64,
+    pub fingerprint: ConfigurationFingerprint,
+    pub capability: ActionCapability,
 }
 
 #[derive(Clone)]
-pub(crate) struct HotFolderDriverAcknowledgement {
-    pub(crate) request_id: u64,
-    pub(crate) result: Result<(), String>,
+pub struct HotFolderDriverAcknowledgement {
+    pub request_id: u64,
+    pub result: Result<(), String>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct HotFolderDriverSnapshot {
-    pub(crate) plugin_enabled: bool,
-    pub(crate) loaded: bool,
-    pub(crate) running: bool,
-    pub(crate) paused: bool,
-    pub(crate) admission_blocked: bool,
-    pub(crate) store: Option<crate::hotfolder::HotFolderRulesSnapshot>,
-    pub(crate) runtime: Option<HotFolderRuntimeSnapshot>,
-    pub(crate) execution: Option<HotFolderExecutionSnapshot>,
-    pub(crate) execution_progress: HotFolderExecutionProgress,
-    pub(crate) error: Option<String>,
-    pub(crate) acknowledgements: VecDeque<HotFolderDriverAcknowledgement>,
-    pub(crate) enable_previews: VecDeque<HotFolderEnablePreview>,
+pub struct HotFolderDriverSnapshot {
+    pub plugin_enabled: bool,
+    pub loaded: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub admission_blocked: bool,
+    pub store: Option<crate::hotfolder::HotFolderRulesSnapshot>,
+    pub runtime: Option<HotFolderRuntimeSnapshot>,
+    pub execution: Option<HotFolderExecutionSnapshot>,
+    pub execution_progress: HotFolderExecutionProgress,
+    pub error: Option<String>,
+    pub acknowledgements: VecDeque<HotFolderDriverAcknowledgement>,
+    pub enable_previews: VecDeque<HotFolderEnablePreview>,
 }
 
 enum DriverOperation {
     EnsureLoaded,
+    Reload,
     Start,
     Stop,
     SaveNew {
@@ -168,14 +169,23 @@ struct DriverRequest {
 struct DriverControlAdmissionState {
     restart_reserved: bool,
     pending_requests: usize,
+    in_flight: HashSet<u64>,
 }
 
-struct DriverRequestPermit(Arc<Mutex<DriverControlAdmissionState>>);
+struct DriverRequestPermit(Arc<Mutex<DriverControlAdmissionState>>, Option<u64>);
+
+impl DriverRequestPermit {
+    fn bind(&mut self, request_id: u64) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).in_flight.insert(request_id);
+        self.1 = Some(request_id);
+    }
+}
 
 impl Drop for DriverRequestPermit {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.lock() {
             state.pending_requests = state.pending_requests.saturating_sub(1);
+            if let Some(id) = self.1 { state.in_flight.remove(&id); }
         }
     }
 }
@@ -191,11 +201,11 @@ impl Drop for HotFolderRestartReservationInner {
 }
 
 #[derive(Clone)]
-pub(crate) struct HotFolderRestartReservation(Arc<HotFolderRestartReservationInner>);
+pub struct HotFolderRestartReservation(Arc<HotFolderRestartReservationInner>);
 
 /// A persistent bounded control surface. Closing the dialog does not stop or
 /// recreate this driver.
-pub(crate) struct HotFolderRuntimeDriver {
+pub struct HotFolderRuntimeDriver {
     sender: SyncSender<DriverRequest>,
     snapshot: Arc<RwLock<HotFolderDriverSnapshot>>,
     next_request_id: AtomicU64,
@@ -208,12 +218,18 @@ pub(crate) struct HotFolderRuntimeDriver {
     control_admission: Arc<Mutex<DriverControlAdmissionState>>,
 }
 
+pub enum HotFolderRequestStatus {
+    Pending,
+    Completed(HotFolderDriverSnapshot),
+    OutcomeUnavailable(HotFolderDriverSnapshot),
+}
+
 impl HotFolderRuntimeDriver {
     /// Construct the app-owned driver state without starting its worker.
     /// Requests fail through the same disconnected-channel path used when a
     /// live driver has shut down, while reads retain a valid empty snapshot.
     #[cfg(test)]
-    pub(crate) fn dormant(data_root: AppDataRoot) -> Self {
+    pub fn dormant(data_root: AppDataRoot) -> Self {
         let repair_store = crate::hotfolder::HotFolderRulesStore::new(&data_root);
         let (sender, receiver) = mpsc::sync_channel(DRIVER_QUEUE_CAPACITY);
         drop(receiver);
@@ -231,14 +247,22 @@ impl HotFolderRuntimeDriver {
         }
     }
 
-    pub(crate) fn new(
+    pub fn new(
         data_root: AppDataRoot,
         adapter: Arc<dyn crate::hotfolder::HotFolderExternalActionAdapter>,
     ) -> Self {
         Self::new_with_optional_activity(data_root, adapter, None, None)
     }
 
-    pub(crate) fn new_with_activity(
+    pub fn new_with_activity(
+        data_root: AppDataRoot,
+        adapter: Arc<dyn crate::hotfolder::HotFolderExternalActionAdapter>,
+        activity_center: crate::activity::ActivityCenter,
+    ) -> Self {
+        Self::new_with_optional_activity(data_root, adapter, Some(activity_center), None)
+    }
+
+    pub(crate) fn new_with_activity_and_inbox(
         data_root: AppDataRoot,
         adapter: Arc<dyn crate::hotfolder::HotFolderExternalActionAdapter>,
         activity_center: crate::activity::ActivityCenter,
@@ -291,16 +315,16 @@ impl HotFolderRuntimeDriver {
         }
     }
 
-    pub(crate) fn repair_store_handle(&self) -> crate::hotfolder::HotFolderRulesStore {
+    pub fn repair_store_handle(&self) -> crate::hotfolder::HotFolderRulesStore {
         self.repair_store.clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn has_workers_for_test(&self) -> bool {
+    pub fn has_workers_for_test(&self) -> bool {
         self.worker.is_some() || self.reaper.is_some()
     }
 
-    pub(crate) fn snapshot(&self) -> HotFolderDriverSnapshot {
+    pub fn snapshot(&self) -> HotFolderDriverSnapshot {
         let mut snapshot = self
             .snapshot
             .read()
@@ -311,7 +335,7 @@ impl HotFolderRuntimeDriver {
         snapshot
     }
 
-    pub(crate) fn checked_snapshot(&self) -> Result<HotFolderDriverSnapshot, String> {
+    pub fn checked_snapshot(&self) -> Result<HotFolderDriverSnapshot, String> {
         let mut snapshot = self
             .snapshot
             .read()
@@ -322,7 +346,23 @@ impl HotFolderRuntimeDriver {
         Ok(snapshot)
     }
 
-    pub(crate) fn reserve_frontend_restart(
+    /// Distinguish a live request from an acknowledgement that has been evicted
+    /// or a worker that exited before publishing its result.
+    pub fn request_status(&self, request_id: u64) -> Result<HotFolderRequestStatus, String> {
+        let admission = self.control_admission.lock()
+            .map_err(|_| "Hot Folder control admission is unavailable".to_owned())?;
+        let snapshot = self.checked_snapshot()?;
+        if snapshot.acknowledgements.iter().any(|ack| ack.request_id == request_id) {
+            Ok(HotFolderRequestStatus::Completed(snapshot))
+        } else if admission.in_flight.contains(&request_id)
+            && self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            Ok(HotFolderRequestStatus::Pending)
+        } else {
+            Ok(HotFolderRequestStatus::OutcomeUnavailable(snapshot))
+        }
+    }
+
+    pub fn reserve_frontend_restart(
         &self,
     ) -> Result<HotFolderRestartReservation, String> {
         let mut admission = self
@@ -368,19 +408,23 @@ impl HotFolderRuntimeDriver {
         Ok(reservation)
     }
 
-    pub(crate) fn ensure_loaded(&self) -> Result<u64, &'static str> {
+    pub fn ensure_loaded(&self) -> Result<u64, &'static str> {
         self.submit(DriverOperation::EnsureLoaded, None)
     }
 
-    pub(crate) fn start(&self, inputs: HotFolderCapabilityInputs) -> Result<u64, &'static str> {
+    pub fn reload(&self, inputs: HotFolderCapabilityInputs) -> Result<u64, &'static str> {
+        self.submit_blocking(DriverOperation::Reload, Some(inputs), false)
+    }
+
+    pub fn start(&self, inputs: HotFolderCapabilityInputs) -> Result<u64, &'static str> {
         self.submit(DriverOperation::Start, Some(inputs))
     }
 
-    pub(crate) fn stop(&self) -> Result<u64, &'static str> {
+    pub fn stop(&self) -> Result<u64, &'static str> {
         self.submit_blocking(DriverOperation::Stop, None, false)
     }
 
-    pub(crate) fn save_new(
+    pub fn save_new(
         &self,
         expected_revision: u64,
         rule: HotFolderRule,
@@ -396,7 +440,7 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn save_edit(
+    pub fn save_edit(
         &self,
         expected_revision: u64,
         rule: HotFolderRule,
@@ -412,7 +456,7 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn delete(
+    pub fn delete(
         &self,
         expected_revision: u64,
         rule_id: RuleId,
@@ -428,7 +472,7 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn prepare_enable(
+    pub fn prepare_enable(
         &self,
         expected_revision: u64,
         rule_id: RuleId,
@@ -443,7 +487,7 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn confirm_enable(
+    pub fn confirm_enable(
         &self,
         preview_id: u64,
         confirmation: StrongActionConfirmation,
@@ -458,11 +502,11 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn cancel_enable(&self, preview_id: u64) -> Result<u64, &'static str> {
+    pub fn cancel_enable(&self, preview_id: u64) -> Result<u64, &'static str> {
         self.submit(DriverOperation::CancelEnable { preview_id }, None)
     }
 
-    pub(crate) fn disable(
+    pub fn disable(
         &self,
         expected_revision: u64,
         rule_id: RuleId,
@@ -478,15 +522,15 @@ impl HotFolderRuntimeDriver {
         )
     }
 
-    pub(crate) fn pause(&self) -> Result<u64, &'static str> {
+    pub fn pause(&self) -> Result<u64, &'static str> {
         self.submit_blocking(DriverOperation::Pause, None, false)
     }
 
-    pub(crate) fn resume(&self, inputs: HotFolderCapabilityInputs) -> Result<u64, &'static str> {
+    pub fn resume(&self, inputs: HotFolderCapabilityInputs) -> Result<u64, &'static str> {
         self.submit(DriverOperation::Resume, Some(inputs))
     }
 
-    pub(crate) fn clear_history(&self) -> Result<u64, &'static str> {
+    pub fn clear_history(&self) -> Result<u64, &'static str> {
         self.submit(DriverOperation::ClearHistory, None)
     }
 
@@ -534,7 +578,7 @@ impl HotFolderRuntimeDriver {
             .pending_requests
             .checked_add(1)
             .ok_or("Hot Folder control request count is exhausted")?;
-        Ok(DriverRequestPermit(Arc::clone(&self.control_admission)))
+        Ok(DriverRequestPermit(Arc::clone(&self.control_admission), None))
     }
 
     fn submit_with_gate(
@@ -543,7 +587,7 @@ impl HotFolderRuntimeDriver {
         inputs: Option<HotFolderCapabilityInputs>,
         gate_generation: u64,
         restore_admission_on_error: bool,
-        permit: DriverRequestPermit,
+        mut permit: DriverRequestPermit,
     ) -> Result<u64, &'static str> {
         let request_id = match self.next_request_id.try_update(
             Ordering::Relaxed,
@@ -560,6 +604,7 @@ impl HotFolderRuntimeDriver {
                 return Err("Hot Folder request ID space is exhausted");
             }
         };
+        permit.bind(request_id);
         match self.sender.try_send(DriverRequest {
             request_id,
             gate_generation,
@@ -586,7 +631,7 @@ impl HotFolderRuntimeDriver {
         }
     }
 
-    pub(crate) fn shutdown_and_reap(&mut self) {
+    pub fn shutdown_and_reap(&mut self) {
         self.execution_control.block_admission();
         self.shutdown_requested.store(true, Ordering::Release);
         if self.worker.is_none() {
@@ -623,7 +668,7 @@ impl HotFolderRuntimeDriver {
         }
     }
 
-    pub(crate) fn shutdown_for_frontend_restart(&mut self) -> Result<(), String> {
+    pub fn shutdown_for_frontend_restart(&mut self) -> Result<(), String> {
         let admission = self
             .control_admission
             .lock()
@@ -665,7 +710,7 @@ impl HotFolderRuntimeDriver {
         join_hotfolder_worker(worker)
     }
 
-    pub(crate) fn join_reaper(&mut self) -> Result<(), String> {
+    pub fn join_reaper(&mut self) -> Result<(), String> {
         if let Some(reaper) = self.reaper.take() {
             return reaper
                 .join()
@@ -978,6 +1023,7 @@ fn driver_main(
         };
         match receiver.recv_timeout(wait) {
             Ok(request) => {
+                let preserve_error = matches!(&request.operation, DriverOperation::EnsureLoaded);
                 if let Some(next_inputs) = request.inputs {
                     inputs = next_inputs;
                 }
@@ -1008,7 +1054,8 @@ fn driver_main(
                     control.allow_admission_if_unchanged(gate_generation);
                 }
                 match &result {
-                    Ok(()) => last_error = None,
+                    Ok(()) if !preserve_error => last_error = None,
+                    Ok(()) => {}
                     Err(message) => last_error = Some(message.clone()),
                 }
                 acknowledgements.push_back(HotFolderDriverAcknowledgement {
@@ -1115,8 +1162,30 @@ fn process_operation(
             ensure_store_loaded(store, store_loaded, load_diagnostic);
             Ok(())
         }
+        DriverOperation::Reload => {
+            pending_enables.clear();
+            let report = store.load();
+            *load_diagnostic = report.diagnostic.clone();
+            let valid = matches!(report.status,
+                crate::hotfolder::HotFolderLoadStatus::Missing
+                | crate::hotfolder::HotFolderLoadStatus::Loaded
+                | crate::hotfolder::HotFolderLoadStatus::LoadedWithQuarantinedRows);
+            *store_loaded = valid;
+            let result = if valid {
+                reconcile_after_edit(&report.snapshot, inputs, adapter.as_ref(), control, watcher, engine, *paused, control_gate)
+            } else {
+                Err(report.diagnostic.unwrap_or_else(|| "Hot Folder rules could not be reloaded".into()))
+            };
+            if result.is_err() {
+                if let Some(watcher) = watcher.as_mut() { let _ = watcher.pause(); }
+                if let Some(engine) = engine.as_ref() { engine.pause_after_admission_closed(); }
+                if *plugin_enabled { *paused = true; }
+            }
+            result
+        }
         DriverOperation::Start => {
             ensure_store_loaded(store, store_loaded, load_diagnostic);
+            ensure_store_ready(store, store_loaded)?;
             if *plugin_enabled {
                 return Ok(());
             }
@@ -1420,7 +1489,10 @@ fn ensure_store_loaded(
     }
     let report = store.load();
     *diagnostic = report.diagnostic;
-    *loaded = true;
+    *loaded = matches!(report.status,
+        crate::hotfolder::HotFolderLoadStatus::Missing
+        | crate::hotfolder::HotFolderLoadStatus::Loaded
+        | crate::hotfolder::HotFolderLoadStatus::LoadedWithQuarantinedRows);
 }
 
 fn ensure_store_ready(
