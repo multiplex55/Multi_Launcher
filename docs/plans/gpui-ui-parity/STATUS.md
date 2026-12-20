@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Notes preferences and MkMacro image search testing
+
+G06 adds note details by default, tag/link preview limit and panel dimensions through sparse checked saves. The live catalog supplies these defaults to new Note Editors. Numeric formatting alone leaves settings clean. Settings search routes to these controls.
+
+G19 adds asynchronous read-only Test Image Search with matched bounds preview, nonmatch/error feedback, stale receipt checks and OCR ownership guards at capture and preview.
+
+Focused Nextest passed 91/91. Native, visual and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#notes-preferences-and-mkmacro-image-search-testing)
+
 ## MkMacro reference capture and Screenshot Editor shortcuts
 
 G19 captures a selected region asynchronously into an in-memory preview with a dedicated name. Save Reference and explicit Replace, Save As or Cancel decisions use guarded receipts and the shared atomic PNG writer. Unsaved previews block competing edits and Apply. Closing the editor cancels the preview. Image search testing remains pending.

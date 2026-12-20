@@ -1,5 +1,7 @@
 # Note Settings
 
+G06 adds note details by default, tag/link preview limit and panel dimensions. Checked sparse saves preserve unrelated raw values and reject conflicts. Accepted values update the catalog used by new Note Editors. Equivalent numeric formatting leaves the draft clean. Settings search routes to these controls. [Focused verification](../VALIDATION_LOG.md#notes-preferences-and-mkmacro-image-search-testing) passed. Native acceptance remains pending.
+
 G12 owns `plugin-settings-note` in the common Settings host. Feature effects stay with the existing runtime owner.
 
 | Criterion | Source-backed behavior |

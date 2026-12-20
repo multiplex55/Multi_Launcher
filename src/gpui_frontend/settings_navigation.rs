@@ -56,6 +56,10 @@ pub(super) enum Target {
     CalculatorSaveOnEnter,
     FileSearch(settings_file_search::Control),
     NoteSaveOnClose,
+    NoteShowDetails,
+    NoteMoreLimit,
+    NotePanelWidth,
+    NotePanelHeight,
     NoteConfirmDiscard,
     NoteAlwaysOverwrite,
     NoteImagesAsLinks,
@@ -133,6 +137,10 @@ impl Target {
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
             id if id.starts_with("plugin.file_search.") => Self::FileSearch(settings_file_search::Control::from_id(id)?),
             "notes.save_on_close" => Self::NoteSaveOnClose,
+            "notes.show_details" => Self::NoteShowDetails,
+            "notes.preview_limit" => Self::NoteMoreLimit,
+            "notes.panel_width" => Self::NotePanelWidth,
+            "notes.panel_height" => Self::NotePanelHeight,
             "notes.confirm_discard" => Self::NoteConfirmDiscard,
             "notes.always_overwrite" => Self::NoteAlwaysOverwrite,
             "notes.images_as_links" => Self::NoteImagesAsLinks,
@@ -174,7 +182,8 @@ impl Target {
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::FileSearch(_) => Some(MainSection::FileSearch),
-            Self::NoteSaveOnClose | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
+            Self::NoteSaveOnClose | Self::NoteShowDetails | Self::NoteMoreLimit | Self::NotePanelWidth
+            | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
             | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
             | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
@@ -1100,6 +1109,10 @@ mod tests {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         for (query, id, expected) in [
             ("save note on close", "notes.save_on_close", Target::NoteSaveOnClose),
+            ("show note details by default", "notes.show_details", Target::NoteShowDetails),
+            ("tag and link preview limit", "notes.preview_limit", Target::NoteMoreLimit),
+            ("default note panel width", "notes.panel_width", Target::NotePanelWidth),
+            ("default note panel height", "notes.panel_height", Target::NotePanelHeight),
             ("confirm before discarding note changes", "notes.confirm_discard", Target::NoteConfirmDiscard),
             ("always overwrite existing notes", "notes.always_overwrite", Target::NoteAlwaysOverwrite),
             ("display images as links", "notes.images_as_links", Target::NoteImagesAsLinks),

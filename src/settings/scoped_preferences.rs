@@ -218,6 +218,8 @@ pub enum ScopedSetting {
     NoteDefaultViewMode,
     NoteExternalOpen,
     NoteShowDetails,
+    NoteMoreLimit,
+    NotePanelSize,
     NoteOutlineSidebarEnabled,
     NoteOutlineSidebarDefaultOpen,
     NoteMaxOutlineDepth,
@@ -393,6 +395,8 @@ impl ScopedSetting {
             Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
             Self::NoteExternalOpen => ("plugin_settings", Some("note")),
             Self::NoteShowDetails => ("note_show_details", None),
+            Self::NoteMoreLimit => ("note_more_limit", None),
+            Self::NotePanelSize => ("note_panel_default_size", None),
             Self::NoteOutlineSidebarEnabled => ("note", Some("outline_sidebar_enabled")),
             Self::NoteOutlineSidebarDefaultOpen => ("note", Some("outline_sidebar_default_open")),
             Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
@@ -456,6 +460,8 @@ impl ScopedSetting {
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
             Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
             Self::NoteShowDetails => Bool(settings.note_show_details),
+            Self::NoteMoreLimit => Count(settings.note_more_limit),
+            Self::NotePanelSize => FloatPair(settings.note_panel_default_size),
             Self::NoteExternalOpen => NoteExternalOpen(settings.plugin_settings.get("note")
                 .and_then(|value| serde_json::from_value::<NotePluginSettings>(value.clone()).ok()).unwrap_or_default().external_open),
             Self::NoteOutlineSidebarEnabled => Bool(settings.note.outline_sidebar_enabled),
@@ -524,6 +530,10 @@ impl ScopedSetting {
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
             (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
             (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
+            (Self::NoteMoreLimit, Count(limit)) => *limit >= 1,
+            (Self::NotePanelSize, FloatPair((width, height))) => {
+                (200.0..=2000.0).contains(width) && (150.0..=1600.0).contains(height)
+            }
             (Self::MouseGesturesTrailColor, Color(_))
             | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
             | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
@@ -1358,7 +1368,8 @@ impl Settings {
             .into_iter().find(|field| seen.contains(field));
         let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
         let note_field = [ScopedSetting::NoteSaveOnClose, ScopedSetting::NoteConfirmDiscard,
-            ScopedSetting::NoteAlwaysOverwrite, ScopedSetting::NoteImagesAsLinks]
+            ScopedSetting::NoteAlwaysOverwrite, ScopedSetting::NoteImagesAsLinks,
+            ScopedSetting::NoteMoreLimit, ScopedSetting::NotePanelSize]
             .into_iter().find(|field| seen.contains(field)).or(note_preview_field)
             .or(note_external.then_some(ScopedSetting::NoteExternalOpen))
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
@@ -2417,6 +2428,57 @@ mod tests {
         assert_eq!(Settings::with_checked_mouse_gesture_preferences(&path, Some(false), Some(true), || Ok(42)).unwrap(), 42);
         assert!(Settings::with_checked_mouse_gesture_preferences(&path, Some(true), None, || -> Result<(), String> { panic!("stale preferences must not apply") }).is_err());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod note_detail_preferences_tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+        ScopedSettingsError, Settings,
+    };
+
+    #[test]
+    fn note_details_save_is_sparse_checked_and_preserves_legacy_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note_show_details":false,"note_more_limit":4,"note_panel_default_size":[500.0,360.0],"plugin_settings":{"note":{"future":123456789012345678901}},"opaque":{"keep":7}}"#).unwrap();
+        let before = Settings::read_current(&path).unwrap();
+        let changes = [
+            Change { field: Field::NoteShowDetails, baseline: Field::NoteShowDetails.value(&before), desired: Value::Bool(true) },
+            Change { field: Field::NoteMoreLimit, baseline: Field::NoteMoreLimit.value(&before), desired: Value::Count(9) },
+            Change { field: Field::NotePanelSize, baseline: Field::NotePanelSize.value(&before), desired: Value::FloatPair((2000.0, 150.0)) },
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        for change in &changes {
+            assert!(ack.values.contains(&(change.field, change.desired.clone())));
+            assert_eq!(change.field.value(&Settings::read_current(&path).unwrap()), change.desired);
+        }
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(raw["opaque"], serde_json::json!({"keep":7}));
+        let conflicting = Change { field: Field::NoteMoreLimit, baseline: Value::Count(4), desired: Value::Count(12) };
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[conflicting]), Err(ScopedSettingsError::Conflict(Field::NoteMoreLimit)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn note_details_reject_invalid_bounds_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = br#"{"note_more_limit":4,"note_panel_default_size":[500.0,360.0]}"#;
+        std::fs::write(&path, original).unwrap();
+        for change in [
+            Change { field: Field::NoteMoreLimit, baseline: Value::Count(4), desired: Value::Count(0) },
+            Change { field: Field::NotePanelSize, baseline: Value::FloatPair((500.0, 360.0)), desired: Value::FloatPair((199.0, 360.0)) },
+            Change { field: Field::NotePanelSize, baseline: Value::FloatPair((500.0, 360.0)), desired: Value::FloatPair((500.0, 1601.0)) },
+        ] {
+            let field = change.field;
+            assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]), Err(ScopedSettingsError::Invalid(field)));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
     }
 }
 

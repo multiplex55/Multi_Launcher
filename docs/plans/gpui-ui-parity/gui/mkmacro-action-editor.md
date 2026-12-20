@@ -1,5 +1,7 @@
 # MkMacro Action Editor
 
+Test Image Search runs the shared matcher asynchronously without clicking. Matched bounds can be previewed, and nonmatch and error results provide feedback. Current draft, mount and OCR ownership guard capture and preview. [Focused verification](../VALIDATION_LOG.md#notes-preferences-and-mkmacro-image-search-testing) passed. Native acceptance remains pending.
+
 Reference capture retains the selected region's pixels for naming and preview. Unsaved previews block competing edits and Apply until saved or cancelled. Closing the editor cancels the preview. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Image search testing and native acceptance remain pending.
 
 The [direct-open authoring checkpoint](../VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) adds typed OpenFolder/OpenUrl defaults, roundtrip and validation. The native folder picker checks the current mount, draft, input and attempt. Interactive and Apply are review-backed. Focused tests passed, with no real launch. Native and visual acceptance remain pending.

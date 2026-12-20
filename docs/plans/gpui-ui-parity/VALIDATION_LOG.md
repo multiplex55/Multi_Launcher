@@ -1,5 +1,13 @@
 # Validation log
 
+## Notes preferences and MkMacro image search testing
+
+Focused Nextest passed 91/91 across 3 binaries, with 11390 skipped. Build took 6m54s and tests 5.473s. Run `7f8c258f-0e96-412d-86f7-0e30fffd80ba`, log `gpui-notes-image-test-verification-final.log`.
+
+The command was `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(note_detail_preferences) | test(note_creation_preferences) | test(notes_preview_preferences) | test(scoped_preferences) | test(settings_navigation) | test(image_test) | test(image_search)'`. The first build failed with E0609 for direct root fields. The corrected projection updates the catalog consumed by Note Editor creation. Final exit was 0.
+
+No native build or real search effects ran. Native, visual and formal acceptance remain pending.
+
 ## MkMacro reference capture and Screenshot Editor shortcuts
 
 Focused Nextest exited 0 with 103/103 passed across 3 binaries and 11370 skipped. Build took 6m54s and tests 12.248s. Log `gpui-reference-capture-keys-verification.log`.

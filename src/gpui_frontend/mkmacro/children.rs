@@ -13,6 +13,7 @@ mod process;
 mod play_sound;
 mod direct_open;
 mod image_assets;
+mod image_test;
 mod binding_form;
 mod clipboard_write;
 pub(super) use binding_form::BindingContext;
@@ -2719,6 +2720,7 @@ impl Pane {
                     .child(choice(14, "Alpha", &["Compare", "Ignore"], cx))
                     .child(choice(15, "Return point", &["Center", "Top Left"], cx))
                     .child(choice(16, "When not found", &["Continue", "Fail"], cx));
+                form = form.child(self.image_test_control(cx));
                 if matches!(editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }) {
                     form = form.child(field(17, "Found variable (optional)"))
                         .child(field(18, "Point variable (optional)"))

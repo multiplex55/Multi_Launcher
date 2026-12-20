@@ -28,6 +28,10 @@ enum SaveSection { Actions, Playback, Notes }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
+    note_show_details: bool,
+    note_more_limit: String,
+    note_panel_width: String,
+    note_panel_height: String,
     note_save_on_close: bool,
     note_confirm_discard: bool,
     note_always_overwrite: bool,
@@ -115,8 +119,18 @@ struct OutlineDepthControl {
     _input: Subscription,
     _steps: Subscription,
 }
+
+struct NoteNumberControl {
+    window: WindowId,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
 impl Values {
     fn copy_notes_from(&mut self, source: &Self) {
+        self.note_show_details = source.note_show_details;
+        self.note_more_limit.clone_from(&source.note_more_limit);
+        self.note_panel_width.clone_from(&source.note_panel_width);
+        self.note_panel_height.clone_from(&source.note_panel_height);
         self.note_save_on_close = source.note_save_on_close;
         self.note_confirm_discard = source.note_confirm_discard;
         self.note_always_overwrite = source.note_always_overwrite;
@@ -143,6 +157,10 @@ impl Values {
     }
     fn from_settings(settings: &Settings) -> Self {
         Self {
+            note_show_details: settings.note_show_details,
+            note_more_limit: settings.note_more_limit.to_string(),
+            note_panel_width: settings.note_panel_default_size.0.to_string(),
+            note_panel_height: settings.note_panel_default_size.1.to_string(),
             note_save_on_close: settings.note_save_on_close,
             note_confirm_discard: settings.note_confirm_discard_unsaved_changes,
             note_always_overwrite: settings.note_always_overwrite,
@@ -176,6 +194,7 @@ impl Values {
     }
     fn changes(&self, desired: &Self) -> Vec<Change> {
         let mut changes: Vec<_> = [
+            (Field::NoteShowDetails, Value::Bool(self.note_show_details), Value::Bool(desired.note_show_details)),
             (Field::NoteSaveOnClose, Value::Bool(self.note_save_on_close), Value::Bool(desired.note_save_on_close)),
             (Field::NoteConfirmDiscard, Value::Bool(self.note_confirm_discard), Value::Bool(desired.note_confirm_discard)),
             (Field::NoteAlwaysOverwrite, Value::Bool(self.note_always_overwrite), Value::Bool(desired.note_always_overwrite)),
@@ -247,10 +266,72 @@ impl Values {
         {
             changes.push(Change { field: Field::NoteMaxOutlineDepth, baseline: Value::Count(before), desired: Value::Count(after) });
         }
+        if let (Ok(before), Ok(after)) = (self.note_more_limit.trim().parse::<usize>(), resolve_note_limit(&desired.note_more_limit)) && before != after {
+            changes.push(Change { field: Field::NoteMoreLimit, baseline: Value::Count(before), desired: Value::Count(after) });
+        }
+        if let ((Ok(width), Ok(height)), Ok(after)) = ((self.note_panel_width.trim().parse::<f32>(), self.note_panel_height.trim().parse::<f32>()), desired.note_panel_size())
+            && (width, height) != after {
+            let before = (width, height);
+            changes.push(Change { field: Field::NotePanelSize, baseline: Value::FloatPair(before), desired: Value::FloatPair(after) });
+        }
         if let (Some(before), Some(after)) = (self.note_external_open, desired.note_external_open) && before != after {
             changes.push(Change { field: Field::NoteExternalOpen, baseline: Value::NoteExternalOpen(before), desired: Value::NoteExternalOpen(after) });
         }
         changes
+    }
+}
+
+fn resolve_note_limit(text: &str) -> Result<usize, &'static str> {
+    text.trim().parse::<usize>().ok().filter(|value| *value >= 1)
+        .ok_or("Tag/link preview limit must be a positive integer.")
+}
+
+fn same_note_number<T: std::str::FromStr + PartialEq>(before: &str, after: &str) -> bool {
+    before == after || matches!((before.trim().parse::<T>(), after.trim().parse::<T>()), (Ok(a), Ok(b)) if a == b)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct NoteCreationPreferences {
+    pub(super) show_details: bool,
+    pub(super) more_limit: usize,
+    pub(super) panel_size: (f32, f32),
+}
+
+impl NoteCreationPreferences {
+    pub(super) fn from_catalog(catalog: &LauncherSearchCatalog) -> Self {
+        Self {
+            show_details: catalog.note_show_details,
+            more_limit: catalog.note_more_limit,
+            panel_size: catalog.note_panel_default_size,
+        }
+    }
+
+    fn apply_acknowledgement(&mut self, ack: &ScopedSettingsAcknowledgement) {
+        for (field, value) in &ack.values {
+            match (field, value) {
+                (Field::NoteShowDetails, Value::Bool(value)) => self.show_details = *value,
+                (Field::NoteMoreLimit, Value::Count(value)) => self.more_limit = *value,
+                (Field::NotePanelSize, Value::FloatPair(value)) => self.panel_size = *value,
+                _ => {}
+            }
+        }
+    }
+
+    fn write_catalog(self, catalog: &mut LauncherSearchCatalog) {
+        catalog.note_show_details = self.show_details;
+        catalog.note_more_limit = self.more_limit;
+        catalog.note_panel_default_size = self.panel_size;
+    }
+}
+
+impl Values {
+    fn note_panel_size(&self) -> Result<(f32, f32), &'static str> {
+        let width = self.note_panel_width.trim().parse::<f32>().ok();
+        let height = self.note_panel_height.trim().parse::<f32>().ok();
+        match (width, height) {
+            (Some(width), Some(height)) if (200.0..=2000.0).contains(&width) && (150.0..=1600.0).contains(&height) => Ok((width, height)),
+            _ => Err("Note panel width must be 200–2000 and height 150–1600."),
+        }
     }
 }
 
@@ -386,6 +467,7 @@ pub(super) struct ActionsSettings {
     note_view_mode_control: Option<NoteViewModeControl>,
     note_external_open_control: Option<NoteExternalOpenControl>,
     outline_depth_control: Option<OutlineDepthControl>,
+    note_number_controls: std::collections::HashMap<usize, NoteNumberControl>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
@@ -418,6 +500,7 @@ impl ActionsSettings {
             }
         });
         let checkbox_focus = [
+            Field::NoteShowDetails,
             Field::NoteSaveOnClose,
             Field::NoteConfirmDiscard,
             Field::NoteAlwaysOverwrite,
@@ -457,6 +540,7 @@ impl ActionsSettings {
             note_view_mode_control: None,
             note_external_open_control: None,
             outline_depth_control: None,
+            note_number_controls: Default::default(),
             scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
@@ -556,6 +640,32 @@ impl ActionsSettings {
         });
         self.note_external_open_control = Some(NoteExternalOpenControl { window: window_id, select: select.clone(), _subscription: subscription });
         select
+    }
+
+    fn note_number_input(&mut self, index: usize, text: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let window_id = window.window_handle().window_id();
+        if let Some(control) = self.note_number_controls.get(&index).filter(|control| control.window == window_id) {
+            return control.input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let mount = self.mount.clone();
+        let subscription = cx.subscribe_in(&input, window, move |view: &mut Self, source, event: &InputEvent, window, cx| {
+            if !matches!(event, InputEvent::Change)
+                || !view.note_number_controls.get(&index).is_some_and(|control| control.input == *source && control.window == window.window_handle().window_id())
+                || !view.control_current(&mount, window, cx) { return; }
+            let Some(draft) = &mut view.draft else { return; };
+            let text = source.read(cx).value().to_string();
+            match index {
+                0 => draft.note_more_limit = text,
+                1 => draft.note_panel_width = text,
+                2 => draft.note_panel_height = text,
+                _ => return,
+            }
+            view.status = None;
+            cx.notify();
+        });
+        self.note_number_controls.insert(index, NoteNumberControl { window: window_id, input: input.clone(), _subscription: subscription });
+        input
     }
 
     fn depth_control_current(&self, input: &Entity<InputState>, window: &Window) -> bool {
@@ -709,7 +819,8 @@ impl ActionsSettings {
         };
         match target {
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
-            NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite => true,
+            NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite | NoteShowDetails
+            | NoteMoreLimit | NotePanelWidth | NotePanelHeight => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             NoteExternalOpen => draft.note_external_open.is_some(),
             Duration => draft.toasts,
@@ -726,6 +837,8 @@ impl ActionsSettings {
             || self.note_view_mode_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.outline_depth_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
+                && control.input.focus_handle(cx).is_focused(window))
+            || self.note_number_controls.values().any(|control| control.window == window.window_handle().window_id()
                 && control.input.focus_handle(cx).is_focused(window))
             || self.note_external_open_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
@@ -761,6 +874,13 @@ impl ActionsSettings {
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
             NoteSaveOnClose => (0, self.checkbox_focus.get(&Field::NoteSaveOnClose).cloned()),
+            NoteShowDetails => (0, self.checkbox_focus.get(&Field::NoteShowDetails).cloned()),
+            NoteMoreLimit | NotePanelWidth | NotePanelHeight => {
+                let index = match target { NoteMoreLimit => 0, NotePanelWidth => 1, _ => 2 };
+                (0, self.note_number_controls.get(&index)
+                    .filter(|control| control.window == window.window_handle().window_id())
+                    .map(|control| control.input.focus_handle(cx)))
+            }
             NoteConfirmDiscard => (0, self.checkbox_focus.get(&Field::NoteConfirmDiscard).cloned()),
             NoteAlwaysOverwrite => (0, self.checkbox_focus.get(&Field::NoteAlwaysOverwrite).cloned()),
             NoteImagesAsLinks => (0, self.checkbox_focus.get(&Field::NoteImagesAsLinks).cloned()),
@@ -944,6 +1064,7 @@ impl ActionsSettings {
                         view.draft = Some(values);
                         view.playback_chord_controls = None;
                         view.outline_depth_control = None;
+                        view.note_number_controls.clear();
                         view.note_external_open_control = None;
                         view.playback_chord_baseline = Some(chords);
                         view.status = None;
@@ -1290,6 +1411,21 @@ impl ActionsSettings {
             };
         }
         if section == SaveSection::Notes {
+            if !same_note_number::<usize>(&baseline.note_more_limit, &desired.note_more_limit)
+                && let Err(error) = resolve_note_limit(&desired.note_more_limit)
+            {
+                self.status = Some(error.into());
+                cx.notify();
+                return;
+            }
+            if (!same_note_number::<f32>(&baseline.note_panel_width, &desired.note_panel_width)
+                || !same_note_number::<f32>(&baseline.note_panel_height, &desired.note_panel_height))
+                && let Err(error) = desired.note_panel_size()
+            {
+                self.status = Some(error.into());
+                cx.notify();
+                return;
+            }
             if let Some(control) = self.outline_depth_control.as_ref().filter(|control| control.window == window.window_handle().window_id()) {
                 desired.note_outline_depth = control.input.read(cx).value().to_string();
             }
@@ -1393,6 +1529,9 @@ impl ActionsSettings {
         self.status = None;
         self.duration
             .update(cx, |input, cx| input.set_readonly(true, cx));
+        for control in self.note_number_controls.values() {
+            control.input.update(cx, |input, cx| input.set_readonly(true, cx));
+        }
         let mount = self.mount.clone();
         let section_id = cx.entity_id();
         let root_owner = self.root.clone();
@@ -1431,6 +1570,9 @@ impl ActionsSettings {
                 view.pending = None;
                 view.duration
                     .update(cx, |input, cx| input.set_readonly(false, cx));
+                for control in view.note_number_controls.values() {
+                    control.input.update(cx, |input, cx| input.set_readonly(false, cx));
+                }
                 match &result {
                     Ok(ack) if ack_matches(&changes, &ack) => {
                         if paste_only {
@@ -1513,6 +1655,9 @@ impl ActionsSettings {
                                 &mut catalog.note_always_overwrite);
                             root.note_editors.apply_save_policy(policy, cx);
                         }
+                        let mut note_defaults = NoteCreationPreferences::from_catalog(&root.search_catalog);
+                        note_defaults.apply_acknowledgement(&ack);
+                        note_defaults.write_catalog(&mut root.search_catalog);
                         if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
                             root.search_catalog.note_images_as_links = *enabled;
                             root.note_editors.set_images_as_links(*enabled, cx);
@@ -1670,7 +1815,8 @@ fn is_note_field(field: Field) -> bool {
         | Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
         | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode
-        | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth | Field::NoteExternalOpen)
+        | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth | Field::NoteExternalOpen
+        | Field::NoteShowDetails | Field::NoteMoreLimit | Field::NotePanelSize)
 }
 
 fn acknowledged_note_save_policy(
@@ -2087,6 +2233,7 @@ fn section_checkbox(
                         Field::NoteConfirmDiscard => draft.note_confirm_discard = value,
                         Field::NoteAlwaysOverwrite => draft.note_always_overwrite = value,
                         Field::NoteImagesAsLinks => draft.note_images_as_links = value,
+                        Field::NoteShowDetails => draft.note_show_details = value,
                         Field::NoteRichMarkdownEnabled => draft.note_rich_markdown = value,
                         Field::NoteSplitViewEnabled => draft.note_split_view = value,
                         Field::NoteTaskListsEnabled => draft.note_task_lists = value,
@@ -2209,13 +2356,23 @@ impl RenderOnce for NotesSettings {
             let outline_enabled = draft.note_outline_enabled;
             let outline_default = draft.note_outline_default_open;
             let outline_depth = draft.note_outline_depth.clone();
+            let show_details = draft.note_show_details;
+            let limit = draft.note_more_limit.clone();
+            let width = draft.note_panel_width.clone();
+            let height = draft.note_panel_height.clone();
             let external_open = draft.note_external_open;
             let dirty = view.baseline.as_ref().is_some_and(|base| resolve_outline_depth(&base.note_outline_depth, &outline_depth).is_err()
+                || !same_note_number::<usize>(&base.note_more_limit, &limit)
+                || !same_note_number::<f32>(&base.note_panel_width, &width)
+                || !same_note_number::<f32>(&base.note_panel_height, &height)
                 || base.changes(draft).iter().any(|change| is_note_field(change.field)));
             let selected = draft.note_default_view_mode;
             let default_view_mode = view.note_view_mode_select(selected, split_view, window, cx);
             let outline_depth = view.outline_depth_input(outline_depth, window, cx);
             let external_selection = view.note_external_open_select(external_open, window, cx);
+            let limit_input = view.note_number_input(0, limit, window, cx);
+            let width_input = view.note_number_input(1, width, window, cx);
+            let height_input = view.note_number_input(2, height, window, cx);
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
@@ -2242,6 +2399,17 @@ impl RenderOnce for NotesSettings {
                     "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(view.render_outline_depth(&outline_depth, cx))
                 .child(div().child("Legacy note options"))
+                .child(section_checkbox(view, Field::NoteShowDetails, "notes.show_details",
+                    "Show note details by default", show_details, cx))
+                .child(div().flex().items_center().gap_2()
+                    .child(Input::new(&limit_input).aria_label("Tag/link preview limit"))
+                    .child(Label::new("Tag/link preview limit")))
+                .child(div().flex().items_center().gap_2()
+                    .child(Input::new(&width_input).aria_label("Note panel width"))
+                    .child(Label::new("Note panel width")))
+                .child(div().flex().items_center().gap_2()
+                    .child(Input::new(&height_input).aria_label("Note panel height"))
+                    .child(Label::new("Note panel height")))
                 .child(section_checkbox(view, Field::NoteSaveOnClose, "notes.save_on_close",
                     "Save note on close (Esc)", save_on_close, cx))
                 .child(section_checkbox(view, Field::NoteConfirmDiscard, "notes.confirm_discard",
@@ -2602,6 +2770,69 @@ mod tests {
         let settings = multi_launcher::settings::Settings::default();
         let baseline = Values::from_settings(&settings);
         assert!(baseline.changes(&baseline).is_empty());
+    }
+
+    #[test]
+    fn note_detail_preferences_project_only_valid_edits() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut desired = baseline.clone();
+        desired.note_show_details = !baseline.note_show_details;
+        desired.note_more_limit = "17".into();
+        desired.note_panel_width = "200".into();
+        desired.note_panel_height = "1600".into();
+        let changes = baseline.changes(&desired);
+        assert!(changes.iter().any(|change| change.field == Field::NoteShowDetails));
+        assert!(changes.iter().any(|change| change.field == Field::NoteMoreLimit
+            && change.desired == Value::Count(17)));
+        assert!(changes.iter().any(|change| change.field == Field::NotePanelSize
+            && change.desired == Value::FloatPair((200.0, 1600.0))));
+        assert_eq!(desired.note_panel_size(), Ok((200.0, 1600.0)));
+        for (width, height) in [("199", "150"), ("2001", "150"), ("200", "149"), ("200", "1601"), ("NaN", "150")] {
+            desired.note_panel_width = width.into();
+            desired.note_panel_height = height.into();
+            assert!(desired.note_panel_size().is_err());
+            assert!(!baseline.changes(&desired).iter().any(|change| change.field == Field::NotePanelSize));
+        }
+        assert!(super::resolve_note_limit("0").is_err());
+        assert!(super::resolve_note_limit("-1").is_err());
+        assert!(super::resolve_note_limit("invalid").is_err());
+        assert_eq!(super::resolve_note_limit(&usize::MAX.to_string()), Ok(usize::MAX));
+    }
+
+    #[test]
+    fn acknowledged_note_defaults_are_projected_to_new_editors() {
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+        let mut defaults = super::NoteCreationPreferences::from_catalog(&catalog);
+        let ack = ScopedSettingsAcknowledgement {
+            values: vec![
+                (Field::NoteShowDetails, Value::Bool(true)),
+                (Field::NoteMoreLimit, Value::Count(9)),
+                (Field::NotePanelSize, Value::FloatPair((700.0, 450.0))),
+                (Field::NoteSaveOnClose, Value::Bool(false)),
+            ],
+            persisted: true,
+        };
+        defaults.apply_acknowledgement(&ack);
+        defaults.write_catalog(&mut catalog);
+        let defaults = super::NoteCreationPreferences::from_catalog(&catalog);
+        assert_eq!(defaults, super::NoteCreationPreferences {
+            show_details: true, more_limit: 9, panel_size: (700.0, 450.0),
+        });
+    }
+
+    #[test]
+    fn note_numeric_formatting_does_not_mark_preferences_dirty() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut desired = baseline.clone();
+        desired.note_more_limit = format!(" {} ", baseline.note_more_limit);
+        desired.note_panel_width = format!(" {} ", baseline.note_panel_width);
+        desired.note_panel_height = format!("{} ", baseline.note_panel_height);
+        assert!(super::same_note_number::<usize>(&baseline.note_more_limit, &desired.note_more_limit));
+        assert!(super::same_note_number::<f32>(&baseline.note_panel_width, &desired.note_panel_width));
+        assert!(super::same_note_number::<f32>(&baseline.note_panel_height, &desired.note_panel_height));
+        assert!(baseline.changes(&desired).is_empty());
+        desired.note_panel_height = "invalid".into();
+        assert!(!super::same_note_number::<f32>(&baseline.note_panel_height, &desired.note_panel_height));
     }
 
     #[test]

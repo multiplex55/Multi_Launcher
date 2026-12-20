@@ -187,6 +187,15 @@ impl ProductionVisualSearch {
             cache: Mutex::new(ImageDecodeCache::default()),
         }
     }
+
+    /// Run a single read-only authoring search using the same matcher as playback.
+    pub fn search(
+        &self,
+        macro_id: u64,
+        payload: &MkImagePayload,
+    ) -> ExecResult<Option<super::ImageSearchMatch>> {
+        self.find_image_match(macro_id, payload)
+    }
 }
 
 impl VisualSearch for ProductionVisualSearch {
