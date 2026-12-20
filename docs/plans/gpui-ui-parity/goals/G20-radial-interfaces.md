@@ -1,5 +1,9 @@
 # G20 — Radial runtime and Radial Designer
 
+## Designer Calculator ExecuteFirst
+
+Read-only asynchronous Calculator projection preserves stock ranking. Checked dispatch shares copy and history handling with the provider, recording once in either save mode. Valid empty results allow fallback. Other asynchronous, contextual and destructive providers remain open. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)
+
 **Status: in implementation.** Runtime R1 has scoped automated evidence. R2, Designer, native evidence and formal acceptance remain pending. Use the initiative's single branch. egui remains the default and GPUI is explicitly selected.
 
 R1 binds the persisted radial document and routes to one active invocation. Hook admission preserves passive playback and legacy polling uses the authoritative shared route. Controller wake, session, notice, feedback, Show/Close and failure fallback are connected. Preparation is refused and retired until the R2 GPUI preparation, deferred and dispatch bridge is available. Startup uses one validated document and sequence snapshot with disabled and invalid safeguards. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)

@@ -470,6 +470,18 @@ pub enum TimersProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum BrowserTabsProperty {
+    Edit {
+        limit: usize,
+        interval: f32,
+        mode: crate::dashboard::widgets::RefreshMode,
+        throttle: f32,
+        manual: bool,
+    },
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum StopwatchProperty {
     Edit {
         interval: f32,
@@ -1415,6 +1427,43 @@ impl DashboardDraft {
         Ok(true)
     }
 
+    pub fn set_browser_tabs_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: BrowserTabsProperty,
+    ) -> anyhow::Result<bool> {
+        use crate::dashboard::widgets::BrowserTabsConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "browser_tabs", "BrowserTabs slot changed");
+        let updated = match property {
+            BrowserTabsProperty::Reset => to_raw_value(&BrowserTabsConfig::default())?,
+            BrowserTabsProperty::Edit { limit, interval, mode, throttle, manual } => {
+                anyhow::ensure!(interval.is_finite() && throttle.is_finite()
+                    && (1.0..=300.0).contains(&interval) && (1.0..=300.0).contains(&throttle),
+                    "Refresh intervals must be between 1 and 300 seconds.");
+                let mut raw = match slot.raw.get("settings", 6) {
+                    None => RawObject::new(),
+                    Some(value) if value.get().trim() == "null" => RawObject::new(),
+                    Some(value) => unique_object(value.get().as_bytes())?,
+                };
+                anyhow::ensure!((1..=50).contains(&limit), "Show between 1 and 50 tabs.");
+                raw.insert("limit".into(), to_raw_value(&limit)?);
+                raw.insert("refresh_interval_secs".into(), to_raw_value(&interval)?);
+                raw.insert("refresh_mode".into(), to_raw_value(&mode)?);
+                raw.insert("refresh_throttle_secs".into(), to_raw_value(&throttle)?);
+                raw.insert("manual_refresh_only".into(), to_raw_value(&manual)?);
+                to_raw_value(&raw)?
+            }
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings {
+            return Ok(false);
+        }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
     pub fn set_stopwatch_property(
         &mut self, token: SlotToken, expected: &SlotConfig, property: StopwatchProperty,
     ) -> anyhow::Result<bool> {
@@ -2237,6 +2286,29 @@ mod tests {
         ClipboardRecentProperty, ClipboardSnippetsProperty, QuickToolsProperty, TimersProperty,
     };
 
+    #[::core::prelude::v1::test]
+    fn browser_tabs_properties_preserve_unknown_fields_and_reject_other_slot() {
+        use super::BrowserTabsProperty as Property;
+        use crate::dashboard::widgets::RefreshMode;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        let seed = r#"{"slots":[{"id":"same","widget":"browser_tabs","row":0,"col":0,"settings":{"opaque":{"v":[1,2]}}},{"id":"same","widget":"browser_tabs","row":1,"col":0,"settings":{"other":true}}]}"#;
+        std::fs::write(&path, seed).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let other = draft.slots()[1].token;
+        let edit = Property::Edit { limit: 20, interval: 5.0, mode: RefreshMode::Manual, throttle: 2.0, manual: true };
+        assert!(draft.set_browser_tabs_property(other, &expected, edit).is_err());
+        assert!(draft.set_browser_tabs_property(token, &expected, edit).unwrap());
+        assert!(draft.set_browser_tabs_property(token, &expected, edit).is_err());
+        let current = draft.slots()[0].slot.clone();
+        let invalid = Property::Edit { limit: 51, interval: 5.0, mode: RefreshMode::Auto, throttle: 2.0, manual: false };
+        assert!(draft.set_browser_tabs_property(token, &current, invalid).is_err());
+        assert_eq!(draft.slots()[0].slot.settings["opaque"]["v"], serde_json::json!([1, 2]));
+        assert_eq!(draft.slots()[1].slot.settings["other"], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
+    }
     #[test]
     fn query_list_preserves_literal_query_raw_siblings_and_checked_refresh_policy() {
         use super::QueryListProperty as Prop;

@@ -52,7 +52,7 @@ mod window_list;
 mod windows_overview;
 
 pub use active_timers::{ActiveTimersConfig, ActiveTimersWidget};
-pub use browser_tabs::BrowserTabsWidget;
+pub use browser_tabs::{BrowserTabsConfig, BrowserTabsWidget};
 pub use calendar::{CalendarWidget, CalendarWidgetConfig, CalendarWidgetMode, calendar_event_identity};
 pub use clipboard_recent::{ClipboardRecentConfig, ClipboardRecentWidget};
 pub use clipboard_snippets::{

@@ -42,6 +42,7 @@ pub(super) struct Designer {
     preview: preview::Preview,
     gallery: gallery::Gallery,
     action_picker: Option<actions::ActionPicker>,
+    test_authority: Option<actions::TestReceipt>,
     tree_filter: Entity<InputState>,
     bulk_input: Entity<InputState>,
     bulk_field: Option<(authoring::menu::BulkCellEditRequest, String, String)>,
@@ -54,6 +55,10 @@ pub(super) struct Designer {
     admission: Arc<crate::gpui_restart::RestartAdmission>,
     work_area: work_area::WorkArea,
     bounds_subscription: Option<Subscription>,
+}
+
+impl Drop for Designer {
+    fn drop(&mut self) { self.retire_test_authority(); }
 }
 
 impl Designer {
@@ -81,13 +86,19 @@ impl Designer {
         }).detach();
         let bulk_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bulk value"));
         let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
+        for input in [&name, &query, &radius, &style_input, &simple_input, &bulk_input, &item_input_text] {
+            cx.subscribe_in(input, window, |view, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { view.retire_test_authority(); }
+            }).detach();
+        }
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
         let skins = skins || work_area.preferences.show_skins;
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
+        self.retire_test_authority();
         match request {
             Ok(request) => {
                 let pending = self.session.pending_request.or(self.session.pending_native_preview);
@@ -114,6 +125,7 @@ impl Designer {
         let mut changed = false;
         self.gallery_reply(cx);
         while let Some(reply) = self.client.try_recv() {
+            self.retire_test_authority();
             // Preserve an in-progress local name edit before an external publication
             // reconciles the selection and advances the draft generation.
             self.apply_name(cx);
@@ -137,6 +149,7 @@ impl Designer {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        self.retire_test_authority();
         if self.retired { return; }
         if let Some(error) = self.work_area.flush() {
             if let Some(root) = self.root.upgrade() {
@@ -159,6 +172,7 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_test_authority();
         self.work_area.capture(window);
         if self.item_input.take().is_some() {
             self.designer_focus.focus(window, cx);
@@ -203,6 +217,7 @@ impl Designer {
 
     fn select(&mut self, selection: StableSelection, name: String, skins: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.apply_name(cx) { return; }
+        self.retire_test_authority();
         self.session.select(Some(selection));
         self.style_field = None;
         self.style_widgets = Default::default();
@@ -251,6 +266,7 @@ impl Designer {
     }
 
     fn update_document(&mut self, document: RadialDocument) {
+        self.retire_test_authority();
         match multi_launcher::radial::validation::validate(&document) {
             Ok(()) => self.status = self.session.replace_document_atomic(document).err().map(|error| format!("{error:?}")),
             Err(error) => self.status = Some(error.to_string()),
@@ -288,6 +304,7 @@ impl Designer {
             _ => None,
         };
         if current.is_none_or(|current| current == &name) { return true; }
+        self.retire_test_authority();
         let result = match self.session.selection.clone() {
             Some(StableSelection::Menu(id)) => authoring::menu::rename_menu(&mut self.session, id, name, EditPhase::End).map_err(|error| format!("{error:?}")),
             Some(StableSelection::Skin(id)) => authoring::skin::rename_skin(&mut self.session, &id, name, EditPhase::End),
@@ -312,6 +329,7 @@ impl Designer {
             cx.notify();
             return;
         }
+        self.retire_test_authority();
         let result = match target {
             StableSelection::Menu(id) => authoring::menu::delete_menu(&mut self.session, &id),
             StableSelection::Ring { menu_id, ring_id } => authoring::menu::delete_ring(&mut self.session, &menu_id, &ring_id),
@@ -335,11 +353,14 @@ fn name_receipt_current(session: &RadialAuthoringSession, receipt: Option<&(Stab
 
 impl Render for Designer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_test_authority_if_changed(cx);
         if !self.session.is_initial_snapshot_pending() {
             if self.skins && !matches!(self.session.selection, Some(StableSelection::Skin(_))) {
+                self.retire_test_authority();
                 let skin = self.session.draft.skins.first().map(|skin| StableSelection::Skin(skin.id.clone()));
                 self.session.select(skin);
             } else if !self.skins && matches!(self.session.selection, Some(StableSelection::Skin(_))) {
+                self.retire_test_authority();
                 let menu = self.gallery.destination().and_then(|destination| self.session.draft.menus.iter()
                     .find(|menu| menu.id == destination)
                     .map(|menu| StableSelection::Menu(menu.id.clone())));
@@ -549,6 +570,7 @@ impl Render for Designer {
                 }
                 panel = panel.child(Button::new("add-ring").label("Add ring").on_click(cx.listener(move |view, _, _, cx| {
                     if !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     view.status = authoring::menu::add_ring(&mut view.session, &id).err().map(|error| format!("{error:?}"));
                     cx.notify();
                 })));
@@ -576,6 +598,7 @@ impl Render for Designer {
                     })));
                 panel = panel.child(Button::new("add-spacer").label("Add spacer").on_click(cx.listener(move |view, _, _, cx| {
                     if !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     view.status = authoring::menu::add_spacer(&mut view.session, &menu_id, &ring_id).err().map(|error| format!("{error:?}"));
                     cx.notify();
                 })));
@@ -589,6 +612,7 @@ impl Render for Designer {
                     .child(Button::new("query-mode").label(if self.execute_first { "Execute first result" } else { "Open launcher" })
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if view.properties_current() && view.session.selection.as_ref() == Some(&mode_target) {
+                                view.retire_test_authority();
                                 view.execute_first = !view.execute_first;
                                 cx.notify();
                             }
@@ -599,6 +623,7 @@ impl Render for Designer {
                         let query = view.query.read(cx).value().to_string();
                         let mode = if view.execute_first { QueryRunMode::ExecuteFirst } else { QueryRunMode::OpenLauncher };
                         let content = CellContent::Action { binding: ActionBinding::LauncherQuery { query, mode } };
+                        view.retire_test_authority();
                         view.status = authoring::menu::set_cell_content(&mut view.session, &query_menu, &query_ring, &query_cell, content)
                             .err().map(|error| format!("{error:?}"));
                         cx.notify();
@@ -624,6 +649,7 @@ impl Render for Designer {
                     let cell_id = cell_id.clone();
                     content = content.child(Button::new(("content", index)).label(label).on_click(cx.listener(move |view, _, _, cx| {
                         if !view.apply_name(cx) { return; }
+                        view.retire_test_authority();
                         view.status = authoring::menu::set_cell_content(&mut view.session, &menu_id, &ring_id, &cell_id, value.clone())
                             .err().map(|error| format!("{error:?}"));
                         cx.notify();
@@ -638,6 +664,7 @@ impl Render for Designer {
                     content = content.child(Button::new(format!("link-{}", child_id.as_str())).label(format!("Submenu: {}", child.name))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if !view.apply_name(cx) { return; }
+                            view.retire_test_authority();
                             view.status = authoring::menu::link_existing_submenu(&mut view.session, &menu_id, &ring_id, &cell_id, &child_id)
                                 .err().map(|error| format!("{error:?}"));
                             cx.notify();
@@ -649,6 +676,7 @@ impl Render for Designer {
                 panel = panel.child(Button::new("delete-selection").label("Delete selected").on_click(cx.listener(|view, _, _, cx| {
                     if !view.apply_name(cx) { return; }
                     if let Some(target) = view.session.selection.clone() {
+                        view.retire_test_authority();
                         view.delete_target = Some((target, view.session.generation));
                     }
                     cx.notify();
@@ -663,6 +691,7 @@ impl Render for Designer {
         if ready && !self.skins {
             panel = panel.child(Button::new("new-menu").label("New menu").on_click(cx.listener(|view, _, window, cx| {
                 if !view.apply_name(cx) { return; }
+                view.retire_test_authority();
                 match authoring::menu::create_menu(&mut view.session, "menu", "New menu") {
                     Ok(id) => view.select(StableSelection::Menu(id), "New menu".into(), false, window, cx),
                     Err(error) => view.status = Some(format!("{error:?}")),
@@ -692,8 +721,8 @@ impl Render for Designer {
                 .on_click(cx.listener(|view, _, _, cx| view.cancel_package_review(cx))));
         }
         panel = panel.child(div().flex().gap_2()
-            .child(Button::new("undo").label("Undo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.session.undo(); cx.notify(); } })))
-            .child(Button::new("redo").label("Redo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.session.redo(); cx.notify(); } })))
+            .child(Button::new("undo").label("Undo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.retire_test_authority(); view.session.undo(); cx.notify(); } })))
+            .child(Button::new("redo").label("Redo").disabled(!ready).on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.retire_test_authority(); view.session.redo(); cx.notify(); } })))
             .child(Button::new("apply").label("Apply").disabled(!ready).on_click(cx.listener(|view, _, _, cx| view.commit(CommitDisposition::Apply, cx))))
             .child(Button::new("save").label("Save").disabled(!ready).on_click(cx.listener(|view, _, _, cx| view.commit(CommitDisposition::Save, cx))))
             .child(Button::new("close").label("Close").on_click(cx.listener(|view, _, window, cx| view.close(window, cx)))));
@@ -710,6 +739,7 @@ impl Render for Designer {
             for (label, resolution) in [("Reload", ConflictResolution::Reload), ("Rebase", ConflictResolution::Rebase)] {
                 panel = panel.child(Button::new(label).label(label).on_click(cx.listener(move |view, _, _, cx| {
                     if !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     view.status = view.session.resolve_conflict(resolution).err().map(|error| format!("{error:?}"));
                     cx.notify();
                 })));
@@ -753,6 +783,7 @@ impl RootWindow {
             let close_view = view.downgrade();
             window.on_window_should_close(app, move |window, app| {
                 let Some(view) = close_view.upgrade() else { return true; };
+                view.update(app, |view, _| view.retire_test_authority());
                 window.defer(app, move |window, app| {
                     view.update(app, |view, cx| view.close(window, cx));
                 });

@@ -261,6 +261,7 @@ impl Designer {
                     let Some(_permit) = designer_permit(view, cx) else { return; };
                     if !selection_current(view, &selection, generation) || !view.apply_name(cx) { return; }
                     if !selection_current(view, &selection, generation) || !view.appearance_available(cx) { return; }
+                    view.retire_test_authority();
                     view.status = skin::assign_menu_skin(&mut view.session, &menu_id, &id).err();
                     cx.notify();
                 })));
@@ -286,6 +287,7 @@ impl Designer {
                     let Some(_permit) = designer_permit(view, cx) else { return; };
                     if !selection_current(view, &new_selection, generation) { return; }
                     if !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     match skin::create_skin(&mut view.session, "New skin") {
                         Ok(id) => view.select(StableSelection::Skin(id), "New skin".into(), true, window, cx),
                         Err(error) => view.status = Some(error),
@@ -297,6 +299,7 @@ impl Designer {
                 panel = panel.child(Button::new("skin-duplicate").label("Duplicate skin").on_click(cx.listener(move |view, _, window, cx| {
                     let Some(_permit) = designer_permit(view, cx) else { return; };
                     if view.session.generation != generation || view.session.selection != Some(StableSelection::Skin(duplicate.clone())) || !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     match skin::duplicate_skin(&mut view.session, &duplicate) {
                         Ok(id) => view.select(StableSelection::Skin(id), "Skin copy".into(), true, window, cx),
                         Err(error) => view.status = Some(error),
@@ -306,6 +309,7 @@ impl Designer {
                 .child(Button::new("skin-delete").label("Delete skin").on_click(cx.listener(move |view, _, _, cx| {
                     let Some(_permit) = designer_permit(view, cx) else { return; };
                     if view.session.generation != generation || view.session.selection != Some(StableSelection::Skin(id.clone())) || !view.apply_name(cx) { return; }
+                    view.retire_test_authority();
                     if let Err(impact) = skin::delete_skin(&mut view.session, &id) {
                         view.status = Some(format!("Skin is referenced by: {}", impact.paths.join(", ")));
                     } else { view.status = None; }
@@ -320,6 +324,7 @@ impl Designer {
         panel = panel.child(Button::new("style-reset").label("Reset style overrides").on_click(cx.listener(move |view, _, _, cx| {
             let Some(_permit) = designer_permit(view, cx) else { return; };
             if view.session.generation != generation || selected_scope(view.session.selection.as_ref()).as_ref() != Some(&reset_scope) || !view.apply_name(cx) || view.session.generation != generation || !view.appearance_available(cx) { return; }
+            view.retire_test_authority();
             view.status = skin::reset_scope(&mut view.session, &reset_scope).err();
             cx.notify();
         })));
@@ -447,6 +452,7 @@ impl Designer {
                             };
                             match value {
                                 Ok(value) => {
+                                    view.retire_test_authority();
                                     view.status = skin::set_override_edit(&mut view.session, &target.scope, &target.section, &target.field, value, EditPhase::Atomic).err();
                                     if view.status.is_none() { view.style_field = None; view.style_widgets = Default::default(); }
                                 }
@@ -471,6 +477,7 @@ impl Designer {
         let kind = if field.section == "sounds" { MediaKind::Sound } else { MediaKind::Image };
         let picker = rfd::FileDialog::new().set_parent(&*window);
         let token = Arc::new(());
+        self.retire_test_authority();
         self.style_picker = Some(token.clone());
         self.style_resource_token = Some(token.clone());
         let task = cx.background_executor().spawn(async move { read_resource_choice(picker, kind) });

@@ -16,6 +16,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 mod active_timers;
 mod stopwatch;
+mod browser_tabs;
 mod calendar;
 pub(super) use calendar::OpenOrigin as CalendarOpenOrigin;
 mod todo;
@@ -87,6 +88,7 @@ pub(super) enum Widget {
     Calendar(calendar::Config),
     Timers(ActiveTimersConfig),
     Stopwatch(multi_launcher::dashboard::widgets::StopwatchConfig),
+    BrowserTabs(multi_launcher::dashboard::widgets::BrowserTabsConfig),
     ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
     RecentNotes(RecentNotesConfig),
@@ -145,6 +147,7 @@ pub(super) struct UiState {
     calendar: calendar::UiState,
     tempfiles: tempfiles::UiState,
     stopwatch: stopwatch::UiState,
+    browser_tabs: browser_tabs::UiState,
     pinned_commands: pinned_commands::UiState,
     command_history: command_history::UiState,
     pinned_results: pinned_query_results::UiState,
@@ -326,6 +329,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "timers" => Widget::Timers(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "browser_tabs" => Widget::BrowserTabs(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
                 "stopwatch" => Widget::Stopwatch(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -957,6 +961,7 @@ impl RootWindow {
         self.dashboard_ui.todo.cancel_pending();
         self.dashboard_ui.calendar.cancel_pending();
         self.dashboard_ui.tempfiles.cancel_pending();
+        self.dashboard_ui.browser_tabs.cancel_pending();
         self.dashboard_ui.pinned_results.cancel_pending();
     }
 
@@ -1041,7 +1046,7 @@ impl RootWindow {
                                     || ((!root.dashboard_source.reduce_work_when_unfocused
                                         || root.root_visibility.active.load(Ordering::Acquire))
                                         && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
-                                             || stopwatch::needs_tick(&snapshot)
+                                             || browser_tabs::needs_tick(&snapshot) || stopwatch::needs_tick(&snapshot)
                                              || command_history::enabled(&snapshot)
                                              || calendar::enabled(&snapshot)
                                              || root.dashboard_ui.pinned_results.needs_tick()))
@@ -1341,6 +1346,9 @@ impl RootWindow {
                         ));
                     card = card.child(viewport);
                 }
+                Widget::BrowserTabs(config) => {
+                    card = card.child(browser_tabs::render(&mut self.dashboard_ui.browser_tabs, slot, snapshot.generation, epoch, revision, slot_index, config, self.search_catalog.providers.browser_tabs.settings(), super::browser_tabs::enabled(plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()), cx));
+                }
                 Widget::Stopwatch(config) => {
                     card = card.child(stopwatch::render(
                         &mut self.dashboard_ui.stopwatch, slot, snapshot.generation, epoch, revision, slot_index, config, cx,
@@ -1594,9 +1602,10 @@ impl RootWindow {
         self.dashboard_ui.calendar.retain(&live_slots);
         self.dashboard_ui.tempfiles.retain(&live_slots);
         self.dashboard_ui.stopwatch.retain(&snapshot);
+        self.dashboard_ui.browser_tabs.retain(&snapshot);
         self.dashboard_ui.pinned_results.retain(&live_slots);
         self.dashboard_ui.command_history.retain(&live_slots);
-        if (has_history_card || stopwatch::needs_tick(&snapshot) || self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
+        if (has_history_card || browser_tabs::needs_tick(&snapshot) || stopwatch::needs_tick(&snapshot) || self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick())
             && self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
         {

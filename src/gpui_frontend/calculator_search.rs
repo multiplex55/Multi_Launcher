@@ -117,6 +117,30 @@ pub(super) fn publication_is_current(
 
 type HistoryEntry = multi_launcher::plugins::calc_history::CalcHistoryEntry;
 
+/// Execute a frozen Calculator selection through the same checked clipboard and
+/// history owner used by radial dispatch.
+pub(super) fn checked_radial_effect(
+    identity: &multi_launcher::radial::dynamic::RuntimeTargetIdentity,
+    current: &(dyn Fn() -> bool + Send + Sync),
+) -> anyhow::Result<()> {
+    use multi_launcher::radial::dynamic::RuntimeTargetIdentity as Identity;
+    match identity {
+        Identity::CalculatorScalar { expression, result, .. } =>
+            multi_launcher::actions::calc::copy_result_checked(result, expression, current),
+        Identity::CalculatorHistory { .. } => {
+            let history = radial_history_result(identity)
+                .ok_or_else(|| anyhow::anyhow!("Calculator history receipt changed"))?;
+            copy_checked_history_with(&history,
+                || multi_launcher::plugins::calc_history::load_history(CALC_HISTORY_FILE),
+                |value| {
+                    anyhow::ensure!(current(), "The Calculator request changed");
+                    multi_launcher::actions::clipboard::calc_to_clipboard(value)
+                })
+        }
+        _ => anyhow::bail!("The Calculator receipt changed"),
+    }
+}
+
 struct HistoryReceipt {
     generation: u64,
     entries: Vec<HistoryEntry>,

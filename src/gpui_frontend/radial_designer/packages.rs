@@ -152,6 +152,7 @@ impl Designer {
                     let Some((review, receipt)) = view.packages.review.take() else { return; };
                     view.packages.backup = None;
                     view.packages.confirmed = false;
+                    view.retire_test_authority();
                     view.status = if receipt.current(view) {
                         (*review).clone().accept_create_new(&mut view.session).err().map(|error| format!("Import rejected: {error:?}"))
                     } else { Some("Import preview is stale.".into()) };
@@ -208,6 +209,7 @@ impl Designer {
         } else { None };
         let worker_cancel = cancel.clone();
         let token = Arc::new(());
+        self.retire_test_authority();
         self.style_picker = Some(token.clone());
         let picker = rfd::FileDialog::new().set_parent(&*window);
         let kind = dialog.clone();
@@ -320,6 +322,7 @@ impl Designer {
         if !delivery.receipt.current(self) { self.status = Some("Export destination became stale.".into()); return; }
         let Some(permit) = self.admission.admit() else { return; };
         let token = Arc::new(());
+        self.retire_test_authority();
         self.style_picker = Some(token.clone());
         let path = delivery.path;
         let task = cx.background_executor().spawn(async move {

@@ -1,5 +1,9 @@
 # Dashboard Editor
 
+## Browser Tabs properties
+
+Typed sparse Browser Tabs properties preserve unrelated settings. Checked editor selection leases prevent stale completions from applying to a later selection. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)
+
 G23 owns `dashboard-editor`. The `dashboard` query offers Dashboard Settings, which opens the retained layout editor. The owner keeps the same draft across dock, popout and launcher hide.
 
 | Criterion | Source-backed behavior |

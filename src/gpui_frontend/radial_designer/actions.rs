@@ -2,6 +2,7 @@
 use super::*;
 use crate::gpui_frontend::radial_runtime::query::QueryConfigurationWitness;
 use multi_launcher::radial::model::{ClickGesture, TargetSelector};
+use multi_launcher::radial::dynamic::{FrozenBinding, RuntimeTargetIdentity};
 use multi_launcher::radial::authoring::menu::{ActionInsertDestination, MenuActionSlot};
 use multi_launcher::universal_actions::{
     ActionResolutionContext, ActionSafety, ActionSurface, PersistedActionCatalog,
@@ -100,7 +101,7 @@ pub(super) struct ActionPicker {
 }
 
 #[derive(Clone)]
-struct TestReceipt {
+pub(super) struct TestReceipt {
     selection: StableSelection,
     session: authoring::AuthoringSessionId,
     generation: authoring::DraftGeneration,
@@ -108,24 +109,49 @@ struct TestReceipt {
     picker: Option<gpui::EntityId>,
     binding: ActionBinding,
     claimed: Arc<std::sync::atomic::AtomicBool>,
+    live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TestReceipt {
     fn new(session: &RadialAuthoringSession, selection: StableSelection, slot: Slot,
         picker: Option<gpui::EntityId>, binding: ActionBinding) -> Self {
         Self { selection, session: session.editor_session(), generation: session.generation,
-            slot, picker, binding, claimed: Default::default() }
+            slot, picker, binding, claimed: Default::default(), live: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
     }
 
     fn matches(&self, session: &RadialAuthoringSession, picker: Option<gpui::EntityId>,
         binding: Option<&ActionBinding>) -> bool {
-        selection_current(session, self.session, self.generation, &self.selection)
+        self.live.load(Ordering::Acquire) && selection_current(session, self.session, self.generation, &self.selection)
             && slot_available(session, &self.selection, self.slot)
             && self.picker == picker && binding == Some(&self.binding)
     }
 
     fn claim(&self) -> bool {
-        self.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        self.live.load(Ordering::Acquire) && self.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+impl TestReceipt {
+    pub(super) fn retire(&self) { self.live.store(false, Ordering::Release); }
+}
+
+impl Designer {
+    pub(super) fn retire_test_authority(&mut self) {
+        if let Some(receipt) = self.test_authority.take() { receipt.retire(); }
+    }
+
+    pub(super) fn retire_test_authority_if_changed(&mut self, cx: &App) {
+        let Some(receipt) = self.test_authority.as_ref() else { return; };
+        let candidate = match &self.action_picker {
+            Some(picker) if picker.slot == receipt.slot => candidate_as_rendered(picker, cx),
+            Some(_) => None,
+            None => current_binding(&self.session, &receipt.selection, receipt.slot),
+        };
+        if !self.action_picker_admitted() || !receipt.matches(&self.session,
+            self.action_picker.as_ref().map(|picker| picker.value.entity_id()), candidate.as_ref()) {
+            receipt.retire();
+            self.test_authority = None;
+        }
     }
 }
 
@@ -204,7 +230,7 @@ impl Designer {
             !self.action_picker_admitted()
                 || !selection_current(&self.session, picker.session, picker.generation, &picker.selection)
                 || !slot_available(&self.session, &picker.selection, picker.slot));
-        if stale { self.action_picker = None; }
+        if stale { self.retire_test_authority(); self.action_picker = None; }
         stale
     }
 
@@ -242,6 +268,7 @@ impl Designer {
                 };
                 rows = rows.child(Button::new(("action-row", index)).label(label)
                     .disabled(disabled).on_click(cx.listener(move |view, _, _, cx| {
+                        view.retire_test_authority();
                         if let Some(picker) = &mut view.action_picker {
                             picker.selected = binding.clone();
                             cx.notify();
@@ -250,12 +277,14 @@ impl Designer {
             }
             panel = panel.child(rows)
                 .child(Button::new("typed-query").label("Launcher query").on_click(cx.listener(|view, _, _, cx| {
+                    view.retire_test_authority();
                     if let Some(picker) = &mut view.action_picker {
                         picker.selected = Some(ActionBinding::LauncherQuery { query: String::new(), mode: picker.mode });
                         cx.notify();
                     }
                 })))
                 .child(Button::new("typed-command").label("Exact command").on_click(cx.listener(|view, _, _, cx| {
+                    view.retire_test_authority();
                     if let Some(picker) = &mut view.action_picker {
                         picker.selected = Some(ActionBinding::ExactCommand { command: String::new(), args: None });
                         cx.notify();
@@ -266,6 +295,7 @@ impl Designer {
                     panel = panel.child(Input::new(&picker.value).aria_label("Launcher query"))
                         .child(Button::new("query-mode").label(if picker.mode == QueryRunMode::ExecuteFirst { "Execute first result" } else { "Open launcher" })
                             .on_click(cx.listener(|view, _, _, cx| {
+                                view.retire_test_authority();
                                 if let Some(picker) = &mut view.action_picker {
                                     picker.mode = if picker.mode == QueryRunMode::ExecuteFirst { QueryRunMode::OpenLauncher } else { QueryRunMode::ExecuteFirst };
                                     cx.notify();
@@ -276,6 +306,7 @@ impl Designer {
                     panel = panel.child(Input::new(&picker.value).aria_label("Command"))
                         .child(Button::new("use-args").label(if picker.has_args { "Arguments enabled" } else { "Arguments disabled" })
                             .on_click(cx.listener(|view, _, _, cx| {
+                                view.retire_test_authority();
                                 if let Some(picker) = &mut view.action_picker { picker.has_args = !picker.has_args; cx.notify(); }
                             })));
                     if picker.has_args { panel = panel.child(Input::new(&picker.args).aria_label("Arguments")); }
@@ -292,6 +323,7 @@ impl Designer {
             panel = panel.child(Button::new("confirm-close-tree").label(if picker.close_tree {
                 "Close tree confirmation enabled"
             } else { "Confirm close tree if required" }).on_click(cx.listener(|view, _, _, cx| {
+                view.retire_test_authority();
                 if let Some(picker) = &mut view.action_picker { picker.close_tree = !picker.close_tree; cx.notify(); }
             })))
                 .child(Button::new("apply-action").label("Assign action").disabled(picker.selected.is_none())
@@ -301,6 +333,7 @@ impl Designer {
                         if let Some(receipt) = test_receipt.as_ref() { view.test_action(receipt, window, cx); }
                     })))
                 .child(Button::new("cancel-action").label("Cancel action picker").on_click(cx.listener(|view, _, _, cx| {
+                    view.retire_test_authority();
                     view.action_picker = None;
                     view.status = None;
                     cx.notify();
@@ -361,10 +394,11 @@ impl Designer {
         let value = cx.new(|cx| InputState::new(window, cx).placeholder("Query or command").default_value(value));
         let args = cx.new(|cx| InputState::new(window, cx).placeholder("Command arguments").default_value(args));
         for input in [&value, &args] {
-            cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) { cx.notify(); }
+            cx.subscribe_in(input, window, |view, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) { view.retire_test_authority(); cx.notify(); }
             }).detach();
         }
+        self.retire_test_authority();
         self.action_picker = Some(ActionPicker {
             selection, session: self.session.editor_session(), generation: self.session.generation,
             slot, rows: catalog_rows(&catalog), selected,
@@ -424,6 +458,7 @@ impl Designer {
             cx.notify();
             return;
         }
+        if let Some(previous) = self.test_authority.replace(receipt.clone()) { previous.retire(); }
         let candidate = if picker_id.is_some() { self.picker_candidate(cx) }
             else { Ok(receipt.binding.clone()) };
         let result = candidate.and_then(|binding| {
@@ -460,6 +495,7 @@ impl Designer {
         let selection = picker.selection.clone();
         let slot = picker.slot;
         let confirm = picker.close_tree;
+        self.retire_test_authority();
         let result = match (&selection, slot) {
             (StableSelection::Cell { menu_id, ring_id, cell_id }, Slot::Primary) => {
                 let label = self.session.draft.menus.iter().find(|menu| &menu.id == menu_id)
@@ -509,6 +545,7 @@ pub(in crate::gpui_frontend) struct QueryReveal {
     action: Action,
     command: Command,
     permit: EffectPermit,
+    calculator_fallback: Option<super::super::calculator_search::RadialProjection>,
 }
 
 impl QueryReveal {
@@ -539,7 +576,89 @@ fn test_utility_route(route: &InstalledSearchRoute) -> bool {
         InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help)
 }
 
+fn empty_calculator_fallback(error: &str, rows_empty: bool) -> bool {
+    rows_empty && error == "No executable first launcher result is available"
+}
+
 impl RootWindow {
+    fn test_designer_calculator_query(
+        &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let settings = self.search_catalog.calculator_settings.clone();
+        let worker_query = query.clone();
+        let worker_configuration = configuration.clone();
+        let live = receipt.live.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !live.load(Ordering::Acquire) || !worker_configuration.current() {
+                return Err("The Designer test changed.".to_owned());
+            }
+            super::super::calculator_search::RadialProjection::project(&worker_query, settings.as_ref())
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let projection = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !receipt.live.load(Ordering::Acquire) || !configuration.current()
+                    || current_foreground_identity() != Some(native.identity) || root.restart_admission.is_fenced() {
+                    return;
+                }
+                let projection = match projection {
+                    Ok(projection) => projection,
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                let frozen = root.freeze_radial_calculator_first(&query, &projection);
+                let (binding, row) = match frozen {
+                    Ok(frozen) => frozen,
+                    Err(error) if empty_calculator_fallback(&error, projection.rows.is_empty()) => {
+                        let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                        let command = Command::Query(QueryCommand::Set { query, argument: None });
+                        let reveal = QueryReveal { foreground: native.identity, revision: root.root_visibility.request_revision.load(Ordering::Acquire),
+                            designer, host, receipt, configuration, epoch: root.search_command_epoch,
+                            previous_query: root.query.read(cx).value().to_string(), action, command, permit,
+                            calculator_fallback: Some(projection) };
+                        if root.designer_query_current(&reveal, window, cx) {
+                            root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                        }
+                        return;
+                    }
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                let FrozenBinding::Runtime { identity: Some(identity), .. } = &binding.binding else { return; };
+                let Some(identity @ (RuntimeTargetIdentity::CalculatorScalar { .. } | RuntimeTargetIdentity::CalculatorHistory { .. })) = Some(identity.clone()) else {
+                    root.launcher_search_error = Some("The first result needs its own checked test destination.".into()); cx.notify(); return;
+                };
+                let Ok(command) = multi_launcher::commands::parse_action(&row.action) else { return; };
+                if !super::super::calculator_search::radial_command_matches(&identity, &row.action, &command) { return; }
+                let reveal = QueryReveal { foreground: native.identity, revision: root.root_visibility.request_revision.load(Ordering::Acquire),
+                    designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: root.search_command_epoch,
+                    previous_query: root.query.read(cx).value().to_string(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None };
+                if !root.designer_query_current(&reveal, window, cx) { return; }
+                let admission = root.restart_admission.clone();
+                let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt.live.load(Ordering::Acquire)
+                    && configuration.current() && !admission.is_fenced()
+                    && current_foreground_identity() == Some(native.identity));
+                let preferences = root.external_launch_preferences.clone();
+                let source = ActivationSource::RadialRelease;
+                let action = row.action;
+                let task = cx.background_executor().spawn(async move {
+                    let _permit = reveal.permit;
+                    let Command::Calculator(command) = command else { return Err("Calculator command changed".to_owned()); };
+                    let effect = super::super::calculator_search::checked_radial_effect(&identity, current.as_ref());
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_calculator_result(command, &action, source, effect,
+                        multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: false });
+                    RootWindow::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                });
+                cx.spawn(async move |root, cx| {
+                    if let Err(error) = task.await {
+                        let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+                    }
+                }).detach();
+            });
+        }).detach();
+    }
+
     fn designer_terminal_action(&self, query: &str) -> Result<Action, String> {
         let (_, row) = self.freeze_radial_first(query)?;
         if !terminal_test_origin(&row.origin) {
@@ -580,7 +699,12 @@ impl RootWindow {
             return Err(Stale("The Designer test destination changed.".into()));
         }
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
-            if self.designer_terminal_action(query).map_err(Stale)? != reveal.action || !reveal.configuration.current() {
+            if let Some(projection) = &reveal.calculator_fallback {
+                let result = self.freeze_radial_calculator_first(query, projection);
+                if !result.is_err_and(|error| error == "No executable first launcher result is available") {
+                    return Err(Stale("The empty query result changed.".into()));
+                }
+            } else if self.designer_terminal_action(query).map_err(Stale)? != reveal.action || !reveal.configuration.current() {
                 return Err(Stale("The first query result changed.".into()));
             }
         }
@@ -610,6 +734,14 @@ impl RootWindow {
         }
 
         let configuration = QueryConfigurationWitness::capture(self);
+        if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
+            if super::super::calculator_search::eligible_query(query) {
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_calculator_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
+        }
         let (action, command) = match binding {
             ActionBinding::LauncherQuery { query, mode: QueryRunMode::OpenLauncher } => {
                 let action = Action { label: query.clone(), desc: String::new(),
@@ -667,7 +799,7 @@ impl RootWindow {
                 foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
                 designer, host: designer_host, receipt: receipt.clone(), configuration,
                 epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
-                action, command, permit,
+                action, command, permit, calculator_fallback: None,
             };
             return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
                 .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
@@ -739,6 +871,13 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn calculator_fallback_requires_a_successful_empty_projection() {
+        assert!(empty_calculator_fallback("No executable first launcher result is available", true));
+        assert!(!empty_calculator_fallback("No executable first launcher result is available", false));
+        assert!(!empty_calculator_fallback("History changed during read-only search", true));
+    }
+
+    #[::core::prelude::v1::test]
     fn authoring_test_routes_require_acknowledged_target_free_commands() {
         assert!(test_utility_route(&InstalledSearchRoute::HashOpen));
         assert!(test_utility_route(&InstalledSearchRoute::Help));
@@ -762,11 +901,32 @@ mod tests {
         assert!(!receipt.matches(&session, None, None));
         assert!(receipt.claim());
         assert!(!receipt.clone().claim());
+        receipt.retire();
+        assert!(!receipt.matches(&session, None, Some(&binding)));
         session.select(None);
         assert!(!receipt.matches(&session, None, Some(&binding)));
         session.select(Some(selection));
         session.generation.0 += 1;
         assert!(!receipt.matches(&session, None, Some(&binding)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn retired_worker_cannot_act_after_selection_or_picker_returns_to_original() {
+        let document = RadialDocument::default();
+        let selection = StableSelection::Menu(document.menus[0].id.clone());
+        let mut session = RadialAuthoringSession::new(AuthoringSnapshot::new(Arc::new(document), "fixture"));
+        session.select(Some(selection.clone()));
+        let binding = ActionBinding::LauncherQuery { query: "first".into(), mode: QueryRunMode::ExecuteFirst };
+        let receipt = TestReceipt::new(&session, selection.clone(), Slot::Menu(MenuActionSlot::Center), None, binding.clone());
+        let worker_live = receipt.live.clone();
+        assert!(receipt.claim());
+        // Mutation handlers retire before changing the selection or picker.
+        receipt.retire();
+        session.select(None);
+        session.select(Some(selection));
+        assert!(!worker_live.load(Ordering::Acquire));
+        assert!(!receipt.matches(&session, None, Some(&binding)));
+        assert!(!receipt.claim());
     }
 
     #[::core::prelude::v1::test]

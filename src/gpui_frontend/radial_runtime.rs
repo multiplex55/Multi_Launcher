@@ -1037,21 +1037,7 @@ impl RootWindow {
                 if !super::calculator_search::radial_command_matches(identity, selected_action, &Command::Calculator(command.clone())) { return; }
                 let identity = identity.clone();
                 Box::new(move || {
-                    let effect = match &identity {
-                        RuntimeTargetIdentity::CalculatorScalar { expression, result, .. } =>
-                            multi_launcher::actions::calc::copy_result_checked(result, expression, current.as_ref()),
-                        RuntimeTargetIdentity::CalculatorHistory { .. } => {
-                            let history = super::calculator_search::radial_history_result(&identity)
-                                .ok_or_else(|| "Calculator history receipt changed".to_owned())?;
-                            super::calculator_search::copy_checked_history_with(&history,
-                                || multi_launcher::plugins::calc_history::load_history(multi_launcher::plugins::calc_history::CALC_HISTORY_FILE),
-                                |value| {
-                                    anyhow::ensure!(current(), "The Calculator request changed");
-                                    multi_launcher::actions::clipboard::calc_to_clipboard(value)
-                                })
-                        }
-                        _ => unreachable!(),
-                    };
+                    let effect = super::calculator_search::checked_radial_effect(&identity, current.as_ref());
                     let outcome = multi_launcher::commands::CommandBus.complete_checked_calculator_result(command, &action, source, effect,
                         multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
                             hide_after_run: preferences.hide_after_run, refocus: false });

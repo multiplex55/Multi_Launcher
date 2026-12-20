@@ -49,6 +49,7 @@ pub(super) struct Owner {
     settings: Option<serde_json::Value>,
     suspended: bool,
     review_epoch: u64,
+    settings_revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub(super) enum CacheEffect {
 }
 
 impl Owner {
+    pub(super) fn settings(&self) -> Option<&serde_json::Value> { self.settings.as_ref() }
+    pub(super) fn settings_revision(&self) -> Arc<std::sync::atomic::AtomicU64> { self.settings_revision.clone() }
     pub(super) fn adopt_settings(&mut self, settings: Option<&serde_json::Value>) -> bool {
         let changed = self.settings.as_ref() != settings;
         self.configure(settings);
@@ -70,6 +73,7 @@ impl Owner {
 
     pub(super) fn configure(&mut self, settings: Option<&serde_json::Value>) {
         if self.settings.as_ref() != settings {
+            self.settings_revision.fetch_add(1, Ordering::AcqRel);
             if self.session.is_some() {
                 self.retire();
             }

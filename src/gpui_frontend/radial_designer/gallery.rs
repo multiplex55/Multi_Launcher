@@ -319,6 +319,7 @@ impl Designer {
         if !work_area::gallery_visible(&self.work_area.preferences) || !self.appearance_available(cx) || !receipt.current(self) { return; }
         let Some(_permit) = self.admission.admit() else { return; };
         if !self.apply_name(cx) || !receipt.current(self) || !self.appearance_available(cx) { return; }
+        self.retire_test_authority();
         self.status = self.gallery.simple_edit(&mut self.session, edit).err();
         self.retire_embedded_preview();
         cx.notify();
@@ -490,6 +491,7 @@ impl Designer {
                     let Some(_permit) = view.gallery_permit(&apply, cx) else { return; };
                     if view.gallery.proposal(&view.session).is_none_or(|c| c.token != token) || !view.apply_name(cx) { return; }
                     if !apply.current(view) || !view.appearance_available(cx) { return; }
+                    view.retire_test_authority();
                     view.status = view.gallery.apply(&mut view.session).err();
                     view.retire_embedded_preview();
                     cx.notify();

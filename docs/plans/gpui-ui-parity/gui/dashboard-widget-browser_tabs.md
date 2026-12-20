@@ -1,5 +1,9 @@
 # Browser Tabs Widget
 
+## GPUI implementation
+
+Each slot owns scoped plugin state. Settings revisions, throttling and checked switch receipts preserve selection authority. Unique completion leases guard focus, restart, mount and epoch changes. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)
+
 G23 owns `dashboard-widget-browser_tabs`. The `BrowserTabsWidget::settings_ui` callback owns the selected widget configuration draft through the Dashboard Editor.
 
 | Criterion | Source-backed behavior |
@@ -8,4 +12,4 @@ G23 owns `dashboard-widget-browser_tabs`. The `BrowserTabsWidget::settings_ui` c
 
 Select `populated_snapshot_filters_without_discovery`, `recalc_each_query_coalesces_many_consumer_filters_per_cache_epoch` and `manual_request_consumes_own_later_publication_exactly_once`. Use fake tab IDs and reserved URLs without switching.
 
-Native and GPUI remain pending.
+Native evidence and formal acceptance remain pending.

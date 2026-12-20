@@ -10,6 +10,14 @@ These receipts cover scoped automated behavior. Native, visual and formal accept
 
 ## Radial startup restoration and MkMacro Pixel actions
 
+## Designer Calculator and Dashboard Browser Tabs
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(calculator_search) | test(calculator) | test(dashboard::browser_tabs) | test(dashboard_editor) | test(dashboard::checked_editor) | test(browser_tabs)'`
+
+Final run `dbbf6063-273a-451b-b782-262c08b66564` exited 0, with 391/391 passed across 3 binaries and 11258 skipped. Build took 13m07s and tests 30.007s. Log `gpui-radial-calculator-dashboard-browser-verification-final.log`, VERIFY_EXIT 0.
+
+The first run exited 101 with E0063 after fields were lost and restored. The second exited 101 on private WindowProjection access, corrected with a narrow wrapper. Logs `gpui-radial-calculator-dashboard-browser-verification.log` and `gpui-radial-calculator-dashboard-browser-verification-fixed.log`. Independent reviews cleared synchronous revocation and unique dashboard selection lease corrections. Native, visual and formal acceptance remain pending.
+
 The focused command was `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pixel) | test(mkmacro::action_draft) | test(mkmacro::children::region) | test(position_picker) | test(window_picker) | test(radial) | test(submenu_migration) | test(settings_navigation)'`. The initial compile exited 101 because the backend lacked read_pixel. After correction the final run exited 0 with 1002/1002 passed across three binaries, 10508 skipped. Build 6m02s, test execution 83.168s, run ID `70e82bfa-cbf7-4204-8d46-60c36da1ea8d`. Log: `gpui-pixel-restore-verification-final.log`.
 
 Review corrections were incorporated. Tests used fake backend behavior and exercised persisted radial startup and checked restore ownership, restart reconciliation and Pixel draft and picker guards. Native and visual evidence and coordinator acceptance remain pending. No actual effects or stable build ran.

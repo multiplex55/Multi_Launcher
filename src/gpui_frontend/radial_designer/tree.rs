@@ -57,6 +57,7 @@ impl Designer {
         cx: &mut Context<Self>,
     ) {
         if !self.apply_name(cx) { return; }
+        self.retire_test_authority();
         let modifiers = event.modifiers();
         self.session.select_authored_cell(
             authoring::AuthoredCellTarget { menu_id, ring_id, cell_id },

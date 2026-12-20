@@ -40,6 +40,12 @@ G19 adds nested Image/OCR/Pixel conditions with typed fields, the managed existi
 
 ## Radial startup restoration and MkMacro Pixel actions
 
+## Designer Calculator and Dashboard Browser Tabs checkpoint
+
+G20 Designer ExecuteFirst supports read-only asynchronous Calculator projection with stock ranking, checked shared copy and exactly-once history in both save modes, and valid empty fallback. Other asynchronous, contextual and destructive providers remain open. G23 Browser Tabs uses per-slot scoped plugin ownership, settings revisions, throttling, checked switch receipts and unique completion leases across focus, restart, mount and epoch changes. Properties use typed sparse settings.
+
+Independent reviews cleared synchronous revocation and unique dashboard selection lease corrections. Final focused verification passed 391/391. Native, visual and formal acceptance remain pending; coordinator acceptance is open. Stable application PID 28184 was last observed. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)
+
 G06 reads the persisted radial startup document and uses the gated shared startup migration in the GPUI path. Settings submenu restore requires an exact confirmation receipt bound to the mount and generation. The shared persisted receipt uses version compare-and-swap, and asynchronous restart reconciles the permit and session. Inert invocation uses the actual document. Live radial runtime, Designer, skin and menu editing remain pending.
 
 G19 adds typed Find Pixel and Check Pixel drafts with stock defaults and legacy bounds, unique search IDs, guarded region, matcher, point and color pickers including rehost binding, RGB picker and swatch, and read-only Test Pixel through the shared backend. Focused fake-backend coverage and review corrections are complete.

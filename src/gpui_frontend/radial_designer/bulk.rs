@@ -117,6 +117,7 @@ impl Designer {
         if !self.bulk_admitted(cx) || !self.bulk_scope_current(scope) || !self.apply_name(cx)
             || !self.bulk_scope_current(scope) { return; }
         let request = &scope.request;
+        self.retire_test_authority();
         let result = if let Some(resource) = resource {
             let mut assets = self.session.pending_assets.clone();
             resource.stage(&mut assets);
@@ -140,6 +141,7 @@ impl Designer {
         let kind = if sound { MediaKind::Sound } else { MediaKind::Image };
         let picker = rfd::FileDialog::new().set_parent(&*window);
         let token = Arc::new(());
+        self.retire_test_authority();
         self.style_picker = Some(token.clone());
         self.bulk_picker_token = Some(token.clone());
         let task = cx.background_executor().spawn(async move { appearance::read_resource_choice(picker, kind) });

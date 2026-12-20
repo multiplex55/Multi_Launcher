@@ -1,5 +1,9 @@
 # Radial Designer
 
+## Calculator ExecuteFirst
+
+Read-only asynchronous Calculator results retain stock ranking. Checked copy and history use shared handling once in both save modes, with valid empty fallback. Other asynchronous, contextual and destructive providers remain open. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)
+
 G20 owns `radial-designer`. `radial edit` and the File → Apps authoring route open Menus. `radial skins` opens Resources in the same Designer. The deferred Windows viewport owns rendering and exact widget state. `DesignerIntentBridge`, `RadialAuthoringSession` and `RadialStore` own accepted intents, authoritative draft and canonical publication.
 
 | Criterion | Source-backed behavior |

@@ -329,6 +329,10 @@ impl RootWindow {
         self.freeze_radial_projected_first(query, None, None, None, None, None, None, None, None)
     }
 
+    pub(in crate::gpui_frontend) fn freeze_radial_calculator_first(&self, query: &str, calculator: &super::super::calculator_search::RadialProjection) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+        self.freeze_radial_projected_first(query, None, None, Some(calculator), None, None, None, None, None)
+    }
+
     pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>, tempfile: Option<&super::super::tempfile_search::RadialProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         let revision = self.search_catalog.canonical_revision;
         let versions = MutableResultCatalogVersions::current();

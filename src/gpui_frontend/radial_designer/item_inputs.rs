@@ -131,6 +131,7 @@ impl Designer {
         } else {
             editor.edit(self.item_input_text.read(cx).value().to_string())
         };
+        self.retire_test_authority();
         match edit_cell_input(&mut self.session, &editor.selection, editor.generation, edit) {
             Ok(()) => { self.cancel_item_input(window, cx); }
             Err(authoring::menu::MenuEditError::InvalidItemInput(message)) => self.status = Some(message),
