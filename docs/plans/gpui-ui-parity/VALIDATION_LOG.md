@@ -32,6 +32,12 @@ Use the evidence template for actual runs, then index them here.
 
 ## Execution receipts
 
+### G15 Charts companion and shutdown diagnostics
+
+Base `9b699907d` matched GitLab. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(chart) | test(sensitivity)'` passed 94/94, exit 0, run `9fae863c-a271-4799-a866-68beeb0cd890`. Build took 18m09s and execution 7.284s. Earlier compilation exposed a recursion macro issue, then private-field and borrow issues, corrected before the passing run. The locked one-job stable build passed in 8m32s, exit 0, SHA-256 `8A8E39FA18BF4D27E371AC1E4FE7CF24632385BFAE9A291143F80902A4CD0F09`.
+
+The first native launch exited early and direct asynchronous launch showed no window. A persistent owned Start-Process launch exposed candidate windows, but controller screenshots cropped unrelated desktop content and a safe target could not be established. Cleanup terminated only the exact owned executable processes, PIDs 44376 and 45808, and waited for exit code -1. No chart interaction or egui run occurred. Startup logs reported DXGI debug SDK `0x887A002D` and Direct3D device ready. No graceful quit trace was obtained. Native, visual and actual clipboard evidence and the prior shutdown cause remain pending.
+
 ### G11 File Operations draft authoring checkpoint
 
 Checked GPUI draft authoring now supports Copy, Move and Duplicate, ordered file and folder selection, destination and verification controls. Canonical picker-kind validation precedes traversal, unavailable rows remain blocked, review pages are read-only, and stale work is revoked. The host retains its draft. Independent re-review cleared the batch. Native draft authoring, queue and recovery acceptance remain pending.

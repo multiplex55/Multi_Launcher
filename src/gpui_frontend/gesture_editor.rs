@@ -1628,6 +1628,7 @@ fn floating_owner_has_focus(
     match key {
         floating_workspace::FloatingWindowKey::CalculationDependencies => root.dependencies_own_focus(window, cx),
         floating_workspace::FloatingWindowKey::CalculationSensitivity => root.sensitivity_own_focus(window, cx),
+        floating_workspace::FloatingWindowKey::CalculationCharts => root.charts_own_focus(window, cx),
         floating_workspace::FloatingWindowKey::CalculationReference => root.reference_owns_focus(window, cx),
         floating_workspace::FloatingWindowKey::NotePrint(id) => root.note_print_owns_focus(id, window, cx),
         floating_workspace::FloatingWindowKey::NoteForm(id) => root.note_form_owns_focus(id, window, cx),

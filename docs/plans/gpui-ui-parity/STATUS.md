@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## G15 Charts companion and shutdown diagnostics
+
+Base `9b699907d` matched GitLab. Charts retains the Tools opener and typed vector, sequence and sensitivity sources across five modes. The canonical scene supplies native Line, Rect, Circle and Text rendering, hit testing, pan and zoom. Checked current-image copy uses an injected boundary. Stock options, bar labels, precise RGBA and thickness, distribution keyboard summary and bins, and axis/log/named references are covered. Bar-label edits reject stale exact ChartStamp values. Retained native hosting registration and accessibility IDs are checked. Reviews cleared.
+
+Focused tests passed 94/94 and the stable build passed. Native targeting could not be established safely, so chart interaction, actual clipboard, visual acceptance and graceful shutdown tracing remain pending. Debug-only tracing surrounds existing shutdown awaits and records elapsed time and completion without changing ordering or timeouts. The previous 200 ms shutdown cause remains unlocalized. Enable `debug_logging=true` and `RUST_LOG=info,multi_launcher::shutdown=debug` for a controlled quit trace. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#g15-charts-companion-and-shutdown-diagnostics)
+
 ## Hot Folder registered paths and G15 Sensitivity companion
 
 Base `ed8cea426` matched GitLab. Saved CustomAction admits registered relative/bare and UNC process targets using lexical grammar, preserving literal stock target and arguments and direct/association behavior. The strict local guard remains. Canonical binding, lease, restart and cancellation guard admission. Preview discloses working directory, PATH and network implications. Generic and legacy stock sources remain unsupported.

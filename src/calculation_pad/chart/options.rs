@@ -9,7 +9,7 @@ use super::{ChartSource, ChartVectorReference};
 /// enforce finiteness, so numerical equality is reflexive and supports Eq.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
-pub(crate) struct FiniteValue(f64);
+pub struct FiniteValue(f64);
 
 impl Eq for FiniteValue {}
 
@@ -26,12 +26,12 @@ impl From<FiniteValue> for f64 {
 }
 
 impl FiniteValue {
-    pub(crate) fn get(self) -> f64 { self.0 }
+    pub fn get(self) -> f64 { self.0 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AxisScale {
+pub enum AxisScale {
     #[default]
     Linear,
     Log10,
@@ -39,7 +39,7 @@ pub(crate) enum AxisScale {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum AxisBounds {
+pub enum AxisBounds {
     #[default]
     Auto,
     Fixed { min: FiniteValue, max: FiniteValue },
@@ -47,7 +47,7 @@ pub(crate) enum AxisBounds {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum AxisTicks {
+pub enum AxisTicks {
     #[default]
     Auto,
     LinearStep { step: FiniteValue },
@@ -58,14 +58,14 @@ pub(crate) enum AxisTicks {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct AxisOptions {
+pub struct AxisOptions {
     pub scale: AxisScale,
     pub bounds: AxisBounds,
     pub ticks: AxisTicks,
 }
 
 impl AxisOptions {
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         if let AxisBounds::Fixed { min, max } = self.bounds {
             if min.get() >= max.get() { return Err("chart bounds must increase"); }
             if self.scale == AxisScale::Log10 && min.get() <= 0.0 {
@@ -85,7 +85,7 @@ impl AxisOptions {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LegendPlacement {
+pub enum LegendPlacement {
     #[default]
     Top,
     Bottom,
@@ -94,18 +94,18 @@ pub(crate) enum LegendPlacement {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReferenceAxis { X, Y }
+pub enum ReferenceAxis { X, Y }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum ReferenceValue {
+pub enum ReferenceValue {
     Literal(FiniteValue),
     Named(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ReferenceLine {
+pub struct ReferenceLine {
     pub id: u64,
     pub axis: ReferenceAxis,
     pub value: ReferenceValue,
@@ -114,7 +114,7 @@ pub(crate) struct ReferenceLine {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum SeriesKey {
+pub enum SeriesKey {
     Vector(ChartVectorReference),
     Sensitivity(String),
     Distribution(ChartVectorReference),
@@ -122,7 +122,7 @@ pub(crate) enum SeriesKey {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LineStyle {
+pub enum LineStyle {
     #[default]
     Solid,
     Dashed,
@@ -131,7 +131,7 @@ pub(crate) enum LineStyle {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum MarkerStyle {
+pub enum MarkerStyle {
     #[default]
     Auto,
     None,
@@ -142,7 +142,7 @@ pub(crate) enum MarkerStyle {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SeriesStyle {
+pub struct SeriesStyle {
     pub key: SeriesKey,
     pub color: [u8; 4],
     pub line: LineStyle,
@@ -152,7 +152,7 @@ pub(crate) struct SeriesStyle {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct ChartOptions {
+pub struct ChartOptions {
     pub x: AxisOptions,
     pub y: AxisOptions,
     pub grid: bool,
@@ -174,9 +174,9 @@ impl Default for ChartOptions {
 }
 
 impl ChartOptions {
-    pub(crate) fn is_default(&self) -> bool { self == &Self::default() }
+    pub fn is_default(&self) -> bool { self == &Self::default() }
 
-    pub(crate) fn retain_selected_styles(&mut self, source: &ChartSource, distribution: Option<&ChartVectorReference>) {
+    pub fn retain_selected_styles(&mut self, source: &ChartSource, distribution: Option<&ChartVectorReference>) {
         self.styles.retain(|style| match (&style.key, source) {
             (SeriesKey::Vector(reference), ChartSource::Vectors { y, .. }) => y.contains(reference),
             (SeriesKey::Distribution(reference), _) => distribution == Some(reference),
@@ -185,14 +185,14 @@ impl ChartOptions {
         });
     }
 
-    pub(crate) fn allocate_reference_id(&mut self) -> Result<u64, &'static str> {
+    pub fn allocate_reference_id(&mut self) -> Result<u64, &'static str> {
         let id = self.next_reference_id;
         if id == 0 { return Err("invalid chart reference identity"); }
         self.next_reference_id = id.checked_add(1).ok_or("chart reference identity space exhausted")?;
         Ok(id)
     }
 
-    pub(crate) fn validate(&self, source: &ChartSource, distribution: Option<&ChartVectorReference>) -> Result<(), &'static str> {
+    pub fn validate(&self, source: &ChartSource, distribution: Option<&ChartVectorReference>) -> Result<(), &'static str> {
         self.x.validate()?;
         self.y.validate()?;
         if self.title.len() > 128 || self.title.chars().any(char::is_control) {

@@ -1,0 +1,2841 @@
+//! Retained Calculation Pad charts companion.
+use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::calculation_pad::chart_adapter::{self, ChartRuntime, ChartStamp};
+use multi_launcher::calculation_pad::{
+    self, ChartAxisBounds, ChartAxisScale, ChartAxisTicks, ChartDefinition, ChartFiniteValue,
+    ChartKind, ChartLegendPlacement, ChartLineStyle, ChartMarkerStyle, ChartReferenceAxis,
+    ChartReferenceLine, ChartReferenceValue, ChartScene, ChartSeriesKey, ChartSeriesStyle,
+    ChartSource, ChartVectorReference, ChartView, DistributionBins, DistributionDefinition,
+    DistributionScale, ScenePrimitive,
+};
+const KEY: FloatingWindowKey = FloatingWindowKey::CalculationCharts;
+const TITLE: &str = "Charts";
+const COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize {
+    width: 258.,
+    height: ATTACHED_TITLE_HEIGHT,
+};
+pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 700.,
+    height: 560.,
+};
+pub(in crate::gpui_frontend) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 360.,
+    height: 280.,
+};
+pub(in crate::gpui_frontend) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 4096.,
+    height: 4096.,
+};
+const STALE: &str = "The Pad changed. Review the current chart.";
+
+fn paint_chart(
+    scene: &ChartScene,
+    bounds: gpui::Bounds<Pixels>,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let sx = bounds.size.width.as_f32() / scene.width as f32;
+    let sy = bounds.size.height.as_f32() / scene.height as f32;
+    let at = |p: [f32; 2]| bounds.origin + gpui::point(px(p[0] * sx), px(p[1] * sy));
+    let color = |c: &[u8; 4]| gpui::rgba(u32::from_be_bytes(*c));
+    window.paint_quad(gpui::fill(bounds, gpui::rgb(0xffffff)));
+    for primitive in &scene.primitives {
+        match primitive {
+            ScenePrimitive::Line {
+                start,
+                end,
+                color: c,
+                width,
+            } => {
+                let mut path = gpui::PathBuilder::stroke(px((width * sx.min(sy)).max(0.5)));
+                path.move_to(at(*start));
+                path.line_to(at(*end));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color(c));
+                }
+            }
+            ScenePrimitive::Rect { min, max, color: c } => {
+                let origin = at(*min);
+                let end = at(*max);
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::from_corners(origin, end),
+                    color(c),
+                ));
+            }
+            ScenePrimitive::Circle {
+                center,
+                radius,
+                color: c,
+            } => {
+                let mut path = gpui::PathBuilder::fill();
+                for i in 0..24 {
+                    let a = i as f32 * std::f32::consts::TAU / 24.;
+                    let p = at([center[0] + radius * a.cos(), center[1] + radius * a.sin()]);
+                    if i == 0 {
+                        path.move_to(p);
+                    } else {
+                        path.line_to(p);
+                    }
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color(c));
+                }
+            }
+            ScenePrimitive::Text {
+                position,
+                text,
+                color: c,
+                size,
+            } => {
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: gpui::font(app.theme().mono_font_family.clone()),
+                    color: color(c).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    text.clone().into(),
+                    px((size * sy).max(1.)),
+                    &[run],
+                    None,
+                );
+                let _ = line.paint(
+                    at(*position),
+                    px((size * sy * 2.).max(1.)),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    app,
+                );
+            }
+        }
+    }
+}
+
+impl Render for ChartsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ticket = Ticket {
+            mount: self.mount.clone(),
+            revision: self.revision,
+        };
+        let button = |id: &'static str, index: usize, label: String, action: ChartAction| {
+            let ticket = ticket.clone();
+            Button::new((id, index))
+                .small()
+                .label(label)
+                .disabled(self.pending.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(action.clone(), &ticket, window, cx)
+                }))
+        };
+        let mut body = div()
+            .id("calculation-charts-body")
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .when(self.native, |d| d.track_focus(&self.focus))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(button(
+                        "chart-host",
+                        0,
+                        if self.native { "Dock" } else { "Pop out" }.into(),
+                        ChartAction::Host,
+                    ))
+                    .child(button("chart-close", 0, "Close".into(), ChartAction::Close)),
+            );
+        if !self.open || self.host != window.window_handle() {
+            return body;
+        }
+        let escape = ticket.clone();
+        body = body.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape"
+                && event.keystroke.modifiers == Modifiers::default()
+                && !event.is_held
+            {
+                view.apply(ChartAction::Close, &escape, window, cx);
+                cx.stop_propagation();
+            }
+        }));
+        if self.runtime.identity.is_none() {
+            return body.child(
+                Label::new("Open a Calculation Pad to use charts.").id("chart-unavailable"),
+            );
+        }
+        let definition = self.definition();
+        let data = &self.runtime.data;
+        let vectors = data
+            .evaluation
+            .as_ref()
+            .filter(|e| Some(e.basis) == data.basis)
+            .map_or_else(Vec::new, |e| chart_adapter::vector_choices(e));
+        let distributions = data
+            .evaluation
+            .as_ref()
+            .filter(|e| Some(e.basis) == data.basis)
+            .map_or_else(Vec::new, |e| chart_adapter::distribution_vector_choices(e));
+        if self.draft.is_none() {
+            body = body.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(button(
+                        "chart-kind",
+                        0,
+                        "Line".into(),
+                        ChartAction::Kind(ChartKind::Line),
+                    ))
+                    .child(button(
+                        "chart-kind",
+                        1,
+                        "Bar".into(),
+                        ChartAction::Kind(ChartKind::Bar),
+                    ))
+                    .child(button(
+                        "chart-kind",
+                        2,
+                        "Scatter".into(),
+                        ChartAction::Kind(ChartKind::Scatter),
+                    ))
+                    .child(button(
+                        "chart-kind",
+                        3,
+                        "Histogram".into(),
+                        ChartAction::Kind(ChartKind::Histogram),
+                    ))
+                    .child(button(
+                        "chart-kind",
+                        4,
+                        "Cumulative".into(),
+                        ChartAction::Kind(ChartKind::Cumulative),
+                    )),
+            );
+        }
+        if self.draft.is_none() {
+            if matches!(
+                definition.kind,
+                ChartKind::Histogram | ChartKind::Cumulative
+            ) {
+                body =
+                    body.child(Label::new("Distribution vector").id("chart-distribution-heading"));
+                for (i, (reference, label)) in distributions.iter().enumerate() {
+                    let selected = definition
+                        .distribution
+                        .as_ref()
+                        .is_some_and(|d| d.vector == *reference);
+                    body = body.child(button(
+                        "chart-distribution",
+                        i,
+                        format!("{} {label}", if selected { "●" } else { "○" }),
+                        ChartAction::Distribution(reference.clone()),
+                    ));
+                }
+                if definition.kind == ChartKind::Histogram {
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(button(
+                                    "chart-bin-mode",
+                                    0,
+                                    "Auto bins".into(),
+                                    ChartAction::BinMode(0),
+                                ))
+                                .child(button(
+                                    "chart-bin-mode",
+                                    1,
+                                    "Bin count".into(),
+                                    ChartAction::BinMode(1),
+                                ))
+                                .child(button(
+                                    "chart-bin-mode",
+                                    2,
+                                    "Bin width".into(),
+                                    ChartAction::BinMode(2),
+                                )),
+                        )
+                        .child(
+                            Input::new(&self.inputs[7])
+                                .small()
+                                .w(px(130.))
+                                .aria_label("Bin count or width"),
+                        )
+                        .child(button(
+                            "chart-bin-apply",
+                            0,
+                            "Apply bins".into(),
+                            ChartAction::ApplyBins,
+                        ))
+                        .child(button(
+                            "chart-bin-cancel",
+                            0,
+                            "Cancel bins".into(),
+                            ChartAction::CancelBins,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(button(
+                                    "chart-bin-scale",
+                                    0,
+                                    "Count".into(),
+                                    ChartAction::BinScale(DistributionScale::Count),
+                                ))
+                                .child(button(
+                                    "chart-bin-scale",
+                                    1,
+                                    "Percentage".into(),
+                                    ChartAction::BinScale(DistributionScale::Percentage),
+                                )),
+                        );
+                }
+            } else {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(button(
+                            "chart-source",
+                            0,
+                            "Vectors".into(),
+                            ChartAction::Vectors,
+                        ))
+                        .child(button(
+                            "chart-source",
+                            1,
+                            "Sensitivity".into(),
+                            ChartAction::Sensitivity,
+                        )),
+                );
+                match &definition.source {
+                    ChartSource::Vectors { x, y } => {
+                        body = body.child(button(
+                            "chart-x-index",
+                            0,
+                            "X: indexes 0…N−1".into(),
+                            ChartAction::X(None),
+                        ));
+                        for (i, (reference, label)) in vectors.iter().enumerate() {
+                            let selected = x.as_ref() == Some(reference);
+                            body = body.child(button(
+                                "chart-x",
+                                i,
+                                format!("{} X: {label}", if selected { "●" } else { "○" }),
+                                ChartAction::X(Some(reference.clone())),
+                            ));
+                            let selected = y.contains(reference);
+                            body = body.child(button(
+                                "chart-y",
+                                i,
+                                format!("{} Y: {label}", if selected { "●" } else { "○" }),
+                                ChartAction::Y(reference.clone()),
+                            ));
+                        }
+                    }
+                    ChartSource::Sensitivity { outputs } => {
+                        if let Some(table) = &data.table {
+                            for (i, name) in table.basis.definition.outputs.iter().enumerate() {
+                                body = body.child(button(
+                                    "chart-output",
+                                    i,
+                                    format!(
+                                        "{} {name}",
+                                        if outputs.contains(name) { "●" } else { "○" }
+                                    ),
+                                    ChartAction::Output(name.clone()),
+                                ));
+                            }
+                        } else {
+                            body = body.child(
+                                Label::new("Generate a current sensitivity table first.")
+                                    .id("chart-no-sensitivity"),
+                            );
+                        }
+                    }
+                }
+            }
+            let visible_keys = if matches!(
+                definition.kind,
+                ChartKind::Histogram | ChartKind::Cumulative
+            ) {
+                Vec::new()
+            } else {
+                series_keys(&definition)
+            };
+            for (i, key) in visible_keys.iter().enumerate() {
+                let label = match key {
+                    ChartSeriesKey::Vector(r) | ChartSeriesKey::Distribution(r) => {
+                        chart_adapter::reference_label(r)
+                    }
+                    ChartSeriesKey::Sensitivity(s) => s.clone(),
+                };
+                body = body.child(button(
+                    "chart-visible",
+                    i,
+                    format!(
+                        "{} {label}",
+                        if definition.hidden.contains(&i) {
+                            "Show"
+                        } else {
+                            "Hide"
+                        }
+                    ),
+                    ChartAction::Hide(i),
+                ));
+            }
+            if definition.kind == ChartKind::Bar {
+                if let Some((index, _)) = self.bar_edit.as_ref() {
+                    let index = *index;
+                    let count = chart_adapter::chart_data(data, &definition)
+                        .map_or(0, |(_, d)| d.bar_labels.len());
+                    body = body.child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(button(
+                                "chart-bar-prev",
+                                0,
+                                "Previous".into(),
+                                ChartAction::EditBar(index.saturating_sub(1)),
+                            ))
+                            .child(Label::new(format!("Bar {}", index + 1)).id("chart-bar-index"))
+                            .child(button(
+                                "chart-bar-next",
+                                0,
+                                "Next".into(),
+                                ChartAction::EditBar((index + 1).min(count.saturating_sub(1))),
+                            )),
+                    );
+                    body = body
+                        .child(
+                            Input::new(&self.inputs[11])
+                                .small()
+                                .w(px(180.))
+                                .aria_label("Bar label"),
+                        )
+                        .child(button(
+                            "chart-bar-apply",
+                            0,
+                            "Apply label".into(),
+                            ChartAction::ApplyBarLabel,
+                        ))
+                        .child(button(
+                            "chart-bar-cancel",
+                            0,
+                            "Cancel label".into(),
+                            ChartAction::CancelBarLabel,
+                        ));
+                } else if chart_adapter::chart_data(data, &definition)
+                    .is_ok_and(|(_, d)| !d.bar_labels.is_empty())
+                {
+                    body = body.child(button(
+                        "chart-bar-edit",
+                        0,
+                        "Edit bar labels".into(),
+                        ChartAction::EditBar(0),
+                    ));
+                }
+            }
+            if matches!(
+                definition.kind,
+                ChartKind::Histogram | ChartKind::Cumulative
+            ) && let Ok((_, dataset)) = chart_adapter::chart_data(data, &definition)
+                && let Some(distribution) = dataset.distribution
+            {
+                body = body.child(button(
+                    "chart-summary-toggle",
+                    0,
+                    if self.summary_open {
+                        "Hide distribution summary"
+                    } else {
+                        "Distribution summary"
+                    }
+                    .into(),
+                    ChartAction::SummaryToggle,
+                ));
+                if self.summary_open {
+                    let count = if definition.kind == ChartKind::Histogram {
+                        distribution.bins.len()
+                    } else {
+                        distribution.ecdf.len()
+                    };
+                    let index = self.summary_row.min(count.saturating_sub(1));
+                    let text = if definition.kind == ChartKind::Histogram {
+                        distribution.bins.get(index).map(|bin| {
+                            format!(
+                                "{} · count {} · {:.4}% · cumulative {}",
+                                bin.bounds.membership_label(),
+                                bin.count,
+                                bin.percentage(distribution.total),
+                                bin.cumulative_count
+                            )
+                        })
+                    } else {
+                        distribution.ecdf.get(index).map(|step| {
+                            format!(
+                                "≤ {:.17e} · count {} · cumulative {} / {} ({:.4}%)",
+                                step.threshold,
+                                step.count,
+                                step.cumulative_count,
+                                distribution.total,
+                                step.cumulative_rate(distribution.total) * 100.
+                            )
+                        })
+                    };
+                    let summary_ticket = ticket.clone();
+                    let summary = div()
+                        .id("chart-summary")
+                        .track_focus(&self.summary_focus)
+                        .tab_index(0)
+                        .role(Role::Button)
+                        .aria_label("Distribution summary rows")
+                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers != Modifiers::default() {
+                                return;
+                            }
+                            let step = match event.keystroke.key.as_str() {
+                                "up" | "left" => -1,
+                                "down" | "right" => 1,
+                                "home" => isize::MIN,
+                                "end" => isize::MAX,
+                                _ => return,
+                            };
+                            view.apply(ChartAction::SummaryStep(step), &summary_ticket, window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            Label::new(format!(
+                                "{} observations · row {} of {count}",
+                                distribution.total,
+                                index + 1
+                            ))
+                            .id("chart-summary-position"),
+                        )
+                        .child(Label::new(text.unwrap_or_default()).id("chart-summary-value"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(button(
+                                    "chart-summary-prev",
+                                    0,
+                                    "Previous".into(),
+                                    ChartAction::SummaryStep(-1),
+                                ))
+                                .child(button(
+                                    "chart-summary-next",
+                                    0,
+                                    "Next".into(),
+                                    ChartAction::SummaryStep(1),
+                                )),
+                        );
+                    body = body.child(summary);
+                }
+            }
+            body = body.child(button(
+                "chart-options",
+                0,
+                "Chart options".into(),
+                ChartAction::Options,
+            ));
+        } else {
+            for (i, label) in [
+                "Title",
+                "X label",
+                "Y label",
+                "X minimum",
+                "X maximum",
+                "Y minimum",
+                "Y maximum",
+                "Reference value or name",
+                "X tick step or count",
+                "Y tick step or count",
+                "Reference label",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Label::new(label).id(("chart-option-label", i)))
+                        .child(
+                            Input::new(&self.inputs[i])
+                                .small()
+                                .w(px(135.))
+                                .aria_label(label),
+                        ),
+                );
+            }
+            for (i, x) in [true, false].into_iter().enumerate() {
+                let axis = if x {
+                    &definition.options.x
+                } else {
+                    &definition.options.y
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(button(
+                            "chart-axis-scale",
+                            i,
+                            format!("{} scale: {:?}", if x { "X" } else { "Y" }, axis.scale),
+                            ChartAction::ToggleScale(x),
+                        ))
+                        .child(button(
+                            "chart-axis-bounds",
+                            i,
+                            format!("Bounds: {:?}", axis.bounds),
+                            ChartAction::ToggleBounds(x),
+                        ))
+                        .child(button(
+                            "chart-axis-ticks",
+                            i,
+                            format!("Ticks: {:?}", axis.ticks),
+                            ChartAction::CycleTicks(x),
+                        ))
+                        .child(button(
+                            "chart-reference-add",
+                            i,
+                            format!("Add {} reference", if x { "X" } else { "Y" }),
+                            ChartAction::AddReference(x),
+                        )),
+                );
+            }
+            body = body.child(button(
+                "chart-grid",
+                0,
+                format!("Grid: {}", definition.options.grid),
+                ChartAction::Grid,
+            ));
+            for (i, legend) in [
+                ChartLegendPlacement::Top,
+                ChartLegendPlacement::Bottom,
+                ChartLegendPlacement::Hidden,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body = body.child(button(
+                    "chart-legend",
+                    i,
+                    format!(
+                        "{} {legend:?}",
+                        if definition.options.legend == legend {
+                            "●"
+                        } else {
+                            "○"
+                        }
+                    ),
+                    ChartAction::Legend(legend),
+                ));
+            }
+            for reference in &definition.options.references {
+                body = body.child(button(
+                    "chart-reference-remove",
+                    reference.id as usize,
+                    format!("Remove {:?} reference {}", reference.axis, reference.id),
+                    ChartAction::RemoveReference(reference.id),
+                ));
+            }
+            for (i, key) in series_keys(&definition).into_iter().enumerate() {
+                let style = style_for(&definition, i, key);
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(Label::new(format!("Series {}", i + 1)).id(("chart-style-label", i)))
+                        .child(
+                            Input::new(&self.inputs[11 + 2 * i])
+                                .small()
+                                .w(px(90.))
+                                .aria_label(format!("Series {} RGBA", i + 1)),
+                        )
+                        .child(
+                            Input::new(&self.inputs[12 + 2 * i])
+                                .small()
+                                .w(px(65.))
+                                .aria_label(format!("Series {} thickness", i + 1)),
+                        )
+                        .child(button(
+                            "chart-style-line",
+                            i,
+                            format!("{:?}", style.line),
+                            ChartAction::Style(i, 1),
+                        ))
+                        .child(button(
+                            "chart-style-marker",
+                            i,
+                            format!("{:?}", style.marker),
+                            ChartAction::Style(i, 2),
+                        )),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(button(
+                        "chart-options-apply",
+                        0,
+                        "Apply options".into(),
+                        ChartAction::ApplyOptions,
+                    ))
+                    .child(button(
+                        "chart-options-cancel",
+                        0,
+                        "Cancel options".into(),
+                        ChartAction::CancelOptions,
+                    )),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(button(
+                    "chart-zoom",
+                    0,
+                    "−".into(),
+                    ChartAction::Zoom(1. / 1.2),
+                ))
+                .child(button("chart-zoom", 1, "+".into(), ChartAction::Zoom(1.2)))
+                .child(button(
+                    "chart-reset",
+                    0,
+                    "Reset view".into(),
+                    ChartAction::Reset,
+                ))
+                .child(button(
+                    "chart-copy",
+                    0,
+                    "Copy image".into(),
+                    ChartAction::Copy,
+                )),
+        );
+        if self.runtime.definition.is_none() {
+            body = body.child(button(
+                "chart-save",
+                0,
+                "Save chart".into(),
+                ChartAction::Save,
+            ));
+        }
+        if let Some(message) = &self.error {
+            body = body.child(Label::new(message.clone()).id("chart-feedback"));
+        }
+        match checked_scene(data, &definition, self.chart_view) {
+            Err(error) => {
+                body = body.child(Label::new(error).id("chart-data-status"));
+            }
+            Ok((_, scene)) => {
+                if scene.approximate || scene.coordinate_collisions {
+                    body = body.child(
+                        Label::new("≈ Some plotted coordinates are approximate.")
+                            .id("chart-approximate"),
+                    );
+                }
+                let scene = Arc::new(scene);
+                let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<Pixels>>));
+                let painted_bounds = bounds.clone();
+                let painted = scene.clone();
+                let plot = gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        painted_bounds.set(Some(bounds));
+                        paint_chart(&painted, bounds, window, app);
+                    },
+                )
+                .w_full()
+                .h(px(400.));
+                let move_ticket = ticket.clone();
+                let mut plot = div()
+                    .id("chart-plot")
+                    .aria_label("Chart plot")
+                    .w_full()
+                    .h(px(400.))
+                    .child(plot)
+                    .on_mouse_move(cx.listener(
+                        move |view, event: &gpui::MouseMoveEvent, window, cx| {
+                            if !view.owns(&move_ticket, window, cx) {
+                                return;
+                            }
+                            let Some(bounds) = bounds.get() else {
+                                return;
+                            };
+                            if let Some(previous) = view.dragging {
+                                let dx = (event.position.x - previous.x).as_f32()
+                                    / bounds.size.width.as_f32();
+                                let dy = (event.position.y - previous.y).as_f32()
+                                    / bounds.size.height.as_f32();
+                                let v = view.chart_view;
+                                let _ = view.chart_view.set(
+                                    v.zoom_x,
+                                    v.zoom_y,
+                                    (v.pan_x - dx as f64 / v.zoom_x).clamp(-10., 10.),
+                                    (v.pan_y + dy as f64 / v.zoom_y).clamp(-10., 10.),
+                                );
+                                view.dragging = Some(event.position);
+                                cx.notify();
+                                return;
+                            }
+                            let p = event.position - bounds.origin;
+                            let p = [
+                                p.x.as_f32() * 640. / bounds.size.width.as_f32(),
+                                p.y.as_f32() * 400. / bounds.size.height.as_f32(),
+                            ];
+                            let tip = scene.hit(p, 8.).map(|hit| {
+                                format!(
+                                    "Series {} · row {} · X {} · Y {}{}",
+                                    hit.series + 1,
+                                    hit.row + 1,
+                                    hit.raw_x,
+                                    hit.raw_y,
+                                    if hit.approximate { " · ≈" } else { "" }
+                                )
+                            });
+                            if tip != view.tooltip {
+                                view.tooltip = tip;
+                                cx.notify();
+                            }
+                        },
+                    ));
+                let down = ticket.clone();
+                plot = plot.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        if view.owns(&down, window, cx) {
+                            view.dragging = Some(event.position);
+                            cx.notify();
+                        }
+                    }),
+                );
+                plot = plot
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.dragging = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.dragging = None;
+                            cx.notify();
+                        }),
+                    );
+                body = body.child(plot);
+                if let Some(tooltip) = &self.tooltip {
+                    body = body.child(Label::new(tooltip.clone()).id("chart-point-tooltip"));
+                }
+            }
+        }
+        body
+    }
+}
+
+fn series_keys(definition: &ChartDefinition) -> Vec<ChartSeriesKey> {
+    if matches!(
+        definition.kind,
+        ChartKind::Histogram | ChartKind::Cumulative
+    ) {
+        return definition
+            .distribution
+            .iter()
+            .map(|d| ChartSeriesKey::Distribution(d.vector.clone()))
+            .collect();
+    }
+    match &definition.source {
+        ChartSource::Vectors { y, .. } => y.iter().cloned().map(ChartSeriesKey::Vector).collect(),
+        ChartSource::Sensitivity { outputs } => outputs
+            .iter()
+            .cloned()
+            .map(ChartSeriesKey::Sensitivity)
+            .collect(),
+    }
+}
+
+fn preserve_hidden(previous: &ChartDefinition, next: &mut ChartDefinition) {
+    let old_keys = series_keys(previous);
+    let hidden = previous
+        .hidden
+        .iter()
+        .filter_map(|i| old_keys.get(*i))
+        .collect::<Vec<_>>();
+    next.hidden = series_keys(next)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, key)| hidden.contains(&key).then_some(i))
+        .collect();
+    next.options
+        .retain_selected_styles(&next.source, next.distribution.as_ref().map(|d| &d.vector));
+}
+
+fn parse_rgba(text: &str) -> Result<[u8; 4], String> {
+    let text = text.trim().strip_prefix('#').unwrap_or(text.trim());
+    if text.len() != 8 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Enter a color as RRGGBBAA.".into());
+    }
+    let value = u32::from_str_radix(text, 16).map_err(|_| "Invalid color.")?;
+    Ok(value.to_be_bytes())
+}
+
+fn bar_stamp_current(expected: &ChartStamp, current: Option<&ChartStamp>) -> bool {
+    current == Some(expected)
+}
+
+fn style_for(definition: &ChartDefinition, index: usize, key: ChartSeriesKey) -> ChartSeriesStyle {
+    definition
+        .options
+        .styles
+        .iter()
+        .find(|style| style.key == key)
+        .cloned()
+        .unwrap_or_else(|| ChartSeriesStyle {
+            key,
+            color: calculation_pad::default_series_color(index),
+            line: ChartLineStyle::Solid,
+            marker: ChartMarkerStyle::Auto,
+            thickness: ChartFiniteValue::try_from(2.).unwrap(),
+        })
+}
+
+fn initial_definition(data: &ChartRuntime) -> ChartDefinition {
+    let vector = data
+        .evaluation
+        .as_ref()
+        .filter(|e| Some(e.basis) == data.basis)
+        .and_then(|e| {
+            chart_adapter::vector_choices(e)
+                .into_iter()
+                .next()
+                .map(|v| v.0)
+        });
+    ChartDefinition {
+        source: ChartSource::Vectors {
+            x: None,
+            y: vector.into_iter().collect(),
+        },
+        kind: ChartKind::Line,
+        x_label: String::new(),
+        y_label: String::new(),
+        hidden: Vec::new(),
+        bar_labels: Vec::new(),
+        distribution: None,
+        options: Default::default(),
+    }
+}
+
+fn checked_scene(
+    data: &ChartRuntime,
+    definition: &ChartDefinition,
+    view: ChartView,
+) -> Result<(ChartStamp, ChartScene), String> {
+    let (stamp, dataset) = chart_adapter::chart_data(data, definition)?;
+    let references = chart_adapter::resolve_references(data, definition)?;
+    let scene = dataset
+        .scene_for_definition_with_references(definition, &references, view, 640, 400)?
+        .ok_or("No visible chart data.")?;
+    Ok((stamp, scene))
+}
+
+fn validate_options_change(
+    data: &ChartRuntime,
+    old: &ChartDefinition,
+    next: &ChartDefinition,
+) -> Result<(), String> {
+    next.options
+        .validate(&next.source, next.distribution.as_ref().map(|d| &d.vector))
+        .map_err(str::to_owned)?;
+    let axes_changed = next.options.x != old.options.x || next.options.y != old.options.y;
+    if axes_changed
+        && matches!(
+            next.kind,
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Bar
+        )
+        && matches!(next.source, ChartSource::Vectors { x: None, .. })
+        && next.options.x.scale == ChartAxisScale::Log10
+    {
+        return Err(
+            "Logarithmic X requires an explicit positive X vector; index X includes zero.".into(),
+        );
+    }
+    if axes_changed
+        && matches!(
+            next.kind,
+            ChartKind::Bar | ChartKind::Histogram | ChartKind::Cumulative
+        )
+        && next.options.y.scale == ChartAxisScale::Log10
+    {
+        return Err("This chart requires a linear Y axis for the zero baseline.".into());
+    }
+    for reference in &next.options.references {
+        let previous = old.options.references.iter().find(|r| r.id == reference.id);
+        let value_changed = !previous.is_some_and(|r| r.value == reference.value);
+        let axis_changed = if reference.axis == ChartReferenceAxis::X {
+            next.options.x.scale != old.options.x.scale
+        } else {
+            next.options.y.scale != old.options.y.scale
+        };
+        let scale = if reference.axis == ChartReferenceAxis::X {
+            next.options.x.scale
+        } else {
+            next.options.y.scale
+        };
+        let value = match &reference.value {
+            ChartReferenceValue::Literal(value) => Some(value.get()),
+            ChartReferenceValue::Named(name) if value_changed || axis_changed => {
+                let mut single = next.clone();
+                single.options.references = vec![reference.clone()];
+                let resolved = chart_adapter::resolve_references(data, &single)
+                    .map_err(|_| format!("Reference '{name}' must resolve to a current scalar."))?;
+                resolved.first().map(|r| r.value)
+            }
+            ChartReferenceValue::Named(_) => None,
+        };
+        if (value_changed || axis_changed)
+            && scale == ChartAxisScale::Log10
+            && value.is_some_and(|v| v <= 0.)
+        {
+            return Err("Logarithmic chart reference values must be positive.".into());
+        }
+    }
+    if (axes_changed || next.options.references != old.options.references)
+        && let Ok((_, dataset)) = chart_adapter::chart_data(data, next)
+        && let Ok(references) = chart_adapter::resolve_references(data, next)
+    {
+        dataset.scene_for_definition_with_references(
+            next,
+            &references,
+            ChartView::default(),
+            640,
+            400,
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_scene_if_current(
+    scene: &ChartScene,
+    current: impl Fn() -> bool,
+    write: impl FnOnce(&image::RgbaImage) -> Result<(), String>,
+) -> Result<(), String> {
+    if !current() {
+        return Err(STALE.into());
+    }
+    let image = scene.rasterize()?;
+    if !current() {
+        return Err(STALE.into());
+    }
+    write(&image)
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::{
+        ChartAxisBounds, ChartAxisScale, ChartDefinition, ChartFiniteValue, ChartKind,
+        ChartReferenceAxis, ChartReferenceLine, ChartReferenceValue, ChartRuntime, ChartScene,
+        ChartSource, ChartVectorReference, copy_scene_if_current, parse_rgba, preserve_hidden,
+        validate_options_change,
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn bar_label_edit_rejects_a_changed_chart_basis() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        )
+        .unwrap();
+        let mut session = multi_launcher::calculation_pad::CalculationPadSession::new(&root);
+        session.replace_source("[1, 2]").unwrap();
+        session.evaluation();
+        let basis = session.evaluation_basis().unwrap();
+        let stamp = super::ChartStamp::Evaluation(basis);
+        let mut changed = basis;
+        changed.revision += 1;
+        assert!(super::bar_stamp_current(&stamp, Some(&stamp)));
+        assert!(!super::bar_stamp_current(
+            &stamp,
+            Some(&super::ChartStamp::Evaluation(changed))
+        ));
+        assert!(!super::bar_stamp_current(&stamp, None));
+    }
+
+    fn definition() -> ChartDefinition {
+        ChartDefinition {
+            source: ChartSource::Vectors {
+                x: None,
+                y: vec![
+                    ChartVectorReference::Named { name: "a".into() },
+                    ChartVectorReference::Named { name: "b".into() },
+                ],
+            },
+            kind: ChartKind::Line,
+            x_label: String::new(),
+            y_label: String::new(),
+            hidden: vec![1],
+            bar_labels: vec![],
+            distribution: None,
+            options: Default::default(),
+        }
+    }
+
+    #[test]
+    fn visibility_follows_series_identity_and_options_validate() {
+        let old = definition();
+        let mut next = old.clone();
+        if let ChartSource::Vectors { y, .. } = &mut next.source {
+            y.swap(0, 1);
+        }
+        preserve_hidden(&old, &mut next);
+        assert_eq!(next.hidden, vec![0]);
+        next.options.x.scale = ChartAxisScale::Log10;
+        next.options.x.bounds = ChartAxisBounds::Fixed {
+            min: ChartFiniteValue::try_from(0.).unwrap(),
+            max: ChartFiniteValue::try_from(10.).unwrap(),
+        };
+        assert!(next.options.validate(&next.source, None).is_err());
+    }
+
+    #[test]
+    fn image_copy_checks_authority_before_publishing() {
+        let scene = ChartScene {
+            width: 16,
+            height: 16,
+            primitives: vec![],
+            hits: vec![],
+            approximate: false,
+            coordinate_collisions: false,
+        };
+        let calls = Cell::new(0);
+        let wrote = Cell::new(false);
+        let result = copy_scene_if_current(
+            &scene,
+            || {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            },
+            |_| {
+                wrote.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!wrote.get());
+        assert!(
+            copy_scene_if_current(
+                &scene,
+                || true,
+                |image| {
+                    assert_eq!(image.dimensions(), (16, 16));
+                    Err("clipboard unavailable".into())
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn exact_rgba_and_options_reject_invalid_log_and_named_references() {
+        assert_eq!(parse_rgba("#12aBcD80").unwrap(), [0x12, 0xab, 0xcd, 0x80]);
+        assert!(parse_rgba("123456").is_err());
+        let data = ChartRuntime {
+            evaluation: None,
+            table: None,
+            basis: None,
+        };
+        let old = definition();
+        let mut next = old.clone();
+        next.options.x.scale = ChartAxisScale::Log10;
+        assert!(validate_options_change(&data, &old, &next).is_err());
+        next.options.x.scale = ChartAxisScale::Linear;
+        next.options.references.push(ChartReferenceLine {
+            id: 1,
+            axis: ChartReferenceAxis::Y,
+            value: ChartReferenceValue::Named("missing".into()),
+            label: String::new(),
+        });
+        next.options.next_reference_id = 2;
+        assert!(validate_options_change(&data, &old, &next).is_err());
+        next.options.references[0].value =
+            ChartReferenceValue::Literal(ChartFiniteValue::try_from(0.).unwrap());
+        next.options.y.scale = ChartAxisScale::Log10;
+        assert!(validate_options_change(&data, &old, &next).is_err());
+    }
+}
+
+#[derive(Clone)]
+enum ChartAction {
+    Host,
+    Close,
+    Kind(ChartKind),
+    Vectors,
+    Sensitivity,
+    X(Option<ChartVectorReference>),
+    Y(ChartVectorReference),
+    Output(String),
+    Distribution(ChartVectorReference),
+    Hide(usize),
+    Options,
+    CancelOptions,
+    ApplyOptions,
+    ToggleScale(bool),
+    ToggleBounds(bool),
+    CycleTicks(bool),
+    Legend(ChartLegendPlacement),
+    Grid,
+    AddReference(bool),
+    RemoveReference(u64),
+    Style(usize, u8),
+    BinMode(u8),
+    BinScale(DistributionScale),
+    ApplyBins,
+    CancelBins,
+    EditBar(usize),
+    ApplyBarLabel,
+    CancelBarLabel,
+    SummaryToggle,
+    SummaryStep(isize),
+    Reset,
+    Zoom(f64),
+    Copy,
+    Save,
+}
+
+impl ChartsView {
+    fn definition(&self) -> ChartDefinition {
+        self.draft
+            .clone()
+            .or_else(|| self.runtime.definition.clone())
+            .unwrap_or_else(|| initial_definition(&self.runtime.data))
+    }
+    fn with_session<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut CalculationPadSession) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let pad = self.pad.upgrade().ok_or(STALE)?;
+        let root = self.root.upgrade().ok_or(STALE)?;
+        if root.read(cx).calculation_pad_view.as_ref() != Some(&pad) {
+            return Err(STALE.into());
+        }
+        let expected = self.runtime.clone();
+        pad.update(cx, |pad, cx| {
+            let current = Runtime::read(pad);
+            if current.identity.is_none()
+                || current.identity != expected.identity
+                || current.revision != expected.revision
+                || current.definition != expected.definition
+                || current.data.basis != expected.data.basis
+                || current.data.table.as_ref().map(|t| &t.basis)
+                    != expected.data.table.as_ref().map(|t| &t.basis)
+                || !expected.host.as_ref().is_some_and(|h| h.matches_view(pad))
+                || pad.admission.is_fenced()
+                || pad.transition_pending
+            {
+                return Err(STALE.into());
+            }
+            let result = f(pad.session.as_mut().ok_or(STALE)?);
+            cx.notify();
+            result
+        })
+    }
+    fn save(&mut self, definition: ChartDefinition, cx: &mut Context<Self>) -> Result<(), String> {
+        self.with_session(cx, |session| {
+            let mut metadata = session
+                .view_metadata()
+                .cloned()
+                .ok_or("No document is open.")?;
+            metadata.chart = Some(definition);
+            session.set_view_metadata(metadata).map_err(str::to_owned)
+        })
+    }
+    fn cancel_pending(&mut self, _cx: &mut Context<Self>) {}
+    fn set_field(
+        &self,
+        index: usize,
+        value: impl Into<gpui_kit::base::input::InputContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inputs[index].update(cx, |input, cx| input.set_value(value, window, cx));
+    }
+    fn field(&self, index: usize, cx: &App) -> String {
+        self.inputs[index].read(cx).value().to_string()
+    }
+    fn apply(
+        &mut self,
+        action: ChartAction,
+        ticket: &Ticket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns(ticket, window, cx) {
+            return;
+        }
+        self.error = None;
+        match action {
+            ChartAction::Close => {
+                self.close(cx);
+                return;
+            }
+            ChartAction::Host if self.native => {
+                if let Some(target) = self.root.upgrade().and_then(|r| r.read(cx).root_window)
+                    && let Some(source) = self.identity
+                {
+                    self.request_root(source, target, Intent::Dock, cx);
+                }
+            }
+            ChartAction::Host => self.pop_out(None, cx),
+            ChartAction::Reset => {
+                self.chart_view.reset();
+            }
+            ChartAction::Zoom(factor) => {
+                let v = self.chart_view;
+                let _ = self.chart_view.set(
+                    (v.zoom_x * factor).clamp(0.05, 1000.),
+                    (v.zoom_y * factor).clamp(0.05, 1000.),
+                    v.pan_x,
+                    v.pan_y,
+                );
+            }
+            ChartAction::Options => {
+                self.bin_draft = None;
+                self.bar_edit = None;
+                let definition = self.definition();
+                let o = &definition.options;
+                let bounds = |b| match b {
+                    ChartAxisBounds::Auto => ("0".into(), "1".into()),
+                    ChartAxisBounds::Fixed { min, max } => {
+                        (format!("{}", min.get()), format!("{}", max.get()))
+                    }
+                };
+                let (xmin, xmax) = bounds(o.x.bounds);
+                let (ymin, ymax) = bounds(o.y.bounds);
+                let tick_value = |ticks| match ticks {
+                    ChartAxisTicks::LinearStep { step } => step.get().to_string(),
+                    ChartAxisTicks::Density { count }
+                    | ChartAxisTicks::LogSubdivisions { count } => count.to_string(),
+                    _ => "5".into(),
+                };
+                for (i, value) in [
+                    o.title.clone(),
+                    definition.x_label.clone(),
+                    definition.y_label.clone(),
+                    xmin,
+                    xmax,
+                    ymin,
+                    ymax,
+                    "0".into(),
+                    tick_value(o.x.ticks),
+                    tick_value(o.y.ticks),
+                    String::new(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.set_field(i, value, window, cx);
+                }
+                for (i, key) in series_keys(&definition).into_iter().enumerate() {
+                    let style = style_for(&definition, i, key);
+                    self.set_field(
+                        11 + 2 * i,
+                        format!("{:08X}", u32::from_be_bytes(style.color)),
+                        window,
+                        cx,
+                    );
+                    self.set_field(12 + 2 * i, style.thickness.get().to_string(), window, cx);
+                }
+                self.draft = Some(definition);
+            }
+            ChartAction::CancelOptions => {
+                self.draft = None;
+            }
+            ChartAction::ApplyOptions => {
+                let mut d = self.definition();
+                let fields: Vec<_> = (0..27).map(|i| self.field(i, cx)).collect();
+                d.options.title = fields[0].clone();
+                d.x_label = fields[1].clone();
+                d.y_label = fields[2].clone();
+                let parse = |index: usize| {
+                    fields[index]
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| "Enter a finite axis bound.".to_owned())
+                        .and_then(|n| ChartFiniteValue::try_from(n).map_err(str::to_owned))
+                };
+                let result = (|| {
+                    if matches!(d.options.x.bounds, ChartAxisBounds::Fixed { .. }) {
+                        d.options.x.bounds = ChartAxisBounds::Fixed {
+                            min: parse(3)?,
+                            max: parse(4)?,
+                        };
+                    }
+                    if matches!(d.options.y.bounds, ChartAxisBounds::Fixed { .. }) {
+                        d.options.y.bounds = ChartAxisBounds::Fixed {
+                            min: parse(5)?,
+                            max: parse(6)?,
+                        };
+                    }
+                    for (axis, field) in [(&mut d.options.x, 8usize), (&mut d.options.y, 9usize)] {
+                        let count = || {
+                            fields[field]
+                                .trim()
+                                .parse::<u8>()
+                                .map_err(|_| "Enter a valid tick count.".to_owned())
+                        };
+                        axis.ticks = match axis.ticks {
+                            ChartAxisTicks::LinearStep { .. } => ChartAxisTicks::LinearStep {
+                                step: parse(field)?,
+                            },
+                            ChartAxisTicks::Density { .. } => {
+                                ChartAxisTicks::Density { count: count()? }
+                            }
+                            ChartAxisTicks::LogSubdivisions { .. } => {
+                                ChartAxisTicks::LogSubdivisions { count: count()? }
+                            }
+                            other => other,
+                        };
+                    }
+                    for (i, key) in series_keys(&d).into_iter().enumerate() {
+                        let mut style = style_for(&d, i, key.clone());
+                        style.color = parse_rgba(&fields[11 + 2 * i])?;
+                        style.thickness = parse(12 + 2 * i)?;
+                        if !(0.5..=8.).contains(&style.thickness.get()) {
+                            return Err("Series thickness must be between 0.5 and 8.".into());
+                        }
+                        if let Some(existing) = d.options.styles.iter_mut().find(|s| s.key == key) {
+                            *existing = style;
+                        } else {
+                            d.options.styles.push(style);
+                        }
+                    }
+                    let old = self
+                        .runtime
+                        .definition
+                        .clone()
+                        .unwrap_or_else(|| initial_definition(&self.runtime.data));
+                    validate_options_change(&self.runtime.data, &old, &d)?;
+                    self.save(d, cx)
+                })();
+                match result {
+                    Ok(()) => self.draft = None,
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            ChartAction::Copy => {
+                if self.draft.is_some()
+                    || self.bin_draft.is_some()
+                    || self.bar_edit.is_some()
+                    || self.runtime.definition.is_none()
+                {
+                    self.error = Some("Apply or save the chart before copying.".into());
+                    cx.notify();
+                    return;
+                }
+                let d = self.definition();
+                let result = checked_scene(&self.runtime.data, &d, self.chart_view).and_then(
+                    |(stamp, scene)| {
+                        self.with_session(cx, |session| {
+                            let data = ChartRuntime {
+                                evaluation: session.displayed_evaluation(),
+                                basis: session.evaluation_basis(),
+                                table: session.sensitivity_table(),
+                            };
+                            let current =
+                                || chart_adapter::chart_stamp(&data, &d).as_ref() == Some(&stamp);
+                            copy_scene_if_current(&scene, current, |image| {
+                                let mut clipboard =
+                                    arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                                clipboard
+                                    .set_image(arboard::ImageData {
+                                        width: image.width() as usize,
+                                        height: image.height() as usize,
+                                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                                    })
+                                    .map_err(|e| e.to_string())
+                            })
+                        })
+                    },
+                );
+                self.error = Some(match result {
+                    Ok(()) => "Copied chart image to clipboard.".into(),
+                    Err(e) => format!("Could not copy chart: {e}"),
+                });
+            }
+            ChartAction::BinMode(mode) => {
+                let saved = self.definition().distribution.map(|d| d.bins);
+                let bins = match (mode, saved) {
+                    (0, _) => DistributionBins::Auto,
+                    (1, Some(b @ DistributionBins::Count { .. })) => b,
+                    (2, Some(b @ DistributionBins::Width { .. })) => b,
+                    (1, _) => DistributionBins::Count { count: 10 },
+                    _ => DistributionBins::Width {
+                        width: ChartFiniteValue::try_from(1.).unwrap(),
+                    },
+                };
+                let text = match bins {
+                    DistributionBins::Auto => String::new(),
+                    DistributionBins::Count { count } => count.to_string(),
+                    DistributionBins::Width { width } => width.get().to_string(),
+                };
+                self.set_field(7, text, window, cx);
+                self.bin_draft = Some(bins);
+            }
+            ChartAction::CancelBins => {
+                self.bin_draft = None;
+            }
+            ChartAction::EditBar(index) => {
+                match chart_adapter::chart_data(&self.runtime.data, &self.definition()) {
+                    Ok((stamp, data)) if index < data.bar_labels.len() => {
+                        self.set_field(11, data.bar_labels[index].clone(), window, cx);
+                        self.bar_edit = Some((index, stamp));
+                    }
+                    Ok(_) => self.error = Some("Bar label is unavailable.".into()),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            ChartAction::CancelBarLabel => {
+                self.bar_edit = None;
+            }
+            ChartAction::SummaryToggle => {
+                self.summary_open = !self.summary_open;
+            }
+            ChartAction::SummaryStep(step) => {
+                if let Ok((_, dataset)) =
+                    chart_adapter::chart_data(&self.runtime.data, &self.definition())
+                    && let Some(data) = dataset.distribution
+                {
+                    let len = if self.definition().kind == ChartKind::Histogram {
+                        data.bins.len()
+                    } else {
+                        data.ecdf.len()
+                    };
+                    self.summary_row = self
+                        .summary_row
+                        .saturating_add_signed(step)
+                        .min(len.saturating_sub(1));
+                    self.summary_focus.focus(window, cx);
+                }
+            }
+            ChartAction::ApplyBarLabel => {
+                if let Some((index, stamp)) = self.bar_edit.clone() {
+                    let mut definition = self.definition();
+                    let result = (|| {
+                        if !bar_stamp_current(
+                            &stamp,
+                            chart_adapter::chart_stamp(&self.runtime.data, &definition).as_ref(),
+                        ) {
+                            return Err(STALE.into());
+                        }
+                        let label = self.field(11, cx);
+                        if label.len() > 128 || label.chars().any(char::is_control) {
+                            return Err(
+                                "Bar labels must be at most 128 bytes without control characters."
+                                    .into(),
+                            );
+                        }
+                        let (_, data) = chart_adapter::chart_data(&self.runtime.data, &definition)?;
+                        definition.bar_labels = data.bar_labels;
+                        let target = definition
+                            .bar_labels
+                            .get_mut(index)
+                            .ok_or("Bar label is unavailable.")?;
+                        *target = label;
+                        self.save(definition, cx)
+                    })();
+                    match result {
+                        Ok(()) => self.bar_edit = None,
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+            ChartAction::Save => {
+                if let Err(e) = self.save(self.definition(), cx) {
+                    self.error = Some(e);
+                }
+            }
+            action => {
+                let mut d = self.definition();
+                let previous = d.clone();
+                let editing = self.draft.is_some();
+                match action {
+                    ChartAction::Kind(kind) => {
+                        if matches!(kind, ChartKind::Histogram | ChartKind::Cumulative)
+                            && d.distribution.is_none()
+                        {
+                            let vector = self
+                                .runtime
+                                .data
+                                .evaluation
+                                .as_ref()
+                                .filter(|e| Some(e.basis) == self.runtime.data.basis)
+                                .and_then(|e| {
+                                    chart_adapter::distribution_vector_choices(e)
+                                        .into_iter()
+                                        .next()
+                                        .map(|v| v.0)
+                                });
+                            let Some(vector) = vector else {
+                                self.error = Some("Choose a numeric vector.".into());
+                                cx.notify();
+                                return;
+                            };
+                            d.distribution = Some(DistributionDefinition {
+                                vector,
+                                bins: DistributionBins::Auto,
+                                scale: DistributionScale::Count,
+                            });
+                        }
+                        d.kind = kind;
+                    }
+                    ChartAction::Vectors => {
+                        d.source = ChartSource::Vectors {
+                            x: None,
+                            y: self
+                                .runtime
+                                .data
+                                .evaluation
+                                .as_ref()
+                                .filter(|e| Some(e.basis) == self.runtime.data.basis)
+                                .and_then(|e| {
+                                    chart_adapter::vector_choices(e)
+                                        .into_iter()
+                                        .next()
+                                        .map(|v| v.0)
+                                })
+                                .into_iter()
+                                .collect(),
+                        }
+                    }
+                    ChartAction::Sensitivity => {
+                        d.source = ChartSource::Sensitivity {
+                            outputs: self
+                                .runtime
+                                .data
+                                .table
+                                .as_ref()
+                                .map_or_else(Vec::new, |t| t.basis.definition.outputs.clone()),
+                        }
+                    }
+                    ChartAction::X(x) => {
+                        if let ChartSource::Vectors { x: target, .. } = &mut d.source {
+                            *target = x;
+                        }
+                    }
+                    ChartAction::Y(y) => {
+                        if let ChartSource::Vectors { y: selected, .. } = &mut d.source {
+                            if selected.contains(&y) {
+                                selected.retain(|v| v != &y);
+                            } else if selected.len() < 8 {
+                                selected.push(y);
+                            }
+                        }
+                    }
+                    ChartAction::Output(name) => {
+                        if let ChartSource::Sensitivity { outputs } = &mut d.source {
+                            if outputs.contains(&name) {
+                                outputs.retain(|v| v != &name);
+                            } else if outputs.len() < 8 {
+                                outputs.push(name);
+                            }
+                        }
+                    }
+                    ChartAction::Distribution(vector) => {
+                        if let Some(distribution) = &mut d.distribution {
+                            distribution.vector = vector;
+                        }
+                    }
+                    ChartAction::Hide(i) => {
+                        if d.hidden.contains(&i) {
+                            d.hidden.retain(|v| *v != i);
+                        } else {
+                            d.hidden.push(i);
+                        }
+                    }
+                    ChartAction::ToggleScale(x) => {
+                        let axis = if x {
+                            &mut d.options.x
+                        } else {
+                            &mut d.options.y
+                        };
+                        axis.scale = if axis.scale == ChartAxisScale::Linear {
+                            ChartAxisScale::Log10
+                        } else {
+                            ChartAxisScale::Linear
+                        };
+                        axis.ticks = ChartAxisTicks::Auto;
+                    }
+                    ChartAction::ToggleBounds(x) => {
+                        let axis = if x {
+                            &mut d.options.x
+                        } else {
+                            &mut d.options.y
+                        };
+                        axis.bounds = if matches!(axis.bounds, ChartAxisBounds::Auto) {
+                            ChartAxisBounds::Fixed {
+                                min: ChartFiniteValue::try_from(0.).unwrap(),
+                                max: ChartFiniteValue::try_from(1.).unwrap(),
+                            }
+                        } else {
+                            ChartAxisBounds::Auto
+                        };
+                    }
+                    ChartAction::CycleTicks(x) => {
+                        let axis = if x {
+                            &mut d.options.x
+                        } else {
+                            &mut d.options.y
+                        };
+                        axis.ticks = match (axis.scale, axis.ticks) {
+                            (ChartAxisScale::Linear, ChartAxisTicks::Auto) => {
+                                ChartAxisTicks::LinearStep {
+                                    step: ChartFiniteValue::try_from(1.).unwrap(),
+                                }
+                            }
+                            (_, ChartAxisTicks::Density { .. }) => ChartAxisTicks::Auto,
+                            (ChartAxisScale::Log10, ChartAxisTicks::Auto) => {
+                                ChartAxisTicks::LogDecades
+                            }
+                            (ChartAxisScale::Log10, ChartAxisTicks::LogDecades) => {
+                                ChartAxisTicks::LogSubdivisions { count: 5 }
+                            }
+                            _ => ChartAxisTicks::Density { count: 6 },
+                        };
+                    }
+                    ChartAction::Legend(v) => d.options.legend = v,
+                    ChartAction::Grid => d.options.grid = !d.options.grid,
+                    ChartAction::AddReference(x) => {
+                        let value = self.field(7, cx);
+                        let value = match value.trim().parse::<f64>() {
+                            Ok(n) => ChartFiniteValue::try_from(n)
+                                .map(ChartReferenceValue::Literal)
+                                .map_err(str::to_owned),
+                            Err(_)
+                                if calculation_pad::watch_name(&format!("{{{value}}}"))
+                                    .as_deref()
+                                    == Some(value.trim()) =>
+                            {
+                                Ok(ChartReferenceValue::Named(value.trim().into()))
+                            }
+                            Err(_) => Err("Enter a finite number or a named reference.".into()),
+                        };
+                        match (d.options.allocate_reference_id(), value) {
+                            (Ok(id), Ok(value)) => d.options.references.push(ChartReferenceLine {
+                                id,
+                                axis: if x {
+                                    ChartReferenceAxis::X
+                                } else {
+                                    ChartReferenceAxis::Y
+                                },
+                                value,
+                                label: self.field(10, cx),
+                            }),
+                            (_, Err(e)) => {
+                                self.error = Some(e);
+                                cx.notify();
+                                return;
+                            }
+                            (Err(e), _) => {
+                                self.error = Some(e.into());
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    ChartAction::RemoveReference(id) => d.options.references.retain(|r| r.id != id),
+                    ChartAction::Style(i, change) => {
+                        let Some(key) = series_keys(&d).get(i).cloned() else {
+                            return;
+                        };
+                        let position = d.options.styles.iter().position(|s| s.key == key);
+                        let index = position.unwrap_or_else(|| {
+                            d.options.styles.push(ChartSeriesStyle {
+                                key,
+                                color: calculation_pad::default_series_color(i),
+                                line: ChartLineStyle::Solid,
+                                marker: ChartMarkerStyle::Auto,
+                                thickness: ChartFiniteValue::try_from(2.).unwrap(),
+                            });
+                            d.options.styles.len() - 1
+                        });
+                        let style = &mut d.options.styles[index];
+                        match change {
+                            0 => {
+                                let current = (0..8)
+                                    .find(|n| {
+                                        calculation_pad::default_series_color(*n) == style.color
+                                    })
+                                    .unwrap_or(i % 8);
+                                style.color =
+                                    calculation_pad::default_series_color((current + 1) % 8);
+                            }
+                            1 => {
+                                style.line = match style.line {
+                                    ChartLineStyle::Solid => ChartLineStyle::Dashed,
+                                    ChartLineStyle::Dashed => ChartLineStyle::Dotted,
+                                    ChartLineStyle::Dotted => ChartLineStyle::Solid,
+                                }
+                            }
+                            2 => {
+                                style.marker = match style.marker {
+                                    ChartMarkerStyle::Auto => ChartMarkerStyle::Circle,
+                                    ChartMarkerStyle::Circle => ChartMarkerStyle::Square,
+                                    ChartMarkerStyle::Square => ChartMarkerStyle::Cross,
+                                    ChartMarkerStyle::Cross => ChartMarkerStyle::None,
+                                    ChartMarkerStyle::None => ChartMarkerStyle::Auto,
+                                }
+                            }
+                            _ => {
+                                style.thickness =
+                                    ChartFiniteValue::try_from(if style.thickness.get() >= 5. {
+                                        1.
+                                    } else {
+                                        style.thickness.get() + 1.
+                                    })
+                                    .unwrap()
+                            }
+                        }
+                    }
+                    ChartAction::BinScale(scale) => {
+                        if let Some(distribution) = &mut d.distribution {
+                            distribution.scale = scale;
+                        }
+                    }
+                    ChartAction::ApplyBins => {
+                        if let Some(distribution) = &mut d.distribution {
+                            let value = self.field(7, cx);
+                            let bins = match self.bin_draft.unwrap_or(distribution.bins) {
+                                DistributionBins::Auto => Ok(DistributionBins::Auto),
+                                DistributionBins::Count { .. } => value
+                                    .trim()
+                                    .parse::<u16>()
+                                    .map(|count| DistributionBins::Count { count })
+                                    .map_err(|_| "Invalid bin count."),
+                                DistributionBins::Width { .. } => value
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map_err(|_| "Invalid bin width.")
+                                    .and_then(|n| {
+                                        ChartFiniteValue::try_from(n)
+                                            .map_err(|_| "Invalid bin width.")
+                                    })
+                                    .map(|width| DistributionBins::Width { width }),
+                            }
+                            .and_then(|b| b.validate().map(|()| b));
+                            match bins {
+                                Ok(b) => match chart_adapter::validate_histogram_bins(
+                                    &self.runtime.data,
+                                    distribution,
+                                    b,
+                                ) {
+                                    Ok(()) => {
+                                        distribution.bins = b;
+                                        self.bin_draft = None;
+                                    }
+                                    Err(e) => {
+                                        self.error = Some(e);
+                                        cx.notify();
+                                        return;
+                                    }
+                                },
+                                Err(e) => {
+                                    self.error = Some(e.into());
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if previous.source != d.source
+                    || previous.distribution.as_ref().map(|v| &v.vector)
+                        != d.distribution.as_ref().map(|v| &v.vector)
+                    || previous.kind != d.kind
+                {
+                    preserve_hidden(&previous, &mut d);
+                }
+                if editing {
+                    self.draft = Some(d);
+                } else if let Err(e) = self.save(d, cx) {
+                    self.error = Some(e);
+                }
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+        cx.notify();
+    }
+}
+
+#[derive(Clone)]
+struct Runtime {
+    identity: Option<(
+        calculation_pad::DocumentId,
+        calculation_pad::DocumentIncarnation,
+    )>,
+    host: Option<HostAuthorityReceipt>,
+    revision: Option<u64>,
+    definition: Option<ChartDefinition>,
+    data: ChartRuntime,
+}
+impl Runtime {
+    fn read(pad: &CalculationPadView) -> Self {
+        let session = pad
+            .session
+            .as_ref()
+            .filter(|s| pad.open && !pad.transition_pending && s.pending_transition().is_none());
+        Self {
+            identity: session.and_then(|s| s.current_id().zip(s.document_incarnation())),
+            host: pad.host_authority_receipt(),
+            revision: session.and_then(|s| s.revision()),
+            definition: session
+                .and_then(|s| s.view_metadata())
+                .and_then(|v| v.chart.clone()),
+            data: ChartRuntime {
+                evaluation: session.and_then(|s| s.displayed_evaluation()),
+                basis: session.and_then(|s| s.evaluation_basis()),
+                table: session.and_then(|s| s.sensitivity_table()),
+            },
+        }
+    }
+}
+enum Intent {
+    Dock,
+    Raise(HostAuthorityReceipt),
+}
+struct Pending {
+    target: AnyWindowHandle,
+    owner: utility_mount::MountOwner,
+    receipt: utility_mount::MountReceipt,
+    intent: Intent,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.owner.retire();
+    }
+}
+#[derive(Clone)]
+struct Ticket {
+    mount: utility_mount::MountReceipt,
+    revision: u64,
+}
+pub(in crate::gpui_frontend) struct ChartsView {
+    root: WeakEntity<RootWindow>,
+    pad: WeakEntity<CalculationPadView>,
+    _observe: Subscription,
+    host: AnyWindowHandle,
+    identity: Option<NativeWindow>,
+    open: bool,
+    native: bool,
+    attached_collapsed: bool,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    pending: Option<Pending>,
+    revision: u64,
+    focus: FocusHandle,
+    resize_focus: FocusHandle,
+    scroll: ScrollHandle,
+    runtime: Runtime,
+    inputs: Vec<Entity<InputState>>,
+    draft: Option<ChartDefinition>,
+    error: Option<String>,
+    chart_view: ChartView,
+    bin_draft: Option<DistributionBins>,
+    bar_edit: Option<(usize, ChartStamp)>,
+    tooltip: Option<String>,
+    dragging: Option<Point<Pixels>>,
+    summary_open: bool,
+    summary_row: usize,
+    summary_focus: FocusHandle,
+}
+impl CalculationPadView {
+    pub(super) fn open_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(origin) = self.host_authority_receipt() else {
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let Some(root_host) = root.read(cx).root_window else {
+            return;
+        };
+        let pad = cx.entity();
+        if let Some(view) = root
+            .read(cx)
+            .charts
+            .clone()
+            .filter(|view| view.read(cx).open)
+        {
+            view.update(cx, |view, cx| {
+                if view.pending.is_some() {
+                    return;
+                }
+                if view.native {
+                    if let Some(native) = view
+                        .identity
+                        .filter(|native| native_window_is_valid(*native))
+                        && current_foreground_identity() == Some(origin.native.identity)
+                    {
+                        let _ = activate_native_window(native);
+                    }
+                } else if view.host == window.window_handle() {
+                    view.mount_workspace(cx);
+                    view.focus.focus(window, cx);
+                } else {
+                    view.request_root(origin.native, root_host, Intent::Raise(origin), cx);
+                }
+            });
+            return;
+        }
+        let runtime = Runtime::read(self);
+        let host = window.window_handle();
+        let inherited = self.presentation == calculation_pad_host::Presentation::Popout;
+        let child = cx.new(|cx| {
+            ChartsView::new(
+                root.downgrade(),
+                pad,
+                runtime,
+                host,
+                origin.native,
+                window,
+                cx,
+            )
+        });
+        root.update(cx, |root, cx| {
+            root.charts = Some(child.clone());
+            cx.notify();
+        });
+        child.update(cx, |view, cx| {
+            if inherited {
+                view.pop_out(Some(origin), cx);
+            } else {
+                view.mount_workspace(cx);
+                view.focus.focus(window, cx);
+            }
+        });
+    }
+}
+impl ChartsView {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        pad: Entity<CalculationPadView>,
+        runtime: Runtime,
+        host: AnyWindowHandle,
+        native: NativeWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observer = cx.observe(&pad, |view, pad, cx| {
+            if !view.open {
+                return;
+            }
+            let runtime = Runtime::read(pad.read(cx));
+            if view.runtime.data.basis != runtime.data.basis
+                || view.runtime.data.table.as_ref().map(|t| &t.basis)
+                    != runtime.data.table.as_ref().map(|t| &t.basis)
+            {
+                view.bar_edit = None;
+            }
+            if view.runtime.data.basis != runtime.data.basis {
+                view.summary_row = 0;
+                view.tooltip = None;
+            }
+            if view.runtime.identity != runtime.identity
+                || view.runtime.definition != runtime.definition
+            {
+                view.draft = None;
+                view.bin_draft = None;
+                view.bar_edit = None;
+                if view.runtime.identity != runtime.identity {
+                    view.chart_view.reset();
+                    view.tooltip = None;
+                    view.dragging = None;
+                }
+            }
+            view.runtime = runtime;
+            view.revision = view.revision.wrapping_add(1);
+            cx.notify();
+        });
+        let inputs = (0..27)
+            .map(|_| cx.new(|cx| InputState::new(window, cx)))
+            .collect();
+        let owner = utility_mount::MountOwner::default();
+        Self {
+            root,
+            pad: pad.downgrade(),
+            _observe: observer,
+            host,
+            identity: Some(native),
+            open: true,
+            native: false,
+            attached_collapsed: false,
+            mount: owner.attach(),
+            owner,
+            pending: None,
+            revision: 0,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            runtime,
+            inputs,
+            draft: None,
+            error: None,
+            chart_view: Default::default(),
+            bin_draft: None,
+            bar_edit: None,
+            tooltip: None,
+            dragging: None,
+            summary_open: true,
+            summary_row: 0,
+            summary_focus: cx.focus_handle(),
+        }
+    }
+    fn attached(&self) -> Option<MountIdentity> {
+        (self.open && !self.native && self.mount.is_current()).then_some(MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        })
+    }
+    fn popup(&self) -> Option<RetiringHashWindow> {
+        (self.open && self.native).then_some(RetiringHashWindow {
+            window: self.host,
+            native_window: self.identity,
+        })
+    }
+    fn owns(&self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.host != window.window_handle()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return false;
+        };
+        let root = root.read(cx);
+        let Some(native) = self.identity else {
+            return false;
+        };
+        self.open
+            && (self.native || !self.attached_collapsed)
+            && self.pending.is_none()
+            && !root.restart_admission.is_fenced()
+            && self.mount.matches(&ticket.mount)
+            && self.mount.is_current()
+            && self.revision == ticket.revision
+            && root
+                .charts
+                .as_ref()
+                .is_some_and(|view| view.entity_id() == cx.entity_id())
+            && checked_native_window(window).ok().flatten() == Some(native)
+            && current_foreground_identity() == Some(native.identity)
+            && (self.native
+                || (root.root_window == Some(self.host)
+                    && root.floating_workspace_host_is_current()
+                    && root.floating_workspace.mounted_identity(KEY) == self.attached()
+                    && root.floating_workspace.focused_window() == Some(KEY)
+                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
+    }
+    fn bind(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let values: Vec<_> = self
+            .inputs
+            .iter()
+            .map(|input| input.read(cx).value().to_string())
+            .collect();
+        self.inputs = values
+            .into_iter()
+            .map(|value| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_value(value, window, cx);
+                    input
+                })
+            })
+            .collect();
+        self.mount = self.owner.attach();
+        self.host = window.window_handle();
+        self.identity = checked_native_window(window).ok().flatten();
+        self.native = native;
+        self.pending = None;
+        self.focus.focus(window, cx);
+        self.mount_workspace(cx);
+        cx.notify();
+    }
+    fn mount_workspace(&self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let id = cx.entity_id();
+        let mount = self.attached();
+        cx.defer(move |app| {
+            let _ = root.update(app, |root, cx| {
+                if root
+                    .charts
+                    .as_ref()
+                    .is_none_or(|view| view.entity_id() != id)
+                    || root.charts_mount(cx) != mount
+                {
+                    return;
+                }
+                if let Some(mount) = mount {
+                    root.floating_workspace.mount(KEY, mount);
+                    root.floating_workspace.raise(KEY);
+                } else {
+                    root.floating_workspace.unmount(KEY);
+                }
+                cx.notify();
+            });
+        });
+    }
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending(cx);
+        let popup = self.popup();
+        self.open = false;
+        self.owner.retire();
+        self.pending = None;
+        let root = self.root.clone();
+        let id = cx.entity_id();
+        cx.defer(move |app| {
+            let _ = root.update(app, |root, cx| {
+                if root
+                    .charts
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == id)
+                {
+                    root.charts = None;
+                    root.floating_workspace.unmount(KEY);
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(popup) = popup {
+            self.retire(popup, cx);
+        }
+        cx.notify();
+    }
+    fn retire(&self, popup: RetiringHashWindow, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let handle = popup.window;
+        let native = popup.native_window;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.calculation_pad_retiring_windows.push(popup);
+                cx.notify();
+            });
+            let _ = handle.update(cx, |_, window, _| {
+                if checked_native_window(window).ok().flatten() == native {
+                    window.remove_window();
+                }
+            });
+            if wait_for_hash_window_retirement(cx, native).await {
+                let _ = root.update(cx, |root, cx| {
+                    root.calculation_pad_retiring_windows
+                        .retain(|item| item.window != handle);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pop_out(&mut self, origin: Option<HostAuthorityReceipt>, cx: &mut Context<Self>) {
+        let owner = cx.entity();
+        let mount = self.mount.clone();
+        let Some(source) = self.identity else {
+            return;
+        };
+        cx.defer(move |app| {
+            let view = owner.read(app);
+            let Some(root) = view.root.upgrade() else {
+                return;
+            };
+            let state = root.read(app);
+            let inherited = origin.is_some();
+            let current = state.charts.as_ref() == Some(&owner)
+                && view.open
+                && !view.native
+                && view.mount.matches(&mount)
+                && mount.is_current()
+                && !state.restart_admission.is_fenced()
+                && current_foreground_identity() == Some(source.identity)
+                && match origin.as_ref() {
+                    Some(receipt) => state.calculation_pad_view.as_ref().is_some_and(|pad| {
+                        let pad = pad.read(app);
+                        receipt.matches_view(pad)
+                            && pad.open
+                            && !pad.transition_pending
+                            && receipt.host_receipt.as_ref().is_some_and(|host| {
+                                state.calculation_pad_native_host_is_current(
+                                    host,
+                                    receipt.host,
+                                    source,
+                                )
+                            })
+                    }),
+                    None => {
+                        state.floating_workspace.mounted_identity(KEY) == view.attached()
+                            && state.floating_workspace.focused_window() == Some(KEY)
+                            && state.floating_workspace_host_is_current()
+                    }
+                };
+            if !current {
+                if inherited {
+                    owner.update(app, |view, cx| view.close(cx));
+                }
+                return;
+            }
+            let Some(_permit) = state.restart_admission.admit() else {
+                return;
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(DEFAULT_SIZE.width), px(DEFAULT_SIZE.height)),
+                    app,
+                )),
+                window_min_size: Some(size(px(MIN_SIZE.width), px(MIN_SIZE.height))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(TITLE.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let candidate = owner.clone();
+            let weak = owner.downgrade();
+            let result = gpui_kit::open_window(options, app, move |window, app| {
+                window.on_window_should_close(app, move |window, app| {
+                    let _ = weak.update(app, |view, cx| {
+                        if view.native && view.host == window.window_handle() {
+                            // The platform is already removing this exact host.
+                            view.native = false;
+                            view.close(cx);
+                        }
+                    });
+                    true
+                });
+                candidate
+            });
+            let error = match result {
+                Ok((target, _)) => {
+                    let moved = target
+                        .update(app, |_, window, app| {
+                            if checked_native_window(window).ok().flatten().is_none() {
+                                return false;
+                            }
+                            owner.update(app, |view, cx| {
+                                if !view.open || !mount.is_current() || !view.mount.matches(&mount)
+                                {
+                                    return false;
+                                }
+                                view.bind(true, window, cx);
+                                true
+                            })
+                        })
+                        .unwrap_or(false);
+                    if moved {
+                        return;
+                    }
+                    let _ = target.update(app, |_, window, _| window.remove_window());
+                    "Could not verify the Charts window.".into()
+                }
+                Err(error) => format!("Could not open Charts: {error}"),
+            };
+            owner.update(app, |view, cx| {
+                if inherited {
+                    let _ = view
+                        .pad
+                        .update(cx, |pad, cx| pad.report_host_message(&error, cx));
+                    view.close(cx);
+                } else {
+                    view.error = Some(error);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    fn request_root(
+        &mut self,
+        source: NativeWindow,
+        target: AnyWindowHandle,
+        intent: Intent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let Some(permit) = root.restart_admission.admit() else {
+            return;
+        };
+        let owner = utility_mount::MountOwner::default();
+        let receipt = owner.attach();
+        let gesture = hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision: root
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        };
+        let Some((ack, accepted)) = root.root_visibility.request_utility_visible(
+            utility_mount::UtilityKind::CalculationCharts,
+            gesture,
+            receipt.clone(),
+        ) else {
+            self.error = Some("Could not show the launcher.".into());
+            return;
+        };
+        self.pending = Some(Pending {
+            target,
+            owner,
+            receipt: receipt.clone(),
+            intent,
+        });
+        let mount = self.mount.clone();
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            ack.wait().await;
+            let revision = accepted.load(Ordering::Acquire);
+            let delivered = target
+                .update(cx, |_, window, app| {
+                    weak.update(app, |view, cx| {
+                        if !mount.is_current()
+                            || !view.mount.matches(&mount)
+                            || !view.open
+                            || view
+                                .pending
+                                .as_ref()
+                                .is_none_or(|pending| !pending.receipt.matches(&receipt))
+                        {
+                            return false;
+                        }
+                        let Some(native) = checked_native_window(window).ok().flatten() else {
+                            return false;
+                        };
+                        let Some(root) = view.root.upgrade() else {
+                            return false;
+                        };
+                        if revision == 0
+                            || current_foreground_identity() != Some(native.identity)
+                            || window.has_active_dialog(cx)
+                            || !native_window_is_valid(source)
+                            || !root
+                                .read(cx)
+                                .root_visibility
+                                .is_current_visible_revision(revision, native)
+                            || root
+                                .read(cx)
+                                .charts_destination_inner(view, &receipt, target.window_id(), cx)
+                                .is_none()
+                        {
+                            return false;
+                        }
+                        let Some(pending) = view.pending.take() else {
+                            return false;
+                        };
+                        let result = match &pending.intent {
+                            Intent::Dock => {
+                                let Some(popup) = view.popup() else {
+                                    return false;
+                                };
+                                if popup.native_window != Some(source) {
+                                    return false;
+                                }
+                                view.bind(false, window, cx);
+                                view.retire(popup, cx);
+                                true
+                            }
+                            Intent::Raise(_) => {
+                                view.focus.focus(window, cx);
+                                view.mount_workspace(cx);
+                                true
+                            }
+                        };
+                        if !result {
+                            view.error = Some(STALE.into());
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !delivered {
+                let _ = weak.update(cx, |view, cx| {
+                    if view
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.receipt.matches(&receipt))
+                    {
+                        view.pending = None;
+                        view.error = Some("The launcher could not accept this request.".into());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+impl RootWindow {
+    pub(in crate::gpui_frontend) fn charts_native(&self, cx: &App) -> Option<RetiringHashWindow> {
+        self.charts.clone()?.read(cx).popup()
+    }
+    pub(in crate::gpui_frontend) fn charts_mount(&self, cx: &App) -> Option<MountIdentity> {
+        self.charts.clone()?.read(cx).attached()
+    }
+    pub(in crate::gpui_frontend) fn charts_own_focus(&self, window: &Window, cx: &App) -> bool {
+        self.charts.clone().is_some_and(|view| {
+            let state = view.read(cx);
+            state.attached().is_some()
+                && (state.focus.contains_focused(window, cx)
+                    || state.resize_focus.is_focused(window))
+        })
+    }
+    pub(in crate::gpui_frontend) fn charts_resize_focused(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.charts.clone().is_some_and(|view| {
+            let state = view.read(cx);
+            state.attached().is_some()
+                && !state.attached_collapsed
+                && state.resize_focus.is_focused(window)
+        })
+    }
+    pub(in crate::gpui_frontend) fn focus_charts(
+        &self,
+        resize: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(view) = self.charts.clone() {
+            let state = view.read(cx);
+            let focus = if resize && !state.attached_collapsed {
+                state.resize_focus.clone()
+            } else {
+                state.focus.clone()
+            };
+            if state.attached().is_some() && (resize || !focus.contains_focused(window, cx)) {
+                focus.focus(window, cx);
+            }
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn charts_destination(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let view = self.charts.as_ref()?.read(cx);
+        self.charts_destination_inner(view, receipt, window, cx)
+    }
+    fn charts_destination_inner(
+        &self,
+        view: &ChartsView,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let pending = view.pending.as_ref()?;
+        if self.root_window != Some(pending.target)
+            || pending.target.window_id() != window
+            || !view.open
+            || !view.mount.is_current()
+            || self.restart_admission.is_fenced()
+            || !pending.receipt.matches(receipt)
+            || !receipt.is_current()
+        {
+            return None;
+        }
+        match &pending.intent {
+            Intent::Dock => (view.native && view.identity.is_some_and(native_window_is_valid))
+                .then(|| view.focus.clone()),
+            Intent::Raise(origin) => {
+                let pad = self.calculation_pad_view.as_ref()?.read(cx);
+                (!view.native
+                    && view.host == pending.target
+                    && pad.open
+                    && !pad.transition_pending
+                    && origin.matches_view(pad)
+                    && origin
+                        .liveness
+                        .as_ref()
+                        .is_some_and(|live| live.load(Ordering::Acquire)))
+                .then(|| view.focus.clone())
+            }
+        }
+    }
+    pub(in crate::gpui_frontend) fn focus_charts_destination(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(focus) = self.charts_destination(receipt, window.window_handle().window_id(), cx)
+        else {
+            return false;
+        };
+        focus.focus(window, cx);
+        focus.is_focused(window)
+    }
+}
+impl RootWindow {
+    pub(in crate::gpui_frontend) fn charts_can_resize(&self, cx: &App) -> bool {
+        self.charts.clone().is_some_and(|view| {
+            let state = view.read(cx);
+            state.attached().is_some() && !state.attached_collapsed
+        })
+    }
+
+    fn toggle_charts_title(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !self.floating_workspace_host_is_current()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(view) = self.charts.clone() else {
+            return;
+        };
+        let state = view.read(cx);
+        if state.host != window.window_handle()
+            || state.pending.is_some()
+            || !self
+                .floating_workspace
+                .prepare_title_toggle(KEY, mount, !state.attached_collapsed)
+        {
+            return;
+        }
+        view.update(cx, |state, cx| {
+            state.attached_collapsed = !state.attached_collapsed;
+            state.focus.focus(window, cx);
+            state.revision = state.revision.wrapping_add(1);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(in crate::gpui_frontend) fn render_charts(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Option<AnyElement> {
+        let view = self.charts.clone()?;
+        let state = view.read(cx);
+        let mount = state.attached()?;
+        let key = KEY;
+        let id = view.entity_id();
+        let collapsed = state.attached_collapsed;
+        let focus = state.focus.clone();
+        let resize_focus = state.resize_focus.clone();
+        let focused = state.focus.contains_focused(window, cx) || resize_focus.is_focused(window);
+        let collapse_disabled = state.pending.is_some();
+        let fitted = self
+            .floating_workspace
+            .fit_client_window_with_compact_title(
+                key,
+                DEFAULT_SIZE,
+                collapsed.then_some(COMPACT_TITLE),
+            )?;
+        let movement = self
+            .floating_workspace
+            .reserve_capture(key, mount, PointerKind::Move)?;
+        let title = div()
+            .id(("calculation-charts-title", id))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new(TITLE)
+                    .id("calculation-charts-title-label")
+                    .text_size(px(metrics.heading_text_size)),
+            );
+        let title = div()
+            .flex()
+            .flex_shrink_0()
+            .h(px(ATTACHED_TITLE_HEIGHT))
+            .items_center()
+            .w_full()
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(if focused {
+                palette.control_active_fill
+            } else {
+                palette.panel_surface
+            }))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .child(
+                Button::new(("calculation-charts-collapse", id))
+                    .label(if collapsed { "▶" } else { "▼" })
+                    .accessibility_label(if collapsed {
+                        "Expand Charts"
+                    } else {
+                        "Collapse Charts"
+                    })
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
+                    .disabled(collapse_disabled)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.toggle_charts_title(mount, window, cx);
+                    })),
+            )
+            .child(floating_workspace::pointer_region(
+                title,
+                movement,
+                if collapsed {
+                    fitted.drag_visible_size()
+                } else {
+                    fitted
+                },
+                cx,
+            ))
+            .child(
+                Button::new(("calculation-charts-close-title", id))
+                    .label("×")
+                    .accessibility_label("Close Charts")
+                    .small()
+                    .ghost()
+                    .w(px(28.))
+                    .px_0()
+                    .tab_stop(false)
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        if root.charts_mount(cx) == Some(mount)
+                            && let Some(view) = root.charts.clone()
+                        {
+                            view.update(cx, |view, cx| view.close(cx));
+                            root.floating_workspace.unmount(key);
+                            cx.notify();
+                        }
+                    })),
+            );
+        let mut content = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden();
+        if !collapsed {
+            let resizing =
+                self.floating_workspace
+                    .reserve_capture(key, mount, PointerKind::Resize)?;
+            let grip = div()
+                .id(("calculation-charts-resize", id))
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(20.))
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .track_focus(&resize_focus)
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label("Resize Charts")
+                .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers == Modifiers::default()
+                        && root.resize_floating_workspace_by_key(
+                            key,
+                            mount,
+                            event.keystroke.key.as_str(),
+                            window,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(Label::new("↘").id("calculation-charts-resize-label"));
+            content = content
+                .child(view)
+                .child(floating_workspace::pointer_region(
+                    grip, resizing, fitted, cx,
+                ));
+        }
+        Some(
+            floating_workspace::floating_frame(
+                SharedString::from(format!("calculation-charts-viewer-{id}")),
+                TITLE,
+                fitted.relative_to(self.root_scroll.bounds().origin),
+                appearance::to_hsla(palette.window_surface),
+                appearance::to_hsla(if focused {
+                    palette.focus
+                } else {
+                    palette.control_border
+                }),
+                metrics.corner_radius,
+                title,
+                content,
+            )
+            .track_focus(&focus)
+            .when(collapsed, |frame| {
+                frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && !event.is_held
+                        && root.charts_mount(cx) == Some(mount)
+                        && root.charts_own_focus(window, cx)
+                        && let Some(view) = root.charts.clone()
+                    {
+                        view.update(cx, |view, cx| view.close(cx));
+                        cx.stop_propagation();
+                    }
+                }))
+            })
+            .capture_any_mouse_down(
+                cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, _, window, cx| {
+                    root.raise_floating_workspace_window(key, mount, window, cx);
+                }),
+            )
+            .on_drag_move(cx.listener(
+                move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                    let payload = event.drag(cx).clone();
+                    root.update_floating_workspace_pointer_drag(
+                        key,
+                        &payload,
+                        event.event.position,
+                        cx,
+                    );
+                },
+            ))
+            .into_any_element(),
+        )
+    }
+}

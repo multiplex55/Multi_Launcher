@@ -39,6 +39,7 @@ pub(super) enum UtilityKind {
     CalculationReference,
     CalculationDependencies,
     CalculationSensitivity,
+    CalculationCharts,
     NoteForm,
     MarkdownStudio,
     DiagramStudio,

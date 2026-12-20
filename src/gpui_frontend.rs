@@ -3334,6 +3334,7 @@ struct RootWindow {
     calculation_pad_view: Option<Entity<calculation_pad::CalculationPadView>>,
     dependency_explorer: Option<Entity<calculation_pad::dependencies::Explorer>>,
     sensitivity_explorer: Option<Entity<calculation_pad::sensitivity::SensitivityView>>,
+    charts: Option<Entity<calculation_pad::charts::ChartsView>>,
     calculation_pad_native_host: calculation_pad_host::HostOwner,
     calculation_pad_retiring_windows: Vec<RetiringHashWindow>,
     timer_view: Option<Entity<timer_view::TimerView>>,
@@ -6952,6 +6953,8 @@ impl RootWindow {
                     self.dependencies_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::CalculationSensitivity =>
                     self.sensitivity_mount(cx) == Some(mount),
+                floating_workspace::FloatingWindowKey::CalculationCharts =>
+                    self.charts_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::CalculationReference =>
                     self.reference_mount(cx) == Some(mount),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -7325,6 +7328,7 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::FloatingWindowKey::CalculationDependencies => self.focus_dependencies(false, window, cx),
                 floating_workspace::FloatingWindowKey::CalculationSensitivity => self.focus_sensitivity(false, window, cx),
+                floating_workspace::FloatingWindowKey::CalculationCharts => self.focus_charts(false, window, cx),
                 floating_workspace::FloatingWindowKey::CalculationReference => self.focus_reference(false, window, cx),
                 floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.focus_note_form(id, false, window, cx),
@@ -7904,6 +7908,8 @@ impl RootWindow {
                 self.focus_dependencies(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::CalculationSensitivity =>
                 self.focus_sensitivity(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            floating_workspace::FloatingWindowKey::CalculationCharts =>
+                self.focus_charts(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::CalculationReference =>
                 self.focus_reference(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) =>
@@ -8705,8 +8711,14 @@ impl RootWindow {
                 calculation_pad::sensitivity::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calculation_pad::sensitivity::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::CalculationCharts if self.charts_can_resize(cx) => Some((
+                calculation_pad::charts::MIN_SIZE,
+                calculation_pad::charts::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, calculation_pad::charts::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::CalculationDependencies => None,
             floating_workspace::FloatingWindowKey::CalculationSensitivity => None,
+            floating_workspace::FloatingWindowKey::CalculationCharts => None,
             floating_workspace::FloatingWindowKey::CalculationReference if self.reference_can_resize(cx) => Some((
                 calculation_pad::reference::MIN_SIZE,
                 calculation_pad::reference::MAX_SIZE,
@@ -8802,6 +8814,7 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::CalculationDependencies => self.dependencies_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::CalculationSensitivity => self.sensitivity_resize_focused(window, cx),
+            floating_workspace::FloatingWindowKey::CalculationCharts => self.charts_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::CalculationReference => self.reference_resize_focused(window, cx),
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
@@ -9116,6 +9129,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::CalculationDependencies
             | floating_workspace::FloatingWindowKey::CalculationSensitivity
+            | floating_workspace::FloatingWindowKey::CalculationCharts
             | floating_workspace::FloatingWindowKey::CalculationReference
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -9196,6 +9210,8 @@ impl RootWindow {
                 self.focus_dependencies(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::CalculationSensitivity) =>
                 self.focus_sensitivity(false, window, cx),
+            Some(floating_workspace::FloatingWindowKey::CalculationCharts) =>
+                self.focus_charts(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::CalculationReference) =>
                 self.focus_reference(false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NotePrint(id)) =>
@@ -10479,6 +10495,12 @@ impl RootWindow {
         if let Some(host) = self.sensitivity_native(cx) {
             let native = host.native_window.filter(|native| native_window_is_valid(*native))
                 .ok_or("The Sensitivity Tables window is no longer available.")?;
+            child_windows.push(host.window);
+            native_windows.push(native);
+        }
+        if let Some(host) = self.charts_native(cx) {
+            let native = host.native_window.filter(|native| native_window_is_valid(*native))
+                .ok_or("The Charts window is no longer available.")?;
             child_windows.push(host.window);
             native_windows.push(native);
         }
@@ -18393,6 +18415,7 @@ impl RootWindow {
         retiring_calculation_pad.extend(self.reference_native(cx));
         retiring_calculation_pad.extend(self.dependencies_native(cx));
         retiring_calculation_pad.extend(self.sensitivity_native(cx));
+        retiring_calculation_pad.extend(self.charts_native(cx));
         if let Some(receipt) = self
             .calculation_pad_native_host
             .get()
@@ -20133,6 +20156,12 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
                 continue;
             }
+            if key == floating_workspace::FloatingWindowKey::CalculationCharts
+                && let Some(frame) = self.render_charts(window, cx, metrics, palette)
+            {
+                workspace = workspace.child(frame);
+                continue;
+            }
             if key == floating_workspace::FloatingWindowKey::CalculationReference
                 && let Some(frame) = self.render_reference(window, cx, metrics, palette)
             {
@@ -21840,6 +21869,7 @@ impl RootWindow {
             utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::CalculationDependencies => self.dependencies_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::CalculationSensitivity => self.sensitivity_destination(receipt, window, cx).is_some(),
+            utility_mount::UtilityKind::CalculationCharts => self.charts_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::CalculationReference => self.reference_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::NoteForm => self.note_form_dock_current(receipt, window, cx),
@@ -23088,18 +23118,35 @@ pub(crate) fn run_foundation_window(
             let gesture_task = gesture.map(|gesture| app.background_executor().spawn(async move { gesture.shutdown_checked() }));
             let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
             async move {
-                if let Some(shutdown) = screen_draw_shutdown { shutdown.await; }
-                if let Some(driver) = recording_shutdown { driver.await; }
-                if let Some(shutdown) = pin_shutdown { shutdown.await; }
-                if let Some(task) = sysinfo_task { task.await; }
-                if let Some(task) = cpu_list_task { task.await; }
-                if let Some(task) = data_health_task { task.await; }
-                if let Some(task) = network_task { task.await; }
-                if let Some(task) = layout_task { task.await; }
-                if let Some(task) = timer_task { let _ = task.await; }
-                if let Some(task) = gesture_task { let _ = task.await; }
-                if let Some(task) = recovery_task && let Err(error) = task.await {
+                async fn trace_shutdown<F: std::future::Future>(name: &'static str, future: F) -> F::Output {
+                    let started = tracing::enabled!(target: "multi_launcher::shutdown", tracing::Level::DEBUG)
+                        .then(std::time::Instant::now);
+                    tracing::debug!(target: "multi_launcher::shutdown", component = name, "Shutdown await started");
+                    let result = future.await;
+                    if let Some(started) = started {
+                        tracing::debug!(target: "multi_launcher::shutdown", component = name, elapsed_us = started.elapsed().as_micros(), "Shutdown await completed");
+                    }
+                    result
+                }
+
+                let started = tracing::enabled!(target: "multi_launcher::shutdown", tracing::Level::DEBUG)
+                    .then(std::time::Instant::now);
+                tracing::debug!(target: "multi_launcher::shutdown", "Shutdown awaits started");
+                if let Some(shutdown) = screen_draw_shutdown { trace_shutdown("screen_draw", shutdown).await; }
+                if let Some(driver) = recording_shutdown { trace_shutdown("recording", driver).await; }
+                if let Some(shutdown) = pin_shutdown { trace_shutdown("pin", shutdown).await; }
+                if let Some(task) = sysinfo_task { trace_shutdown("sysinfo", task).await; }
+                if let Some(task) = cpu_list_task { trace_shutdown("cpu_list", task).await; }
+                if let Some(task) = data_health_task { trace_shutdown("data_health", task).await; }
+                if let Some(task) = network_task { trace_shutdown("network", task).await; }
+                if let Some(task) = layout_task { trace_shutdown("layout", task).await; }
+                if let Some(task) = timer_task { let _ = trace_shutdown("timer", task).await; }
+                if let Some(task) = gesture_task { let _ = trace_shutdown("gesture", task).await; }
+                if let Some(task) = recovery_task && let Err(error) = trace_shutdown("calculation_pad_recovery", task).await {
                     tracing::warn!(%error, "Calculation Pad recovery shutdown failed");
+                }
+                if let Some(started) = started {
+                    tracing::debug!(target: "multi_launcher::shutdown", elapsed_us = started.elapsed().as_micros(), "Shutdown awaits completed");
                 }
             }
         });
@@ -23452,6 +23499,7 @@ pub(crate) fn run_foundation_window(
                 calculation_pad_view: None,
                 dependency_explorer: None,
                 sensitivity_explorer: None,
+                charts: None,
                 calculation_pad_native_host: calculation_pad_host::HostOwner::default(),
                 calculation_pad_retiring_windows: Vec::new(),
                 timer_view: None,
@@ -25053,6 +25101,7 @@ pub(crate) fn run_foundation_window(
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let dependency_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationDependencies).map(|(receipt, _)| receipt);
                                 let sensitivity_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationSensitivity).map(|(receipt, _)| receipt);
+                                let charts_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationCharts).map(|(receipt, _)| receipt);
                                 let reference_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationReference).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
@@ -25143,6 +25192,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(receipt) = sensitivity_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_sensitivity_destination(receipt, window, cx);
+                                } else if let Some(receipt) = charts_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_charts_destination(receipt, window, cx);
                                 } else if let Some(receipt) = reference_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_reference_destination(receipt, window, cx);

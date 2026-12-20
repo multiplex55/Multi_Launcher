@@ -8,13 +8,13 @@ use super::{ChartVectorReference, MAX_POINTS};
 use super::options::FiniteValue;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_BINS: usize = 1024;
-pub(crate) const BOUNDARY_NOTE: &str =
+pub const MAX_BINS: usize = 1024;
+pub const BOUNDARY_NOTE: &str =
     "≈ marks a rounded boundary. Exact boundaries determine bin membership.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum DistributionBins {
+pub enum DistributionBins {
     #[default]
     Auto,
     Count { count: u16 },
@@ -22,7 +22,7 @@ pub(crate) enum DistributionBins {
 }
 
 impl DistributionBins {
-    pub(crate) fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(self) -> Result<(), &'static str> {
         match self {
             Self::Auto => Ok(()),
             Self::Count { count } if (1..=MAX_BINS as u16).contains(&count) => Ok(()),
@@ -31,7 +31,7 @@ impl DistributionBins {
         }
     }
 
-    pub(crate) fn histogram_bins(self) -> HistogramBins {
+    pub fn histogram_bins(self) -> HistogramBins {
         match self {
             Self::Auto => HistogramBins::Auto,
             Self::Count { count } => HistogramBins::Count(count as usize),
@@ -42,7 +42,7 @@ impl DistributionBins {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DistributionScale {
+pub enum DistributionScale {
     #[default]
     Count,
     Percentage,
@@ -56,7 +56,7 @@ impl From<DistributionScale> for HistogramScale {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DistributionDefinition {
+pub struct DistributionDefinition {
     pub vector: ChartVectorReference,
     #[serde(default)]
     pub bins: DistributionBins,
@@ -65,20 +65,20 @@ pub(crate) struct DistributionDefinition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum HistogramBins {
+pub enum HistogramBins {
     Auto,
     Count(usize),
     Width(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HistogramScale {
+pub enum HistogramScale {
     Count,
     Percentage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum BinBounds {
+pub enum BinBounds {
     Value(f64),
     Interval {
         lower: BigRational,
@@ -90,7 +90,7 @@ pub(crate) enum BinBounds {
 impl BinBounds {
     /// A compact label; approximate bounds are explicitly marked. Membership
     /// always uses the exact rational edges stored on the interval.
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Value(value) => format!("Value {value:e}"),
             Self::Interval { lower, upper, upper_inclusive } => format!(
@@ -104,7 +104,7 @@ impl BinBounds {
 
     /// Membership among representable finite Pad values, without rounding an
     /// exact edge in the wrong direction.
-    pub(crate) fn membership_label(&self) -> String {
+    pub fn membership_label(&self) -> String {
         fn cutoff(edge: &BigRational, upward: bool) -> Option<f64> {
             let max = BigRational::from_float(f64::MAX).unwrap();
             if edge > &max { return if upward { None } else { Some(f64::MAX) }; }
@@ -142,18 +142,18 @@ fn edge_label(edge: &BigRational) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HistogramBin {
+pub struct HistogramBin {
     pub bounds: BinBounds,
     pub count: usize,
     pub cumulative_count: usize,
 }
 
 impl HistogramBin {
-    pub(crate) fn percentage(&self, total: usize) -> f64 {
+    pub fn percentage(&self, total: usize) -> f64 {
         if total == 0 { 0.0 } else { self.count as f64 * 100.0 / total as f64 }
     }
 
-    pub(crate) fn height(&self, total: usize, scale: HistogramScale) -> f64 {
+    pub fn height(&self, total: usize, scale: HistogramScale) -> f64 {
         match scale {
             HistogramScale::Count => self.count as f64,
             HistogramScale::Percentage => self.percentage(total),
@@ -162,24 +162,24 @@ impl HistogramBin {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct EcdfStep {
+pub struct EcdfStep {
     pub threshold: f64,
     pub count: usize,
     pub cumulative_count: usize,
 }
 
 impl EcdfStep {
-    pub(crate) fn rate(&self, total: usize) -> f64 {
+    pub fn rate(&self, total: usize) -> f64 {
         if total == 0 { 0.0 } else { self.count as f64 / total as f64 }
     }
 
-    pub(crate) fn cumulative_rate(&self, total: usize) -> f64 {
+    pub fn cumulative_rate(&self, total: usize) -> f64 {
         if total == 0 { 0.0 } else { self.cumulative_count as f64 / total as f64 }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DistributionData {
+pub struct DistributionData {
     pub total: usize,
     pub scale: HistogramScale,
     pub bins: Vec<HistogramBin>,
@@ -188,7 +188,7 @@ pub(crate) struct DistributionData {
 
 impl DistributionData {
     /// Build the empirical CDF without consulting histogram bin settings.
-    pub(crate) fn cumulative(values: &[f64]) -> Result<Self, String> {
+    pub fn cumulative(values: &[f64]) -> Result<Self, String> {
         if values.len() > MAX_POINTS {
             return Err("Distribution exceeds the vector point limit.".into());
         }
@@ -212,7 +212,7 @@ impl DistributionData {
         Ok(Self { total: values.len(), scale: HistogramScale::Count, bins: Vec::new(), ecdf })
     }
 
-    pub(crate) fn build(
+    pub fn build(
         values: &[f64],
         bins: HistogramBins,
         scale: HistogramScale,

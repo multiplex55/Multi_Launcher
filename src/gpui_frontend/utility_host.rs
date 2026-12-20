@@ -3175,6 +3175,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
         utility_mount::UtilityKind::CalculationSensitivity |
+        utility_mount::UtilityKind::CalculationCharts |
         utility_mount::UtilityKind::CalculationDependencies |
         utility_mount::UtilityKind::CalculationReference => &mut root.calculation_pad_retiring_windows,
         utility_mount::UtilityKind::NotePrint | utility_mount::UtilityKind::NoteForm => &mut root.note_print_retiring,

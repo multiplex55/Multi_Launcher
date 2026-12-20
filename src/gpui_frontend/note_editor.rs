@@ -4847,6 +4847,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::CalculationDependencies
             | floating_workspace::FloatingWindowKey::CalculationSensitivity
+            | floating_workspace::FloatingWindowKey::CalculationCharts
             | floating_workspace::FloatingWindowKey::CalculationReference
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)
@@ -6417,6 +6418,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::CalculationDependencies
             | floating_workspace::FloatingWindowKey::CalculationSensitivity
+            | floating_workspace::FloatingWindowKey::CalculationCharts
             | floating_workspace::FloatingWindowKey::CalculationReference
             | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::NoteForm(_)

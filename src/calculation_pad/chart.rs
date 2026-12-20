@@ -5,8 +5,8 @@ use num_traits::ToPrimitive;
 use std::collections::HashMap;
 
 mod axes;
-pub(crate) mod distribution;
-pub(crate) mod options;
+pub mod distribution;
+pub mod options;
 
 use axes::{AxisTransform, ExactAxis, PlotAxes};
 
@@ -32,11 +32,11 @@ const COLORS: [[u8; 4]; 8] = [
     [90, 95, 110, 255],
 ];
 
-pub(crate) fn default_series_color(index: usize) -> [u8; 4] { COLORS[index % COLORS.len()] }
+pub fn default_series_color(index: usize) -> [u8; 4] { COLORS[index % COLORS.len()] }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ChartKind {
+pub enum ChartKind {
     Line,
     Bar,
     Scatter,
@@ -46,21 +46,21 @@ pub(crate) enum ChartKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-pub(crate) enum ChartVectorReference {
+pub enum ChartVectorReference {
     Physical(super::LineId),
     Named { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum ChartSource {
+pub enum ChartSource {
     Vectors { x: Option<ChartVectorReference>, y: Vec<ChartVectorReference> },
     Sensitivity { outputs: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ChartDefinition {
+pub struct ChartDefinition {
     pub source: ChartSource,
     pub kind: ChartKind,
     pub x_label: String,
@@ -74,7 +74,7 @@ pub(crate) struct ChartDefinition {
 }
 
 impl ChartDefinition {
-    pub(crate) fn validate_distribution(&self) -> Result<(), &'static str> {
+    pub fn validate_distribution(&self) -> Result<(), &'static str> {
         if matches!(self.kind, ChartKind::Histogram | ChartKind::Cumulative) && self.distribution.is_none() {
             return Err("A distribution chart requires a vector source.");
         }
@@ -91,7 +91,7 @@ impl ChartDefinition {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChartPoint {
+pub struct ChartPoint {
     pub x: f64,
     pub y: f64,
     pub raw_x: String,
@@ -100,7 +100,7 @@ pub(crate) struct ChartPoint {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChartSeries {
+pub struct ChartSeries {
     pub label: String,
     pub visible: bool,
     pub points: Vec<Option<ChartPoint>>,
@@ -108,7 +108,7 @@ pub(crate) struct ChartSeries {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChartDataset {
+pub struct ChartDataset {
     pub x_label: String,
     pub y_label: String,
     pub x_unit: String,
@@ -207,7 +207,7 @@ fn numeric(
     })
 }
 
-pub(crate) fn scalar_reference_coordinate(value: &CalculationValue) -> Result<f64, String> {
+pub fn scalar_reference_coordinate(value: &CalculationValue) -> Result<f64, String> {
     numeric(value, None).map(|value| value.coordinate)
 }
 
@@ -237,7 +237,7 @@ fn record_collision(seen: &mut HashMap<u64, BigRational>, value: &Numeric) -> bo
 }
 
 impl ChartDataset {
-    pub(crate) fn from_histogram(label: &str, values: &[f64], spec: &distribution::DistributionDefinition) -> Result<Self, String> {
+    pub fn from_histogram(label: &str, values: &[f64], spec: &distribution::DistributionDefinition) -> Result<Self, String> {
         let data = distribution::DistributionData::build(values, spec.bins.histogram_bins(), spec.scale.into())?;
         let x = data.bins.iter().map(|bin| match &bin.bounds {
             distribution::BinBounds::Value(value) => *value,
@@ -256,7 +256,7 @@ impl ChartDataset {
         dataset.distribution = Some(data);
         Ok(dataset)
     }
-    pub(crate) fn from_cumulative(label: &str, values: &[f64]) -> Result<Self, String> {
+    pub fn from_cumulative(label: &str, values: &[f64]) -> Result<Self, String> {
         let data = distribution::DistributionData::cumulative(values)?;
         let x = data.ecdf.iter().map(|step| step.threshold).collect::<Vec<_>>();
         let y = data.ecdf.iter().map(|step| step.cumulative_rate(data.total)).collect::<Vec<_>>();
@@ -274,7 +274,7 @@ impl ChartDataset {
     }
 
     /// A missing X vector uses indexes 0 through N−1. Every series shares X.
-    pub(crate) fn from_vectors(
+    pub fn from_vectors(
         x: Option<&[f64]>,
         vectors: &[(&str, &[f64])],
     ) -> Result<Self, String> {
@@ -329,7 +329,7 @@ impl ChartDataset {
     }
 
     /// Build from an already-current completed table; failed cells stay gaps.
-    pub(crate) fn from_sensitivity(
+    pub fn from_sensitivity(
         table: &SensitivityTable,
         columns: &[usize],
     ) -> Result<Self, String> {
@@ -1076,7 +1076,7 @@ mod tests {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ChartView {
+pub struct ChartView {
     pub zoom_x: f64,
     pub zoom_y: f64,
     pub pan_x: f64,
@@ -1093,10 +1093,10 @@ impl Default for ChartView {
     }
 }
 impl ChartView {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
-    pub(crate) fn set(
+    pub fn set(
         &mut self,
         zoom_x: f64,
         zoom_y: f64,
@@ -1124,7 +1124,7 @@ impl ChartView {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ScenePrimitive {
+pub enum ScenePrimitive {
     Line {
         start: [f32; 2],
         end: [f32; 2],
@@ -1149,7 +1149,7 @@ pub(crate) enum ScenePrimitive {
     },
 }
 #[derive(Clone, Debug)]
-pub(crate) struct ChartHit {
+pub struct ChartHit {
     pub position: [f32; 2],
     pub series: usize,
     pub row: usize,
@@ -1160,7 +1160,7 @@ pub(crate) struct ChartHit {
     pub bin_bounds: Option<distribution::BinBounds>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct ChartScene {
+pub struct ChartScene {
     pub width: u32,
     pub height: u32,
     pub primitives: Vec<ScenePrimitive>,
@@ -1169,7 +1169,7 @@ pub(crate) struct ChartScene {
     pub coordinate_collisions: bool,
 }
 impl ChartScene {
-    pub(crate) fn hit(&self, position: [f32; 2], radius: f32) -> Option<&ChartHit> {
+    pub fn hit(&self, position: [f32; 2], radius: f32) -> Option<&ChartHit> {
         if !position.iter().all(|value| value.is_finite()) || !radius.is_finite() || radius < 0.0 {
             return None;
         }
@@ -1189,7 +1189,7 @@ impl ChartScene {
             .map(|(_, _, _, hit)| hit)
     }
 
-    pub(crate) fn rasterize(&self) -> Result<image::RgbaImage, String> {
+    pub fn rasterize(&self) -> Result<image::RgbaImage, String> {
         validate_dimensions(self.width, self.height)?;
         if self.primitives.len() > MAX_PRIMITIVES {
             return Err("Chart has too many drawing commands.".into());
@@ -1471,13 +1471,13 @@ fn styled_marker(primitives: &mut Vec<ScenePrimitive>, center: [f32; 2], radius:
 
 /// A named reference resolved against the same evaluation as the dataset.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ResolvedReferenceLine {
+pub struct ResolvedReferenceLine {
     pub id: u64,
     pub value: f64,
 }
 
 impl ChartDataset {
-    pub(crate) fn scene(
+    pub fn scene(
         &self,
         kind: ChartKind,
         view: ChartView,
@@ -1487,7 +1487,7 @@ impl ChartDataset {
         self.scene_inner(kind, None, &[], view, width, height)
     }
 
-    pub(crate) fn scene_for_definition(
+    pub fn scene_for_definition(
         &self,
         definition: &ChartDefinition,
         view: ChartView,
@@ -1497,7 +1497,7 @@ impl ChartDataset {
         self.scene_for_definition_with_references(definition, &[], view, width, height)
     }
 
-    pub(crate) fn scene_for_definition_with_references(
+    pub fn scene_for_definition_with_references(
         &self,
         definition: &ChartDefinition,
         resolved: &[ResolvedReferenceLine],

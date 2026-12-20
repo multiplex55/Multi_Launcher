@@ -35,6 +35,7 @@ pub(super) enum FloatingWindowKey {
     CalculationReference,
     CalculationDependencies,
     CalculationSensitivity,
+    CalculationCharts,
     NoteForm(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
@@ -259,6 +260,7 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::CalculationReference
                 | FloatingWindowKey::CalculationDependencies
                 | FloatingWindowKey::CalculationSensitivity
+                | FloatingWindowKey::CalculationCharts
                 | FloatingWindowKey::Settings
                 | FloatingWindowKey::PluginEditor
                 | FloatingWindowKey::MouseGestureSettings
@@ -1668,6 +1670,30 @@ mod tests {
         assert_eq!(requested.width, 620.0);
         assert_eq!(requested.height, 440.0);
         assert_eq!((requested.x, requested.y), (640.0, 420.0));
+    }
+
+    #[test]
+    fn charts_and_sensitivity_keep_independent_mounts_and_capture() {
+        let mut workspace = FloatingWorkspace::default();
+        let charts = FloatingWindowKey::CalculationCharts;
+        let sensitivity = FloatingWindowKey::CalculationSensitivity;
+        workspace.set_client_viewport(AppliedWindowSize { width: 1514., height: 906. });
+        workspace.mount(sensitivity, mount(1));
+        workspace.mount(charts, mount(2));
+        let frame = workspace.fit_client_window(
+            charts, PreferredWindowSize { width: 560., height: 500. }, None,
+        ).unwrap();
+        let capture = workspace.reserve_capture(charts, mount(2), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(capture, 20., 24., frame.drag_visible_size()));
+        assert!(workspace.capture_is_current(capture));
+        workspace.unmount(charts);
+        workspace.mount(charts, mount(3));
+        assert!(workspace.is_mounted(sensitivity, mount(1)));
+        assert!(workspace.is_mounted(charts, mount(3)));
+        assert!(!workspace.capture_is_current(capture));
+        workspace.retire(charts);
+        assert!(workspace.is_mounted(sensitivity, mount(1)));
+        assert_eq!(workspace.focused_window(), Some(sensitivity));
     }
 
     #[test]

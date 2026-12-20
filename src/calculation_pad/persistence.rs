@@ -766,7 +766,7 @@ pub struct PadViewMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitivity: Option<SensitivitySettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) chart: Option<super::ChartDefinition>,
+    pub chart: Option<super::ChartDefinition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
