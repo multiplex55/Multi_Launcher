@@ -576,6 +576,9 @@ impl Editor {
         if enabled("folders") && root.search_catalog.providers.pinned_folders().is_some() {
             choices.push("folders".to_owned());
         }
+        if enabled("bookmarks") && root.search_catalog.providers.pinned_bookmarks().is_some() {
+            choices.push("bookmarks".to_owned());
+        }
         if enabled("omni_search") {
             choices.push("omni_search".to_owned());
         }

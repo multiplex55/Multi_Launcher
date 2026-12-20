@@ -463,7 +463,7 @@ fn project_literal_task_labels(
                     projected.text.push_str(&source[visible.clone()]);
                     map.literal_todo_labels.insert(visible);
                 }
-                TaskLabelKind::Wiki(target) if !target.is_empty() && !visible.is_empty() => {
+                TaskLabelKind::Wiki(target) if !visible.is_empty() => {
                     let href = loop {
                         let href = format!("{TASK_WIKI_PREFIX}{next_wiki}");
                         next_wiki += 1;
@@ -1074,6 +1074,28 @@ mod tests {
         project_rich_note_preview_with_todos, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
+
+    #[test]
+    fn rich_task_empty_wiki_target_keeps_visible_alias() {
+        let source = "- [ ] [[|Café]] [[peer|]] [[peer|Café]]";
+        let (preview, map) = project_rich_note_preview(source, "note", false, true, true);
+        let plain: String = pulldown_cmark::Parser::new_ext(
+            &preview, pulldown_cmark::Options::ENABLE_TASKLISTS,
+        ).filter_map(|event| match event {
+            pulldown_cmark::Event::Text(text) => Some(text.to_string()),
+            _ => None,
+        }).collect();
+        assert!(plain.contains("Café  Café"), "{preview}");
+        assert_eq!(map.task_wiki_target("note-task-wiki://preview/0"), Some(""));
+        assert_eq!(map.task_wiki_target("note-task-wiki://preview/1"), Some("peer"));
+        let first = source.find("Café").unwrap();
+        let last = source.rfind("Café").unwrap();
+        let first_visible = map.project(first..first + "Café".len()).unwrap();
+        let last_visible = map.project(last..last + "Café".len()).unwrap();
+        assert_ne!(first_visible, last_visible);
+        assert_eq!(&preview[first_visible], "Café");
+        assert_eq!(&preview[last_visible], "Café");
+    }
 
     #[test]
     fn rich_task_label_keeps_literal_markup_and_exact_link_actions() {

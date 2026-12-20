@@ -1327,6 +1327,10 @@ impl InstalledLauncherProviders {
         Self::with_providers(None, None, false, Default::default())
     }
 
+    pub(super) fn pinned_bookmarks(&self) -> Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>> {
+        self.bookmarks.clone()
+    }
+
     pub(super) fn pinned_folders(&self) -> Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>> {
         self.folders.clone()
     }

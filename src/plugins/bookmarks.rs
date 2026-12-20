@@ -97,7 +97,7 @@ impl BookmarksPlugin {
         Self::new_for_path_with_wake(BOOKMARKS_FILE, Some(wake))
     }
 
-    fn new_for_path_with_wake(path: &str, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+    pub fn new_for_path_with_wake(path: &str, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let data = {
             let _transaction = bookmarks_transaction_guard();
             let startup = match load_bookmarks(path) {
@@ -566,6 +566,22 @@ fn reload_bookmark_snapshot(
 impl Default for BookmarksPlugin {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl BookmarksPlugin {
+    /// Capture read-only results and their backing records under the same lock.
+    pub fn search_with_bookmark_page(&self, query: &str) -> (Vec<Action>, Option<Arc<[BookmarkEntry]>>) {
+        let parsed = parse_bookmark_query(query.trim());
+        if !matches!(parsed, BookmarkQuery::List(_)) {
+            return (self.search(query), None);
+        }
+        let Ok(entries) = self.data.lock() else {
+            return (Vec::new(), None);
+        };
+        let rows = project_bookmark_query(parsed, &entries, &self.matcher);
+        let page = (!rows.is_empty()).then(|| Arc::from(entries.as_slice()));
+        (rows, page)
     }
 }
 

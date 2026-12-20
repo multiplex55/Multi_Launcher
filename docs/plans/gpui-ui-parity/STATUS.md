@@ -65,3 +65,9 @@ Batch Rename retains its view, draft and journal through checked host transfers.
 ## Batch Rename native replay
 
 Checked Pop Out and Dock now preserve the retained view and use mount-aware deferred focus. The initial native replay exposed a RootWindow update panic and the guarded replay exposed a missing root focus dispatch. Both fixes were reviewed. The final stable build and hosted transfer test passed. Paired disposable replay verified distinct GPUI native hosting and return of the Suffix rule row after Dock. Exact suffix text and broader visual and transaction gates remain unverified. See [native verification](VALIDATION_LOG.md#batch-rename-native-replay). Preserve the foundational activation and FileOps queue.
+
+## Direct pinned Bookmarks and task label checkpoint
+
+GitLab matched `fc2ef35c7` before these changes. Dashboard pinned results now offer installed, enabled Bookmarks with retained atomic page identity, exact unique persisted row checks and checked HTTP(S) association dispatch. Fill Query remains independent of launch authority. Note task labels preserve the visible alias for empty-target wiki markup, including Unicode source ranges. Independent reviews cleared both changes.
+
+Focused verification and corrections are recorded in [VALIDATION_LOG](VALIDATION_LOG.md#pinned-bookmarks-and-task-label-verification). Native interaction and visual acceptance remain pending. Continue the priority-ordered source work and preserve the P0 activation and FileOps native queue.

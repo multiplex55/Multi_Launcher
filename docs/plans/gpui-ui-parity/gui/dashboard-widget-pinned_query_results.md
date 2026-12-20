@@ -35,3 +35,5 @@ The [child chooser Jump replay](../VALIDATION_LOG.md#p019-dashboard-editor-pinne
 The scoped Folder Run path checks the saved canonical folder row and its provider association before handing the exact path to Windows. Implicit defaults remain disabled until persisted. A Manual card needs Refresh if persisting the defaults did not change its projection.
 
 The [first paired replay](../VALIDATION_LOG.md#p103-dashboard-pinned-query-results-direct-folder-run) verified focus before activation and one exact folder History entry per mode. The Search result after Run differed. The Search correction passed 19/19 focused tests. Corrected native alias readback remains pending after foreground activation failed. Other providers and action families remain open.
+
+Direct Bookmarks selection now uses the enabled installed provider and checks the retained persisted page and exact unique row before HTTP(S) association dispatch. Fill Query remains available independently. Focused evidence and pending native verification are recorded in [validation](../VALIDATION_LOG.md#pinned-bookmarks-and-task-label-verification).

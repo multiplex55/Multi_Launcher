@@ -6,6 +6,7 @@ use multi_launcher::dashboard::widgets::{
     ClickBehavior, jump_action_identity, opaque_dashboard_action_identity,
 };
 use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::bookmarks::{self, BookmarkEntry};
 use multi_launcher::plugins::folders::{self, FolderEntry};
 use multi_launcher::plugins::omni_search::OmniSource;
 use std::time::Instant;
@@ -136,6 +137,7 @@ enum Engine {
     Omni(Arc<omni_search::Provider>),
     OmniApps(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
+    Bookmarks(Arc<bookmarks::BookmarksPlugin>),
     Unavailable,
 }
 
@@ -144,6 +146,7 @@ enum Stamp {
     Disabled,
     Unavailable,
     Folders(u64),
+    Bookmarks(u64),
     OmniApps {
         catalog: (u64, u64),
         generation: u64,
@@ -205,6 +208,7 @@ impl Provider {
                 })
                 .unwrap_or(Engine::Unavailable),
             "omni_search" => Engine::Omni(providers.omni.clone()),
+            "bookmarks" => providers.pinned_bookmarks().map(Engine::Bookmarks).unwrap_or(Engine::Unavailable),
             "folders" => providers
                 .pinned_folders()
                 .map(Engine::Folders)
@@ -227,6 +231,7 @@ impl Provider {
         match &self.engine {
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
+            Engine::Bookmarks(_) => Stamp::Bookmarks(self.watch.bookmarks_revision.load(Ordering::Acquire)),
             Engine::OmniApps(apps) => {
                 if !apps.authority.load(Ordering::Acquire) || !apps.owner.settings().include_apps {
                     return Stamp::Unavailable;
@@ -278,9 +283,14 @@ impl Provider {
     }
 
     fn query_with_folder_store(&self, config: &Spec, store: &str) -> Result<Vec<Arc<Row>>, String> {
+        self.query_with_stores(config, store, bookmarks::BOOKMARKS_FILE)
+    }
+
+    fn query_with_stores(&self, config: &Spec, store: &str, bookmark_store: &str) -> Result<Vec<Arc<Row>>, String> {
         // Keep the raw records from the very same provider read. An alias can
         // conceal a changed label even before the catalog watcher catches up.
         let mut folders = None;
+        let mut bookmarks = None;
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::OmniApps(apps)
@@ -297,6 +307,16 @@ impl Provider {
                 Engine::Omni(owner) if matches!(config, Spec::Pinned(_)) && owner.name() == id => {
                     let (actions, projection) = owner.project_isolated(query);
                     Ok((actions, Some(projection)))
+                }
+                Engine::Bookmarks(owner) if owner.name() == id => {
+                    let rows = if config.click() == ClickBehavior::RunAction {
+                        let (rows, page) = owner.search_with_bookmark_page(query);
+                        bookmarks = page.filter(|page| persisted_bookmarks_match(bookmark_store, page));
+                        rows
+                    } else {
+                        owner.search(query)
+                    };
+                    Ok((rows, None))
                 }
                 Engine::Folders(owner) if owner.name() == id => {
                     let rows = if config.click() == ClickBehavior::RunAction {
@@ -321,7 +341,8 @@ impl Provider {
                     .as_ref()
                     .and_then(|view| view.source_for(&action))
                     .map(RowSource::Omni)
-                    .or_else(|| direct_folder_source(folders.as_ref()?, &action));
+                    .or_else(|| direct_folder_source(folders.as_ref()?, &action))
+                    .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
                 if let Engine::OmniApps(apps) = &self.engine {
                     let RowSource::Omni(issued) = source.as_ref()? else {
                         return None;
@@ -350,10 +371,34 @@ impl Provider {
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     Omni(OmniSource),
+    Bookmark {
+        page: Arc<[BookmarkEntry]>,
+        command: ExternalCommand,
+    },
     Folder {
         page: Arc<[FolderEntry]>,
         command: ExternalCommand,
     },
+}
+
+fn persisted_bookmarks_match(store: &str, page: &[BookmarkEntry]) -> bool {
+    matches!(bookmarks::load_bookmarks_typed(store), Ok(LoadState::Loaded(rows)) if rows == page)
+}
+
+fn direct_bookmark_source(page: &Arc<[BookmarkEntry]>, action: &Action) -> Option<RowSource> {
+    let (external_launch::AssociationKind::Bookmark, command) =
+        external_launch::provider_association_by_name("bookmarks", action)?
+    else {
+        return None;
+    };
+    let mut matches = page.iter().filter(|entry| entry.url == action.action
+        && entry.alias.as_deref().unwrap_or(&entry.url) == action.label
+        && action.desc == "Bookmark");
+    matches.next()?;
+    if matches.next().is_some() || page.iter().filter(|entry| entry.url == action.action).count() != 1 {
+        return None;
+    }
+    Some(RowSource::Bookmark { page: page.clone(), command })
 }
 
 fn persisted_page_matches(store: &str, page: &[FolderEntry]) -> bool {
@@ -708,6 +753,7 @@ impl Origin {
             && self.published_row()
             && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
+                || self.bookmark_command().is_some()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -765,6 +811,38 @@ impl Origin {
             root.search_catalog.saved_actions(),
             &root.search_catalog.canonical_saved,
         )
+    }
+
+    pub(in crate::gpui_frontend) fn bookmark_command(&self) -> Option<&ExternalCommand> {
+        let RowSource::Bookmark { command, .. } = self.row.source.as_ref()? else {
+            return None;
+        };
+        (self.published_row()
+            && self.scope.config.engine() == Some("bookmarks")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && matches!(self.publication.provider.engine, Engine::Bookmarks(_))
+            && matches!(self.publication.stamp, Stamp::Bookmarks(_)))
+        .then_some(command)
+    }
+
+    pub(in crate::gpui_frontend) fn bookmark_handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+        self.bookmark_command().is_some() && self.handoff_current(root, window)
+    }
+
+    pub(in crate::gpui_frontend) fn durable_bookmark(&self) -> bool {
+        self.durable_bookmark_at(bookmarks::BOOKMARKS_FILE)
+    }
+
+    fn durable_bookmark_at(&self, store: &str) -> bool {
+        let Some(RowSource::Bookmark { page, .. }) = &self.row.source else {
+            return false;
+        };
+        self.bookmark_command().is_some()
+            && self.layout_current()
+            && DashboardLayout::reload(self.scope.source.path(), &WidgetRegistry::with_defaults())
+                .is_ok_and(|layout| self.scope.contains(&super::project(&layout)))
+            && persisted_bookmarks_match(store, page)
+            && self.layout_current()
     }
 
     pub(in crate::gpui_frontend) fn folder_command(&self) -> Option<&ExternalCommand> {
@@ -1173,6 +1251,8 @@ impl RootWindow {
             ClickBehavior::RunAction => {
                 if let Some(command) = origin.folder_command().cloned() {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
+                } else if let Some(command) = origin.bookmark_command().cloned() {
+                    self.start_dashboard_pinned_bookmark(command, origin, window, cx);
                 } else if let Some(command) = origin.document(self) {
                     self.start_dashboard_document(
                         command,
@@ -1257,6 +1337,7 @@ mod tests {
             ..action("Alpha Café", "muxdoc")
         };
         let second = action("Beta", "muxdoc");
+        let visible_arguments = Action { args: Some("--no".into()), ..action("arguments", "muxdoc") };
         let visible = Arc::new(vec![
             Action {
                 action: r"C:\Fixtures\program.exe".into(),
@@ -1266,10 +1347,7 @@ mod tests {
                 action: "https://example.invalid".into(),
                 ..action("URL", "muxdoc")
             },
-            Action {
-                args: Some("--no".into()),
-                ..action("arguments", "muxdoc")
-            },
+            visible_arguments.clone(),
             action("excluded", "other"),
             first.clone(),
             second.clone(),
@@ -1306,17 +1384,21 @@ mod tests {
         omni.search("o list Beta");
         let search = omni.projection("o list Beta").unwrap();
         let rows = provider.query(&config).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].action, first);
-        assert_eq!(rows[1].action, second);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].action, visible_arguments);
+        assert_eq!(rows[1].action, first);
+        assert_eq!(rows[2].action, second);
         assert_eq!(config.visible_rows(rows.len()), 1);
         assert_eq!(
-            rows[0].source,
+            rows[1].source,
             Some(super::RowSource::Omni(OmniSource::App {
                 generation: 31,
                 ordinal: 4
             }))
         );
+        assert_eq!(rows[0].source, Some(super::RowSource::Omni(OmniSource::App { generation: 31, ordinal: 2 })));
+        assert_eq!(apps.document(&visible_arguments, &OmniSource::App { generation: 31, ordinal: 2 }).unwrap().args.as_deref(), Some("--no"));
+        assert!(apps.document(&action("indexed", "muxdoc"), &OmniSource::App { generation: 31, ordinal: 6 }).is_none());
         assert!(Arc::ptr_eq(
             &search,
             &omni.projection("o list Beta").unwrap()
@@ -1940,6 +2022,43 @@ mod tests {
                 assert!(!fresh.consumed && fresh.selected_target.is_none());
             }
         }
+    }
+
+    #[test]
+    fn direct_bookmark_run_requires_exact_persisted_page_and_enabled_provider() {
+        use super::{bookmarks, Engine, Provider, Spec};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bookmarks.json");
+        let store = path.to_str().unwrap();
+        let entry = bookmarks::BookmarkEntry {
+            url: "https://example.test/document".into(),
+            alias: Some("Research".into()),
+        };
+        bookmarks::save_bookmarks(store, &[entry.clone()]).unwrap();
+        let provider = Provider {
+            engine: Engine::Bookmarks(Arc::new(bookmarks::BookmarksPlugin::new_for_path_with_wake(store, None))),
+            ..provider()
+        };
+        let config = Spec::Pinned(Config {
+            engine: "bookmarks".into(),
+            query: "bm list Research".into(),
+            ..Default::default()
+        });
+        let rows = provider.query_with_stores(&config, "", store).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].source, Some(super::RowSource::Bookmark { command, .. }) if command.target == entry.url));
+        let missing = directory.path().join("missing.json");
+        let unverified = provider.query_with_stores(&config, "", missing.to_str().unwrap()).unwrap();
+        assert_eq!(unverified[0].action, rows[0].action);
+        assert!(unverified[0].source.is_none());
+        let changed = bookmarks::BookmarkEntry { alias: Some("Changed".into()), ..entry };
+        bookmarks::save_bookmarks(store, &[changed]).unwrap();
+        assert!(!super::persisted_bookmarks_match(store, match &rows[0].source {
+            Some(super::RowSource::Bookmark { page, .. }) => page,
+            _ => panic!("missing bookmark page"),
+        }));
+        let disabled = Provider { enabled: false, ..provider };
+        assert!(disabled.query_with_stores(&config, "", store).is_err());
     }
 
     #[test]

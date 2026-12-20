@@ -640,7 +640,7 @@ pub(super) enum DashboardAssociation {
     Document(super::dashboard::DocumentOrigin),
     SavedPin(super::dashboard::SavedPinOrigin),
     FrequentSaved(super::dashboard::FrequentSavedOrigin),
-    PinnedFolder(super::dashboard::PinnedResultOrigin),
+    PinnedResult(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
 }
 
@@ -650,7 +650,7 @@ impl DashboardAssociation {
             Self::Document(origin) => origin.revision(),
             Self::SavedPin(origin) => origin.revision(),
             Self::FrequentSaved(origin) => origin.revision(),
-            Self::PinnedFolder(origin) => origin.revision(),
+            Self::PinnedResult(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
         }
     }
@@ -660,7 +660,7 @@ impl DashboardAssociation {
             Self::Document(origin) => origin.action(),
             Self::SavedPin(origin) => origin.action(),
             Self::FrequentSaved(origin) => origin.action(),
-            Self::PinnedFolder(origin) => origin.action(),
+            Self::PinnedResult(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
         }
     }
@@ -670,7 +670,7 @@ impl DashboardAssociation {
             Self::Document(origin) => Some(&origin.action().label),
             Self::SavedPin(origin) => Some(&origin.action().label),
             Self::FrequentSaved(origin) => Some(&origin.action().label),
-            Self::PinnedFolder(origin) => Some(&origin.action().label),
+            Self::PinnedResult(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
         }
     }
@@ -680,7 +680,7 @@ impl DashboardAssociation {
             Self::Document(origin) => origin.current(root, window, cx),
             Self::SavedPin(origin) => origin.current(root, window, cx),
             Self::FrequentSaved(origin) => origin.current(root, window, cx),
-            Self::PinnedFolder(origin) => origin.folder_command().is_some() && origin.current(root, window, cx),
+            Self::PinnedResult(origin) => (origin.folder_command().is_some() || origin.bookmark_command().is_some()) && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
         }
     }
@@ -690,7 +690,7 @@ impl DashboardAssociation {
             Self::Document(origin) => origin.handoff_current(root, window),
             Self::SavedPin(origin) => origin.handoff_current(root, window),
             Self::FrequentSaved(origin) => origin.handoff_current(root, window),
-            Self::PinnedFolder(origin) => origin.folder_handoff_current(root, window),
+            Self::PinnedResult(origin) => origin.folder_handoff_current(root, window) || origin.bookmark_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
         }
     }
@@ -1448,7 +1448,19 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                     || weather.claim(|| self.guard.effect_current()),
                     |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify));
             }
-            DashboardAssociation::PinnedFolder(origin) => {
+            DashboardAssociation::PinnedResult(origin) => {
+                if origin.bookmark_command() == Some(command) {
+                    anyhow::ensure!(origin.action() == action && origin.layout_current() && self.guard.current(), "Pinned Bookmark result changed.");
+                    let path = multi_launcher::plugins::bookmarks::BOOKMARKS_FILE;
+                    return checked_association_with(AssociationKind::Bookmark, action, command, "", path, |target| {
+                        multi_launcher::actions::exec::launch_association_if_current(target, || {
+                            self.guard.current()
+                                && multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(path, action).unwrap_or(false)
+                                && origin.durable_bookmark()
+                                && self.guard.effect_current()
+                        })
+                    });
+                }
                 anyhow::ensure!(origin.action() == action && origin.folder_command() == Some(command)
                     && origin.layout_current() && self.guard.current(), "Pinned Folder result changed.");
                 let folder = GuardedFolder::prepare(
@@ -2903,6 +2915,16 @@ impl RootWindow {
         self.start_dashboard_association(command, DashboardAssociation::SavedPin(origin), window, cx);
     }
 
+    pub(super) fn start_dashboard_pinned_bookmark(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::PinnedResult(origin), window, cx);
+    }
+
     pub(super) fn start_dashboard_pinned_folder(
         &mut self,
         command: ExternalCommand,
@@ -2910,7 +2932,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_dashboard_association(command, DashboardAssociation::PinnedFolder(origin), window, cx);
+        self.start_dashboard_association(command, DashboardAssociation::PinnedResult(origin), window, cx);
     }
 
     pub(super) fn start_dashboard_weather(
