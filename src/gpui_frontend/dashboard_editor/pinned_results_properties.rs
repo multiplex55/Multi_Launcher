@@ -582,6 +582,9 @@ impl Editor {
         if enabled("notes") && root.search_catalog.providers.pinned_notes().is_some() {
             choices.push("notes".to_owned());
         }
+        if enabled("todo") && root.todo_owner.lock().ok().is_some_and(|slot| slot.is_some()) {
+            choices.push("todo".to_owned());
+        }
         if enabled("omni_search") {
             choices.push("omni_search".to_owned());
         }

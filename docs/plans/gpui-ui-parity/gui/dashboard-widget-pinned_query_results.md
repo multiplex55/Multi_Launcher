@@ -39,3 +39,5 @@ The [first paired replay](../VALIDATION_LOG.md#p103-dashboard-pinned-query-resul
 Direct Bookmarks selection now uses the enabled installed provider and checks the retained persisted page and exact unique row before HTTP(S) association dispatch. Fill Query remains available independently. Focused evidence and pending native verification are recorded in [validation](../VALIDATION_LOG.md#pinned-bookmarks-and-task-label-verification).
 
 Direct Notes queries use isolated projections with current note, feature and Todo stamps. Checked Open revalidates the exact origin. Native interaction remains pending. See [verification](../VALIDATION_LOG.md#dashboard-notes-and-searchreplace-modes).
+
+Direct Todo queries use checked stock rows and unique current IDs. Dialog/View navigation checks the exact publication and focus epoch. Fill Query remains independent. Mutation routes and native verification remain pending. See [verification](../VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results).

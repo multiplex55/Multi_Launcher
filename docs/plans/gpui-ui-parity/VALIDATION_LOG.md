@@ -5344,3 +5344,11 @@ Direct pinned Notes uses a forked QuickNotesBare projection with immutable canon
 Search/Replace exposes literal and regex modes, case sensitivity, capture substitution and advanced extension and root-relative filters with stock defaults. Changes invalidate reviewed revisions. Disposable tests cover invalid regex, captures, filters, case and unchanged bytes. Independent reviews cleared both slices.
 
 Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pinned_query_results) | test(pinned_results_properties) | test(note_provider_projects_body_search_to_exact_stock_open) | test(search_replace)'` passed 49/49, exit 0, execution 3.571s. Native interaction, visual comparison and remaining Search/Replace criteria remain pending.
+
+## Dashboard Todos and Search/Replace results
+
+Direct pinned Todo queries use checked stock rows and unique current IDs. The handoff checks the live publication and focus epoch. Dialog/View navigation is supported. Fill Query remains independent. Mutation routes remain pending. Review cleared.
+
+Search/Replace supports path filtering, Path/Match Count sorting, virtual lists with original indices, and visible-only bulk approval and clearing. Hidden approvals and the inspected file are retained. Callbacks check mount, generation and view revision. Approval changes invalidate previews. Disposable tests leave source files unchanged. Review cleared.
+
+The elevated focused Nextest selection for pinned query results, pinned results properties, duplicate Todo labels and Search/Replace initially failed compilation due to missing test imports. The corrected run passed 50/50, exit 0, UUID fa04d602-5c4a-4670-8b01-0eb711f6c7f2, build 1m36s and execution 3.650s. Native and visual checks remain pending.

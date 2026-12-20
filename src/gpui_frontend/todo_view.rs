@@ -69,12 +69,40 @@ impl PartialEq for TodoSearchEntry {
 impl Eq for TodoSearchEntry {}
 
 impl TodoSearchEntry {
-    fn is_current(&self, root: &RootWindow) -> bool {
+    pub(super) fn pinned_parts(&self) -> (Arc<CheckedTodoOwner>, Arc<CheckedTodoSnapshot>, String) {
+        (self.owner.clone(), self.snapshot.clone(), self.id.clone())
+    }
+
+    pub(super) fn is_current(&self, root: &RootWindow) -> bool {
         root.todo_edit_search_enabled()
             && Arc::ptr_eq(&self.snapshot, &self.owner.snapshot())
             && root.todo_owner.lock().ok().and_then(|slot| slot.clone())
                 .is_some_and(|current| current.is_ok_and(|current| Arc::ptr_eq(&current, &self.owner)))
     }
+}
+
+pub(super) fn pinned_todo_snapshot(slot: &search_providers::TodoOwnerSlot)
+    -> Option<(Arc<CheckedTodoOwner>, Arc<CheckedTodoSnapshot>)>
+{
+    let owner = slot.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+    let snapshot = owner.snapshot();
+    snapshot.actionable.then_some((owner, snapshot))
+}
+
+pub(super) fn project_pinned_todos(slot: &search_providers::TodoOwnerSlot, query: &str)
+    -> Vec<(Action, TodoSearchEntry)>
+{
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    let Some(filter) = multi_launcher::plugins::todo::todo_edit_filter(&effective) else {
+        return Vec::new();
+    };
+    let Some((owner, _)) = pinned_todo_snapshot(slot) else { return Vec::new(); };
+    todo_search_rows(owner, filter)
+}
+
+pub(super) fn pinned_todo_navigation(query: &str) -> Vec<Action> {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    search_providers::TodoViewBare.search(&effective)
 }
 
 fn todo_search_rows(
@@ -1509,8 +1537,9 @@ impl Render for TodoView {
 mod tests {
     use super::{
         CheckedTodoEdit, CheckedTodoOwner, TodoEntry, current_provider, draft_reveal_offset,
-        draft_row_position, todo_search_rows,
+        draft_row_position, todo_search_rows, project_pinned_todos, pinned_todo_navigation,
     };
+    use super::super::search_providers;
     use gpui_kit::{Bounds, point, px, size};
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -1580,6 +1609,13 @@ mod tests {
             {"id":"","text":"Review package","done":false}
         ]"#).unwrap();
         let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let slot: search_providers::TodoOwnerSlot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
+        let pinned = project_pinned_todos(&slot, "todo edit Review package");
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[0].1, todo_search_rows(owner.clone(), "Review package")[0].1);
+        assert!(project_pinned_todos(&slot, "todo rm 0").is_empty());
+        assert_eq!(pinned_todo_navigation("todo view"), vec![multi_launcher::plugins::todo::todo_view_action()]);
+        assert!(project_pinned_todos(&Default::default(), "todo edit Review").is_empty());
         let filter = todo_edit_filter("  ToDo edit Review package ").unwrap();
         let rows = todo_search_rows(owner.clone(), filter);
         assert_eq!(rows.len(), 2);
@@ -1603,6 +1639,7 @@ mod tests {
             &CheckedTodoEdit { text: "Reviewed package".into(), priority: 2, tags: "Home".into() },
             || true,
         ).unwrap();
+        assert!(!Arc::ptr_eq(&pinned[0].1.snapshot, &owner.snapshot()));
         assert!(owner.edit_basis(&first.snapshot, &first.id).is_none());
         assert!(owner.edit_basis(&second.snapshot, &second.id).is_none());
         assert_eq!(owner.edit_basis(&owner.snapshot(), "a").unwrap().entry().priority, 1);

@@ -132,7 +132,50 @@ struct Review {
     preview_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FileSort {
+    #[default]
+    Path,
+    MatchCount,
+}
+
 impl Review {
+    fn visible_files(&self, filter: &str, sort: FileSort) -> Vec<usize> {
+        let filter = filter.trim().to_lowercase();
+        let files = self.result.matched_files();
+        let mut indices: Vec<_> = files.iter().enumerate()
+            .filter(|(_, file)| filter.is_empty() || file.display_path().to_lowercase().contains(&filter))
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_by(|&left, &right| {
+            let path_order = || files[left].path().cmp(files[right].path());
+            match sort {
+                FileSort::Path => path_order(),
+                FileSort::MatchCount => files[right].matches().len().cmp(&files[left].matches().len()).then_with(path_order),
+            }
+        });
+        indices
+    }
+
+    fn approve_visible(&mut self, generation: SearchGeneration, files: &[usize], checked: bool) -> bool {
+        if self.result.generation() != generation {
+            return false;
+        }
+        let approved = Arc::make_mut(&mut self.approved);
+        let mut changed = false;
+        for index in files {
+            if let Some(file) = self.result.matched_files().get(*index) {
+                for span in file.matches() {
+                    changed |= if checked { approved.insert(span.id().clone()) } else { approved.remove(span.id()) };
+                }
+            }
+        }
+        if changed {
+            self.discard_preview();
+        }
+        changed
+    }
+
     fn accept(result: TextSearchResult, generation: SearchGeneration) -> Result<Self, String> {
         if result.status() == SearchStatus::Cancelled
             || result.revision() != SearchRevision(generation.0)
@@ -220,6 +263,9 @@ pub(super) struct SearchReplaceView {
     scope: Scope,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
+    file_filter: Entity<InputState>,
+    file_sort: FileSort,
+    file_view_revision: u64,
     filter_inputs: [Entity<TextareaState>; 4],
     replacement_captures: bool,
     advanced: bool,
@@ -246,6 +292,7 @@ impl SearchReplaceView {
     ) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx));
         let replacement = cx.new(|cx| InputState::new(window, cx));
+        let file_filter = cx.new(|cx| InputState::new(window, cx));
         let filter_inputs = [
             cx.new(|cx| TextareaState::new(window, cx).default_value(EXTENSIONS)),
             cx.new(|cx| TextareaState::new(window, cx)),
@@ -253,6 +300,13 @@ impl SearchReplaceView {
             cx.new(|cx| TextareaState::new(window, cx)),
         ];
         let mut subscriptions = vec![
+            cx.subscribe(&file_filter, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.file_view_revision = view.file_view_revision.wrapping_add(1);
+                    view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&query, |view: &mut Self, _, event: &InputEvent, cx| {
                 if view.open && matches!(event, InputEvent::Change) {
                     view.invalidate("Search pattern changed. Run Search to refresh.");
@@ -300,6 +354,9 @@ impl SearchReplaceView {
             scope: Default::default(),
             query,
             replacement,
+            file_filter,
+            file_sort: FileSort::default(),
+            file_view_revision: 0,
             filter_inputs,
             replacement_captures: false,
             advanced: false,
@@ -686,14 +743,19 @@ impl SearchReplaceView {
         let generation = review.result.generation();
         let file_index = review.file;
         let files = review.result.matched_files();
+        let filter = self.file_filter.read(cx).value().to_string();
+        let visible = review.visible_files(&filter, self.file_sort);
+        let view_revision = self.file_view_revision;
         let Some(file) = files.get(file_index) else {
             return Label::new("No files with matches.").into_any_element();
         };
         let owner = cx.weak_entity();
         let result = review.result.clone();
-        let file_list = gpui_kit::uniform_list("replace-files", files.len(), move |range, _, _| {
+        let row_indices = visible.clone();
+        let file_list = gpui_kit::uniform_list("replace-files", visible.len(), move |range, _, _| {
             range
-                .filter_map(|i| {
+                .filter_map(|visible_index| {
+                    let i = *row_indices.get(visible_index)?;
                     let file = result.matched_files().get(i)?;
                     let weak = owner.clone();
                     Some(
@@ -735,7 +797,7 @@ impl SearchReplaceView {
                 .collect::<Vec<_>>()
         })
         .track_scroll(&self.files_scroll)
-        .h(px((files.len().min(4) * 34) as f32))
+        .h(px((visible.len().min(4) * 34) as f32))
         .w_full();
         let owner = cx.weak_entity();
         let result = review.result.clone();
@@ -843,6 +905,34 @@ impl SearchReplaceView {
                 files.len(),
                 review.approved.len()
             )))
+            .child(div().max_w(px(520.)).child(Input::new(&self.file_filter).aria_label("Filter files by path")))
+            .child(Button::new("replace-file-sort").label(match self.file_sort {
+                FileSort::Path => "Sort: Path order",
+                FileSort::MatchCount => "Sort: Match count",
+            }).on_click(cx.listener(|view, _, _, cx| {
+                view.file_sort = match view.file_sort {
+                    FileSort::Path => FileSort::MatchCount,
+                    FileSort::MatchCount => FileSort::Path,
+                };
+                view.file_view_revision = view.file_view_revision.wrapping_add(1);
+                view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            })))
+            .child(div().flex().gap_2().children([true, false].into_iter().map(|checked| {
+                let indices = visible.clone();
+                let owner = cx.weak_entity();
+                Button::new(if checked { "replace-select-visible" } else { "replace-clear-visible" })
+                    .label(if checked { "Select visible matches" } else { "Clear visible matches" })
+                    .on_click(move |_, _, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if view.current(mount) && view.file_view_revision == view_revision
+                                && view.review.as_mut().is_some_and(|review| review.approve_visible(generation, &indices, checked))
+                            {
+                                view.request_preview(cx);
+                            }
+                        });
+                    })
+            })))
             .child(file_list)
             .child(Label::new(format!(
                 "File Approvals ({selected} of {} approved)",
@@ -1481,6 +1571,47 @@ mod tests {
         assert!(review.approve(0, 1, &second, false));
         assert!(review.candidate.is_none() && review.approved.is_empty());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn search_replace_visible_file_approvals_preserve_hidden_matches() {
+        use super::{ExplicitDirectoryRoot, FileSort, Review, Scope, SearchCoordinator, SearchGeneration};
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        for (name, contents) in [("a.txt", "needle"), ("b.txt", "needle needle"), ("c.txt", "needle")] {
+            std::fs::write(temp.path().join(name), contents).unwrap();
+        }
+        let mut scope = Scope { root: Some(ExplicitDirectoryRoot::new(temp.path().to_owned()).unwrap()), ..Default::default() };
+        let worker = SearchCoordinator::new().unwrap();
+        let ticket = worker.submit(scope.request("needle").unwrap()).unwrap();
+        let start = Instant::now();
+        let result = loop {
+            if let Some(result) = ticket.try_recv().unwrap() { break result; }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        worker.shutdown().unwrap();
+        let mut review = Review::accept(result, ticket.generation()).unwrap();
+        let path_order = review.visible_files("", FileSort::Path);
+        let count_order = review.visible_files("", FileSort::MatchCount);
+        assert_eq!(count_order[0], path_order[1]);
+        review.file = path_order[0];
+        review.inspected = Some(0);
+        assert!(review.approve_visible(ticket.generation(), &[path_order[0]], true));
+        let visible = review.visible_files("B.TXT", FileSort::MatchCount);
+        assert_eq!(visible, vec![path_order[1]]);
+        assert!(!review.approve_visible(SearchGeneration(ticket.generation().0 + 1), &visible, true));
+        assert!(review.approve_visible(ticket.generation(), &visible, true));
+        assert_eq!(review.approved.len(), 3);
+        assert!(!review.approve_visible(ticket.generation(), &visible, true));
+        assert!(review.approve_visible(ticket.generation(), &visible, false));
+        assert_eq!(review.approved.len(), 1);
+        assert_eq!(review.file, path_order[0]);
+        assert_eq!(review.inspected, Some(0));
+        for (name, contents) in [("a.txt", "needle"), ("b.txt", "needle needle"), ("c.txt", "needle")] {
+            assert_eq!(std::fs::read_to_string(temp.path().join(name)).unwrap(), contents);
+        }
     }
 
     #[cfg(windows)]

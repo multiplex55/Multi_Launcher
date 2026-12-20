@@ -139,6 +139,7 @@ enum Engine {
     OmniApps(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
     Bookmarks(Arc<bookmarks::BookmarksPlugin>),
+    Todos(search_providers::TodoOwnerSlot),
     Notes {
         owner: Arc<search_providers::QuickNotesBare>,
         todos: search_providers::TodoOwnerSlot,
@@ -153,6 +154,7 @@ enum Stamp {
     Unavailable,
     Folders(u64),
     Bookmarks(u64),
+    Todos(Option<u64>),
     Notes(u64, bool, bool, bool, Option<u64>),
     OmniApps {
         catalog: (u64, u64),
@@ -216,6 +218,7 @@ impl Provider {
                 .unwrap_or(Engine::Unavailable),
             "omni_search" => Engine::Omni(providers.omni.clone()),
             "bookmarks" => providers.pinned_bookmarks().map(Engine::Bookmarks).unwrap_or(Engine::Unavailable),
+            "todo" if enabled => Engine::Todos(root.todo_owner.clone()),
             "notes" => providers.pinned_notes()
                 .map(|notes| Engine::Notes {
                     owner: Arc::new(notes),
@@ -246,6 +249,7 @@ impl Provider {
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
             Engine::Bookmarks(_) => Stamp::Bookmarks(self.watch.bookmarks_revision.load(Ordering::Acquire)),
+            Engine::Todos(slot) => Stamp::Todos(super::super::todo_view::pinned_todo_snapshot(slot).map(|(_, snapshot)| snapshot.generation)),
             Engine::Notes { owner, todos, query } => {
                 let (version, backlinks, aliases, templates, todo_generation) = owner.pinned_stamp(query, todos);
                 Stamp::Notes(version, backlinks, aliases, templates, todo_generation)
@@ -310,6 +314,7 @@ impl Provider {
         let mut folders = None;
         let mut bookmarks = None;
         let mut notes = Vec::new();
+        let mut todos = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::OmniApps(apps)
@@ -336,6 +341,16 @@ impl Provider {
                         owner.search(query)
                     };
                     Ok((rows, None))
+                }
+                Engine::Todos(slot) if id == "todo" => {
+                    let rows = super::super::todo_view::project_pinned_todos(slot, query);
+                    if rows.is_empty() {
+                        return Ok((super::super::todo_view::pinned_todo_navigation(query), None));
+                    }
+                    if config.click() == ClickBehavior::RunAction {
+                        todos.extend(rows.iter().cloned());
+                    }
+                    Ok((rows.into_iter().map(|(action, _)| action).collect(), None))
                 }
                 Engine::Notes { owner, todos, .. } if id == "notes" => {
                     let mut owner = owner.fork_pinned();
@@ -381,6 +396,24 @@ impl Provider {
                     let (_, (version, note)) = notes.iter().find(|(row, _)| row == &action)?;
                     Some(RowSource::Note { version: *version, note: note.clone() })
                 });
+                let source = source.or_else(|| {
+                    let mut matches = todos.iter().filter(|(row, _)| row == &action);
+                    let (_, entry) = matches.next()?;
+                    if matches.next().is_some() { return None; }
+                    Some(RowSource::Todo(entry.clone()))
+                });
+                let source = source.or_else(|| {
+                    if config.click() != ClickBehavior::RunAction || !matches!(self.engine, Engine::Todos(_)) {
+                        return None;
+                    }
+                    let navigation = super::super::todo_view::pinned_todo_navigation(config.query());
+                    (navigation.contains(&action) && matches!(
+                        multi_launcher::commands::parse_action(&action),
+                        Ok(multi_launcher::commands::Command::Todo(
+                            multi_launcher::commands::TodoCommand::Dialog | multi_launcher::commands::TodoCommand::View
+                        ))
+                    )).then_some(RowSource::TodoNavigation)
+                });
                 if let Engine::OmniApps(apps) = &self.engine {
                     let RowSource::Omni(issued) = source.as_ref()? else {
                         return None;
@@ -409,6 +442,8 @@ impl Provider {
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     Omni(OmniSource),
+    Todo(super::super::todo_view::TodoSearchEntry),
+    TodoNavigation,
     Note {
         version: u64,
         note: Arc<multi_launcher::plugins::note::Note>,
@@ -797,6 +832,8 @@ impl Origin {
                 || self.folder_command().is_some()
                 || self.bookmark_command().is_some()
                 || self.note_source().is_some()
+                || self.todo_source().is_some()
+                || self.todo_navigation().is_some()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -866,6 +903,29 @@ impl Origin {
             && matches!(self.publication.provider.engine, Engine::Bookmarks(_))
             && matches!(self.publication.stamp, Stamp::Bookmarks(_)))
         .then_some(command)
+    }
+
+    fn todo_source(&self) -> Option<&super::super::todo_view::TodoSearchEntry> {
+        let RowSource::Todo(entry) = self.row.source.as_ref()? else { return None; };
+        (self.published_row()
+            && self.scope.config.engine() == Some("todo")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && matches!(self.publication.provider.engine, Engine::Todos(_))
+            && matches!(self.publication.stamp, Stamp::Todos(Some(_))))
+            .then_some(entry)
+    }
+
+    fn todo_navigation(&self) -> Option<multi_launcher::commands::TodoCommand> {
+        if !matches!(self.row.source, Some(RowSource::TodoNavigation))
+            || !self.published_row()
+            || self.scope.config.engine() != Some("todo")
+            || self.scope.config.click() != ClickBehavior::RunAction
+            || !matches!(self.publication.provider.engine, Engine::Todos(_))
+        { return None; }
+        match multi_launcher::commands::parse_action(self.action()).ok()? {
+            multi_launcher::commands::Command::Todo(command @ (multi_launcher::commands::TodoCommand::Dialog | multi_launcher::commands::TodoCommand::View)) => Some(command),
+            _ => None,
+        }
     }
 
     pub(in crate::gpui_frontend) fn note_source(&self) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
@@ -1291,6 +1351,42 @@ impl RootWindow {
         (refresh, body.into_any_element())
     }
 
+    fn open_pinned_todo(
+        &mut self,
+        origin: Origin,
+        entry: super::super::todo_view::TodoSearchEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !origin.current(self, window, cx) || !entry.is_current(self) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let (owner, snapshot, id) = entry.pinned_parts();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker = cx.background_executor().spawn(async move {
+            worker_owner.edit_basis(&worker_snapshot, &id)
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |root, cx| {
+            let basis = worker.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                if !origin.current(root, window, cx) || !entry.is_current(root) { return; }
+                let Some(basis) = basis else { return; };
+                root.present_dashboard_todo(owner, snapshot, basis, permit,
+                    move |root, require_epoch, _| {
+                        entry.is_current(root)
+                            && Arc::ptr_eq(&root.dashboard_source, &origin.scope.source)
+                            && origin.scope.live()
+                            && Provider::installed(root, &origin.scope.config).stamp() == origin.publication.stamp
+                            && (!require_epoch || root.dashboard_epoch == origin.scope.epoch)
+                            && root.dashboard_ui.pinned_results.cards.get(&origin.scope.slot)
+                                .is_some_and(|card| origin.handoff_page(card, root.dashboard_epoch, require_epoch))
+                    }, window, cx);
+            });
+        }).detach();
+    }
+
     fn activate_pinned_result(
         &mut self,
         origin: Origin,
@@ -1309,6 +1405,14 @@ impl RootWindow {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
                 } else if let Some(command) = origin.bookmark_command().cloned() {
                     self.start_dashboard_pinned_bookmark(command, origin, window, cx);
+                } else if let Some(entry) = origin.todo_source().cloned() {
+                    self.open_pinned_todo(origin, entry, window, cx);
+                } else if let Some(command) = origin.todo_navigation() {
+                    match command {
+                        multi_launcher::commands::TodoCommand::Dialog => self.open_todo_list_view(window, cx),
+                        multi_launcher::commands::TodoCommand::View => self.open_todo_view(window, cx),
+                        _ => {}
+                    }
                 } else if let Some((version, note)) = origin.note_source() {
                     self.open_checked_note(
                         note.as_ref().clone(),
