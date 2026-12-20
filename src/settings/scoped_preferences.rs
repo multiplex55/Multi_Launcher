@@ -203,6 +203,7 @@ pub enum ScopedSetting {
     ClipboardModifyHideAfterApply,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    BrowserTabsRecalculate,
     FileSearchConfiguration,
     NoteSaveOnClose,
     NoteConfirmDiscard,
@@ -398,6 +399,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::FileSearchConfiguration => ("plugin_settings", Some("file_search")),
             Self::NoteSaveOnClose => ("note_save_on_close", None),
             Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
@@ -469,6 +471,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::BrowserTabsRecalculate => Bool(settings.plugin_settings.get("browser_tabs").and_then(|value| value.get("recalc_each_query")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::FileSearchConfiguration => {
                 // The search window owns ui_preferences, including changes during editing.
                 let mut config = settings.plugin_settings.get("file_search")
@@ -543,6 +546,7 @@ impl ScopedSetting {
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
+                | Self::BrowserTabsRecalculate
                 | Self::NoteSaveOnClose
                 | Self::NoteConfirmDiscard
                 | Self::NoteAlwaysOverwrite
@@ -771,6 +775,20 @@ fn calculator_objects(
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator save_on_enter: {error}")))?;
     }
     Ok((plugins, calculator))
+}
+
+fn browser_tabs_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let browser = plugins.get("browser_tabs").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid Browser Tabs settings: {error}")))?
+        .unwrap_or_default();
+    if let Some(value) = browser.get("recalc_each_query") {
+        serde_json::from_str::<bool>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Browser Tabs recalc_each_query: {error}")))?;
+    }
+    Ok((plugins, browser))
 }
 
 fn note_external_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject, NoteExternalOpen), ScopedSettingsError> {
@@ -1414,6 +1432,7 @@ impl Settings {
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
+        let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
         let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
@@ -1435,7 +1454,7 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1448,6 +1467,8 @@ impl Settings {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
+        } else if browser_group {
+            ScopedSetting::BrowserTabsRecalculate
         } else if file_search_group {
             ScopedSetting::FileSearchConfiguration
         } else if let Some(field) = branding_field {
@@ -1631,6 +1652,13 @@ impl Settings {
                 let (mut plugins, mut calculator) = calculator_objects(&root)?;
                 calculator.insert("save_on_enter".into(), change.desired.raw()?);
                 plugins.insert("calculator".into(), raw_value(&calculator).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::BrowserTabsRecalculate {
+                let (mut plugins, mut browser) = browser_tabs_objects(&root)?;
+                browser.insert("recalc_each_query".into(), change.desired.raw()?);
+                plugins.insert("browser_tabs".into(), raw_value(&browser).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -2862,5 +2890,29 @@ mod calculator_preferences_tests {
         let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[change(Value::Bool(false), Value::Bool(true))]).unwrap();
         assert!(!acknowledgement.persisted);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod browser_tabs_preferences_tests {
+    use super::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, Settings};
+
+    #[::core::prelude::v1::test]
+    fn browser_tabs_recalculate_preserves_sparse_settings_and_rejects_malformed_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"browser_tabs":{"future":1},"sibling":true}}"#).unwrap();
+        let baseline = Field::BrowserTabsRecalculate.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Bool(false));
+        let change = Change { field: Field::BrowserTabsRecalculate, baseline, desired: Value::Bool(true) };
+        let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert_eq!(acknowledgement.values, vec![(Field::BrowserTabsRecalculate, Value::Bool(true))]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.plugin_settings.get("browser_tabs"), Some(&serde_json::json!({"recalc_each_query":true,"future":1})));
+        assert_eq!(saved.plugin_settings.get("sibling"), Some(&serde_json::json!(true)));
+        let malformed = br#"{"plugin_settings":{"browser_tabs":{"recalc_each_query":"yes"}}}"#;
+        std::fs::write(&path, malformed).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &[change]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
     }
 }

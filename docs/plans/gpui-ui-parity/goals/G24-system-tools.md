@@ -88,3 +88,7 @@ Preserve layout save/load/flags, process actions, OS Task Manager launch, media/
 Existing targets include `multi_manager_launcher_actions`, `multi_manager_plugin`, `processes_plugin`, and `window_manager`. Actual tests include `settings_form_auto_shrinks_and_scrolls_to_save_without_mutating_settings`, `brightness_dialog_rows_keep_independent_drafts_until_explicit_set`, `brightness_dialog_refresh_does_not_retarget_a_removed_selection`, `hotkey_directory_ui_revalidates_owner_revision_and_current_edit_target`, and `settings_desktop_dropdown_is_on_demand_not_polled_each_frame`. Discover current compiled filters; run affected subsets and add only meaningful GPUI boundary tests.
 
 Completion requires all owned specialized settings and system surfaces, plus applicable native evidence. Coordinate G25's whole-application reconciliation instead of declaring unowned residual UI out of scope. Record accepted checkpoints and continue; report genuine blockers with preserved work. Full nextest follows the shared validation strategy.
+
+## Browser Tabs settings
+
+G24-C adds scoped Recalculate on each query persistence and Settings navigation. Verified canonical settings are adopted by the live provider after Save. Cancel leaves the draft local. Focused verification passed 238/238 with expanded access. Native switching, live UI and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)

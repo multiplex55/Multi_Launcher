@@ -86,6 +86,147 @@ impl Plugin for Rows<'_> {
     fn query_prefixes(&self) -> &[&str] { &["tmp"] }
     fn search(&self, _: &str) -> Vec<Action> { self.0.iter().map(|row| row.action.clone()).collect() }
 }
+/// Independent terminal projection of identity-bearing temporary-file results.
+pub(super) struct RadialProjection {
+    query: String,
+    rows: Vec<ListedTempFile>,
+    immediate: Vec<Action>,
+}
+impl RadialProjection {
+    pub(super) fn project(query: &str, current: impl Fn() -> bool) -> Result<Self, String> {
+        Self::project_in(&multi_launcher::plugins::tempfile::storage_dir(), query, current)
+    }
+    fn project_in(dir: &std::path::Path, query: &str, current: impl Fn() -> bool) -> Result<Self, String> {
+        let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+        let rows = if supported_query(query) { multi_launcher::actions::tempfiles::list_checked_in(
+            dir, &effective, &current,
+        ).map_err(|error| error.to_string())? } else { Vec::new() };
+        if !current() { return Err("Temporary files request retired".into()); }
+        Ok(Self { query: query.to_owned(), rows, immediate: search_providers::tempfile_rows(&effective, None, None) })
+    }
+    pub(super) fn rows(&self) -> Vec<Action> {
+        self.rows.iter().map(|row| row.action.clone()).chain(self.immediate.iter().cloned()).collect()
+    }
+    pub(super) fn command(&self, query: &str, action: &Action, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<Command> {
+        if self.query != query || !enabled(plugins, caps) { return None; }
+        let command = parse_action(action).ok()?;
+        let immediate = self.immediate.contains(action) && search_providers::tempfile_rows(query, plugins, caps).contains(action);
+        let valid = match &command {
+            Command::Query(QueryCommand::Set { .. }) | Command::Storage(StorageCommand::TempfileDialog) => immediate,
+            Command::Storage(StorageCommand::TempfileNew(_)) => immediate && current_create(query, action, plugins, caps),
+            Command::Storage(StorageCommand::TempfileOpen) => immediate && current_open(query, action, plugins, caps),
+            Command::Storage(StorageCommand::TempfileClear) => immediate && current_clear(query, action, plugins, caps),
+            Command::External(_) => list_query(query) && self.select(action).is_some(),
+            Command::Storage(StorageCommand::TempfileRemove(_) | StorageCommand::TempfileAlias { .. }) => mutation_query(query) && self.select(action).is_some(),
+            _ => false,
+        };
+        valid.then_some(command)
+    }
+    pub(super) fn select(&self, action: &Action) -> Option<ListedTempFile> {
+        self.rows.iter().find(|row| row.action == *action).cloned()
+    }
+}
+/// Execute through the same checked storage effects and command completions as Search.
+pub(super) fn execute_radial(
+    command: Command, action: &Action, listed: Option<&ListedTempFile>, source: ActivationSource,
+    settings: &external_launch::Settings, current: &dyn Fn() -> bool, claim: impl Fn() -> bool,
+) -> Result<multi_launcher::commands::CommandOutcome, multi_launcher::commands::CommandError> {
+    use multi_launcher::actions::tempfiles::{self, CreateAndOpenOutcome, PublishedReason};
+    use multi_launcher::commands::{CommandBus, CommandError, LauncherRunPreferences};
+    let preferences = LauncherRunPreferences { clear_query_after_run: settings.clear_query_after_run,
+        hide_after_run: settings.hide_after_run, refocus: false };
+    let opened = |outcome| match outcome {
+        CreateAndOpenOutcome::Opened(_) => Ok(()),
+        CreateAndOpenOutcome::Published { path, reason } => {
+            let reason = match reason {
+                PublishedReason::Superseded => "request was superseded",
+                PublishedReason::Changed => "the file changed",
+                PublishedReason::OpenFailed => "the file association failed",
+            };
+            anyhow::bail!("Temporary file at {} could not be opened: {reason}", path.display())
+        }
+    };
+    match &command {
+        Command::Storage(StorageCommand::TempfileNew(alias)) => {
+            let effect = tempfiles::create_immediate_and_open_with_effect(alias.as_deref(), current, &claim).and_then(opened);
+            CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(alias.clone()), action, source, settings.preserve_command, preferences, effect)
+        }
+        Command::Storage(StorageCommand::TempfileOpen) => {
+            let effect = tempfiles::open_directory_checked(current, &claim);
+            CommandBus.complete_checked_tempfile_open(action, source, preferences, effect)
+        }
+        Command::External(_) => {
+            let row = listed.filter(|row| row.action == *action).ok_or_else(|| CommandError::new("launcher", "Temporary file result changed"))?;
+            let effect = tempfiles::open_listed_with_effect(row, current, &claim).and_then(opened);
+            CommandBus.complete_checked_tempfile_search_open(row, source, preferences, effect)
+        }
+        Command::Storage(storage @ (StorageCommand::TempfileRemove(_) | StorageCommand::TempfileAlias { .. })) => {
+            let row = listed.filter(|row| row.action == *action).ok_or_else(|| CommandError::new("launcher", "Temporary file result changed"))?;
+            let effect = tempfiles::mutate_listed_with_effect(row, current, &claim);
+            CommandBus.complete_checked_tempfile_mutation(storage.clone(), action, source, effect, preferences)
+        }
+        _ => Err(CommandError::new("launcher", "Temporary file operation unavailable")),
+    }
+}
+#[derive(Clone)]
+pub(super) struct UiReveal {
+    pub action: Action,
+    pub query: String,
+    pub source: ActivationSource,
+    pub command: Command,
+}
+
+impl RootWindow {
+    pub(super) fn queue_radial_tempfile_ui(
+        &mut self, binding: multi_launcher::radial::dynamic::FrozenBinding, clear: UiReveal,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
+        foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
+        config: multi_launcher::radial::model::ConfigRevision, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(current(), "The radial temporary-file query changed.");
+        if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) && window.is_window_active() {
+            return self.dispatch_radial_tempfile_ui(&clear, current, window, cx);
+        }
+        let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
+        let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let reveal = radial_saved_actions::Reveal { revision, config, foreground, keyboard_target: None, binding,
+            command: clear.command.clone(), snippet: None, window_close: None,
+            file_search: None, note_history: None, mention: None, todo: None, missing: None,
+            tempfile_ui: Some(clear), current, _permit: permit };
+        anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
+            "The launcher could not accept the radial temporary-file review.");
+        Ok(())
+    }
+
+    pub(super) fn dispatch_radial_tempfile_ui(&mut self, clear: &UiReveal,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        anyhow::ensure!(current() && parse_action(&clear.action).ok().as_ref() == Some(&clear.command)
+            && !window.has_active_dialog(cx) && !window.has_active_prompt() && !self.external_launch.operation_pending(),
+            "The radial temporary-file destination is unavailable.");
+        match &clear.command {
+            Command::Storage(StorageCommand::TempfileClear) => {
+                anyhow::ensure!(current_clear(&clear.query, &clear.action, effective.as_deref(), self.enabled_capabilities.as_ref()),
+                    "The radial temporary-file review is unavailable.");
+                let launcher_query = self.query.read(cx).value().to_string();
+                anyhow::ensure!(self.start_tempfile_clear_from(tempfile_clear::Origin::Radial { current, launcher_query },
+                    clear.query.clone(), clear.action.clone(), clear.source, window, cx),
+                    "The launcher could not admit the radial temporary-file review.");
+            }
+            Command::Storage(StorageCommand::TempfileDialog) => {
+                anyhow::ensure!(tempfile_view::current_provider(&clear.query, &clear.action, effective.as_deref(), self.enabled_capabilities.as_ref())
+                    && window.is_window_active() && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                    && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+                    "The launcher could not admit the radial temporary-file editor.");
+                self.open_tempfile(window, cx);
+                anyhow::ensure!(self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).open), "The temporary-file editor did not open.");
+            }
+            _ => anyhow::bail!("The radial temporary-file destination changed."),
+        }
+        Ok(())
+    }
+}
 impl RootWindow {
     pub(super) fn start_tempfile_search(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
         self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
@@ -152,7 +293,44 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    #[::core::prelude::v1::test]
+    fn radial_command_admission_rejects_nonstock_stale_and_disabled_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let projection = super::RadialProjection::project_in(directory.path(), "tmp", || true).unwrap();
+        let stock = projection.rows().remove(0);
+        assert!(matches!(projection.command("tmp", &stock, None, None),
+            Some(super::Command::Storage(super::StorageCommand::TempfileDialog))));
+        assert!(projection.command("tmp open", &stock, None, None).is_none());
+        assert!(projection.command("tmp", &stock, Some(&std::collections::HashSet::new()), None).is_none());
+        let mut forged = stock.clone();
+        forged.action = "query:other".into();
+        assert!(projection.command("tmp", &forged, None, None).is_none());
+        forged.action = "tempfile:invalid".into();
+        assert!(projection.command("tmp", &forged, None, None).is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn radial_immediate_projection_does_not_require_storage_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let absent = directory.path().join("missing");
+        let projection = super::RadialProjection::project_in(&absent, "tmp clear", || true).unwrap();
+        let clear = multi_launcher::plugins::tempfile::clear_action("tmp clear").unwrap();
+        assert_eq!(projection.rows(), vec![clear.clone()]);
+        assert!(projection.select(&clear).is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn radial_projection_rejects_retired_scan_and_forged_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owned.txt");
+        std::fs::write(&path, b"owned").unwrap();
+        let projection = super::RadialProjection::project_in(directory.path(), "tmp list owned", || true).unwrap();
+        let row = multi_launcher::plugins::tempfile::list_action(&path);
+        assert!(projection.select(&row).is_some());
+        let mut forged = row;
+        forged.label.push('!');
+        assert!(projection.select(&forged).is_none());
+        assert!(super::RadialProjection::project_in(directory.path(), "tmp list owned", || false).is_err());
+    }
+    #[::core::prelude::v1::test]
     fn clear_requires_exact_installed_stock_row_and_capability() {
         let enabled = std::collections::HashSet::from(["tempfile".to_owned()]);
         let action = multi_launcher::plugins::tempfile::clear_action(" tmp clear ").unwrap();
@@ -177,7 +355,7 @@ mod tests {
         ).contains(&action));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn immediate_open_requires_exact_provider_row_and_capability() {
         let enabled = std::collections::HashSet::from(["tempfile".to_owned()]);
         let row = super::super::search_providers::tempfile_rows("tmp open", Some(&enabled), None).remove(0);
@@ -191,7 +369,7 @@ mod tests {
         assert!(!super::current_open("tmp open", &forged, Some(&enabled), None));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn immediate_create_requires_exact_live_provider_row() {
         let enabled = std::collections::HashSet::from(["tempfile".to_owned()]);
         let action = super::super::search_providers::tempfile_rows("tmp new café notes", Some(&enabled), None).remove(0);
@@ -207,7 +385,7 @@ mod tests {
     use super::{Owner, enabled, list_query, mutation_query};
     use std::sync::{Arc, atomic::AtomicBool};
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn exact_stock_composition_and_retired_receipt() {
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path().join("owned");
@@ -233,7 +411,7 @@ mod tests {
         assert!(!enabled(Some(&std::collections::HashSet::new()), None));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn mutation_receipt_preserves_stock_query_and_full_action() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("Café.txt");

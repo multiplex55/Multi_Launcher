@@ -167,6 +167,20 @@ impl CommandBus {
         let invocation = CommandInvocation { command: Command::Storage(super::StorageCommand::TempfileOpen), original_action: action.clone(), query_override: None, source };
         handle_checked_headless_effect(preferences, &invocation, result)
     }
+    /// Complete an exact checked temporary-file search Open without repeating the effect.
+    pub fn complete_checked_tempfile_search_open(
+        &self, row: &crate::actions::tempfiles::ListedTempFile, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let Ok(command @ Command::External(_)) = super::parse_action(&row.action) else {
+            return Err(CommandError::new("launcher", "Invalid checked temporary-file Open"));
+        };
+        if !row.is_search_open() {
+            return Err(CommandError::new("launcher", "Invalid checked temporary-file receipt"));
+        }
+        let invocation = CommandInvocation { command, original_action: row.action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
     /// Complete a file Open bound to an exact Dashboard listing receipt.
     pub fn complete_checked_dashboard_tempfile_open(
         &self,

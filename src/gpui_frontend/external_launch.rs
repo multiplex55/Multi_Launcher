@@ -940,7 +940,7 @@ impl Request {
     fn root_policy(&self) -> RootLauncherPolicy {
         match &self.command {
             RunCommand::External { root_policy, .. } | RunCommand::Indexed { root_policy, .. } => *root_policy,
-            RunCommand::SnippetRun { radial: true, .. } => RootLauncherPolicy::PreserveOrdinaryState,
+            RunCommand::SnippetRun { radial: true, .. } | RunCommand::TempfileClear { origin: super::tempfile_clear::Origin::Radial { .. }, .. } => RootLauncherPolicy::PreserveOrdinaryState,
             _ => RootLauncherPolicy::Legacy,
         }
     }
@@ -3315,7 +3315,10 @@ impl RootWindow {
                 .root_visibility
                 .request_revision
                 .load(Ordering::Acquire),
-            query: query.clone(),
+            query: match &command {
+                RunCommand::TempfileClear { origin: super::tempfile_clear::Origin::Radial { launcher_query, .. }, .. } => launcher_query.clone(),
+                _ => query.clone(),
+            },
             focus: window.focused(cx),
         };
         let request = Request {

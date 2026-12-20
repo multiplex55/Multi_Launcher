@@ -29,7 +29,7 @@ impl RootWindow {
             revision: self.root_visibility.request_revision.load(Ordering::Acquire), config, foreground,
             keyboard_target: None, binding, command, snippet: None, window_close: None,
             file_search: None, note_history: None, mention: None, todo: None,
-            missing: Some((projection, index)), current, _permit: permit,
+            tempfile_ui: None, missing: Some((projection, index)), current, _permit: permit,
         };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial Missing target.");

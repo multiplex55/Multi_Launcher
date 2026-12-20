@@ -133,6 +133,10 @@ impl ListedTempFile {
             }
     }
 
+    pub(crate) fn is_search_open(&self) -> bool {
+        matches!(self.operation, ListedOperation::Open) && self.action == crate::plugins::tempfile::list_action(&self.path)
+    }
+
     pub(crate) fn is_dashboard_open(&self) -> bool {
         matches!(self.operation, ListedOperation::Open)
             && self.action == dashboard_open_action(

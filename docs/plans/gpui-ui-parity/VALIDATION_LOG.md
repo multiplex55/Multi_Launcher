@@ -5689,3 +5689,11 @@ Independent reviews cleared corrections. Owner gate and gallery tests exercise p
 Initial builds exited 101 for recursive test attribute expansion and then E0658/E0308 canonical snapshot type errors. Logs gpui-radial-missing-verification.log and gpui-radial-missing-verification-fixed.log. Corrected run 7ec741ad-c990-46a2-af05-7bc5983b3c36 passed 70/70 across three binaries, skipped 11,555, build 1m52s, tests 5.591s, exit 0 with VERIFY_EXIT. Log gpui-radial-missing-verification-final.log.
 
 Review cleared the stale dispatch fail-open correction. The absent-authority test exercises the missing selection path. Live expiry and native editor admission remain unverified.
+
+## Temporary Files and Browser Tabs settings
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(tempfile_search) | test(tempfile_clear) | test(radial_runtime) | test(tempfiles) | test(complete_checked_tempfile) | test(browser_tabs) | test(scoped_preferences) | test(settings_navigation) | test(settings_editor)'
+
+Run 2dd88cc7-537c-4d14-9430-36df7b299175 passed 230/238, skipped 11,396, build 9m35s, tests 18.936s, exit 100. Seven Windows path-case failures occurred under sandbox access and a Settings section index needed updating. Log gpui-radial-temp-browser-verification.log.
+
+Expanded access run 61b635d5-dc82-4420-9355-17b8588b47b9 passed 238/238 across three binaries, skipped 11,396, build 36.44s, tests 16.710s, VERIFY_EXIT=0. Log gpui-radial-temp-browser-verification-elevated.log. Reviews cleared corrections.

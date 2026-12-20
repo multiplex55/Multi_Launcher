@@ -870,7 +870,7 @@ impl Runtime {
 }
 
 #[derive(Clone, Copy)]
-enum RadialQueryOwner { Windows, File, Calculator, Notes, Todos, Timer, Missing }
+enum RadialQueryOwner { Windows, File, Calculator, Notes, Todos, Timer, Missing, Tempfile }
 
 impl RootWindow {
     fn start_radial_owner_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, provider: RadialQueryOwner, turn: &invocation::Turn, cx: &mut Context<Self>) {
@@ -925,7 +925,11 @@ impl RootWindow {
                     missing_actions, missing_enabled, missing_caps, &current,
                     || executor.timer(std::time::Duration::from_millis(100))).await.map(Arc::new).map(Some)
             } else { Ok(None) };
+            let tempfile = if matches!(provider, RadialQueryOwner::Tempfile) {
+                super::tempfile_search::RadialProjection::project(&worker_query, &current).map(Arc::new).map(Some)
+            } else { Ok(None) };
             let result = if !current() { Err("Launcher query request retired".to_owned()) } else { match provider {
+                RadialQueryOwner::Tempfile => tempfile.as_ref().map(|_| (None, None, None, None, None, None)).map_err(Clone::clone),
                 RadialQueryOwner::Missing => missing.as_ref().map(|_| (None, None, None, None, None, None)).map_err(Clone::clone),
                 RadialQueryOwner::File => {
                     let receipt = super::file_search::project_radial_typed_search(&worker_query);
@@ -951,19 +955,19 @@ impl RootWindow {
                     .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None, None, None))
                     .map_err(str::to_owned),
             }};
-            (result, permit, missing)
+            (result, permit, missing, tempfile)
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (projection, _permit, missing) = task.await;
+            let (projection, _permit, missing, tempfile) = task.await;
             let _ = owner.update(cx, |root, cx| {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
                 let result = projection.and_then(|(window, file, calculator, notes, todos, timer)| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, todos, timer, missing: missing?, calculator_settings };
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, todos, timer, missing: missing?, tempfile: tempfile?, calculator_settings };
                     if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref(), receipt.missing.as_deref())?;
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref(), receipt.missing.as_deref(), receipt.tempfile.as_deref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -983,6 +987,9 @@ impl RootWindow {
         anyhow::ensure!(self.radial_runtime.document.revision == reveal.config
             && (reveal.current)() && self.radial_identity_current(&reveal.binding),
             "The radial saved target changed before the launcher opened.");
+        if let Some(clear) = &reveal.tempfile_ui {
+            return self.dispatch_radial_tempfile_ui(clear, reveal.current.clone(), window, cx);
+        }
         if let Some((projection, index)) = &reveal.missing {
             return self.dispatch_radial_missing(&reveal.binding, projection.clone(), *index,
                 reveal.current.clone(), window, cx);
@@ -1335,6 +1342,11 @@ impl RootWindow {
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Missing, turn, cx);
                                 continue;
                             }
+                            if query::pending_owner(query, self.enabled_plugins.as_ref(), effective.as_deref(), self.enabled_capabilities.as_ref(), self.mkmacro_search_enabled()) == Some("Temporary files") {
+                                let query = query.clone();
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Tempfile, turn, cx);
+                                continue;
+                            }
                             match self.freeze_radial_first(query) {
                                 Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
                                 Err(reason) => {
@@ -1369,6 +1381,7 @@ impl RootWindow {
                     let mut query_todos = None;
                     let mut query_timer = None;
                     let mut query_missing = None;
+                    let mut query_tempfile = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
                         let receipt = self.radial_runtime.query_receipt.take();
@@ -1379,11 +1392,12 @@ impl RootWindow {
                                 query_todos = receipt.todos.clone();
                                 query_timer = receipt.timer.clone();
                                 query_missing = receipt.missing.clone();
+                                query_tempfile = receipt.tempfile.clone();
                                 if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
                                     window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
                                     typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref(), receipt.missing.as_deref()).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref(), receipt.missing.as_deref(), receipt.tempfile.as_deref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1429,6 +1443,60 @@ impl RootWindow {
                         && request.requirement != InteractionRequirement::None {
                         self.launcher_search_error = Some("KeepOpen is incompatible with this radial action.".into());
                         continue;
+                    }
+                    if let Some(row) = query_row.as_ref().filter(|row| matches!(&row.origin,
+                        super::LauncherResultOrigin::Provider(name) if name == "tempfile")) {
+                        use multi_launcher::commands::StorageCommand;
+                        let Some(DeferredDispatchOrigin::Query { query, .. }) = request.deferred_origin.as_ref() else { continue; };
+                        let query = query.clone();
+                        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                        let Some(projection) = query_tempfile.as_ref() else { continue; };
+                        let Some(command) = projection.command(&query, &row.action, effective.as_deref(), self.enabled_capabilities.as_ref()) else {
+                            self.launcher_search_error = Some("The radial temporary-file result changed.".into()); cx.notify(); continue;
+                        };
+                        if matches!(command, Command::Query(QueryCommand::Set { .. })) {
+                            if request.requirement != InteractionRequirement::LauncherUi || query_configuration.as_ref().is_none_or(|configuration| !configuration.current()) {
+                                continue;
+                            }
+                            // The exact stock navigation row follows the normal Query Set dispatch below.
+                        } else {
+                            let Some(configuration) = query_configuration else { continue; };
+                            let turn = turn.clone();
+                            let admission = self.restart_admission.clone();
+                            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                                invocation_current() && turn.current() && !turn.pending() && !turn.help_pending()
+                                    && !admission.is_fenced() && configuration.current());
+                            let action = row.action.clone();
+                            if matches!(command, Command::Storage(StorageCommand::TempfileClear | StorageCommand::TempfileDialog)) {
+                                if request.requirement != InteractionRequirement::LauncherUi { continue; }
+                                let clear = super::tempfile_search::UiReveal { action, query, source: request.source, command };
+                                if let Err(error) = self.queue_radial_tempfile_ui(request.binding, clear, current, permit,
+                                    self.radial_runtime.foreground, self.radial_runtime.document.revision, window, cx) {
+                                    self.launcher_search_error = Some(error.to_string()); cx.notify();
+                                }
+                                continue;
+                            }
+                            if request.requirement != InteractionRequirement::None { continue; }
+                            let listed = projection.select(&action);
+                            let preferences = self.external_launch_preferences.clone();
+                            let source = request.source;
+                            let history_query = request.history_query;
+                            let task = cx.background_executor().spawn(async move {
+                                let _permit = permit;
+                                let claim = std::sync::atomic::AtomicBool::new(false);
+                                let effect_current = || current() && claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
+                                if !current() { return Err("Temporary file request retired".into()); }
+                                let outcome = super::tempfile_search::execute_radial(command, &action, listed.as_ref(), source,
+                                    &preferences, current.as_ref(), effect_current);
+                                Self::bookkeep_radial_outcome(outcome, action, history_query, source, preferences.history_limit)
+                            });
+                            cx.spawn(async move |root, cx| {
+                                if let Err(error) = task.await {
+                                    let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+                                }
+                            }).detach();
+                            continue;
+                        }
                     }
                     let missing_dispatch = query_row.as_ref().map(|row|
                         super::missing_search::radial_dispatch(row, query_missing.as_deref()));

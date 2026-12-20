@@ -72,3 +72,7 @@ Timer queries project stock pause/resume results without effects. Activation bin
 ## Missing Items
 
 Missing queries use an independent asynchronous projection. Only unique custom saved external or shortcut rows can open the existing editor. Canonical snapshot, missing target, current projection and native admission guard the single-use handoff. Missing-origin rows reject absent or expired authority before generic execution. The absent-authority regression passed in the focused suite. Live expiry and native editor admission remain pending. [Verification](../VALIDATION_LOG.md#radial-missing-items)
+
+## Temporary Files
+
+Stock query projections retain checked file identity and invocation authority. Stale or unexpected commands reject before dispatch. Clear retains the existing review and propagates admission failure. Focused verification passed 238/238 with expanded access. Native modal and effect/history evidence remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)

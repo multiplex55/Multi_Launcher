@@ -54,6 +54,7 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    BrowserTabsRecalculate,
     RadialScope,
     RadialDelay,
     RadialDiagnostics,
@@ -148,6 +149,7 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
             "radial.tooltip_scope" => Self::RadialScope,
             "radial.tooltip_delay" => Self::RadialDelay,
             "radial.expected_layout_diagnostics" => Self::RadialDiagnostics,
@@ -207,6 +209,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
             Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics | Self::RadialEnabled
             | Self::RadialShared | Self::RadialThreshold | Self::RadialMenu | Self::RadialInteraction
             | Self::RadialSubmenu | Self::RadialRestoreSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
@@ -333,6 +336,7 @@ impl SettingsNavigation {
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
         radial: Option<Entity<settings_radial::RadialSettings>>,
         file_search: Option<Entity<settings_file_search::FileSearchSection>>,
         window: &mut Window,
@@ -361,6 +365,7 @@ impl SettingsNavigation {
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(radial) = radial { watchers.push(cx.observe(&radial, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
         Self {
@@ -898,6 +903,7 @@ impl NavigationDelivery {
                 MainSection::FileSearch => root.settings_file_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                MainSection::BrowserTabs => root.settings_browser_tabs.as_ref().is_some_and(|view| { view.update(cx, |view, cx| view.focus_control(window, cx)) }),
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
@@ -948,6 +954,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::BrowserTabs) => root.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
@@ -1395,6 +1402,16 @@ mod tests {
             .expect("the stock Calculator Settings search entry is registered");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
         assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[::core::prelude::v1::test]
+    fn browser_tabs_recalculate_routes_to_its_mounted_control() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog.search("browser tabs recalculate each query").into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.browser_tabs.recalculate_each_query")
+            .expect("Browser Tabs setting is searchable");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::BrowserTabsRecalculate));
+        assert_eq!(Target::BrowserTabsRecalculate.main_section(), Some(MainSection::BrowserTabs));
     }
 
     #[::core::prelude::v1::test]

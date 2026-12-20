@@ -58,6 +58,16 @@ pub(super) enum CacheEffect {
 }
 
 impl Owner {
+    pub(super) fn adopt_settings(&mut self, settings: Option<&serde_json::Value>) -> bool {
+        let changed = self.settings.as_ref() != settings;
+        self.configure(settings);
+        changed
+    }
+
+    pub(super) fn eligible_query(query: &str) -> bool {
+        filter(&multi_launcher::common::query::split_action_filters(query).0).is_some()
+    }
+
     pub(super) fn configure(&mut self, settings: Option<&serde_json::Value>) {
         if self.settings.as_ref() != settings {
             if self.session.is_some() {
@@ -752,6 +762,31 @@ mod tests {
         assert!(owner.needs_resume("tab cache"));
         assert!(!owner.take_wake(&next));
         assert!(owner.search("tab cache").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn acknowledged_recalculate_preserves_settings_and_retires_only_on_change() {
+        let mut owner = Owner::default();
+        owner.configure(Some(&serde_json::json!({"recalc_each_query": false, "future": 7})));
+        let first = owner.admit("tab clear", None, None).unwrap();
+        assert!(!owner.adopt_settings(Some(&serde_json::json!({"recalc_each_query": false, "future": 7}))));
+        assert!(!first.state.lock().unwrap().closed);
+        assert!(owner.adopt_settings(Some(&serde_json::json!({"recalc_each_query": true, "future": 7}))));
+        assert!(first.state.lock().unwrap().closed);
+        assert_eq!(owner.settings, Some(serde_json::json!({"recalc_each_query": true, "future": 7})));
+        assert!(owner.needs_resume("tab docs"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn canonical_settings_replace_malformed_cached_configuration() {
+        let mut owner = Owner::default();
+        owner.configure(Some(&serde_json::json!({"recalc_each_query": "invalid", "old": 1})));
+        let signal = owner.admit("tab clear", None, None).unwrap();
+        let canonical = serde_json::json!({"recalc_each_query": true, "future": 7});
+        assert!(owner.adopt_settings(Some(&canonical)));
+        assert_eq!(owner.settings.as_ref(), Some(&canonical));
+        assert!(signal.state.lock().unwrap().closed);
+        assert!(owner.needs_resume("tab docs"));
     }
 
     #[test]

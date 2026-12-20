@@ -361,3 +361,7 @@ Independent reviews cleared corrections. Focused Nextest passed 186/186. Native 
 ## Radial Missing Items
 
 G20 projects Missing Items asynchronously and opens the existing editor only for uniquely bound custom saved actions. Expired or absent authority rejects dispatch before generic execution. Focused verification passed 70/70 after compilation corrections. Live expiry, native editor admission, visual and formal acceptance remain pending. Temporary Files and explicit Designer action testing remain open. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-missing-items)
+
+## Temporary Files and Browser Tabs settings
+
+G20 adds checked radial Temporary Files projection and execution, including the existing clear review. G24-C wires Browser Tabs settings through scoped persistence and canonical live configuration adoption. Combined focused verification passed 238/238 with expanded access. Native modal, effect/history, Browser switching and live UI, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)

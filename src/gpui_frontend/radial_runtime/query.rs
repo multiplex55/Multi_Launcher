@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Only rank once every routed provider can supply a terminal projection.
 /// Returning an error leaves the original launcher and its provider receipts intact.
-fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>) -> Result<TerminalRows, String> {
+fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>, tempfile: Option<&super::super::tempfile_search::RadialProjection>) -> Result<TerminalRows, String> {
     if query.trim().is_empty() {
         return Ok(TerminalRows { rows: Vec::new(), history: None });
     }
@@ -20,7 +20,7 @@ fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&Windo
         query, root.enabled_plugins.as_ref(), effective.as_deref(),
         root.enabled_capabilities.as_ref(), root.mkmacro_search_enabled(),
     ) {
-        if !(owner == "Windows" && windows.is_some() || owner == "File Search" && file.is_some() || owner == "Calculator" && calculator.is_some() || owner == "Note relationships" && notes.is_some() || owner == "Todo" && todos.is_some() || owner == "Timer" && timer.is_some() || owner == "Missing" && missing.is_some()) { return Err(format!("{owner} requires its launcher owner receipt")); }
+        if !(owner == "Windows" && windows.is_some() || owner == "File Search" && file.is_some() || owner == "Calculator" && calculator.is_some() || owner == "Note relationships" && notes.is_some() || owner == "Todo" && todos.is_some() || owner == "Timer" && timer.is_some() || owner == "Missing" && missing.is_some() || owner == "Temporary files" && tempfile.is_some()) { return Err(format!("{owner} requires its launcher owner receipt")); }
     }
     let mut projected = project_terminal_rows(root.search_catalog.providers.plugins(), query,
         effective.as_deref(), root.enabled_capabilities.as_ref(),
@@ -43,6 +43,9 @@ fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&Windo
             }
             if plugin.name() == "missing" {
                 if let Some(missing) = missing { return Ok(missing.rows().into_iter().map(|(_, action)| action).collect()); }
+            }
+            if plugin.name() == "tempfile" {
+                if let Some(tempfile) = tempfile { return Ok(tempfile.rows()); }
             }
             root.search_catalog.providers.retained_projection(plugin, effective)
         })?;
@@ -76,7 +79,7 @@ pub(super) fn pending_owner(
     if missing_search::enabled(effective, caps) && missing_search::query_is_missing(query) {
         return Some("Missing");
     }
-    if tempfile_search::enabled(effective, caps) && tempfile_search::supported_query(query) {
+    if tempfile_search::enabled(effective, caps) && (tempfile_search::supported_query(query) || !search_providers::tempfile_rows(query, effective, caps).is_empty()) {
         return Some("Temporary files");
     }
     if file_search::enabled(configured, caps) && file_search::typed_query(query) {
@@ -132,6 +135,7 @@ pub(super) struct QueryReceipt {
     pub todos: Option<Arc<todo_query::Projection>>,
     pub timer: Option<Arc<super::super::timer_search::RadialProjection>>,
     pub missing: Option<Arc<super::super::missing_search::RadialProjection>>,
+    pub tempfile: Option<Arc<super::super::tempfile_search::RadialProjection>>,
     pub calculator_settings: Option<serde_json::Value>,
 }
 
@@ -301,13 +305,13 @@ fn publication_allowed(
 }
 
 impl RootWindow {
-    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>) -> Result<LauncherSearchResult, String> {
-        let projected = terminal_provider_rows(self, query, windows, file, calculator, notes, todos, timer, missing)?;
+    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>, tempfile: Option<&super::super::tempfile_search::RadialProjection>) -> Result<LauncherSearchResult, String> {
+        let projected = terminal_provider_rows(self, query, windows, file, calculator, notes, todos, timer, missing, tempfile)?;
         let empty = projected.rows.is_empty()
             && !(self.todo_edit_search_enabled() && super::super::todo_links::bare_query(query));
         let mut rows = Vec::new();
         for (provider, action) in projected.rows {
-            if (provider == "windows" && windows.is_some()) || (provider == "file_search" && file.is_some()) || (provider == "calculator" && calculator.is_some()) || (provider == "notes" && notes.is_some()) || (provider == "todo" && todos.is_some()) || (provider == "timer" && timer.is_some()) || (provider == "missing" && missing.is_some()) || publication_allowed(self, query, &provider, &action)? {
+            if (provider == "windows" && windows.is_some()) || (provider == "file_search" && file.is_some()) || (provider == "calculator" && calculator.is_some()) || (provider == "notes" && notes.is_some()) || (provider == "todo" && todos.is_some()) || (provider == "timer" && timer.is_some()) || (provider == "missing" && missing.is_some()) || (provider == "tempfile" && tempfile.is_some()) || publication_allowed(self, query, &provider, &action)? {
                 rows.push((provider, action));
             }
         }
@@ -322,16 +326,34 @@ impl RootWindow {
     }
 
     pub(super) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
-        self.freeze_radial_projected_first(query, None, None, None, None, None, None, None)
+        self.freeze_radial_projected_first(query, None, None, None, None, None, None, None, None)
     }
 
-    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>, todos: Option<&todo_query::Projection>, timer: Option<&super::super::timer_search::RadialProjection>, missing: Option<&super::super::missing_search::RadialProjection>, tempfile: Option<&super::super::tempfile_search::RadialProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         let revision = self.search_catalog.canonical_revision;
         let versions = MutableResultCatalogVersions::current();
         if notes.is_some_and(|notes| !self.search_catalog.providers.radial_note_relationship_current(notes, &multi_launcher::common::query::split_action_filters(query).0)) {
             return Err("Note relationship receipt changed".into());
         }
-        let row = self.radial_terminal_first(query, windows, file, calculator, notes, todos, timer, missing)?;
+        let row = self.radial_terminal_first(query, windows, file, calculator, notes, todos, timer, missing, tempfile)?;
+        if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "tempfile") {
+            let projection = tempfile.ok_or_else(|| "Temporary file receipt unavailable".to_owned())?;
+            let effective = super::super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+            let command = projection.command(query, &row.action, effective.as_deref(), self.enabled_capabilities.as_ref())
+                .ok_or_else(|| "Temporary file result changed".to_owned())?;
+            let requirement = if matches!(command, Command::Storage(multi_launcher::commands::StorageCommand::TempfileClear | multi_launcher::commands::StorageCommand::TempfileDialog) | Command::Query(QueryCommand::Set { .. })) {
+                InteractionRequirement::LauncherUi
+            } else { InteractionRequirement::None };
+            if !projection.rows().contains(&row.action) || revision != self.search_catalog.canonical_revision || versions != MutableResultCatalogVersions::current() {
+                return Err("Temporary file result changed".into());
+            }
+            let binding = FrozenBinding::Runtime { target: ActionTarget::Generic { action: row.action.clone() },
+                selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE, identity: None };
+            return Ok((ResolvedDeferredSelection { binding, requirement,
+                origin: DeferredDispatchOrigin::Query { query: query.to_owned(), mode: QueryRunMode::ExecuteFirst,
+                    selected_action: Some(row.action.clone()), provider_revision: Some(query_revision(revision, &row.origin)),
+                    result_catalog_versions: Some(versions), explanation: None } }, row));
+        }
         if missing.is_some() && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
             missing.and_then(|projection| projection.select(&row)).ok_or_else(|| "Missing target cannot be edited".to_owned())?;
             if revision != self.search_catalog.canonical_revision || versions != MutableResultCatalogVersions::current() {

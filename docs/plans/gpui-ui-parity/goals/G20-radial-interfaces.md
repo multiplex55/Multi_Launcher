@@ -175,3 +175,7 @@ Independent review cleared corrections. Focused verification passed 186/186. Nat
 ## Missing Items terminal query
 
 An independent asynchronous projection binds unique custom saved external or shortcut rows to the existing editor. Canonical snapshot, query, invocation, configuration and native admission guard the single-use handoff. Missing-origin rows reject absent or expired authority before generic execution. Focused verification passed 70/70 after compilation corrections. Native editor admission, visual and formal acceptance remain pending. Temporary Files and explicit Designer action testing remain open. [Verification](../VALIDATION_LOG.md#radial-missing-items)
+
+## Temporary Files terminal queries
+
+Checked radial projection binds stock rows to invocation and provider authority. Open, create, remove and alias use checked operations. Clear uses the existing Cancel-first review with admission failure propagated. Independent review cleared fail-closed dispatch and clear admission corrections. Focused verification passed 238/238 with expanded access. Native modal, effect/history, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)

@@ -66,6 +66,7 @@ impl Drop for Owner {
 
 #[derive(Clone)]
 pub(super) enum Origin {
+    Radial { current: Arc<dyn Fn() -> bool + Send + Sync>, launcher_query: String },
     Search { generation: u64, index: usize },
     Dashboard { card: super::dashboard::TempfilesMutationOrigin, authority: Arc<AtomicBool> },
 }
@@ -73,6 +74,11 @@ pub(super) enum Origin {
 impl Origin {
     pub(super) fn current(&self, root: &RootWindow, query: &str, action: &Action, window: &Window, cx: &App) -> bool {
         match self {
+            Self::Radial { current, launcher_query } => {
+                let effective = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+                current() && root.query.read(cx).value().as_str() == launcher_query.as_str()
+                    && current_provider(query, action, effective.as_deref(), root.enabled_capabilities.as_ref())
+            }
             Self::Search { generation, index } => {
                 let effective = plugin_editor::effective_membership(
                     root.enabled_plugins.as_ref(), root.plugin_membership_pending,
@@ -88,6 +94,7 @@ impl Origin {
 
     pub(super) fn worker_scope_current(&self) -> bool {
         match self {
+            Self::Radial { current, .. } => current(),
             Self::Search { .. } => true,
             Self::Dashboard { card, authority } => authority.load(Ordering::Acquire) && card.current(),
         }
@@ -148,7 +155,7 @@ fn request_is_current(
             Some(request.native),
             false,
         )
-        && root.query.read(cx).value().as_str() == request.query
+        && (matches!(&request.origin, Origin::Radial { .. }) || root.query.read(cx).value().as_str() == request.query)
         && request.origin.current(root, &request.query, &request.action, window, cx)
 }
 
@@ -179,7 +186,7 @@ impl RootWindow {
         self.start_tempfile_clear_from(Origin::Dashboard { card, authority }, query, action, ActivationSource::Dashboard, window, cx);
     }
 
-    fn start_tempfile_clear_from(
+    pub(super) fn start_tempfile_clear_from(
         &mut self,
         origin: Origin,
         query: String,
@@ -187,7 +194,7 @@ impl RootWindow {
         source: ActivationSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.external_launch.operation_pending()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -195,12 +202,12 @@ impl RootWindow {
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !origin.current(self, &query, &action, window, cx)
         {
-            return;
+            return false;
         }
-        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
-        let Some(focus) = window.focused(cx) else { return; };
-        let Some(permit) = self.restart_admission.admit() else { return; };
-        let Some((serial, lease)) = self.tempfile_clear.begin() else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return false; };
+        let Some(focus) = window.focused(cx) else { return false; };
+        let Some(permit) = self.restart_admission.admit() else { return false; };
+        let Some((serial, lease)) = self.tempfile_clear.begin() else { return false; };
         let request = Request {
             serial,
             origin,
@@ -218,7 +225,7 @@ impl RootWindow {
             || !self.external_owner_is_current(Some(&request.focus), window, cx)
         {
             self.tempfile_clear.cancel(serial, &lease);
-            return;
+            return false;
         }
 
         let blur_lease = lease.clone();
@@ -277,6 +284,7 @@ impl RootWindow {
             });
         })
         .detach();
+        true
     }
 
     fn begin_tempfile_clear_effect(
@@ -304,7 +312,7 @@ impl RootWindow {
             return;
         };
         let catalog = match &request.origin {
-            Origin::Search { .. } => Arc::new(AtomicBool::new(true)),
+            Origin::Search { .. } | Origin::Radial { .. } => Arc::new(AtomicBool::new(true)),
             Origin::Dashboard { authority, .. } => authority.clone(),
         };
         let guard = external_launch::OmniGuard {
@@ -533,7 +541,17 @@ mod tests {
     use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
     use std::sync::atomic::Ordering;
 
-    #[test]
+    #[::core::prelude::v1::test]
+    fn radial_clear_scope_retires_with_its_invocation() {
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = live.clone();
+        let origin = super::Origin::Radial { current: std::sync::Arc::new(move || worker.load(std::sync::atomic::Ordering::Acquire)),
+            launcher_query: "unrelated launcher query".into() };
+        assert!(origin.worker_scope_current());
+        live.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!origin.worker_scope_current());
+    }
+    #[::core::prelude::v1::test]
     fn direct_clear_result_requires_exact_generation_query_action_and_provider() {
         let action = multi_launcher::plugins::tempfile::clear_action("tmp clear").unwrap();
         let mut results = LauncherSearchResults::default();
@@ -554,11 +572,12 @@ mod tests {
         assert!(!exact_result_is_current(&results, 7, 0, "tmp clear", &action));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn owner_claims_once_and_retirement_revokes_the_lease() {
         let mut owner = Owner::default();
         let (serial, lease) = owner.begin().unwrap();
         assert!(owner.current(serial, &lease));
+        assert!(owner.begin().is_none());
         assert!(owner.claim(serial, &lease));
         assert!(!owner.claim(serial, &lease));
         owner.retire();
