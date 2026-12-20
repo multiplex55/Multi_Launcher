@@ -23,7 +23,7 @@ pub mod activity;
 pub mod annotation;
 pub mod archive;
 pub mod batch_rename;
-pub(crate) mod batch_rename_transaction;
+pub mod batch_rename_transaction;
 pub mod brightness_service;
 
 pub mod calculation_pad;

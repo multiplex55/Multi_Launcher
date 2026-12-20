@@ -156,7 +156,7 @@ pub(super) fn document_extension_supported(target: &str) -> bool {
         })
 }
 
-/// Admit only saved document paths whose external arguments are absent or blank.
+/// Admit saved document targets with their original arguments.
 pub(super) fn saved_document(action: &Action) -> Option<ExternalCommand> {
     let command = multi_launcher::commands::parse_action(action).ok()?;
     document_external(action, &command).cloned()
@@ -166,22 +166,12 @@ pub(super) fn document_external<'a>(
     action: &Action,
     command: &'a multi_launcher::commands::Command,
 ) -> Option<&'a ExternalCommand> {
-    if action
-        .args
-        .as_deref()
-        .is_some_and(|args| !args.trim().is_empty())
-    {
-        return None;
-    }
     let multi_launcher::commands::Command::External(command) = command else {
         return None;
     };
     if command.namespace.is_some()
         || command.target != action.action
-        || command
-            .args
-            .as_deref()
-            .is_some_and(|args| !args.trim().is_empty())
+        || command.args != action.args
         || !ordinary_path(&command.target, false)
     {
         return None;
@@ -440,7 +430,7 @@ fn checked_association(
     }
     if kind == AssociationKind::SavedDocument {
         return checked_document_association_with(action, command, |target| {
-            multi_launcher::actions::exec::launch_association(target)
+            launch_saved_document_if_current(target, command.args.as_deref(), || true)
         });
     }
     if let AssociationKind::Web(provider) = kind {
@@ -577,6 +567,19 @@ fn checked_document_association_with(
         }
     }
     launch(&command.target)
+}
+
+fn launch_saved_document_if_current(
+    target: &str,
+    args: Option<&str>,
+    current: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    if args.is_some_and(|args| !args.trim().is_empty()) {
+        multi_launcher::actions::exec::launch_with_identity_if_current(target, args, current)
+            .map(|_| ())
+    } else {
+        multi_launcher::actions::exec::launch_association_if_current(target, current)
+    }
 }
 
 fn checked_saved_url_with(
@@ -1269,7 +1272,13 @@ impl ExternalCommandHost for OmniHost<'_> {
             }
             OmniTarget::Indexed(authority) => checked_indexed_effect(action, authority, current, || self.guard.effect_current()),
             OmniTarget::Saved(Some(kind)) => checked_saved_association_with(*kind, action, command,
-                |target| multi_launcher::actions::exec::launch_association_if_current(target, || self.guard.effect_current()),
+                |target| {
+                    if *kind == AssociationKind::SavedDocument {
+                        launch_saved_document_if_current(target, command.args.as_deref(), || self.guard.effect_current())
+                    } else {
+                        multi_launcher::actions::exec::launch_association_if_current(target, || self.guard.effect_current())
+                    }
+                },
                 |target| {
                     #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current(target, || self.guard.effect_current()) }
                     #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
@@ -1447,13 +1456,18 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                 )?;
                 return folder.run(self.guard, || origin.durable_folder());
             }
-            DashboardAssociation::Document(origin) => launch_checked_dashboard_association(command, || {
-                claim_dashboard_document(
+            DashboardAssociation::Document(origin) => {
+                let claim = || claim_dashboard_document(
                     action, command, &self.guard.effect_gate,
                     || self.guard.current() && origin.layout_current(),
                     || origin.durable_document(action, command),
-                )
-            }),
+                );
+                if command.args.as_deref().is_some_and(|args| !args.trim().is_empty()) {
+                    launch_dashboard_application_with(command, claim, spawn_dashboard_application)
+                } else {
+                    launch_checked_dashboard_association(command, claim)
+                }
+            }
             DashboardAssociation::SavedPin(origin) => launch_dashboard_saved_action(origin.kind, command, || {
                 claim_dashboard_saved_action(
                     origin.kind, action, origin.action(), command, &self.guard.effect_gate,
@@ -1798,7 +1812,13 @@ fn execute_request(
                             return multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || entry(None)).map(|_| ());
                         };
                         checked_saved_association_with(kind, action, &command,
-                            |target| multi_launcher::actions::exec::launch_association_if_current(target, || entry(None)),
+                            |target| {
+                                if kind == AssociationKind::SavedDocument {
+                                    launch_saved_document_if_current(target, command.args.as_deref(), || entry(None))
+                                } else {
+                                    multi_launcher::actions::exec::launch_association_if_current(target, || entry(None))
+                                }
+                            },
                             |target| {
                                 #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current_with_paths(target, |target, directory| entry(Some((target, directory)))) }
                                 #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
@@ -5299,8 +5319,14 @@ mod tests {
             assert!(saved_document(&invalid).is_some());
         }
         invalid = action.clone();
-        invalid.args = Some("--argument".into());
-        assert!(saved_document(&invalid).is_none());
+        invalid.args = Some(r#"--argument "two words""#.into());
+        let with_args = saved_document(&invalid).unwrap();
+        assert_eq!(with_args.args, invalid.args);
+        assert_eq!(shlex::split(with_args.args.as_deref().unwrap()).unwrap(), ["--argument", "two words"]);
+        let mut changed = with_args.clone();
+        changed.args = None;
+        assert!(checked_document_association_with(&invalid, &changed, |_| panic!("changed command launched")).is_err());
+        assert!(super::launch_saved_document_if_current(&with_args.target, with_args.args.as_deref(), || false).is_err());
         for path in [
             "https://example.com/file.pdf",
             r"C:\x\file.lnk",
@@ -5310,6 +5336,34 @@ mod tests {
             invalid.action = path.into();
             invalid.args = None;
             assert!(saved_document(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn saved_document_launch_rejects_revoked_authority_and_propagates_errors() {
+        use super::{checked_document_association_with, launch_saved_document_if_current, saved_document};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("document.txt");
+        std::fs::write(&file, b"document").unwrap();
+        let mut action = Action {
+            label: "Document".into(),
+            desc: String::new(),
+            action: file.to_str().unwrap().to_owned(),
+            args: None,
+        };
+        for args in [None, Some("  ".to_owned()), Some(r#"--flag "two words""#.to_owned())] {
+            action.args = args;
+            let command = saved_document(&action).unwrap();
+            // Both the association and process paths check authority before any OS effect.
+            assert!(checked_document_association_with(&action, &command, |target| {
+                launch_saved_document_if_current(target, command.args.as_deref(), || false)
+            }).is_err());
+            let error = checked_document_association_with(&action, &command, |target| {
+                assert_eq!(target, action.action);
+                anyhow::bail!("launch failed")
+            }).unwrap_err();
+            assert_eq!(error.to_string(), "launch failed");
         }
     }
 

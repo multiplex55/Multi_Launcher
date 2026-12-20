@@ -9,3 +9,5 @@ G09 owns `batch-rename-undo-confirm`, the receipt-bound decision shown by the cu
 | RENAME-UNDO-03 | Execute through the shared guarded compensation/Undo operation. Preserve already completed and remaining outcomes, progress, cancellation and recovery feedback. |
 
 Use `m8e_launcher_route_previews_applies_and_undoes_with_guarded_recovery` when changing this route and relevant shared transaction tests for receipt/identity handling. Native proof requires an accepted rename of a disposable file before acting on its receipt. No native Undo or GPUI implementation is recorded.
+
+The GPUI confirmation route now has focused hosted disposable evidence for guarded Apply/Undo and stale decisions. Native confirmation and host verification remain pending. See [verification](../VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).

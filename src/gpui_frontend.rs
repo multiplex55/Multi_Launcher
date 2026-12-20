@@ -3289,6 +3289,7 @@ struct RootWindow {
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
     batch_rename_view: Option<Entity<batch_rename::BatchRenameView>>,
+    batch_rename_coordinator: batch_rename::CoordinatorSlot,
     search_replace_view: Option<Entity<search_replace::SearchReplaceView>>,
     #[cfg(windows)]
     file_operations_center_view: Option<Entity<file_operations_center::FileOperationsCenterView>>,
@@ -22715,6 +22716,8 @@ pub(crate) fn run_foundation_window(
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
     let (activity_center, hash_session) = new_activity_hash_session();
+    let batch_rename_coordinator = batch_rename::start_coordinator(&app_data_root, activity_center.clone());
+    let batch_rename_for_root = batch_rename_coordinator.clone();
     let hash_session_for_quit = Arc::clone(&hash_session);
     let hash_session_for_root = Arc::clone(&hash_session);
     let hash_window_revision = Arc::new(AtomicU64::new(0));
@@ -23309,6 +23312,7 @@ pub(crate) fn run_foundation_window(
                 file_lock_view: None,
                 diff_view: None,
                 batch_rename_view: None,
+                batch_rename_coordinator: batch_rename_for_root,
                 search_replace_view: None,
                 #[cfg(windows)]
                 file_operations_center_view: None,
@@ -25927,6 +25931,7 @@ pub(crate) fn run_foundation_window(
     });
 
     restart_admission.fence();
+    batch_rename::shutdown_coordinator(&batch_rename_coordinator);
     invocation.publish_playback_scope(None);
     multi_manager_hotkeys.shutdown();
     multi_manager_auto.shutdown();

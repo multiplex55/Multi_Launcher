@@ -1164,7 +1164,9 @@ mod tests {
             second,
         ]));
         let changed_rows = project(&changed, &new_catalog, &favorites);
-        assert!(saved_document_for_row(&changed_rows[0], &new_catalog).is_none());
+        assert!(saved_document_for_row(third, &new_catalog).is_none());
+        assert_eq!(saved_document_for_row(&changed_rows[0], &new_catalog).unwrap().args.as_deref(),
+            Some("should-not-launch"));
     }
 
     fn action(wire: &str, args: Option<&str>) -> Action {

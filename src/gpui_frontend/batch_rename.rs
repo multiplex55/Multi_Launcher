@@ -12,10 +12,65 @@ use multi_launcher::{
     file_operations::{
         RenameScanCoordinator, RenameScanGeneration, RenameScanResult, RenameScanStatus,
         RenameScanTicket, ScanAcceptanceError, VerifiedRenamePreview, VerifiedRenameSnapshot,
+        VerifiedRenamePlan, RenameRuntimeSnapshot,
     },
     plugin::Plugin,
     plugins::batch_rename::BatchRenamePlugin,
 };
+
+pub(super) type CoordinatorSlot = Arc<Mutex<Option<RenameScanCoordinator>>>;
+
+pub(super) fn start_coordinator(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    activity: multi_launcher::activity::ActivityCenter,
+) -> CoordinatorSlot {
+    let coordinator = RenameScanCoordinator::new_with_journal(
+        root.path().join(multi_launcher::batch_rename_transaction::RECOVERY_JOURNAL_FILE),
+    ).map(|mut coordinator| {
+        coordinator.attach_activity_center(activity);
+        coordinator
+    }).map_err(|error| tracing::error!(%error, "Cannot start Batch Renamer"));
+    Arc::new(Mutex::new(coordinator.ok()))
+}
+
+pub(super) fn shutdown_coordinator(slot: &CoordinatorSlot) {
+    let drain = |slot: &CoordinatorSlot| {
+        let coordinator = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(coordinator) = coordinator
+            && let Err(error) = coordinator.shutdown()
+        {
+            tracing::error!(%error, "Batch Renamer shutdown failed");
+        }
+    };
+    let worker_slot = slot.clone();
+    match std::thread::Builder::new().name("batch-rename-drain".into())
+        .spawn(move || drain(&worker_slot))
+    {
+        Ok(worker) => {
+            if worker.join().is_err() {
+                tracing::error!("Batch Renamer shutdown thread panicked");
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "Cannot start Batch Renamer shutdown thread");
+            drain(slot);
+        }
+    }
+}
+
+fn runtime(slot: &CoordinatorSlot) -> RenameRuntimeSnapshot {
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref().map(RenameScanCoordinator::runtime_snapshot).unwrap_or_else(|| RenameRuntimeSnapshot {
+            journal_error: Some("The rename worker is unavailable.".into()),
+            ..Default::default()
+        })
+}
+
+fn blocks_apply(status: multi_launcher::batch_rename_transaction::RenameTransactionStatus) -> bool {
+    use multi_launcher::batch_rename_transaction::RenameTransactionStatus;
+    matches!(status, RenameTransactionStatus::Applying | RenameTransactionStatus::Undoing
+        | RenameTransactionStatus::RecoveryRequired)
+}
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::BatchRename;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -318,7 +373,10 @@ pub(super) struct BatchRenameView {
     _subscriptions: [Subscription; 1],
     scroll: UniformListScrollHandle,
     picker: Option<Arc<AtomicBool>>,
-    worker: Option<RenameScanCoordinator>,
+    worker: CoordinatorSlot,
+    confirmation: Option<Confirmation>,
+    confirmation_revision: u64,
+    displayed_receipt: Option<String>,
     pending: Option<Rc<RenameScanTicket>>,
     summary: Option<String>,
     error: Option<String>,
@@ -327,10 +385,16 @@ pub(super) struct BatchRenameView {
     preview_running: bool,
 }
 
+enum Confirmation {
+    Apply { receipt: PreviewReceipt, plan: VerifiedRenamePlan },
+    Undo { mount: MountIdentity, transaction_id: String },
+}
+
 impl BatchRenameView {
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
+        worker: CoordinatorSlot,
         mount: MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -346,16 +410,7 @@ impl BatchRenameView {
         ];
         cx.on_release(|view, app| {
             view.retire();
-            if let Some(worker) = view.worker.take() {
-                worker.request_shutdown();
-                app.background_executor()
-                    .spawn(async move {
-                        if let Err(error) = worker.shutdown() {
-                            tracing::warn!(%error, "Batch Renamer scan worker shutdown failed");
-                        }
-                    })
-                    .detach();
-            }
+            let _ = app;
         })
         .detach();
         Self {
@@ -376,7 +431,10 @@ impl BatchRenameView {
             _subscriptions: subscriptions,
             scroll: Default::default(),
             picker: None,
-            worker: None,
+            worker,
+            confirmation: None,
+            confirmation_revision: 0,
+            displayed_receipt: None,
             pending: None,
             summary: None,
             error: None,
@@ -402,6 +460,7 @@ impl BatchRenameView {
     }
 
     fn clear_scan(&mut self) {
+        self.confirmation = None;
         if let Some(pending) = self.pending.take() {
             pending.cancel();
         }
@@ -418,6 +477,171 @@ impl BatchRenameView {
             picker.store(false, Ordering::Release);
         }
         self.clear_scan();
+    }
+
+    fn dismiss_confirmation(&mut self, cx: &mut Context<Self>) -> bool {
+        let dismissed = self.confirmation.take().is_some();
+        if dismissed { cx.notify(); }
+        dismissed
+    }
+
+    fn watch_runtime(&self, permit: Option<EffectPermit>, cx: &mut Context<Self>) {
+        let slot = self.worker.clone();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            loop {
+                let state = runtime(&slot);
+                if !state.operation_active && (state.journal_ready || state.journal_error.is_some()) {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                    break;
+                }
+                let _ = weak.update(cx, |_, cx| cx.notify());
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        }).detach();
+    }
+
+    fn begin_apply(&mut self, mount: MountIdentity, cx: &mut Context<Self>) {
+        let state = runtime(&self.worker);
+        if !self.current(mount) || state.operation_active || !state.journal_ready
+            || state.receipts.iter().any(|receipt| blocks_apply(receipt.status()))
+        {
+            return;
+        }
+        let Some(receipt) = self.receipt() else { return; };
+        let Some(plan) = self.review.as_ref()
+            .and_then(|review| review.projection.as_ref())
+            .filter(|projection| projection.preview.preview().readiness() == PreviewReadiness::Ready)
+            .and_then(|projection| projection.preview.verified_plan())
+            .filter(|plan| !plan.plan().actions().is_empty())
+        else { return; };
+        self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        self.confirmation = Some(Confirmation::Apply { receipt, plan });
+        cx.notify();
+    }
+
+    fn confirm_operation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) {
+        if self.confirmation_revision != revision || !self.current(mount) || !self.root.upgrade().is_some_and(|root|
+            root.read(cx).floating_workspace.is_mounted(KEY, mount)
+        ) { return; }
+        self.submit_confirmation(mount, revision, cx);
+    }
+
+    fn submit_confirmation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) {
+        if self.confirmation_revision != revision || !self.current(mount) { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(confirmation) = self.confirmation.take() else { return; };
+        let slot = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = match (confirmation, slot.as_ref()) {
+            (Confirmation::Apply { receipt, plan }, Some(worker)) if self.receipt() == Some(receipt) =>
+                worker.submit_apply(plan),
+            (Confirmation::Undo { mount: owner, transaction_id }, Some(worker)) if owner == mount =>
+                worker.submit_undo(transaction_id),
+            _ => Err(std::io::Error::other("The confirmation is no longer current.")),
+        };
+        drop(slot);
+        match result {
+            Ok(()) => {
+                self.clear_scan();
+                self.error = Some("Operation submitted. Rescan before another rename.".into());
+                self.watch_runtime(Some(permit), cx);
+            }
+            Err(error) => self.error = Some(format!("Operation was not started: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn operations(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = runtime(&self.worker);
+        let mount = self.mount;
+        let ready = state.journal_ready && !state.operation_active
+            && !state.receipts.iter().any(|receipt| blocks_apply(receipt.status()))
+            && self.review.as_ref().and_then(|review| review.projection.as_ref())
+                .is_some_and(|projection| projection.preview.preview().readiness() == PreviewReadiness::Ready
+                    && projection.preview.preview().plan().is_some_and(|plan| !plan.actions().is_empty()));
+        let mut panel = div().flex().flex_col().gap_2()
+            .child(Button::new("rename-apply").label("Apply renames…").disabled(!ready)
+                .on_click(cx.listener(move |view, _, _, cx| view.begin_apply(mount, cx))));
+        if let Some(error) = &state.journal_error {
+            panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")));
+        } else if !state.journal_ready {
+            panel = panel.child(Label::new("Loading recovery journal…"));
+        }
+        if state.operation_active {
+            if let Some(progress) = &state.progress {
+                panel = panel.child(Label::new(format!("{} — {}/{}", progress.message, progress.completed, progress.total)));
+            } else {
+                panel = panel.child(Label::new("Rename operation running…"));
+            }
+            panel = panel.child(Button::new("rename-cancel-operation").label("Cancel operation")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.current(mount) && let Some(worker) = view.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                        worker.cancel_operation();
+                    }
+                    cx.notify();
+                })));
+        } else if let Some(message) = &state.last_message {
+            panel = panel.child(Label::new(message.clone()));
+        }
+        for (index, receipt) in state.receipts.iter().enumerate() {
+            let id = receipt.id().to_owned();
+            let details_id = id.clone();
+            let eligible = !state.operation_active && receipt.status().can_undo() && receipt.remaining_undo_count() > 0;
+            let title = format!("{} — {:?} — {}", receipt.root_path().display(), receipt.status(), receipt.message());
+            let mut row = div().flex().flex_col().gap_1().child(div().flex().gap_2().items_center()
+                .child(Label::new(title))
+                .child(Button::new(("rename-receipt", index)).label("Details")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.current(mount) {
+                            view.displayed_receipt = if view.displayed_receipt.as_ref() == Some(&details_id) {
+                                None
+                            } else {
+                                Some(details_id.clone())
+                            };
+                            cx.notify();
+                        }
+                    })))
+                .child(Button::new(("rename-undo", index)).label("Undo…").disabled(!eligible)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.current(mount) {
+                            let state = runtime(&view.worker);
+                            if state.operation_active || !state.journal_ready || !state.receipts.iter().any(|receipt|
+                                receipt.id() == id && receipt.status().can_undo() && receipt.remaining_undo_count() > 0
+                            ) { return; }
+                            view.confirmation_revision = view.confirmation_revision.wrapping_add(1);
+                            view.confirmation = Some(Confirmation::Undo { mount, transaction_id: id.clone() });
+                            cx.notify();
+                        }
+                    }))));
+            if self.displayed_receipt.as_deref() == Some(receipt.id()) {
+                for entry in receipt.entries() {
+                    let current = entry.current_path().map_or_else(|| "Unknown".into(), |path| path.display().to_string());
+                    row = row.child(Label::new(format!("{} → {} ({:?})", entry.original_path().display(), current, entry.outcome())));
+                }
+            }
+            panel = panel.child(row);
+        }
+        if let Some(confirmation) = &self.confirmation {
+            let revision = self.confirmation_revision;
+            let message = match confirmation {
+                Confirmation::Apply { plan, .. } => format!(
+                    "Apply {} verified rename(s)? Sources and destinations will be checked again before writing.",
+                    plan.plan().actions().len()),
+                Confirmation::Undo { transaction_id, .. } => format!("Undo rename receipt {transaction_id}?"),
+            };
+            panel = panel.child(div().flex().flex_col().gap_2().child(Label::new(message))
+                .child(div().flex().gap_2()
+                    .child(Button::new("rename-confirm-operation").label("Confirm")
+                        .on_click(cx.listener(move |view, _, _, cx| view.confirm_operation(mount, revision, cx))))
+                    .child(Button::new("rename-dismiss-operation").label("Cancel")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.current(mount) && view.confirmation_revision == revision {
+                                view.confirmation = None;
+                                cx.notify();
+                            }
+                        })))));
+        }
+        panel.into_any_element()
     }
 
     fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -533,16 +757,9 @@ impl BatchRenameView {
         };
         self.clear_scan();
         cx.notify();
-        if self.worker.is_none() {
-            match RenameScanCoordinator::new() {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => {
-                    self.error = Some(format!("Cannot start the scan worker. {error}"));
-                    return;
-                }
-            }
-        }
-        let Some(worker) = self.worker.as_ref() else {
+        let slot = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(worker) = slot.as_ref() else {
+            self.error = Some("The rename worker is unavailable.".into());
             return;
         };
         let ticket = match worker.submit(root, self.recursive) {
@@ -552,6 +769,7 @@ impl BatchRenameView {
                 return;
             }
         };
+        drop(slot);
         let issued = ScanReceipt {
             mount: self.mount,
             generation: ticket.generation(),
@@ -622,6 +840,7 @@ impl BatchRenameView {
     }
 
     fn request_preview(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
         self.revision = self.revision.wrapping_add(1);
         if let Some(review) = &mut self.review {
             review.projection = None;
@@ -1261,7 +1480,8 @@ impl Render for BatchRenameView {
                     .overflow_y_scroll()
                     .child(self.toolbar(cx))
                     .child(self.rules(cx))
-                    .child(self.results(cx)),
+                    .child(self.results(cx))
+                    .child(self.operations(cx)),
             )
             .child(
                 div()
@@ -1325,12 +1545,18 @@ impl RootWindow {
             };
             let root = cx.weak_entity();
             let admission = self.restart_admission.clone();
+            let worker = self.batch_rename_coordinator.clone();
             self.batch_rename_view =
-                Some(cx.new(|cx| BatchRenameView::new(root, admission, mount, window, cx)));
+                Some(cx.new(|cx| BatchRenameView::new(root, admission, worker, mount, window, cx)));
             mount
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
             self.floating_workspace.mount(KEY, mount);
+        }
+        if !runtime(&self.batch_rename_coordinator).journal_ready {
+            if let Some(view) = &self.batch_rename_view {
+                view.update(cx, |view, cx| view.watch_runtime(None, cx));
+            }
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
@@ -1375,7 +1601,12 @@ impl RootWindow {
         }
         if !held {
             self.pane_escape_latched = true;
-            self.close_batch_rename_view(mount, window, cx);
+            let dismissed = self.batch_rename_view.as_ref().is_some_and(|view| {
+                view.update(cx, |view, cx| view.dismiss_confirmation(cx))
+            });
+            if !dismissed {
+                self.close_batch_rename_view(mount, window, cx);
+            }
         }
         true
     }
@@ -1541,6 +1772,104 @@ fn build_frame(
 mod tests {
     use super::RuleKind;
     use multi_launcher::batch_rename::{CaseConversion, RenameRule};
+
+    #[test]
+    fn batch_rename_recovery_status_blocks_new_apply() {
+        use multi_launcher::batch_rename_transaction::RenameTransactionStatus as Status;
+        for status in [Status::Applying, Status::Undoing, Status::RecoveryRequired] {
+            assert!(super::blocks_apply(status));
+        }
+        for status in [Status::Applied, Status::Undone, Status::Restored, Status::Cancelled] {
+            assert!(!super::blocks_apply(status));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_rename_hosted_confirmation_applies_and_undoes_after_close() {
+        use super::*;
+        use multi_launcher::file_operations::{scan_rename_root, RenameScanRequest, ScanCancellation};
+        use std::time::Instant;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("files");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("alpha.txt"), b"alpha").unwrap();
+        let worker = RenameScanCoordinator::new_with_journal(
+            fixture.path().join(multi_launcher::batch_rename_transaction::RECOVERY_JOURNAL_FILE),
+        ).unwrap();
+        let slot = Arc::new(Mutex::new(Some(worker)));
+        let wait = || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = runtime(&slot);
+                if !state.operation_active && (state.journal_ready || state.journal_error.is_some()) {
+                    return state;
+                }
+                assert!(Instant::now() < deadline, "rename worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(wait().journal_ready);
+        let result = scan_rename_root(
+            RenameScanRequest::new(ExplicitDirectoryRoot::new(root.clone()).unwrap(), false, RenameScanGeneration(1)),
+            &ScanCancellation::new(),
+        );
+        let updates: Vec<_> = result.rows().iter()
+            .filter(|row| row.kind() == SnapshotEntryKind::File)
+            .map(|row| (row.entry_ref(), Some(true), None)).collect();
+        let mut review = Review::accept(result, RenameScanGeneration(1)).unwrap();
+        review.update(&updates).unwrap();
+        let rules = RenameRuleSet::new(ExtensionPolicy::Preserve, vec![RenameRule::Prefix("new-".into())]);
+        review.projection = Some(Arc::new(Projection::build(&review.snapshot, &review.files, &rules)));
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            super::super::appearance::apply_saved_theme(
+                &Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark,
+                cx,
+            );
+        });
+        let host_slot = slot.clone();
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            BatchRenameView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), host_slot, mount, window, cx)
+        });
+        handle.update(&mut app, |view, _, cx| {
+            view.review = Some(review);
+            view.begin_apply(mount, cx);
+            let old_revision = view.confirmation_revision;
+            assert!(view.dismiss_confirmation(cx));
+            view.submit_confirmation(mount, old_revision, cx);
+            assert!(!runtime(&slot).operation_active);
+            view.begin_apply(mount, cx);
+            let revision = view.confirmation_revision;
+            view.submit_confirmation(mount, old_revision, cx);
+            assert!(view.confirmation.is_some());
+            view.submit_confirmation(mount, revision, cx);
+            view.submit_confirmation(mount, revision, cx);
+            view.retire();
+        }).unwrap();
+        let state = wait();
+        assert!(root.join("new-alpha.txt").exists(), "{:?}", state.last_message);
+        let id = state.receipts.iter().find(|receipt| receipt.status().can_undo()).unwrap().id().to_owned();
+        let reopened = MountIdentity { generation: 2, session_epoch: 2 };
+        handle.update(&mut app, |view, _, cx| {
+            view.open = true;
+            view.mount = reopened;
+            view.confirmation_revision += 1;
+            view.confirmation = Some(Confirmation::Undo { mount: reopened, transaction_id: id });
+            view.submit_confirmation(mount, view.confirmation_revision, cx);
+            assert!(view.confirmation.is_some());
+            view.submit_confirmation(reopened, view.confirmation_revision, cx);
+            view.retire();
+        }).unwrap();
+        let state = wait();
+        assert!(root.join("alpha.txt").exists(), "{:?}", state.last_message);
+        assert!(!root.join("new-alpha.txt").exists());
+        shutdown_coordinator(&slot);
+    }
 
     #[test]
     fn batch_rename_rule_fields_build_stock_defaults_and_preserve_order() {

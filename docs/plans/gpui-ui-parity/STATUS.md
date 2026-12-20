@@ -2,9 +2,11 @@
 
 ## Current continuation
 
-On `feat/gpui-ui-parity`, HEAD `7065c4e430df30c5ef16d2d443d348aa0ef6f138` matched live GitLab; main was `195902cef68f3bce54eff357517fe634a47cb365`. The prior pause is lifted. Retained Jump edits now address held-key ownership, native Alt+Space, dashboard guards, Help admission and checked Paste route reconciliation. The foreground publication precedes background settlement. Independent review cleared the corrected paths. G19 MkMacro local key capture now preserves stock chord transitions and rejection rules; independent review cleared the correction.
+GitLab and the local branch matched at `7f7b83024f79950fd7ecf60f2b6f15f692816963` before current changes. Batch Rename now retains its journal and Activity Center across pane lifetime, with frozen mount/revision-bound confirmation and shared guarded Apply/Undo/Recovery. Escape dismisses confirmation. Disposable hosted tests passed for stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Native host integration and Pop Out/Dock remain pending.
 
-The stable fast-dev build passed with SHA256 `F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2`. Paired native preflight completed with partial evidence. See the [native receipt](VALIDATION_LOG.md#paired-activation-and-fileops-preflight). Preserve the ordered P0 activation and G07/G11 FileOps queue below. Native and visual acceptance remain pending. See the [focused verification receipt](VALIDATION_LOG.md#jump-and-mkmacro-correction-verification). The existing egui File Search fixture still fails to expose Include extensions; its cause remains unproven. Preserve the untracked workspace JSON and all retained source changes until scoped integration. No weekly allowance telemetry was available.
+Saved documents use guarded direct process launch for nonblank arguments and shell association for blank arguments. Omni, History and Dashboard retain current authority checks. Stale rows and favorite aliases remain rejected. Native verification remains pending. See [verification](VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).
+
+Continue priority-ordered source work and native gates. The MkMacro native attempt was limited by controller cropping. Preserve the ordered P0 activation and FileOps queue and untracked workspace JSON. Weekly allowance telemetry was unavailable.
 
 ## Snapshot and resume
 

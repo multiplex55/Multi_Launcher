@@ -9,3 +9,5 @@ G09 owns `batch-rename-confirm`, the frozen-plan decision in the current Batch R
 | RENAME-APPLY-03 | Accept once through the existing app-owned coordinator. Preserve exact source/parent/destination preflight and same-folder no-overwrite staging, cancellation outcomes and durable recovery receipts. |
 
 Use `m8d_confirmed_plan_is_frozen_and_draft_edits_revoke_apply_authority`, `batch_rename_detached_confirmation_requires_a_retained_owner_pass`, and the scoped Jump Mode and transaction cases. Native confirmation and execution require a disposable tree. No native confirmation or GPUI implementation is recorded.
+
+The GPUI confirmation route now has focused hosted disposable evidence for guarded Apply/Undo and stale decisions. Native confirmation and host verification remain pending. See [verification](../VALIDATION_LOG.md#guarded-batch-rename-and-saved-document-arguments).

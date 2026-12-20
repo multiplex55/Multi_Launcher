@@ -5305,3 +5305,13 @@ The egui File Search fixture uses a 1600 × 1800 viewport with its focus asserti
 GPUI Batch Rename implements all seven stock typed rules with ordered Add/Remove/Move and editing. Padding is bounded to 0..32. Case toggling preserves rule identity and order. Edits invalidate preview; the shared engine computes read-only results. Independent re-review cleared the slice.
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(batch_rename)'` passed 57/57, with 4m12s compilation and 6.741s test execution. No run UUID was supplied. Native verification and guarded Apply/Undo/Recovery remain pending. No rename or transfer was performed.
+
+## Guarded Batch Rename and saved document arguments
+
+Batch Rename retains the journal and Activity Center across pane lifetime, freezes the exact plan and checks mount and revision on confirmation, and uses shared guarded Apply, Undo, cancellation and recovery. Escape dismisses confirmation. Hosted disposable tests cover stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Native host integration and Pop Out/Dock remain pending.
+
+Saved document arguments use guarded direct process launch for nonblank arguments and association for blank arguments, matching stock. Omni, History and Dashboard retain current authority and exact-row checks. Old rows are rejected after catalog changes and fresh rows retain new arguments. Favorite aliases remain rejected. No external action was executed. Independent reviews cleared both changes.
+
+Elevated cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast with filters batch_rename, saved_document, document_association and external_launch initially passed 116/117. The pinned-row expectation was updated for argument support. The second run passed 117/118 after a one-minute build and 9.323 seconds of tests. The hosted test required appearance initialization. The exact hosted test then passed 1/1 with exit 0 after a 51.03-second build and 0.354 seconds of tests. Redirected logs supplied no run IDs.
+
+The MkMacro native attempt used unchanged MkMacro code in the stable artifact with SHA256 F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2. The disposable egui profile had both Paste shortcuts disabled. The controller cropped the window to 402 × 252 and rejected the New Macro point outside its bounds. Stock Cancel and GPUI saved conversion remain unverified. No Execute occurred and the owned process was closed.

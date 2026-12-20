@@ -5376,13 +5376,13 @@ struct WorkerState {
 
 /// App-owned, nonblocking view of the shared scan and mutation worker.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RenameRuntimeSnapshot {
-    pub(crate) journal_ready: bool,
-    pub(crate) journal_error: Option<String>,
-    pub(crate) operation_active: bool,
-    pub(crate) progress: Option<crate::batch_rename_transaction::RenameProgress>,
-    pub(crate) receipts: Vec<crate::batch_rename_transaction::RenameRecoveryReceipt>,
-    pub(crate) last_message: Option<String>,
+pub struct RenameRuntimeSnapshot {
+    pub journal_ready: bool,
+    pub journal_error: Option<String>,
+    pub operation_active: bool,
+    pub progress: Option<crate::batch_rename_transaction::RenameProgress>,
+    pub receipts: Vec<crate::batch_rename_transaction::RenameRecoveryReceipt>,
+    pub last_message: Option<String>,
 }
 
 /// A single background scanner. New submissions cancel the active generation
@@ -5402,7 +5402,7 @@ impl RenameScanCoordinator {
         Self::new_internal(None)
     }
 
-    pub(crate) fn new_with_journal(journal_path: PathBuf) -> std::io::Result<Self> {
+    pub fn new_with_journal(journal_path: PathBuf) -> std::io::Result<Self> {
         Self::new_internal(Some(journal_path))
     }
 
@@ -5442,7 +5442,7 @@ impl RenameScanCoordinator {
         })
     }
 
-    pub(crate) fn attach_activity_center(&mut self, center: ActivityCenter) {
+    pub fn attach_activity_center(&mut self, center: ActivityCenter) {
         self.activity_center = Some(center);
     }
 
@@ -5517,7 +5517,7 @@ impl RenameScanCoordinator {
         })
     }
 
-    pub(crate) fn runtime_snapshot(&self) -> RenameRuntimeSnapshot {
+    pub fn runtime_snapshot(&self) -> RenameRuntimeSnapshot {
         self.runtime
             .lock()
             .map(|snapshot| snapshot.clone())
