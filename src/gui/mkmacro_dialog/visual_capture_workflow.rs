@@ -40,7 +40,36 @@ impl Default for RegionAuthoringOverlay {
     }
 }
 
+/// Shares the launcher's selector without allowing a drawing session to
+/// replace or cancel an unrelated visual operation.
+pub struct ScreenDrawSelector(SharedVisualOverlayController);
+
+impl ScreenDrawSelector {
+    pub fn begin(&self, bounds: ScreenRect) -> Result<OperationId, String> {
+        if self.0.has_pending_selector() {
+            return Err("Another screen selection is active.".into());
+        }
+        Ok(self.0.begin_rectangle_pick(RectanglePurpose::ScreenDrawExport, bounds))
+    }
+
+    pub fn operation_id(&self) -> Option<OperationId> {
+        self.0.operation_id()
+    }
+
+    pub fn poll(&self, id: OperationId) -> Option<VisualOverlayEvent> {
+        self.0.poll_rectangle_event(id)
+    }
+
+    pub fn cancel(&self, id: OperationId) {
+        self.0.cancel_screen_draw_operation(id);
+    }
+}
+
 impl RegionAuthoringOverlay {
+    pub fn screen_draw_client(&self) -> ScreenDrawSelector {
+        ScreenDrawSelector(self.0.clone())
+    }
+
     /// Acquire the shared selector and image budget together, without opening
     /// the overlay. Park ROOT and exclude existing pins before dispatch.
     pub fn reserve_pinboard_selection(
@@ -70,6 +99,9 @@ impl RegionAuthoringOverlay {
 
     /// Includes retired selectors whose terminal cleanup is still pending.
     pub fn has_pending_selector(&self) -> bool {
+        if self.0.0.screen_draw_id.load(Ordering::Acquire) != 0 {
+            self.0.receive_into_editor();
+        }
         self.0.has_pending_selector()
     }
 
@@ -1315,12 +1347,27 @@ impl SharedVisualOverlayController {
         }
     }
     pub fn cancel_screen_draw_operation(&self, expected_operation_id: OperationId) {
-        if self.0.screen_draw_id.load(Ordering::Acquire) == expected_operation_id {
-            self.0
-                .discarded_screen_draw_ids
-                .lock()
-                .unwrap()
-                .insert(expected_operation_id);
+        {
+            // Match route_event's lock order so a terminal cannot arrive between
+            // checking the queue and registering the pending cancellation.
+            let mut discarded = self.0.discarded_screen_draw_ids.lock().unwrap();
+            let mut events = self.0.screen_draw_events.lock().unwrap();
+            if self.0.screen_draw_id.load(Ordering::Acquire) != expected_operation_id {
+                return;
+            }
+            let before = events.len();
+            events.retain(|event| event_operation_id(event) != expected_operation_id);
+            if events.len() == before {
+                discarded.insert(expected_operation_id);
+            } else {
+                discarded.remove(&expected_operation_id);
+                let _ = self.0.screen_draw_id.compare_exchange(
+                    expected_operation_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
         self.cancel_operation(expected_operation_id);
     }
@@ -1981,12 +2028,39 @@ mod tests {
     }
 
     #[test]
+    fn screen_draw_cancel_after_terminal_routing_releases_selector_for_next_request() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let owner = RegionAuthoringOverlay(fixture.controller.clone());
+        let selector = owner.screen_draw_client();
+        let desktop = ScreenRect::new(-1920, -240, 3840, 1320);
+        let id = selector.begin(desktop).unwrap();
+        fixture.controller.inject_native_event_for_test(
+            VisualOverlayEvent::RectangleConfirmed {
+                operation_id: id,
+                purpose: RectanglePurpose::ScreenDrawExport,
+                rect: desktop,
+            },
+        );
+        assert!(owner.has_pending_selector());
+        selector.cancel(id);
+        assert!(!fixture.controller.screen_draw_discard_pending_for_test(id));
+        assert!(fixture.controller.0.screen_draw_events.lock().unwrap().is_empty());
+        assert!(!owner.has_pending_selector());
+        let replacement = selector.begin(desktop).unwrap();
+        assert_ne!(replacement, id);
+        selector.cancel(id);
+        assert_eq!(selector.operation_id(), Some(replacement));
+        selector.cancel(replacement);
+    }
+
+    #[test]
     fn screen_draw_rectangle_events_are_not_drained_by_macro_editor_polling() {
         let fixture = SharedVisualOverlayController::test_fixture();
         let desktop = ScreenRect::new(-1920, -240, 3840, 1320);
-        let operation_id = fixture
-            .controller
-            .begin_rectangle_pick(RectanglePurpose::ScreenDrawExport, desktop);
+        let selector = RegionAuthoringOverlay(fixture.controller.clone()).screen_draw_client();
+        let operation_id = selector.begin(desktop).unwrap();
+        assert!(selector.begin(desktop).is_err());
+        assert_eq!(selector.operation_id(), Some(operation_id));
         fixture.observer.wait_for_commands(1);
         assert!(matches!(
             fixture.observer.commands.lock().unwrap()[0],
@@ -2015,7 +2089,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(
-            fixture.controller.poll_rectangle_event(operation_id),
+            selector.poll(operation_id),
             Some(VisualOverlayEvent::RectangleConfirmed {
                 operation_id,
                 purpose: RectanglePurpose::ScreenDrawExport,

@@ -12,6 +12,7 @@ mod notify;
 mod process;
 mod play_sound;
 mod direct_open;
+mod image_assets;
 mod binding_form;
 mod clipboard_write;
 pub(super) use binding_form::BindingContext;
@@ -263,6 +264,10 @@ pub(in crate::gpui_frontend) struct Pane {
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     folder_picker: Option<Arc<()>>,
+    image_picker: Option<Arc<()>>,
+    pending_image_import: Option<image_assets::PendingImageImport>,
+    image_assets: Vec<multi_launcher::mkmacro::MkImageRef>,
+    image_refresh: Rc<()>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
 }
@@ -403,6 +408,10 @@ impl Pane {
             position_capture_error: None,
             window_picker: None,
             folder_picker: None,
+            image_picker: None,
+            pending_image_import: None,
+            image_assets: Vec::new(),
+            image_refresh: Rc::new(()),
             rehost_button_bounds: Rc::default(),
             attached_frame_bounds: Rc::default(),
         }
@@ -526,10 +535,13 @@ impl Pane {
             error: None,
         });
         if pane.editor.as_ref().is_some_and(|editor| {
-            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_))
+            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. })
                 && matches!(editor.fields[4].read(cx).value().as_str(), "Monitor" | "Desktop")
         }) {
             pane.refresh_visual_monitors(cx);
+        }
+        if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Image { .. })) {
+            pane.refresh_image_assets(cx);
         }
         pane.observe_click_matcher(window, cx);
         pane.observe_launcher_query(window, cx);
@@ -1311,7 +1323,7 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
-        child_interaction_allowed(self.folder_picker.is_some(), || {
+        child_interaction_allowed(self.folder_picker.is_some() || self.image_picker.is_some(), || {
             if let Some(review) = &self.review {
                 return review.live(self);
             }
@@ -2664,7 +2676,9 @@ impl Pane {
                         })));
             }
             "Window" | "Client Area" => {
-                let kind = if matches!(editor.payload, action_draft::Payload::Screenshot(_)) {
+                let kind = if let action_draft::Payload::Image { kind, .. } = &editor.payload {
+                    *kind
+                } else if matches!(editor.payload, action_draft::Payload::Screenshot(_)) {
                     action_draft::Kind::CaptureScreenshot
                 } else {
                     action_draft::Kind::WaitForVisualChange
@@ -2690,6 +2704,21 @@ impl Pane {
             _ => {}
         }
         match &editor.payload {
+            action_draft::Payload::Image { .. } => {
+                form = form.child(self.image_asset_controls(cx)).child(field(10, "Managed PNG filename"))
+                    .child(field(11, "Timeout (ms, 0 = unlimited)"))
+                    .child(field(12, "Poll interval (ms)"))
+                    .child(field(13, "Color tolerance"))
+                    .child(choice(14, "Alpha", &["Compare", "Ignore"], cx))
+                    .child(choice(15, "Return point", &["Center", "Top Left"], cx))
+                    .child(choice(16, "When not found", &["Continue", "Fail"], cx));
+                if matches!(editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }) {
+                    form = form.child(field(17, "Found variable (optional)"))
+                        .child(field(18, "Point variable (optional)"))
+                        .child(field(19, "X variable (optional)"))
+                        .child(field(20, "Y variable (optional)"));
+                }
+            }
             action_draft::Payload::Screenshot(_) => {
                 form = form.child(choice(10, "Destination", &["File", "Clipboard", "Both"], cx));
                 if editor.fields[10].read(cx).value().as_str() != "Clipboard" {
@@ -3033,7 +3062,7 @@ impl Pane {
                     self.mouse_move_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
                     self.mouse_drag_fields(cx)
-                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)) {
+                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }) {
                     self.visual_action_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)

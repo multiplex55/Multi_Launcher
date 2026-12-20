@@ -1,5 +1,14 @@
 # GPUI parity continuation status
 
+## Screen Draw exports and MkMacro image actions
+
+G22 supports full and regional Copy, File and Screenshot Editor exports with stock background modes and Finish/Resume. Selector cancellation and terminal retirement protect subsequent requests. Editor handoff is single-use. Controls fit the compact toolbar.
+
+G19 adds Find Image and Click Image drafts with region and matcher selection, managed asset listing and PNG import. Checked chooser and collision receipts guard Replace Existing, Save As and Cancel. The shared store publishes PNGs atomically. Click retains existing output fields without exposing their controls. Reference capture naming/preview and search testing remain pending.
+
+Focused Nextest passed 343/343. Native and visual verification and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#screen-draw-exports-and-mkmacro-image-actions)
+
+
 ## Clipboard row actions and MkMacro visual previews
 
 G13 adds direct row Edit Entry and Remove Entry with exact occurrence, mount and version receipts and removal confirmation. G19 adds monitor refresh and selection, guarded descriptor and generation receipts, and stock desktop, monitor, window and client preview overlays. Existing drafts load monitor descriptors on admission.

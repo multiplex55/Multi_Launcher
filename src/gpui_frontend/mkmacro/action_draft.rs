@@ -1,6 +1,46 @@
 use super::*;
 
 #[cfg(test)]
+mod image_action_tests {
+    use super::{Kind, MkAction, Payload, SearchRegion, MkImageRef, MkImageNotFoundPolicy};
+
+    #[test]
+    fn image_action_catalog_and_drafts_roundtrip() {
+        for kind in [Kind::ImageFind, Kind::ImageClick] {
+            assert!(Kind::ALL.contains(&kind));
+            assert_eq!(kind.category(), "Visual");
+            let mut action = kind.default_action();
+            let payload = match &mut action {
+                MkAction::ImageFind(payload) | MkAction::ImageClick(payload) => payload,
+                _ => panic!("Expected image action"),
+            };
+            assert!(payload.image.is_empty());
+            assert_eq!(payload.wait.timeout_ms, 5000);
+            assert_eq!(payload.not_found_policy, if kind == Kind::ImageFind {
+                MkImageNotFoundPolicy::Continue
+            } else { MkImageNotFoundPolicy::Fail });
+            payload.image = MkImageRef::new("reference.png").unwrap();
+            payload.region = SearchRegion::Monitor { index: 2 };
+            let draft = Payload::from_action(action.clone()).unwrap();
+            let fields = draft.values();
+            assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
+        }
+    }
+
+    #[test]
+    fn image_action_rejects_invalid_reference_and_outputs() {
+        let draft = Payload::from_action(Kind::ImageFind.default_action()).unwrap();
+        let mut fields = draft.values();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[10] = "reference.png".into();
+        fields[17] = "invalid name".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        fields[17] = "found".into();
+        assert!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod window_action_tests {
     use super::{Kind, Payload};
     use multi_launcher::mkmacro::{MkAction, MkWaitOptions, MkWindowMatcher, MkWindowPayload};
@@ -87,7 +127,7 @@ mod window_action_tests {
 }
 use multi_launcher::mkmacro::{
     MkScreenshotPayload, MkScreenshotDestination, MkScreenshotFormat, MkFileCollisionPolicy,
-    SearchRegion, WaitForVisualChange,
+    SearchRegion, WaitForVisualChange, MkImagePayload, MkImageRef, MkImageOutputs, MkImageNotFoundPolicy,
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
     MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload, MkPromptInputPayload,
@@ -160,7 +200,7 @@ fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>
 }
 
 pub(super) fn compose_visual_region(original: &SearchRegion, fields: &[&str]) -> Result<SearchRegion, &'static str> {
-    if fields.len() != 20 { return Err("Visual action fields changed."); }
+    if fields.len() != 20 && fields.len() != 21 { return Err("Visual action fields changed."); }
     match fields[4].trim() {
         "Desktop" => Ok(SearchRegion::Desktop),
         "Monitor" => Ok(SearchRegion::Monitor { index: fields[5].trim().parse().map_err(|_| "Enter a monitor index.")? }),
@@ -344,6 +384,8 @@ pub(super) enum Kind {
     DesktopGoTo,
     CaptureScreenshot,
     WaitForVisualChange,
+    ImageFind,
+    ImageClick,
     Notify,
     PlaySound,
     Process,
@@ -395,7 +437,7 @@ impl Kind {
         matches!(self, Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose)
     }
 
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 48] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -442,6 +484,8 @@ impl Kind {
         Self::DesktopGoTo,
         Self::CaptureScreenshot,
         Self::WaitForVisualChange,
+        Self::ImageFind,
+        Self::ImageClick,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -491,6 +535,8 @@ impl Kind {
             Self::DesktopGoTo => 43,
             Self::CaptureScreenshot => 44,
             Self::WaitForVisualChange => 45,
+            Self::ImageFind => 46,
+            Self::ImageClick => 47,
         }
     }
     pub fn name(self) -> &'static str {
@@ -498,6 +544,8 @@ impl Kind {
             Self::Delay => "Delay",
             Self::CaptureScreenshot => "Capture Screenshot",
             Self::WaitForVisualChange => "Wait for Visual Change",
+            Self::ImageFind => "Find Image",
+            Self::ImageClick => "Click Image",
             Self::Press => "Key Press",
             Self::Down => "Key Down",
             Self::Up => "Key Up",
@@ -547,6 +595,8 @@ impl Kind {
         match action {
             MkAction::CaptureScreenshot(_) => Some(Self::CaptureScreenshot),
             MkAction::WaitForVisualChange(_) => Some(Self::WaitForVisualChange),
+            MkAction::ImageFind(_) => Some(Self::ImageFind),
+            MkAction::ImageClick(_) => Some(Self::ImageClick),
             MkAction::Delay(_) => Some(Self::Delay),
             MkAction::KeyPress(_) => Some(Self::Press),
             MkAction::KeyDown(_) => Some(Self::Down),
@@ -611,6 +661,15 @@ impl Kind {
                 collision: MkFileCollisionPolicy::Unique, path_output: None,
             }),
             Self::WaitForVisualChange => MkAction::WaitForVisualChange(WaitForVisualChange::default()),
+            Self::ImageFind | Self::ImageClick => {
+                let payload = MkImagePayload {
+                    image: MkImageRef::default(), wait: MkWaitOptions { timeout_ms: 5000, poll_interval_ms: 100 },
+                    region: SearchRegion::Desktop, tolerance: 0, alpha: Default::default(),
+                    return_point: Default::default(), outputs: MkImageOutputs::default(),
+                    not_found_policy: if self == Self::ImageFind { MkImageNotFoundPolicy::Continue } else { MkImageNotFoundPolicy::Fail },
+                };
+                if self == Self::ImageFind { MkAction::ImageFind(payload) } else { MkAction::ImageClick(payload) }
+            }
             Self::WindowActivate | Self::WindowClose | Self::WindowWait => {
                 let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
                 let payload = MkWindowPayload {
@@ -721,7 +780,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
-            Self::CaptureScreenshot | Self::WaitForVisualChange => "Visual",
+            Self::CaptureScreenshot | Self::WaitForVisualChange | Self::ImageFind | Self::ImageClick => "Visual",
             Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore | Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose | Self::DesktopGoTo => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
@@ -741,6 +800,8 @@ impl Kind {
             || (self == Self::DesktopGoTo && ["go", "goto", "number"].iter().any(|term| term.contains(query)))
             || self.category().to_ascii_lowercase().contains(query)
             || (self == Self::CaptureScreenshot && ["screenshot", "capture", "clipboard", "image"].iter().any(|term| term.contains(query)))
+            || (self == Self::ImageFind && "image".contains(query))
+            || (self == Self::ImageClick && ["image", "click"].iter().any(|term| term.contains(query)))
             || (self == Self::WaitForVisualChange && ["wait", "change", "screen", "visual"].iter().any(|term| term.contains(query)))
             || (self == Self::Break && "exit a loop".contains(query))
             || (self == Self::Continue && "continue a loop".contains(query))
@@ -1192,6 +1253,7 @@ impl MouseDragDraft {
 }
 
 pub(super) enum Payload {
+    Image { kind: Kind, payload: MkImagePayload },
     Screenshot(MkScreenshotPayload),
     VisualWait(WaitForVisualChange),
     /// Kept byte-for-byte for annotation editing when the action editor has no
@@ -1333,6 +1395,8 @@ impl Payload {
             MkAction::MouseMove(payload) => Self::MouseMove(MouseMoveDraft::new(&payload)),
             MkAction::MouseDrag(payload) => Self::MouseDrag(MouseDragDraft::new(&payload)),
             MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
+            MkAction::ImageFind(payload) => Self::Image { kind: Kind::ImageFind, payload },
+            MkAction::ImageClick(payload) => Self::Image { kind: Kind::ImageClick, payload },
             MkAction::CaptureScreenshot(payload) => Self::Screenshot(payload),
             MkAction::WaitForVisualChange(payload) => Self::VisualWait(payload),
             MkAction::RepeatStart { count } => Self::Repeat(count),
@@ -1437,6 +1501,19 @@ impl Payload {
                 payload.clicks.to_string(),
                 payload.edge_padding_px.to_string(),
             ].into(),
+            Self::Image { payload, .. } => {
+                let mut fields = visual_values(&payload.region, None, None);
+                fields.extend([
+                    payload.image.filename().to_owned(), payload.wait.timeout_ms.to_string(),
+                    payload.wait.poll_interval_ms.to_string(), payload.tolerance.to_string(),
+                    match payload.alpha { multi_launcher::mkmacro::AlphaPolicy::Compare => "Compare", multi_launcher::mkmacro::AlphaPolicy::Ignore => "Ignore" }.into(),
+                    match payload.return_point { multi_launcher::mkmacro::ReturnPoint::Center => "Center", multi_launcher::mkmacro::ReturnPoint::TopLeft => "Top Left" }.into(),
+                    match payload.not_found_policy { MkImageNotFoundPolicy::Continue => "Continue", MkImageNotFoundPolicy::Fail => "Fail" }.into(),
+                    payload.outputs.found.clone().unwrap_or_default(), payload.outputs.point.clone().unwrap_or_default(),
+                    payload.outputs.x.clone().unwrap_or_default(), payload.outputs.y.clone().unwrap_or_default(),
+                ]);
+                fields
+            }
             Self::Screenshot(payload) => visual_values(&payload.region, Some(payload), None),
             Self::VisualWait(payload) => visual_values(&payload.region, None, Some(payload)),
             Self::MouseButton { .. } => Vec::new(),
@@ -1617,7 +1694,7 @@ impl Payload {
                     | Kind::Break
                     | Kind::Continue
                     | Kind::DesktopCreate | Kind::DesktopLeft | Kind::DesktopRight | Kind::DesktopClose | Kind::DesktopGoTo
-                    | Kind::CaptureScreenshot | Kind::WaitForVisualChange
+                    | Kind::CaptureScreenshot | Kind::WaitForVisualChange | Kind::ImageFind | Kind::ImageClick
                     | Kind::WaitUntil
                     | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
@@ -1749,6 +1826,44 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::Image { kind, payload: original } => {
+                if fields.len() != 21 { return Err("Image fields changed."); }
+                let mut payload = original.clone();
+                payload.region = compose_visual_region(&original.region, fields)?;
+                payload.image = MkImageRef::new(fields[10]).map_err(|_| "Choose a valid managed PNG reference.")?;
+                payload.wait = MkWaitOptions {
+                    timeout_ms: region_number(fields[11], 0..=86_400_000, "Enter a valid timeout.")?,
+                    poll_interval_ms: region_number(fields[12], 1..=86_400_000, "Enter a valid polling interval.")?,
+                };
+                validate_wait_options(&payload.wait).map_err(|_| "Polling must fit within the timeout.")?;
+                payload.tolerance = fields[13].trim().parse().map_err(|_| "Enter a tolerance from 0 to 255.")?;
+                payload.alpha = match fields[14] {
+                    "Compare" => multi_launcher::mkmacro::AlphaPolicy::Compare,
+                    "Ignore" => multi_launcher::mkmacro::AlphaPolicy::Ignore,
+                    _ => return Err("Choose Compare or Ignore."),
+                };
+                payload.return_point = match fields[15] {
+                    "Center" => multi_launcher::mkmacro::ReturnPoint::Center,
+                    "Top Left" => multi_launcher::mkmacro::ReturnPoint::TopLeft,
+                    _ => return Err("Choose Center or Top Left."),
+                };
+                payload.not_found_policy = match fields[16] {
+                    "Continue" => MkImageNotFoundPolicy::Continue,
+                    "Fail" => MkImageNotFoundPolicy::Fail,
+                    _ => return Err("Choose Continue or Fail."),
+                };
+                if *kind == Kind::ImageFind {
+                    for (output, value) in [&mut payload.outputs.found, &mut payload.outputs.point, &mut payload.outputs.x, &mut payload.outputs.y].into_iter().zip(&fields[17..]) {
+                        if !value.trim().is_empty() { validate_variable_name(value.trim()).map_err(|_| "Enter valid output variable names.")?; }
+                        *output = preserve_optional(output, value);
+                    }
+                }
+                match kind {
+                    Kind::ImageFind => Ok(MkAction::ImageFind(payload)),
+                    Kind::ImageClick => Ok(MkAction::ImageClick(payload)),
+                    _ => Err("The image action changed."),
+                }
+            }
             Self::Screenshot(original) => compose_visual_region(&original.region, fields).and_then(|region| {
                 let mut payload = original.clone();
                 payload.region = region;
@@ -3062,6 +3177,7 @@ mod tests {
                 | Kind::DesktopRight
                 | Kind::DesktopClose
                 | Kind::DesktopGoTo
+                | Kind::ImageFind | Kind::ImageClick
                 | Kind::CaptureScreenshot
                 | Kind::WaitForVisualChange
                 | Kind::WaitUntil

@@ -189,6 +189,8 @@ impl ScreenDrawHost {
         root: Mount,
         source: Option<Mount>,
         visibility: &RootVisibility,
+        overlay: multi_launcher::gui::mkmacro_dialog::visual_capture_workflow::ScreenDrawSelector,
+        admission: Arc<RestartAdmission>,
         permit: EffectPermit,
         app: &mut App,
     ) -> Result<(ScreenDrawGeneration, Arc<HashWakeSignal>), String> {
@@ -217,6 +219,8 @@ impl ScreenDrawHost {
                 toolbar,
                 source.unwrap_or(root).1,
                 visibility,
+                overlay,
+                admission,
                 permit,
             )?;
             let driver = session.driver();
@@ -249,6 +253,7 @@ impl ScreenDrawHost {
         &mut self,
         expected: ScreenDrawGeneration,
         root: Option<Mount>,
+        editor: &mut Option<image::RgbaImage>,
         app: &mut App,
     ) -> Progress {
         let checked = self.checked_mount(app);
@@ -298,7 +303,9 @@ impl ScreenDrawHost {
                 Some(error.clone())
             }
             Progress::Finished { diagnostic, .. } => {
-                self.owner.borrow_mut().session.take();
+                if let Some(mut session) = self.owner.borrow_mut().session.take() {
+                    *editor = session.take_editor(root);
+                }
                 diagnostic.clone()
             }
         };
@@ -313,7 +320,10 @@ impl ScreenDrawHost {
                 }
             )
         {
-            view.update(app, |view, cx| view.present(state, diagnostic, cx));
+            let exporting = self.owner.borrow().controller.export_in_flight();
+            view.update(app, |view, cx| {
+                view.present(state, exporting, diagnostic, cx)
+            });
         }
         progress
     }
@@ -677,6 +687,19 @@ fn effect_handler(
         }
 
         match effect {
+            Effect::Session(generation, action) => {
+                let mut owner = owner.borrow_mut();
+                let ScreenDrawOwner {
+                    controller,
+                    session,
+                    ..
+                } = &mut *owner;
+                session
+                    .as_mut()
+                    .ok_or("Screen Draw has already closed.")?
+                    .apply_action(generation, (id, expected), action, controller)?;
+                Ok(None)
+            }
             Effect::Start => {
                 let start = {
                     let owner = owner.borrow();

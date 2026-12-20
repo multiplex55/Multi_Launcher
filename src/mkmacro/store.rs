@@ -627,6 +627,24 @@ impl MkMacroStore {
         self.write_image_bytes(&bytes, requested, choice)
     }
 
+    /// Import to an explicitly selected managed filename after a collision.
+    pub fn import_png_to(
+        &self,
+        source: &Path,
+        requested: MkImageRef,
+        choice: ImageImportChoice,
+    ) -> Result<ImageImportResult> {
+        let bytes = fs::read(source).with_context(|| format!("read image {}", source.display()))?;
+        let _ = decode_png(&bytes)
+            .with_context(|| format!("{} is not a valid PNG image", source.display()))?;
+        if let Some(image) = direct_root_reference(&self.asset_root(), source)? {
+            if image == requested {
+                return Ok(ImageImportResult::Imported(image));
+            }
+        }
+        self.write_image_bytes(&bytes, requested, choice)
+    }
+
     pub fn write_captured_png(
         &self,
         image: &RgbaImage,
@@ -3228,6 +3246,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a.PNG", "z.png"]
         );
+    }
+
+    #[test]
+    fn image_import_to_requires_explicit_replacement_and_keeps_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let source = directory.path().join("source.png");
+        let replacement = png_bytes([4, 5, 6, 255]);
+        fs::write(&source, &replacement).unwrap();
+        let target = MkImageRef::new("target.png").unwrap();
+        store.write_captured_png(
+            &RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255])),
+            target.clone(), ImageImportChoice::SaveAs(target.clone()),
+        ).unwrap();
+        let destination = store.image_path(&target).unwrap();
+        let before = fs::read(&destination).unwrap();
+        assert_eq!(
+            store.import_png_to(&source, target.clone(), ImageImportChoice::SaveAs(target.clone())).unwrap(),
+            ImageImportResult::Collision { image: target.clone() }
+        );
+        assert_eq!(fs::read(&destination).unwrap(), before);
+        assert_eq!(
+            store.import_png_to(&source, target.clone(), ImageImportChoice::Cancel).unwrap(),
+            ImageImportResult::Cancelled
+        );
+        assert_eq!(fs::read(&destination).unwrap(), before);
+        assert_eq!(
+            store.import_png_to(&source, target.clone(), ImageImportChoice::ReplaceExisting).unwrap(),
+            ImageImportResult::Imported(target)
+        );
+        assert_eq!(fs::read(destination).unwrap(), replacement);
+        assert_eq!(fs::read(source).unwrap(), replacement);
     }
 
     #[test]

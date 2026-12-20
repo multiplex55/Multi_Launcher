@@ -1,4 +1,9 @@
 # Screen Draw Toolbar
+## Export controls
+
+Finish provides full and regional Copy, File and Screenshot Editor actions with background selection and Resume. Selector cancellation retires queued terminal events for the exact owner. Editor handoff is single-use. Native and visual verification remain pending.
+
+
 
 G22 owns `screen-draw-toolbar`, the independent fixed topmost toolbar. The exact `sd toolbar` route shows the toolbar while idle. Start and New Capture separately request capture through the app controller.
 

@@ -1,0 +1,540 @@
+use super::*;
+use multi_launcher::mkmacro::{ImageImportChoice, ImageImportResult, MkImageRef};
+use std::path::PathBuf;
+
+pub(super) struct PendingImageImport {
+    offer: ImageCollisionOffer,
+    basis: EditorDraftReceipt,
+}
+
+#[derive(Clone)]
+struct ImageCollisionOffer {
+    token: Arc<()>,
+    source: PathBuf,
+    image: MkImageRef,
+    mount: utility_mount::MountReceipt,
+    native: Option<NativeWindow>,
+    revision: u64,
+}
+
+impl ImageCollisionOffer {
+    fn matches(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.token, &current.token)
+            && self.source == current.source
+            && self.image == current.image
+            && self.mount.matches(&current.mount)
+            && self.native == current.native
+            && self.revision == current.revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageCollisionOffer, MkImageRef, utility_mount};
+    use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn image_collision_offer_rejects_stale_target_source_and_mount() {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let offer = ImageCollisionOffer {
+            token: Arc::new(()),
+            source: PathBuf::from("source.png"),
+            image: MkImageRef::new("target.png").unwrap(),
+            mount: mount.clone(),
+            native: None,
+            revision: 1,
+        };
+        assert!(offer.matches(&offer.clone()));
+        let mut changed = offer.clone();
+        changed.token = Arc::new(());
+        assert!(!offer.matches(&changed));
+        changed = offer.clone();
+        changed.source = PathBuf::from("other.png");
+        assert!(!offer.matches(&changed));
+        changed = offer.clone();
+        changed.image = MkImageRef::new("other.png").unwrap();
+        assert!(!offer.matches(&changed));
+        changed = offer.clone();
+        changed.revision += 1;
+        assert!(!offer.matches(&changed));
+        changed = offer.clone();
+        changed.mount = owner.attach();
+        assert!(!offer.matches(&changed));
+        assert!(!super::image_mount_current(&offer.mount, &changed.mount));
+    }
+}
+
+fn image_mount_current(
+    receipt: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt,
+) -> bool {
+    receipt.is_current() && receipt.matches(current)
+}
+
+impl PendingImageImport {
+    fn current(&self, pane: &Pane, cx: &App) -> bool {
+        image_mount_current(&self.offer.mount, &pane.mount)
+            && pane.editor.as_ref().is_some_and(|editor| {
+                editor.comment.entity_id() == self.basis.draft
+                    && editor.fields.len() == self.basis.fields.len()
+                    && editor
+                        .fields
+                        .iter()
+                        .zip(&self.basis.fields)
+                        .enumerate()
+                        .all(|(index, (field, (id, value)))| {
+                            field.entity_id() == *id
+                                && (index == 10 || field.read(cx).value() == *value)
+                                && !field.read(cx).has_active_composition()
+                        })
+            })
+    }
+}
+
+impl Pane {
+    pub(super) fn image_asset_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.interactive(cx);
+        let draft = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.comment.entity_id());
+        let mut form = div()
+            .id("mkmacro-image-assets")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("mkmacro-image-refresh")
+                            .label("Refresh Images")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|pane, _, _, cx| pane.refresh_image_assets(cx))),
+                    )
+                    .child(
+                        Button::new("mkmacro-image-import")
+                            .label("Import PNG")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|pane, _, window, cx| {
+                                pane.import_image_asset(window, cx)
+                            })),
+                    ),
+            );
+        for (index, image) in self.image_assets.iter().enumerate() {
+            let selected = image.clone();
+            let mount = self.mount.clone();
+            let generation = self.image_refresh.clone();
+            form = form.child(
+                Button::new(("mkmacro-image-asset", index as u64))
+                    .label(image.filename().to_owned())
+                    .small()
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if !pane.interactive(cx)
+                            || !image_mount_current(&mount, &pane.mount)
+                            || !Rc::ptr_eq(&generation, &pane.image_refresh)
+                            || !pane.image_assets.contains(&selected)
+                        {
+                            return;
+                        }
+                        let Some(editor) = pane.editor.as_ref().filter(|editor| {
+                            Some(editor.comment.entity_id()) == draft
+                                && matches!(editor.payload, action_draft::Payload::Image { .. })
+                        }) else {
+                            return;
+                        };
+                        editor.fields[10].update(cx, |input, cx| {
+                            input.set_value(selected.filename(), window, cx)
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some(pending) = self
+            .pending_image_import
+            .as_ref()
+            .filter(|pending| pending.current(self, cx))
+        {
+            form = form
+                .child(Label::new(format!(
+                    "{} already exists. Edit the PNG filename for Save As.",
+                    pending.offer.image.filename()
+                )))
+                .child(
+                    div().flex().gap_2().children(
+                        [
+                            ("replace", "Replace Existing"),
+                            ("save-as", "Save As"),
+                            ("cancel", "Cancel"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (choice, label))| {
+                            let offer = pending.offer.clone();
+                            Button::new(("mkmacro-image-collision", index as u64))
+                                .label(label)
+                                .small()
+                                .disabled(!enabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    pane.resolve_image_collision(&offer, choice, window, cx)
+                                }))
+                        }),
+                    ),
+                );
+        }
+        form.into_any_element()
+    }
+
+    pub(super) fn refresh_image_assets(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self
+            .manager
+            .upgrade()
+            .and_then(|manager| manager.read(cx).store.clone())
+        else {
+            return;
+        };
+        let generation = Rc::new(());
+        self.image_refresh = generation.clone();
+        self.image_assets.clear();
+        let mount = self.mount.clone();
+        let host = self.host;
+        let task = cx
+            .background_executor()
+            .spawn(async move { store.image_refs() });
+        cx.spawn(async move |pane, cx| {
+            let result = task.await;
+            if let Some(view) = pane.upgrade() {
+                let _ = update_kit_window_content(host, &view, cx, |pane, _, cx| {
+                    if !image_mount_current(&mount, &pane.mount)
+                        || !Rc::ptr_eq(&generation, &pane.image_refresh)
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(images) => pane.image_assets = images,
+                        Err(error) => {
+                            if let Some(editor) = pane.editor.as_mut() {
+                                editor.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn import_image_asset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_host(window) || !self.interactive(cx) {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if !matches!(editor.payload, action_draft::Payload::Image { .. }) {
+            return;
+        }
+        let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
+        let Some(native) = checked_active_dialog_owner(window)
+            .ok()
+            .flatten()
+            .filter(|native| Some(*native) == self.native_host && native_window_is_valid(*native))
+        else {
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let Some(permit) = root.restart_admission.admit() else {
+            return;
+        };
+        let admission = root.restart_admission.clone();
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let host = self.host;
+        let popout = self.popout;
+        let mount = self.mount.clone();
+        let token = Arc::new(());
+        self.image_picker = Some(token.clone());
+        self.pending_image_import = None;
+        let picker = rfd::FileDialog::new()
+            .add_filter("PNG images", &["png"])
+            .set_parent(&*window);
+        let worker_mount = mount.clone();
+        let worker_admission = admission.clone();
+        let worker_visibility = visibility.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !worker_mount.is_current()
+                || worker_admission.is_fenced()
+                || current_foreground_identity() != Some(native.identity)
+                || !json_utility::native_host_current(
+                    &worker_visibility,
+                    revision,
+                    Some(native),
+                    popout,
+                )
+            {
+                return None;
+            }
+            picker.pick_file()
+        });
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let selected = task.await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let _ = update_kit_window_content(host, &view, cx, |pane, window, cx| {
+                if !pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    return;
+                }
+                let current = image_mount_current(&mount, &pane.mount)
+                    && pane.in_host(window)
+                    && pane.native_host == Some(native)
+                    && !admission.is_fenced()
+                    && json_utility::native_host_current(
+                        &visibility,
+                        revision,
+                        Some(native),
+                        popout,
+                    )
+                    && pane
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx));
+                pane.image_picker = None;
+                if current {
+                    if let Some(source) = selected {
+                        pane.start_image_import(source, None, basis.clone(), cx);
+                    }
+                }
+                cx.notify();
+            });
+            let _ = view.update(cx, |pane, cx| {
+                if pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    pane.image_picker = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn resolve_image_collision(
+        &mut self,
+        offer: &ImageCollisionOffer,
+        choice: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.interactive(cx) || !self.in_host(window) || self.native_host != offer.native {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        if root.restart_admission.is_fenced()
+            || !json_utility::native_host_current(
+                &root.root_visibility,
+                offer.revision,
+                offer.native,
+                self.popout,
+            )
+        {
+            return;
+        }
+        let Some(pending) = self
+            .pending_image_import
+            .as_ref()
+            .filter(|pending| offer.matches(&pending.offer) && pending.current(self, cx))
+        else {
+            return;
+        };
+        if choice == "cancel" {
+            self.pending_image_import = None;
+            cx.notify();
+            return;
+        }
+        let choice = match choice {
+            "replace" => (
+                pending.offer.image.clone(),
+                ImageImportChoice::ReplaceExisting,
+            ),
+            "save-as" => {
+                let Some(editor) = self.editor.as_ref() else {
+                    return;
+                };
+                let name = editor.fields[10].read(cx).value().to_string();
+                let Ok(image) = MkImageRef::new(name) else {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.error = Some("Enter a valid PNG filename for Save As.".into());
+                    }
+                    cx.notify();
+                    return;
+                };
+                (image.clone(), ImageImportChoice::SaveAs(image))
+            }
+            _ => return,
+        };
+        let source = pending.offer.source.clone();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
+        self.pending_image_import = None;
+        self.start_image_import(source, Some(choice), basis, cx);
+    }
+
+    fn start_image_import(
+        &mut self,
+        source: PathBuf,
+        choice: Option<(MkImageRef, ImageImportChoice)>,
+        basis: EditorDraftReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+        {
+            return;
+        }
+        let Some(store) = self
+            .manager
+            .upgrade()
+            .and_then(|manager| manager.read(cx).store.clone())
+        else {
+            return;
+        };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let root = root.read(cx);
+        let Some(permit) = root.restart_admission.admit() else {
+            return;
+        };
+        let admission = root.restart_admission.clone();
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let host = self.host;
+        let popout = self.popout;
+        let native = self.native_host;
+        let mount = self.mount.clone();
+        let token = Arc::new(());
+        self.image_picker = Some(token.clone());
+        let worker_mount = mount.clone();
+        let worker_admission = admission.clone();
+        let worker_visibility = visibility.clone();
+        let worker_source = source.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !worker_mount.is_current()
+                || worker_admission.is_fenced()
+                || !json_utility::native_host_current(&worker_visibility, revision, native, popout)
+            {
+                return None;
+            }
+            let result = match choice {
+                Some((target, choice)) => store.import_png_to(&worker_source, target, choice),
+                None => store.import_png(&worker_source),
+            };
+            Some(result.map(|result| (result, store.image_refs())))
+        });
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let _ = update_kit_window_content(host, &view, cx, |pane, window, cx| {
+                if !pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    return;
+                }
+                let current = image_mount_current(&mount, &pane.mount)
+                    && pane.in_host(window)
+                    && pane.native_host == native
+                    && !admission.is_fenced()
+                    && json_utility::native_host_current(&visibility, revision, native, popout)
+                    && pane
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| basis.matches(editor, &editor.fields, cx));
+                pane.image_picker = None;
+                if current {
+                    match result {
+                        Some(Ok((ImageImportResult::Imported(image), images))) => {
+                            pane.image_refresh = Rc::new(());
+                            if let Ok(images) = images {
+                                pane.image_assets = images;
+                            }
+                            if let Some(field) = pane
+                                .editor
+                                .as_ref()
+                                .and_then(|editor| editor.fields.get(10))
+                                .cloned()
+                            {
+                                field.update(cx, |input, cx| {
+                                    input.set_value(image.filename(), window, cx)
+                                });
+                            }
+                        }
+                        Some(Ok((ImageImportResult::Collision { image }, _))) => {
+                            pane.pending_image_import = Some(PendingImageImport {
+                                offer: ImageCollisionOffer {
+                                    token: token.clone(),
+                                    source: source.clone(),
+                                    image,
+                                    mount: mount.clone(),
+                                    native,
+                                    revision,
+                                },
+                                basis: basis.clone(),
+                            });
+                        }
+                        Some(Ok((ImageImportResult::Cancelled, _))) | None => {}
+                        Some(Err(error)) => {
+                            if let Some(editor) = pane.editor.as_mut() {
+                                editor.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            let _ = view.update(cx, |pane, cx| {
+                if pane
+                    .image_picker
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    pane.image_picker = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}

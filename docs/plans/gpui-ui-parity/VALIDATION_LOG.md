@@ -1,5 +1,14 @@
 # Validation log
 
+## Screen Draw exports and MkMacro image actions
+
+Static review corrected selector retirement and image import/collision authority. Initial compilation exited 101 for catalog length and button ID errors. The corrected run exited 0 with 343/343 passed across 3 binaries and 11126 skipped. Build took 13m14s and tests 23.901s. Run fd34f55c-b23a-420a-a661-0b61a6277b2e logged to gpui-image-screen-verification-final.log.
+
+The command was cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(screen_draw) | test(mkmacro::action_draft) | test(image_action) | test(image_assets) | test(image_import_to) | test(mkmacro::children::region) | test(window_picker)'.
+
+No native build, real effects or visual verification ran. Formal acceptance remains pending.
+
+
 ## Clipboard row actions and MkMacro visual previews
 
 Static review cleared after receipt and overlay corrections. Initial compilation exited 101 for missing ContextMenuExt. Corrected run exited 0 with 106/106 passed across 3 binaries and 11357 skipped. Build took 2m39s and tests 6.540s. Run 3adb7456-edb7-4e5d-95c6-6f372437b6eb logged to gpui-preview-clipboard-verification-final.log.

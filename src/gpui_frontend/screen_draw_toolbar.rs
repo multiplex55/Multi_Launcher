@@ -12,8 +12,8 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::select::{SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use multi_launcher::screen_draw::{
-    CanvasBackground, DesktopPoint, RgbaColor, ScreenDrawGeneration, ScreenDrawSettings,
-    ScreenDrawState, ScreenDrawTool, ToolbarOrientation,
+    CanvasBackground, DesktopPoint, ExportBackground, ExportDestination, RgbaColor,
+    ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState, ScreenDrawTool, ToolbarOrientation,
 };
 use std::time::Duration;
 
@@ -64,12 +64,47 @@ const TOOLS: [ScreenDrawTool; 10] = [
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Effect {
     Start,
+    Session(ScreenDrawGeneration, SessionAction),
     SettingsChanged(ScreenDrawSettings),
     NativePositionChanged {
         native: NativeWindow,
         position: DesktopPoint,
     },
     CloseToolbar(Option<ScreenDrawGeneration>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SessionAction {
+    Finish,
+    Resume,
+    Export {
+        destination: ExportDestination,
+        background: ExportBackground,
+        region: bool,
+    },
+}
+
+impl SessionAction {
+    pub(super) fn allowed(self, state: &ScreenDrawState, busy: bool) -> bool {
+        if busy {
+            return false;
+        }
+        match self {
+            Self::Finish => matches!(
+                state,
+                ScreenDrawState::Drawing { .. } | ScreenDrawState::Ghost { .. }
+            ),
+            Self::Resume => matches!(
+                state,
+                ScreenDrawState::Finish { .. } | ScreenDrawState::Ghost { .. }
+            ),
+            Self::Export { region: true, .. } => matches!(state, ScreenDrawState::Finish { .. }),
+            Self::Export { region: false, .. } => matches!(
+                state,
+                ScreenDrawState::Finish { .. } | ScreenDrawState::DisplayChanged { .. }
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +144,7 @@ fn retain_failed_effect(
                 *pending_position = Some((*native, *position));
             }
         }
-        Effect::Start | Effect::CloseToolbar(_) => {}
+        Effect::Start | Effect::Session(..) | Effect::CloseToolbar(_) => {}
     }
 }
 
@@ -162,6 +197,8 @@ const BACKGROUNDS: [BackgroundChoice; 4] = [
 ];
 
 pub(super) struct ScreenDrawToolbar {
+    export_background: ExportBackground,
+    exporting: bool,
     state: ScreenDrawState,
     settings: ScreenDrawSettings,
     persisted_settings: ScreenDrawSettings,
@@ -292,6 +329,8 @@ impl ScreenDrawToolbar {
 
         Self {
             state: ScreenDrawState::NoSession,
+            export_background: ExportBackground::default(),
+            exporting: false,
             persisted_settings: settings.clone(),
             settings,
             effects,
@@ -315,10 +354,12 @@ impl ScreenDrawToolbar {
     pub(super) fn present(
         &mut self,
         state: ScreenDrawState,
+        exporting: bool,
         diagnostic: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.state != state || diagnostic.is_some() {
+        if self.state != state || diagnostic.is_some() || self.exporting != exporting {
+            self.exporting = exporting;
             self.state = state;
             self.error = diagnostic;
             cx.notify();
@@ -424,7 +465,7 @@ impl ScreenDrawToolbar {
                 self.pending_position = Some((*native, *position));
                 (DebouncedEffect::Position, self.position_epoch)
             }
-            Effect::Start | Effect::CloseToolbar(_) => return,
+            Effect::Start | Effect::Session(..) | Effect::CloseToolbar(_) => return,
         };
 
         let view = cx.entity().downgrade();
@@ -593,6 +634,110 @@ impl ScreenDrawToolbar {
         }
         let result = (self.effects)(effect.clone(), window, cx);
         self.complete_effect(effect, result, window, cx);
+    }
+
+    fn session_controls(
+        &self,
+        generation: ScreenDrawGeneration,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let horizontal = self.settings.toolbar_orientation == ToolbarOrientation::Horizontal;
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_shrink_0()
+            .when(horizontal, |controls| controls.flex_row());
+        if self.exporting {
+            return controls.child(Label::new("Exporting…").id("screen-draw-exporting"));
+        }
+        let mut actions = vec![
+            ("Finish", SessionAction::Finish),
+            ("Resume Drawing", SessionAction::Resume),
+        ];
+        if matches!(
+            self.state,
+            ScreenDrawState::Finish { .. } | ScreenDrawState::DisplayChanged { .. }
+        ) {
+            let mut backgrounds = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_shrink_0()
+                .child(Label::new("Export background").id("screen-draw-export-heading"));
+            for (index, (label, background)) in [
+                ("Frozen desktop", ExportBackground::FrozenDesktop),
+                ("Transparent", ExportBackground::Transparent),
+                ("White", ExportBackground::White),
+                ("Black", ExportBackground::Black),
+                (
+                    "Custom color",
+                    ExportBackground::Solid(self.settings.custom_background),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                backgrounds = backgrounds.child(
+                    Button::new(("screen-draw-export-background", index))
+                        .small()
+                        .label(label)
+                        .selected(self.export_background == background)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if active_generation(&view.state) == Some(generation) && !view.exporting
+                            {
+                                view.export_background = background;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            controls = controls.child(backgrounds);
+            for (label, destination, region) in [
+                ("Copy full image", ExportDestination::Clipboard, false),
+                ("Save full image", ExportDestination::File, false),
+                (
+                    "Open full image in Screenshot Editor",
+                    ExportDestination::ScreenshotEditor,
+                    false,
+                ),
+                ("Copy region", ExportDestination::Clipboard, true),
+                ("Save region", ExportDestination::File, true),
+                (
+                    "Open region in Screenshot Editor",
+                    ExportDestination::ScreenshotEditor,
+                    true,
+                ),
+            ] {
+                actions.push((
+                    label,
+                    SessionAction::Export {
+                        destination,
+                        background: self.export_background,
+                        region,
+                    },
+                ));
+            }
+        }
+        let mut column = div().flex().flex_col().gap_1().flex_shrink_0();
+        for (index, (label, action)) in actions.into_iter().enumerate() {
+            if index == 5 {
+                controls = controls.child(column);
+                column = div().flex().flex_col().gap_1().flex_shrink_0();
+            }
+            if action.allowed(&self.state, self.exporting) {
+                column = column.child(Button::new(("screen-draw-session-action", index))
+                    .small().label(label).on_click(cx.listener(move |view, _, window, cx| {
+                        if active_generation(&view.state) == Some(generation)
+                            && action.allowed(&view.state, view.exporting)
+                            && !matches!(action, SessionAction::Export { background, .. } if background != view.export_background)
+                        {
+                            view.lifecycle(Effect::Session(generation, action), window, cx);
+                        }
+                    })));
+            }
+        }
+        controls.child(column)
     }
 
     fn select_palette_color(
@@ -823,6 +968,9 @@ impl Render for ScreenDrawToolbar {
                             }),
                     )
             })
+            .when_some(generation, |contents, generation| {
+                contents.child(self.session_controls(generation, cx))
+            })
             .child(
                 Button::new("screen-draw-close-toolbar")
                     .when(idle && !horizontal, |button| {
@@ -899,6 +1047,35 @@ mod tests {
         Effect, ForegroundIdentity, NativeWindow, merge_acknowledged_settings, retain_failed_effect,
     };
     use multi_launcher::screen_draw::{DesktopPoint, ScreenDrawSettings, ScreenDrawTool};
+
+    #[test]
+    fn screen_draw_export_actions_require_finish_or_original_capture() {
+        use multi_launcher::screen_draw::{
+            ExportBackground, ExportDestination, ScreenDrawController, ScreenDrawState,
+        };
+        let generation = ScreenDrawController::default().request_start().unwrap();
+        for destination in [
+            ExportDestination::Clipboard,
+            ExportDestination::File,
+            ExportDestination::ScreenshotEditor,
+        ] {
+            for region in [false, true] {
+                let action = super::SessionAction::Export {
+                    destination,
+                    background: ExportBackground::Transparent,
+                    region,
+                };
+                assert!(action.allowed(&ScreenDrawState::Finish { generation }, false));
+                assert!(!action.allowed(&ScreenDrawState::Finish { generation }, true));
+                assert!(!action.allowed(&ScreenDrawState::Drawing { generation }, false));
+                assert!(!action.allowed(&ScreenDrawState::SelectingRegion { generation }, false));
+                assert_eq!(
+                    action.allowed(&ScreenDrawState::DisplayChanged { generation }, false),
+                    !region
+                );
+            }
+        }
+    }
 
     #[test]
     fn toolbar_close_tracks_the_live_generation_and_failure_restores_idle_actions() {

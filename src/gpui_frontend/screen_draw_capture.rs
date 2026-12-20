@@ -2,7 +2,12 @@
 //! owns the controller. Only the controller starts capture and native workers,
 //! publishes ExclusiveOwner::ScreenDraw and acknowledges native retirement.
 
+use super::screen_draw_toolbar::SessionAction;
 use super::*;
+use multi_launcher::gui::mkmacro_dialog::{
+    visual_capture_workflow::ScreenDrawSelector,
+    visual_overlay::{OperationId, RectanglePurpose, VisualOverlayEvent},
+};
 use multi_launcher::{
     hotkey::launcher_invocation::{ExclusiveOwner, exclusive_owners},
     launcher_parking::LauncherParkingTransaction,
@@ -32,6 +37,11 @@ pub(super) struct Session {
     recovery_attempts: usize,
     wake: Arc<HashWakeSignal>,
     _permit: EffectPermit,
+    admission: Arc<RestartAdmission>,
+    overlay: Option<ScreenDrawSelector>,
+    picker: Option<OperationId>,
+    toolbar_hidden_for_region: bool,
+    editor: Option<image::RgbaImage>,
 }
 
 pub(super) enum Progress {
@@ -61,6 +71,13 @@ pub(super) enum ToolbarDisposition {
     Retire(Mount),
     /// A replacement or already retired mount receives no effects.
     Detached,
+}
+
+fn screen_draw_owners_current(owners: u32, owns_picker: bool) -> bool {
+    owners_match(owners, true)
+        || (owns_picker
+            && owners
+                == (ExclusiveOwner::ScreenDraw as u32 | ExclusiveOwner::VisualSelection as u32))
 }
 
 fn owners_match(owners: u32, admitted: bool) -> bool {
@@ -246,9 +263,17 @@ impl RootWindow {
             );
         }
         let permit = self.admit_screen_draw(cx)?;
-        let (generation, wake) =
-            self.screen_draw_host
-                .start_capture(root, source, &self.root_visibility, permit, cx)?;
+        let (generation, wake) = self.screen_draw_host.start_capture(
+            root,
+            source,
+            &self.root_visibility,
+            self.mkmacro_region_overlay
+                .get_or_init(Default::default)
+                .screen_draw_client(),
+            self.restart_admission.clone(),
+            permit,
+            cx,
+        )?;
         // The first poll is deferred until the invoking toolbar's view and
         // window updates have returned. All later polls are wake/deadline driven.
         cx.spawn_in(window, async move |root, cx| {
@@ -256,7 +281,20 @@ impl RootWindow {
             loop {
                 let progress = root.update_in(cx, |root, window, cx| {
                     let mount = root.checked_screen_draw_root(window);
-                    let progress = root.screen_draw_host.poll_capture(generation, mount, cx);
+                    let mut editor = None;
+                    let progress =
+                        root.screen_draw_host
+                            .poll_capture(generation, mount, &mut editor, cx);
+                    if let Some(image) = editor
+                        && let Err(error) = root.open_captured_screenshot_editor(
+                            image,
+                            multi_launcher::commands::ScreenshotMarkup::Pen,
+                            cx,
+                        )
+                    {
+                        root.launcher_search_error = Some(error);
+                        cx.notify();
+                    }
                     let diagnostic = match &progress {
                         Progress::Finished { diagnostic, .. } => {
                             if recovery_error.is_some()
@@ -334,6 +372,8 @@ impl Session {
         toolbar: Mount,
         source: NativeWindow,
         visibility: &RootVisibility,
+        overlay: ScreenDrawSelector,
+        admission: Arc<RestartAdmission>,
         permit: EffectPermit,
     ) -> Result<Self, String> {
         let revision = visibility.request_revision.load(Ordering::Acquire);
@@ -367,7 +407,119 @@ impl Session {
             recovery_attempts: 0,
             wake: Arc::default(),
             _permit: permit,
+            admission,
+            overlay: Some(overlay),
+            picker: None,
+            toolbar_hidden_for_region: false,
+            editor: None,
         })
+    }
+
+    pub(super) fn take_editor(&mut self, root: Option<Mount>) -> Option<image::RgbaImage> {
+        if self.closing
+            || root != Some(self.root)
+            || !self.current_intent()
+            || self.admission.is_fenced()
+        {
+            return None;
+        }
+        self.editor.take()
+    }
+
+    pub(super) fn apply_action(
+        &mut self,
+        generation: ScreenDrawGeneration,
+        toolbar: Mount,
+        action: SessionAction,
+        controller: &mut ScreenDrawController,
+    ) -> Result<(), String> {
+        use multi_launcher::screen_draw::{ExportRequest, ExportScope};
+        if self.generation != generation
+            || !self.ready
+            || self.closing
+            || self.retired
+            || self.admission.is_fenced()
+            || !self.current_intent()
+            || !owners_match(exclusive_owners(), true)
+            || !action.allowed(controller.state(), controller.export_in_flight())
+        {
+            return Err("The Screen Draw action is no longer available.".into());
+        }
+        self.sync_toolbar(controller, Some(toolbar))?;
+        match action {
+            SessionAction::Finish => controller.finish(),
+            SessionAction::Resume => controller.resume_drawing(),
+            SessionAction::Export {
+                destination,
+                background,
+                region: false,
+            } => controller.request_export(ExportRequest {
+                scope: ExportScope::FullDesktop,
+                background,
+                destination,
+            }),
+            SessionAction::Export {
+                destination,
+                background,
+                region: true,
+            } => {
+                set_native_window_visible(self.toolbar.1, false)?;
+                self.toolbar_hidden_for_region = true;
+                if let Err(error) = controller.begin_region_selection(background, destination) {
+                    self.wake.notify();
+                    set_native_window_visible(self.toolbar.1, true)?;
+                    self.toolbar_hidden_for_region = false;
+                    return Err(error.to_string());
+                }
+                Ok(())
+            }
+        }
+        .map_err(|error| error.to_string())?;
+        self.wake.notify();
+        Ok(())
+    }
+
+    fn cancel_picker(&mut self) {
+        if let (Some(overlay), Some(id)) = (&self.overlay, self.picker.take()) {
+            overlay.cancel(id);
+        }
+    }
+
+    fn poll_region(&mut self, controller: &mut ScreenDrawController) -> Result<(), String> {
+        if self.closing || !matches!(controller.state(), ScreenDrawState::SelectingRegion { .. }) {
+            self.cancel_picker();
+            return Ok(());
+        }
+        let (Some(overlay), Some(id)) = (&self.overlay, self.picker) else {
+            return Ok(());
+        };
+        let Some(event) = overlay.poll(id) else {
+            return Ok(());
+        };
+        self.picker = None;
+        let result = match event {
+            VisualOverlayEvent::RectangleConfirmed {
+                operation_id,
+                purpose: RectanglePurpose::ScreenDrawExport,
+                rect,
+            } if operation_id == id && !self.admission.is_fenced() => controller
+                .complete_region_selection(self.generation, rect)
+                .map_err(|error| error.to_string()),
+            VisualOverlayEvent::Cancelled { operation_id }
+            | VisualOverlayEvent::Expired { operation_id }
+                if operation_id == id =>
+            {
+                controller
+                    .cancel_region_selection(self.generation, None)
+                    .map_err(|error| error.to_string())
+            }
+            VisualOverlayEvent::Error { error, .. } => Err(error.to_string()),
+            _ => Err("Screen Draw region selection is no longer current.".into()),
+        };
+        if let Err(error) = &result {
+            let _ = controller.cancel_region_selection(self.generation, Some(error.clone()));
+        }
+        result
     }
 
     pub(super) fn driver(&self) -> (ScreenDrawGeneration, Arc<HashWakeSignal>) {
@@ -582,7 +734,15 @@ impl Session {
                 || !self.current_intent()
                 || !native_window_is_valid(self.root.1)
                 || !native_window_is_valid(self.toolbar.1)
-                || !owners_match(exclusive_owners(), true)
+                || !screen_draw_owners_current(
+                    exclusive_owners(),
+                    self.picker.is_some()
+                        && self
+                            .overlay
+                            .as_ref()
+                            .and_then(|overlay| overlay.operation_id())
+                            == self.picker,
+                )
                 || (self.parking.is_some()
                     && !self.ready
                     && (native_window_is_visible(self.toolbar.1) != Ok(false)
@@ -593,6 +753,10 @@ impl Session {
             diagnostic = Some("Screen Draw lost capture ownership.".into());
         }
         if self.closing {
+            if matches!(controller.state(), ScreenDrawState::SelectingRegion { .. }) {
+                self.cancel_picker();
+                let _ = controller.cancel_region_selection(expected, None);
+            }
             if matches!(
                 controller.state(),
                 ScreenDrawState::AwaitingLauncherParking { .. } | ScreenDrawState::Capturing { .. }
@@ -611,7 +775,9 @@ impl Session {
                         };
                     }
                 }
-            } else if let Err(error) = controller.request_close(expected) {
+            } else if !controller.export_in_flight()
+                && let Err(error) = controller.request_close(expected)
+            {
                 diagnostic = Some(error.to_string());
             }
         }
@@ -621,8 +787,65 @@ impl Session {
             Arc::new(move || wake.notify()),
         );
         diagnostic = poll.diagnostic.or(diagnostic);
+        if self.closing
+            && !controller.export_in_flight()
+            && matches!(
+                controller.state(),
+                ScreenDrawState::Finish { .. } | ScreenDrawState::DisplayChanged { .. }
+            )
+        {
+            // An export failure gives ownership back to Finish. Continue the
+            // already requested Close even if no further native event arrives.
+            self.wake.notify();
+        }
+        if let Some(handoff) = poll.editor_handoff
+            && handoff.generation == expected
+            && !self.closing
+        {
+            self.editor = Some(handoff.image);
+        }
         if poll.session_completed || poll.restore_launcher {
+            self.cancel_picker();
+            if poll.session_completed
+                && !self.closing
+                && controller.latest_export_outcome().is_some()
+            {
+                self.restore_idle_toolbar = true;
+                self.ready = false;
+            }
             return self.retire(controller, root, toolbar, diagnostic);
+        }
+        if let Some(ready) = poll.region_picker_ready
+            && ready.generation == expected
+            && !self.closing
+            && self.picker.is_none()
+            && matches!(controller.state(), ScreenDrawState::SelectingRegion { .. })
+            && let Some(overlay) = &self.overlay
+        {
+            match overlay.begin(ready.bounds) {
+                Ok(id) => self.picker = Some(id),
+                Err(error) => {
+                    let _ = controller.cancel_region_selection(expected, Some(error.clone()));
+                    diagnostic = Some(error);
+                }
+            }
+        }
+        if let Err(error) = self.poll_region(controller) {
+            diagnostic = Some(error);
+        }
+        if self.toolbar_hidden_for_region
+            && !self.closing
+            && !matches!(
+                controller.state(),
+                ScreenDrawState::SelectingRegion { .. }
+                    | ScreenDrawState::AwaitingNativeTeardown { .. }
+            )
+        {
+            self.toolbar_hidden_for_region = false;
+            if let Err(error) = set_native_window_visible(self.toolbar.1, true) {
+                self.stop();
+                diagnostic = Some(error);
+            }
         }
         if let Some(request) = poll.park_launcher
             && let Err(error) = self.park(request)
@@ -657,7 +880,11 @@ impl Session {
             }
         }
         Progress::Pending {
-            repoll_after: poll.repoll_after,
+            repoll_after: if self.picker.is_some() {
+                Some(Duration::from_millis(16))
+            } else {
+                poll.repoll_after
+            },
             diagnostic,
         }
     }
@@ -665,6 +892,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.cancel_picker();
         if let Some(parking) = &mut self.parking {
             parking.commit_hidden();
         }
@@ -761,6 +989,13 @@ mod tests {
     #[test]
     fn desktop_admission_requires_exclusive_ownership_through_retirement() {
         let draw = ExclusiveOwner::ScreenDraw as u32;
+        let selecting = draw | ExclusiveOwner::VisualSelection as u32;
+        assert!(super::screen_draw_owners_current(selecting, true));
+        assert!(!super::screen_draw_owners_current(selecting, false));
+        assert!(!super::screen_draw_owners_current(
+            selecting | ExclusiveOwner::MacroPlayback as u32,
+            true
+        ));
         assert!(owners_match(0, false));
         assert!(!owners_match(draw, false));
         assert!(owners_match(draw, true));
@@ -814,6 +1049,11 @@ mod tests {
             recovery_attempts: 0,
             wake: Arc::default(),
             _permit: admission.admit().unwrap(),
+            admission: admission.clone(),
+            overlay: None,
+            picker: None,
+            toolbar_hidden_for_region: false,
+            editor: None,
         };
         let (_, wake) = session.driver();
         assert!(matches!(
@@ -900,8 +1140,20 @@ mod tests {
             recovery_attempts: 0,
             wake: Arc::default(),
             _permit: admission.admit().unwrap(),
+            admission: admission.clone(),
+            overlay: None,
+            picker: None,
+            toolbar_hidden_for_region: false,
+            editor: None,
         };
         assert!(session.current_intent());
+        session.editor = Some(image::RgbaImage::new(2, 3));
+        assert!(session.take_editor(Some(mount(3))).is_none());
+        assert_eq!(
+            session.take_editor(Some(mount(1))).unwrap().dimensions(),
+            (2, 3)
+        );
+        assert!(session.take_editor(Some(mount(1))).is_none());
         assert_eq!(
             session.toolbar_disposition(Some(mount(1)), Some(mount(2))),
             ToolbarDisposition::Idle(mount(2))

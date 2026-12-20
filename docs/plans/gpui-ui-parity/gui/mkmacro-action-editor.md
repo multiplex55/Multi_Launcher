@@ -16,6 +16,11 @@ Select `configurable_catalog_selection_is_transactional_and_keeps_catalog_state`
 
 ### Clipboard read and input prompt drafts
 
+## Image action authoring
+
+Find Image and Click Image retain typed region and matcher settings. Managed asset selection and PNG import use checked chooser receipts. Collision decisions bind the exact source and destination for Replace Existing, Save As or Cancel. Click retains existing output fields. Reference capture naming/preview and search testing remain pending.
+
+
 The [visual action checkpoint](../VALIDATION_LOG.md#table-files-and-mkmacro-visual-actions) adds typed CaptureScreenshot and WaitForVisualChange drafts with stock defaults, region variants and numeric bounds. Checked pickers retain field and region identity. Indexed monitor preview is available. Monitor list refresh and nonrectangle previews remain pending.
 
 ReadClipboardText and PromptInput use typed drafts with stock defaults and fields, including multiline and copy settings. Shared variable-name validation and redacted errors govern checked Apply. Transfer observation remains attached to the accepted draft. Focused tests did not access the clipboard. Native prompt UI remains pending. [Validation receipts](../VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts).

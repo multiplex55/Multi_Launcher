@@ -194,7 +194,7 @@ impl RegionPick {
                         matches!(
                             editor.payload,
                             action_draft::Payload::Screenshot(_)
-                                | action_draft::Payload::VisualWait(_)
+                                | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
                         ) && fields.iter().enumerate().all(|(index, (field, value))| {
                             editor.fields.get(index + 4) == Some(field)
                                 && field.read(cx).value().as_str() == value
@@ -205,7 +205,7 @@ impl RegionPick {
                             || (matches!(
                                 editor.payload,
                                 action_draft::Payload::Screenshot(_)
-                                    | action_draft::Payload::VisualWait(_)
+                                    | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
                             ) && if let Some((field, value)) = &self.visual_monitor {
                                 editor.fields[4].read(cx).value().as_str() == "Monitor"
                                     && editor.fields.get(5) == Some(field)
@@ -320,7 +320,7 @@ impl Pane {
             && self.editor.as_ref().is_some_and(|editor| {
                 matches!(
                     editor.payload,
-                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)
+                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
                 ) && matches!(
                     editor.fields[4].read(cx).value().as_str(),
                     "Desktop" | "Monitor"
@@ -333,7 +333,7 @@ impl Pane {
             matches!(editor.payload, action_draft::Payload::ClickWithinRegion(_))
                 || (matches!(
                     editor.payload,
-                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)
+                    action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
                 ) && (editor.fields[4].read(cx).value().as_str() == "Rectangle" || !select))
         }) else {
             return;
@@ -353,7 +353,7 @@ impl Pane {
         let visual_preview = if !select
             && matches!(
                 editor.payload,
-                action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)
+                action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
             ) {
             Some(
                 (4..10)
@@ -376,7 +376,7 @@ impl Pane {
         }
         let visual_monitor = if matches!(
             editor.payload,
-            action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)
+            action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
         ) && editor.fields[4].read(cx).value().as_str() == "Monitor"
         {
             let field = editor.fields[5].clone();
@@ -391,6 +391,7 @@ impl Pane {
             let original = match &editor.payload {
                 action_draft::Payload::Screenshot(payload) => &payload.region,
                 action_draft::Payload::VisualWait(payload) => &payload.region,
+                action_draft::Payload::Image { payload, .. } => &payload.region,
                 _ => return,
             };
             let mut values = std::array::from_fn::<_, 20, _>(|index| {
@@ -532,7 +533,7 @@ impl Pane {
                 && self.editor.as_ref().is_some_and(|editor| {
                     matches!(
                         editor.payload,
-                        action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_)
+                        action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }
                     ) && matches!(
                         editor.fields[4].read(cx).value().as_str(),
                         "Desktop" | "Monitor"
