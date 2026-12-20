@@ -371,6 +371,76 @@ impl CheckedCalendarOwner {
         Ok(())
     }
 
+    /// Commit an ordinary editor operation against the exact displayed file.
+    /// The callback is an authority check and must not re-enter Calendar.
+    pub fn mutate_if_current(
+        &self,
+        snapshot: &Arc<CheckedCalendarSnapshot>,
+        mutation: CalendarMutation,
+        now: NaiveDateTime,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Option<String>> {
+        let _operation = self.operation_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _permit = crate::common::repair_watch::require_path_read(&self.events_path)?;
+        let _callback = self.callback_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let transaction = calendar_event_transaction_guard();
+        let valid = || self.active.load(Ordering::Acquire)
+            && snapshot.actionable && Arc::ptr_eq(&self.snapshot(), snapshot) && current();
+        anyhow::ensure!(valid(), "Calendar request is no longer current");
+        anyhow::ensure!(self.matches_disk_locked(snapshot), "Calendar file changed while the editor was open");
+        let source_id = match &mutation {
+            CalendarMutation::Create(_) => None,
+            CalendarMutation::Edit { occurrence, .. } | CalendarMutation::Delete { occurrence, .. }
+            | CalendarMutation::Duplicate { occurrence } => Some(occurrence.source_event_id.clone()),
+        };
+        let mut ids = HashSet::new();
+        anyhow::ensure!(snapshot.events.iter().all(|event| ids.insert(event.id.as_str())),
+            "Calendar contains duplicate event IDs");
+        let mut events = snapshot.events.to_vec();
+        let result = mutation.apply(&mut events, now)?;
+        let raw: Vec<serde_json::Value> = match snapshot.source.as_deref() {
+            None => Vec::new(),
+            Some(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Vec::new(),
+            Some(bytes) => serde_json::from_slice(bytes)?,
+        };
+        anyhow::ensure!(raw.len() == snapshot.events.len(), "Calendar source is inconsistent");
+        let mut output = Vec::with_capacity(events.len());
+        for event in &events {
+            let original = snapshot.events.iter().position(|old| old.id == event.id);
+            if let Some(index) = original {
+                if snapshot.events[index] == *event {
+                    output.push(raw[index].clone());
+                } else {
+                    let mut value = raw[index].clone();
+                    update_calendar_record(&mut value, &snapshot.events[index], event)?;
+                    output.push(value);
+                }
+            } else {
+                // Split and duplicate records retain extension fields from their source.
+                let source_index = source_id.as_ref()
+                    .and_then(|id| snapshot.events.iter().position(|old| &old.id == id));
+                let value = if let Some(index) = source_index {
+                    let mut value = raw[index].clone();
+                    update_calendar_record(&mut value, &snapshot.events[index], event)?;
+                    value
+                } else {
+                    serde_json::to_value(event)?
+                };
+                output.push(value);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&output)?;
+        let still_current = || self.matches_disk_locked(snapshot) && valid();
+        if snapshot.source.is_none() {
+            Self::create_checked(&self.events_path, &bytes, still_current)?;
+        } else {
+            crate::common::atomic_file::save_atomic_if(&self.events_path, &bytes, still_current)?;
+        }
+        drop(transaction);
+        self.refresh_admitted();
+        Ok(result)
+    }
+
     fn create_checked(
         path: &std::path::Path,
         bytes: &[u8],
@@ -413,11 +483,117 @@ impl CheckedCalendarOwner {
     }
 }
 
+fn update_calendar_record(
+    raw: &mut serde_json::Value, old: &CalendarEvent, new: &CalendarEvent,
+) -> anyhow::Result<()> {
+    let before = serde_json::to_value(old)?;
+    let after = serde_json::to_value(new)?;
+    let target = raw.as_object_mut().ok_or_else(|| anyhow::anyhow!("Expected a Calendar event object"))?;
+    for (key, value) in after.as_object().expect("Calendar event serializes as an object") {
+        if before.get(key) != Some(value) {
+            if let Some(existing) = target.get_mut(key) {
+                merge_calendar_fields(existing, value.clone());
+            } else {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+// Replace known serialized fields while retaining extensions at object boundaries.
+fn merge_calendar_fields(target: &mut serde_json::Value, fields: serde_json::Value) {
+    match (target, fields) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(fields)) => {
+            // Externally tagged recurrence end variants must replace one another.
+            let variants = ["Never", "OnDate", "AfterCount"];
+            if fields.keys().any(|key| variants.contains(&key.as_str())) {
+                target.retain(|key, _| !variants.contains(&key.as_str()) || fields.contains_key(key));
+            }
+            for (key, value) in fields {
+                if let Some(existing) = target.get_mut(&key) {
+                    merge_calendar_fields(existing, value);
+                } else {
+                    target.insert(key, value);
+                }
+            }
+        }
+        (target, value) => *target = value,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CheckedCalendarOwner, LoadState, NaiveDate, load_events_typed, relevant_event};
     use crate::platform::app_data::AppDataRoot;
     use std::sync::Arc;
+
+    #[test]
+    fn ordinary_mutations_preserve_extensions_and_reject_stale_or_corrupt_files() {
+        use super::{CalendarMutation, RecurrenceScope, expand_instances};
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let path = temp.path().join("calendar/events.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let original = br#"[{"id":"a","title":"One","start":"2026-09-06T09:30:00","created_at":"2026-09-06T09:30:00","extension":{"value":42}},{"id":"b","title":"Two","start":"2026-09-07T09:30:00","created_at":"2026-09-07T09:30:00","extra":[1,2]}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let snapshot = owner.snapshot();
+        let now = snapshot.events[0].start;
+        let instance = |snapshot: &Arc<super::CheckedCalendarSnapshot>| {
+            expand_instances(&snapshot.events[0..1], now, now + chrono::Duration::seconds(1), 64).remove(0)
+        };
+        let mut edited = snapshot.events[0].clone();
+        edited.title = "Edited".into();
+        let edit = CalendarMutation::Edit { occurrence: instance(&snapshot), scope: RecurrenceScope::All, event: edited };
+        assert!(owner.mutate_if_current(&snapshot, edit.clone(), now, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        owner.mutate_if_current(&snapshot, edit.clone(), now, || true).unwrap();
+        assert!(owner.mutate_if_current(&snapshot, edit, now, || true).is_err());
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved[0]["title"], "Edited");
+        assert_eq!(saved[0]["extension"]["value"], 42);
+        assert_eq!(saved[1]["extra"], serde_json::json!([1,2]));
+        let current = owner.snapshot();
+        owner.mutate_if_current(&current, CalendarMutation::Duplicate { occurrence: instance(&current) }, now, || true).unwrap();
+        let current = owner.snapshot();
+        assert_eq!(current.events.len(), 3);
+        owner.mutate_if_current(&current, CalendarMutation::Delete { occurrence: instance(&current), scope: RecurrenceScope::All }, now, || true).unwrap();
+        let current = owner.snapshot();
+        assert_eq!(current.events.len(), 2);
+        let mut created = current.events[0].clone();
+        created.id = "created".into();
+        let create = CalendarMutation::Create(created);
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(owner.mutate_if_current(&current, create.clone(), now, || true).is_err());
+        owner.refresh().unwrap();
+        assert!(owner.mutate_if_current(&owner.snapshot(), create, now, || true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        owner.shutdown();
+    }
+
+    #[test]
+    fn ordinary_create_rechecks_authority_at_publication() {
+        use super::CalendarMutation;
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let now = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap().and_hms_opt(9, 30, 0).unwrap();
+        let request = super::parse_calendar_add("2026-09-08 all-day New event", now).unwrap();
+        let event = super::event_from_request(request, now);
+        let snapshot = owner.snapshot();
+        let calls = std::cell::Cell::new(0);
+        assert!(owner.mutate_if_current(&snapshot, CalendarMutation::Create(event.clone()), now, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        }).is_err());
+        assert!(!owner.events_path.exists());
+        owner.mutate_if_current(&snapshot, CalendarMutation::Create(event), now, || true).unwrap();
+        assert_eq!(owner.snapshot().events.len(), 1);
+        owner.shutdown();
+    }
 
     #[test]
     fn pathless_rescan_is_admitted() {

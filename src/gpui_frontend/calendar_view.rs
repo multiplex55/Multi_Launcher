@@ -1,17 +1,25 @@
-//! Retained, read-only Calendar Day/Week agenda.
+//! Retained Calendar Day/Week agenda and event editing.
+#[path = "calendar_event_editor.rs"]
+mod editor;
 use super::*;
+use editor::{Editor, EditorAction};
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::calendar::{
-    CalendarEvent, CheckedCalendarOwner, CheckedCalendarSnapshot, EventInstance, expand_instances,
+    CalendarEvent, CalendarMutation, CheckedCalendarOwner, CheckedCalendarSnapshot, EventInstance,
+    RecurrenceScope, expand_instances,
 };
 
 type OwnerSlot = Arc<Mutex<Option<Result<Arc<CheckedCalendarOwner>, String>>>>;
 
 fn open_stamp_current(lease: &AtomicBool, issued: u64, current: u64) -> bool {
     lease.load(Ordering::Acquire) && issued == current
+}
+
+fn preserve_calendar_presentation(open: bool, editing: bool, mutation_pending: bool) -> bool {
+    open && (editing || mutation_pending)
 }
 
 pub(super) fn current_provider(
@@ -179,6 +187,19 @@ fn same_agenda_receipt(a: &AgendaReceipt, b: &AgendaReceipt) -> bool {
 
 struct Details {
     receipt: AgendaReceipt,
+    edit_scope: RecurrenceScope,
+    delete_scope: RecurrenceScope,
+    confirming_delete: bool,
+}
+#[derive(Clone, Copy)]
+enum DetailsAction {
+    EditScope(RecurrenceScope),
+    DeleteScope(RecurrenceScope),
+    Edit,
+    Duplicate,
+    RequestDelete,
+    CancelDelete,
+    Delete,
 }
 enum OpenRoute {
     Search { action: Action, origin: LauncherResultOrigin },
@@ -214,6 +235,8 @@ pub(super) struct CalendarView {
     mode_select: Entity<SelectState<Vec<AgendaModeChoice>>>,
     _mode_subscription: Subscription,
     details: Option<Details>,
+    editor: Option<Editor>,
+    mutation_lease: Option<Arc<AtomicBool>>,
     pending_open: Option<OpenReceipt>,
     open_query: Option<String>,
     open_action: Option<Action>,
@@ -279,6 +302,8 @@ impl CalendarView {
             && self.mount.is_current()
             && self.current(window, cx)
             && self.details.is_none()
+            && self.editor.is_none()
+            && self.mutation_lease.is_none()
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
     }
@@ -323,6 +348,8 @@ impl CalendarView {
             mode_select,
             _mode_subscription: mode_subscription,
             details: None,
+            editor: None,
+            mutation_lease: None,
             pending_open: None,
             open_query: None,
             open_action: None,
@@ -429,7 +456,12 @@ impl CalendarView {
             })
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(window, cx) || window.has_active_dialog(cx) {
+        if !self.current(window, cx) || window.has_active_dialog(cx) || self.mutation_lease.is_some() {
+            return;
+        }
+        if let Some(editor) = &self.editor {
+            let lease = editor.lease.clone();
+            self.editor_action(&lease, EditorAction::Cancel, window, cx);
             return;
         }
         self.revoke_details();
@@ -677,6 +709,138 @@ impl CalendarView {
         .detach();
         cx.notify();
     }
+    fn editor_current(&self, lease: &Arc<AtomicBool>, window: &Window, cx: &App) -> bool {
+        self.current(window, cx) && lease.load(Ordering::Acquire)
+            && self.editor.as_ref().is_some_and(|editor| Arc::ptr_eq(&editor.lease, lease)
+                && editor.mount.is_current() && editor.mount.matches(&self.mount)
+                && editor.day == self.day && editor.mode == self.mode)
+    }
+
+    fn editor_action(&mut self, lease: &Arc<AtomicBool>, action: EditorAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_lease.is_some() || !self.editor_current(lease, window, cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(editor) = &mut self.editor else { return; };
+        match action {
+            EditorAction::Cancel if editor.dirty(cx) => editor.confirming_discard = true,
+            EditorAction::Cancel | EditorAction::Discard => {
+                editor.lease.store(false, Ordering::Release);
+                self.editor = None;
+                self.reveal(cx);
+                self.focus.focus(window, cx);
+            }
+            other => editor.action(other),
+        }
+        cx.notify();
+    }
+
+    fn save_editor(&mut self, lease: &Arc<AtomicBool>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_lease.is_some() || !self.editor_current(lease, window, cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let editor = self.editor.as_ref().expect("checked editor");
+        let snapshot = editor.snapshot.clone();
+        match editor.mutation(cx) {
+            Ok(mutation) => self.commit_mutation(snapshot, mutation, window, cx),
+            Err(error) => {
+                self.editor.as_mut().expect("checked editor").error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn details_action(&mut self, receipt: &AgendaReceipt, action: DetailsAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation_lease.is_some() || !self.current(window, cx) || window.has_active_dialog(cx)
+            || window.has_active_prompt() || self.editor.is_some() { return; }
+        let Some(Ok(owner)) = self.owner.lock().ok().and_then(|slot| slot.clone()) else { return; };
+        let snapshot = owner.snapshot();
+        if !self.details.as_ref().is_some_and(|details| same_agenda_receipt(&details.receipt, receipt))
+            || !details_receipt_is_current(&snapshot, self.day, self.mode, receipt) { return; }
+        let Some(event) = unique_event(&snapshot, &receipt.instance).cloned() else { return; };
+        let details = self.details.as_ref().expect("checked details");
+        let edit_scope = details.edit_scope;
+        let delete_scope = details.delete_scope;
+        let confirming_delete = details.confirming_delete;
+        match action {
+            DetailsAction::EditScope(scope) => self.details.as_mut().unwrap().edit_scope = scope,
+            DetailsAction::DeleteScope(scope) => self.details.as_mut().unwrap().delete_scope = scope,
+            DetailsAction::RequestDelete => self.details.as_mut().unwrap().confirming_delete = true,
+            DetailsAction::CancelDelete => self.details.as_mut().unwrap().confirming_delete = false,
+            DetailsAction::Edit => {
+                let scope = if event.recurrence.is_some() { edit_scope } else { RecurrenceScope::All };
+                self.editor = Some(Editor::new(snapshot, self.day, self.mode, self.mount.clone(),
+                    Some(event), Some(receipt.instance.clone()), scope, window, cx));
+                self.details = None;
+                self.reveal(cx);
+                self.editor.as_ref().unwrap().focus(window, cx);
+            }
+            DetailsAction::Duplicate => self.commit_mutation(snapshot, CalendarMutation::Duplicate {
+                occurrence: receipt.instance.clone(),
+            }, window, cx),
+            DetailsAction::Delete if confirming_delete => self.commit_mutation(snapshot,
+                CalendarMutation::Delete { occurrence: receipt.instance.clone(), scope: delete_scope }, window, cx),
+            DetailsAction::Delete => {}
+        }
+        cx.notify();
+    }
+
+    fn commit_mutation(&mut self, snapshot: Arc<CheckedCalendarSnapshot>, mutation: CalendarMutation,
+        _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(owner)) = self.owner.lock().ok().and_then(|slot| slot.clone()) else { return; };
+        let Some(root_entity) = self.root.upgrade() else { return; };
+        let root = root_entity.read(cx);
+        let Some(native) = root.native_window else { return; };
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let admission = root.restart_admission.clone();
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let lease = Arc::new(AtomicBool::new(true));
+        self.mutation_lease = Some(lease.clone());
+        self.feedback = None;
+        let worker_lease = lease.clone();
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            owner.mutate_if_current(&snapshot, mutation, Local::now().naive_local(), || {
+                worker_lease.load(Ordering::Acquire) && worker_mount.is_current()
+                    && !admission.is_fenced() && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+            }).map_err(|error| error.to_string())
+        });
+        let host = self.host;
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            if let Some(view) = weak.upgrade() {
+                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    if !view.mutation_lease.as_ref().is_some_and(|live| Arc::ptr_eq(live, &lease)) {
+                        return;
+                    }
+                    lease.store(false, Ordering::Release);
+                    view.mutation_lease = None;
+                    if !mount.is_current() || !mount.matches(&view.mount) {
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok(_) => {
+                            if let Some(editor) = view.editor.take() { editor.lease.store(false, Ordering::Release); }
+                            view.details = None;
+                            view.feedback = Some("Calendar updated.".into());
+                            if view.current(window, cx) { view.reveal(cx); view.focus.focus(window, cx); }
+                        }
+                        Err(error) => {
+                            if let Some(editor) = &mut view.editor { editor.error = Some(error); }
+                            else { view.feedback = Some(error); }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        }).detach();
+        cx.notify();
+    }
+
     fn select(&mut self, receipt: AgendaReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx)
             || window.has_active_dialog(cx)
@@ -768,6 +932,9 @@ impl CalendarView {
                         view.day = receipt.instance.start.date();
                         view.details = Some(Details {
                             receipt: receipt.clone(),
+                            edit_scope: RecurrenceScope::All,
+                            delete_scope: RecurrenceScope::This,
+                            confirming_delete: false,
                         });
                         view.reveal(cx);
                         view.details_focus.focus(window, cx);
@@ -809,6 +976,9 @@ impl Render for CalendarView {
             ))
             .child(Label::new("Calendar"));
         let state = self.owner.lock().ok().and_then(|slot| slot.clone());
+        if let Some(editor) = &self.editor {
+            return panel.child(editor.render(self.mutation_lease.is_some(), cx));
+        }
         if let (Some(details), Some(Ok(owner))) = (&self.details, &state) {
             let snapshot = owner.snapshot();
             if details_receipt_is_current(&snapshot, self.day, self.mode, &details.receipt)
@@ -817,7 +987,7 @@ impl Render for CalendarView {
                 let close = self.mount.clone();
                 let expected_receipt = details.receipt.clone();
                 let owner = owner.clone();
-                let body = div()
+                let mut body = div()
                     .id("calendar-details-body")
                     .flex()
                     .flex_col()
@@ -832,6 +1002,43 @@ impl Render for CalendarView {
                     )))
                     .children(event.notes.as_ref().map(|notes| Label::new(notes.clone())))
                     .child(Label::new(format!("Tags: {}", event.tags.join(", "))));
+                if event.recurrence.is_some() {
+                    for (index, (kind, selected)) in [("Edit", details.edit_scope), ("Delete", details.delete_scope)].into_iter().enumerate() {
+                        let mut row = div().id(("calendar-scope", index)).flex().flex_wrap().gap_1()
+                            .child(Label::new(format!("{kind} scope")).id(("calendar-scope-label", index)));
+                        for scope in [RecurrenceScope::This, RecurrenceScope::ThisAndFollowing, RecurrenceScope::All] {
+                            let receipt = details.receipt.clone();
+                            let action = if kind == "Edit" { DetailsAction::EditScope(scope) } else { DetailsAction::DeleteScope(scope) };
+                            row = row.child(Button::new(format!("calendar-{kind}-scope-{}", scope.label()))
+                                .label(format!("{}{}", if scope == selected { "✓ " } else { "" }, scope.label()))
+                                .disabled(self.mutation_lease.is_some() || details.confirming_delete)
+                                .on_click(cx.listener(move |view, _, window, cx| view.details_action(&receipt, action, window, cx))));
+                        }
+                        body = body.child(row);
+                    }
+                }
+                if details.confirming_delete {
+                    let receipt = details.receipt.clone();
+                    let cancel = receipt.clone();
+                    body = body.child(Label::new("Delete this calendar selection?"))
+                        .child(Button::new("calendar-confirm-delete").label("Confirm delete")
+                            .disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&receipt, DetailsAction::Delete, window, cx))))
+                        .child(Button::new("calendar-cancel-delete").label("Cancel")
+                            .disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&cancel, DetailsAction::CancelDelete, window, cx))));
+                } else {
+                    let edit = details.receipt.clone();
+                    let duplicate = edit.clone();
+                    let delete = edit.clone();
+                    body = body.child(div().flex().gap_2()
+                        .child(Button::new("calendar-edit-event").label("Edit").disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&edit, DetailsAction::Edit, window, cx))))
+                        .child(Button::new("calendar-duplicate-event").label("Duplicate").disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&duplicate, DetailsAction::Duplicate, window, cx))))
+                        .child(Button::new("calendar-delete-event").label("Delete").disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&delete, DetailsAction::RequestDelete, window, cx)))));
+                }
                 return panel.child(
                     div()
                         .id("calendar-details")
@@ -842,9 +1049,10 @@ impl Render for CalendarView {
                         .child(
                             Button::new("calendar-details-close")
                                 .label("Close details")
+                            .disabled(self.mutation_lease.is_some())
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     let live = owner.snapshot();
-                                    if close.is_current()
+                                    if view.mutation_lease.is_none() && close.is_current()
                                         && close.matches(&view.mount)
                                         && view.current(window, cx)
                                         && !window.has_active_dialog(cx)
@@ -953,6 +1161,26 @@ impl Render for CalendarView {
         if let Some(status) = &snapshot.status {
             panel = panel.child(Label::new(status.clone()));
         }
+        let mount = self.mount.clone();
+        let day = self.day;
+        let mode = self.mode;
+        let painted = snapshot.clone();
+        panel = panel.child(Button::new("calendar-new-event").label("New event")
+            .disabled(!snapshot.actionable)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
+                    || window.has_active_dialog(cx) || window.has_active_prompt() || view.editor.is_some()
+                    || view.details.is_some() || view.day != day || view.mode != mode { return; }
+                let current = view.owner.lock().ok().and_then(|slot| slot.clone())
+                    .and_then(Result::ok).map(|owner| owner.snapshot());
+                if !painted.actionable || !current.as_ref().is_some_and(|live| Arc::ptr_eq(live, &painted)) { return; }
+                view.editor = Some(Editor::new(painted.clone(), day, mode, mount.clone(), None, None,
+                    RecurrenceScope::All, window, cx));
+                view.feedback = None;
+                view.reveal(cx);
+                view.editor.as_ref().unwrap().focus(window, cx);
+                cx.notify();
+            })));
         let mut agenda = div()
             .id("calendar-agenda")
             .flex()
@@ -1166,6 +1394,20 @@ impl RootWindow {
         {
             return;
         }
+        if let Some(view) = &self.calendar_view
+            && preserve_calendar_presentation(view.read(cx).open, view.read(cx).editor.is_some(), view.read(cx).mutation_lease.is_some())
+        {
+            let (id, focus) = {
+                let view = view.read(cx);
+                let focus = view.editor.as_ref().map(|editor| editor.focus_handle(cx))
+                    .unwrap_or_else(|| view.details_focus.clone());
+                (view.host.window_id(), focus)
+            };
+            let index = self.todo_scroll_item(id, cx);
+            self.root_scroll.scroll_to_top_of_item(index);
+            focus.focus(window, cx);
+            return;
+        }
         let Some(native) = self
             .native_window
             .filter(|native| current_foreground_identity() == Some(native.identity))
@@ -1233,7 +1475,7 @@ mod tests {
     use super::{
         AgendaMode, AgendaReceipt, agenda_instances, agenda_range, agenda_receipt_is_current,
         current_provider, details_receipt_is_current, open_stamp_current, same_occurrence,
-        unique_event,
+        unique_event, preserve_calendar_presentation,
     };
     use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
     use multi_launcher::plugin::Plugin;
@@ -1274,6 +1516,14 @@ mod tests {
             updated_at: None,
             entity_refs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reopening_preserves_editor_and_inflight_mutation() {
+        assert!(preserve_calendar_presentation(true, true, false));
+        assert!(preserve_calendar_presentation(true, false, true));
+        assert!(!preserve_calendar_presentation(true, false, false));
+        assert!(!preserve_calendar_presentation(false, true, true));
     }
 
     #[test]

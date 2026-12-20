@@ -12,3 +12,7 @@ Select `calendar_jump_focus_then_enter_changes_month_once`, `detached_calendar_r
 ## GPUI Day and Week agendas and Calendar search
 
 The retained `cal` agenda shows canonical events for the selected day or the seven local dates starting on the selected date. Windows replay matched the Day and Week rows and exact Details, including the date change when opening an occurrence later in the week. The checked Omni routes use the stock Calendar Open, Search, Upcoming and generated date Jump actions. Open and Jump update view state through the shared checked writer. The month grid, complete presentation and authoring remain open. [Omni Calendar checkpoint](../CHECKPOINTS.md#p006-checked-omni-calendar-and-day-agenda) · [Paired Day and Week evidence](../evidence/visual/calendar/README.md)
+
+## Retained authoring
+
+Ordinary create, edit, delete and duplicate now route through checked owners. Stable semantic and index IDs support retained drafts and modal state. Native editor and recurrence interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)

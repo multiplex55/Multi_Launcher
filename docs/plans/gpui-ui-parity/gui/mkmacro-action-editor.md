@@ -21,3 +21,7 @@ ReadClipboardText and PromptInput use typed drafts with stock defaults and field
 ### Clipboard write drafts
 
 WriteClipboardText retains typed literal and reference values. The actual prior binding catalog and current revision govern reference selection, with shared safe diagnostics. Focused tests cover untouched values, mode switching, Apply/Cancel and multiline observer transfer without executing the clipboard effect. Native and visual acceptance remains pending. [Validation receipt](../VALIDATION_LOG.md#interrupted-file-operations-and-mkmacro-clipboard-write)
+
+### Window action drafts
+
+WindowActivate, WindowClose and WindowWait use typed drafts with stock defaults and exact matcher fields. Shared validation covers regex and optional wait with redacted diagnostics. Edited-field bounds preserve untouched legacy values. Help explains regex precedence. Tests used no real window effects. Native and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)

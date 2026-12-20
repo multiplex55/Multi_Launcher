@@ -40,6 +40,7 @@ enum Slot {
     Position(position_picker::PositionSlot),
     Condition(condition::WindowTarget),
     Launcher(launcher::Source),
+    Window(action_draft::Kind),
 }
 
 enum Selection {
@@ -47,9 +48,25 @@ enum Selection {
     LauncherAction { index: usize, convert: bool },
 }
 
+fn window_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload, count: usize) -> bool {
+    matches!(payload, action_draft::Payload::Window { kind: current, wait, .. }
+        if *current == kind && count == if wait.is_some() { 6 } else { 4 })
+}
+
 impl Slot {
     fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>]> {
         match self {
+            Self::Window(kind) => {
+                let editor = pane.editor.as_ref()?;
+                if !window_slot_matches(*kind, &editor.payload, editor.payload_field_count) {
+                    return None;
+                }
+                let fields = editor.fields.get(..editor.payload_field_count)?;
+                if fields.iter().any(|field| field.read(app).has_active_composition()) {
+                    return None;
+                }
+                Some(fields)
+            }
             Self::Position(slot) => {
                 let editor = pane.editor.as_ref()?;
                 if slot.target(&editor.payload) != Some(action_draft::ClickTarget::MatchedWindow) {
@@ -97,6 +114,22 @@ impl Slot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod window_slot_tests {
+    use super::{action_draft::{Kind, Payload}, window_slot_matches};
+
+    #[test]
+    fn window_picker_rejects_changed_action_or_field_shape() {
+        let activate = Payload::from_action(Kind::WindowActivate.default_action()).unwrap();
+        let close = Payload::from_action(Kind::WindowClose.default_action()).unwrap();
+        assert!(window_slot_matches(Kind::WindowActivate, &activate, 6));
+        assert!(!window_slot_matches(Kind::WindowWait, &activate, 6));
+        assert!(!window_slot_matches(Kind::WindowActivate, &activate, 4));
+        assert!(window_slot_matches(Kind::WindowClose, &close, 4));
+        assert!(!window_slot_matches(Kind::WindowClose, &activate, 4));
     }
 }
 
@@ -170,6 +203,35 @@ pub(super) struct Picker {
 }
 
 impl Pane {
+    pub(super) fn window_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Editor { payload: action_draft::Payload::Window { kind, wait, .. }, fields, .. }) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let kind = *kind;
+        let mut form = div().id("mkmacro-window-action").flex().flex_col().gap_2()
+            .child(Label::new("Window").id("mkmacro-window-action-title"))
+            .children([(0, "Executable"), (1, "Title contains"), (2, "Title regex"), (3, "Class")]
+                .into_iter().map(|(index, label)| Self::click_input(fields, index, label, 165., enabled)))
+            .child(Button::new("mkmacro-window-action-choose")
+                .label("Choose Window…")
+                .accessibility_label("Choose Window")
+                .disabled(!enabled)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.open_window_picker(Slot::Window(kind), window, cx);
+                })));
+        if !fields[1].read(cx).value().is_empty() && !fields[2].read(cx).value().is_empty() {
+            form = form.child(Label::new("Title regex takes precedence over Title contains.")
+                .id("mkmacro-window-action-regex-help").text_sm());
+        }
+        if wait.is_some() {
+            form = form.child(Self::click_input(fields, 4, "Timeout (ms)", 165., enabled))
+                .child(Label::new("0 = wait forever").id("mkmacro-window-action-timeout-help").text_sm())
+                .child(Self::click_input(fields, 5, "Poll (ms)", 165., enabled));
+        }
+        form.into_any_element()
+    }
+
     pub(super) fn window_picker_trigger(
         &self,
         slot: position_picker::PositionSlot,
@@ -317,7 +379,7 @@ impl Picker {
                 }
             }),
         ];
-        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_))
+        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_) | Slot::Window(_))
             && let Some(manager) = manager.upgrade()
         {
             self.parent_observers.push(cx.observe(&manager, |view, _, cx| {
@@ -1478,7 +1540,10 @@ fn compose(criteria: [bool; 4], values: &[SharedString; 4]) -> Result<MkWindowMa
         title_regex,
         class: enabled(3),
     };
-    validate_window_matcher(&matcher).map_err(|error| error.message)?;
+    validate_window_matcher(&matcher).map_err(|error| match error.code {
+        "invalid_regex" => "Window title regex is invalid.".to_owned(),
+        _ => "Enter at least one non-whitespace window criterion.".to_owned(),
+    })?;
     Ok(matcher)
 }
 

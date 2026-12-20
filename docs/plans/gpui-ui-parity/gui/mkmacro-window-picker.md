@@ -9,3 +9,7 @@ G19 owns `mkmacro-window-picker`. Macro Active Window Hotkey Choose Window or a 
 | MK-WINDOW-PICKER-03 | Preserve stable request and allowed host across Dock/Pop Out/inherited opening. Refresh retires old selection. Reject stale or invalid owner. This picker selects criteria without activating the window or invoking a macro. |
 
 Select `macro_hotkey_picker_inherits_retained_parent_and_rejects_retired_origin`, `picker_confirmation_rejects_changed_original_matcher`, `picker_confirmation_targets_stable_macro_id_after_selection_changes`, `window_picker_routes_root_nested_and_image_matchers`, `refresh_replaces_snapshot_and_invalidates_selection`, `validation_and_handle_never_persist` and `screen_poll_cancel_and_failures_are_non_destructive`. Existing fake window candidates support isolated presentation and cancel. Native and GPUI remain pending.
+
+## Window action integration
+
+The checked picker supplies typed matcher fields to WindowActivate, WindowClose and WindowWait drafts. Shared validation covers regex and wait values with redacted diagnostics. Native picker interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)

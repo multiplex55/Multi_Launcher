@@ -12,3 +12,7 @@ Select `stale_details_occurrence_cannot_delete_or_duplicate_the_changed_series`,
 ## GPUI read-only occurrence details
 
 A Day agenda row opens details for the exact current occurrence. Source changes and dismissal retire the captured receipt. Read-only details show the stock event information. Edit, other actions and paired Windows replay remain open. [Omni Calendar checkpoint](../CHECKPOINTS.md#p006-checked-omni-calendar-and-day-agenda)
+
+## Checked mutations
+
+Delete and duplicate use checked writes against the exact occurrence and shared stock recurrence scope transforms. Native recurrence interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)

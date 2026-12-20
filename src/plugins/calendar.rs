@@ -1,7 +1,11 @@
 //! Calendar data models and utilities.
 mod inbox_reminders;
 mod checked;
+mod event_mutation;
 pub use checked::{CheckedCalendarOwner, CheckedCalendarSnapshot};
+pub use event_mutation::{RecurrenceScope, calendar_occurrence_is_current, calendar_occurrence_stamp};
+pub(crate) use event_mutation::{apply_delete_scope, duplicate_occurrence, occurrence_index};
+pub use event_mutation::CalendarMutation;
 pub(crate) use inbox_reminders::{CalendarInboxReminders, related_inbox_calendar_occurrence};
 use crate::actions::Action;
 use crate::common::entity_ref::{EntityKind, EntityRef};

@@ -1,0 +1,714 @@
+//! Retained Calendar event draft. Parsing is independent of the view.
+use super::*;
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
+use multi_launcher::plugins::calendar::{
+    CalendarEvent, CalendarMutation, CheckedCalendarSnapshot, CustomRecurrenceUnit, EventInstance,
+    RecurrenceEnd, RecurrenceFrequency, RecurrenceRule, RecurrenceScope, Reminder, new_event_id,
+};
+
+const LABELS: [&str; 10] = [
+    "Title",
+    "Start date (YYYY-MM-DD)",
+    "Start time (HH:MM)",
+    "End date (optional)",
+    "End time (optional)",
+    "Duration in minutes (optional)",
+    "Tags (comma separated)",
+    "Reminders in minutes (comma separated)",
+    "Repeat interval",
+    "Repeat end date (YYYY-MM-DD)",
+];
+const DAYS: [Weekday; 7] = [
+    Weekday::Mon,
+    Weekday::Tue,
+    Weekday::Wed,
+    Weekday::Thu,
+    Weekday::Fri,
+    Weekday::Sat,
+    Weekday::Sun,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frequency {
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+    Custom,
+}
+impl Frequency {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+            Self::Yearly => "Yearly",
+            Self::Custom => "Custom",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Daily,
+            Self::Daily => Self::Weekly,
+            Self::Weekly => Self::Monthly,
+            Self::Monthly => Self::Yearly,
+            Self::Yearly => Self::Custom,
+            Self::Custom => Self::None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndMode {
+    Never,
+    Date,
+    Count,
+}
+impl EndMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Never => "Never",
+            Self::Date => "On date",
+            Self::Count => "After count",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Never => Self::Date,
+            Self::Date => Self::Count,
+            Self::Count => Self::Never,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unit {
+    Days,
+    Weeks,
+    Months,
+    Years,
+}
+impl Unit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Days => "Days",
+            Self::Weeks => "Weeks",
+            Self::Months => "Months",
+            Self::Years => "Years",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Days => Self::Weeks,
+            Self::Weeks => Self::Months,
+            Self::Months => Self::Years,
+            Self::Years => Self::Days,
+        }
+    }
+    fn rule(self) -> CustomRecurrenceUnit {
+        match self {
+            Self::Days => CustomRecurrenceUnit::Days,
+            Self::Weeks => CustomRecurrenceUnit::Weeks,
+            Self::Months => CustomRecurrenceUnit::Months,
+            Self::Years => CustomRecurrenceUnit::Years,
+        }
+    }
+}
+
+pub(super) struct Editor {
+    pub snapshot: Arc<CheckedCalendarSnapshot>,
+    pub day: NaiveDate,
+    pub mode: AgendaMode,
+    pub mount: utility_mount::MountReceipt,
+    pub occurrence: Option<EventInstance>,
+    pub scope: RecurrenceScope,
+    pub lease: Arc<AtomicBool>,
+    pub error: Option<String>,
+    pub confirming_discard: bool,
+    inputs: [Entity<InputState>; 10],
+    notes: Entity<TextareaState>,
+    count: Entity<InputState>,
+    all_day: bool,
+    frequency: Frequency,
+    end_mode: EndMode,
+    unit: Unit,
+    weekdays: Vec<Weekday>,
+    baseline: Draft,
+    source: Option<CalendarEvent>,
+    initial_start: NaiveDateTime,
+    initial_end: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Draft {
+    fields: [String; 10],
+    notes: String,
+    count: String,
+    all_day: bool,
+    frequency: Frequency,
+    end_mode: EndMode,
+    unit: Unit,
+    weekdays: Vec<Weekday>,
+}
+
+impl Editor {
+    pub(super) fn new(
+        snapshot: Arc<CheckedCalendarSnapshot>,
+        day: NaiveDate,
+        mode: AgendaMode,
+        mount: utility_mount::MountReceipt,
+        source: Option<CalendarEvent>,
+        occurrence: Option<EventInstance>,
+        scope: RecurrenceScope,
+        window: &mut Window,
+        cx: &mut Context<CalendarView>,
+    ) -> Self {
+        let now = Local::now().naive_local();
+        let start = if scope != RecurrenceScope::All {
+            occurrence.as_ref().map(|i| i.start)
+        } else {
+            source.as_ref().map(|e| e.start)
+        }
+        .unwrap_or_else(|| {
+            day.and_time(
+                now.time()
+                    .with_second(0)
+                    .unwrap_or(now.time())
+                    .with_nanosecond(0)
+                    .unwrap_or(now.time()),
+            )
+        });
+        let end = source.as_ref().and_then(|e| e.end).and_then(|end| {
+            source
+                .as_ref()
+                .and_then(|e| start.checked_add_signed(end - e.start))
+        });
+        let rule = source
+            .as_ref()
+            .and_then(|e| e.recurrence.as_ref())
+            .filter(|_| scope != RecurrenceScope::This);
+        let frequency = match rule.map(|r| &r.frequency) {
+            None => Frequency::None,
+            Some(RecurrenceFrequency::Daily) => Frequency::Daily,
+            Some(RecurrenceFrequency::Weekly) => Frequency::Weekly,
+            Some(RecurrenceFrequency::Monthly) => Frequency::Monthly,
+            Some(RecurrenceFrequency::Yearly) => Frequency::Yearly,
+            Some(RecurrenceFrequency::Custom) => Frequency::Custom,
+        };
+        let end_mode = match rule.map(|r| &r.end) {
+            Some(RecurrenceEnd::OnDate { .. }) => EndMode::Date,
+            Some(RecurrenceEnd::AfterCount { .. }) => EndMode::Count,
+            _ => EndMode::Never,
+        };
+        let unit = match rule.and_then(|r| r.custom_unit.as_ref()) {
+            Some(CustomRecurrenceUnit::Weeks) => Unit::Weeks,
+            Some(CustomRecurrenceUnit::Months) => Unit::Months,
+            Some(CustomRecurrenceUnit::Years) => Unit::Years,
+            _ => Unit::Days,
+        };
+        let fields = [
+            source.as_ref().map(|e| e.title.clone()).unwrap_or_default(),
+            start.format("%Y-%m-%d").to_string(),
+            start.format("%H:%M").to_string(),
+            end.map(|v| v.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            end.map(|v| v.format("%H:%M").to_string())
+                .unwrap_or_default(),
+            source
+                .as_ref()
+                .and_then(|e| e.duration_minutes)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            source
+                .as_ref()
+                .map(|e| e.tags.join(", "))
+                .unwrap_or_default(),
+            source
+                .as_ref()
+                .map(|e| {
+                    e.reminders
+                        .iter()
+                        .map(|r| r.minutes_before.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+            rule.map(|r| r.interval.to_string())
+                .unwrap_or_else(|| "1".into()),
+            match rule.map(|r| &r.end) {
+                Some(RecurrenceEnd::OnDate { date }) => date.to_string(),
+                _ => String::new(),
+            },
+        ];
+        let notes_value = source
+            .as_ref()
+            .and_then(|e| e.notes.clone())
+            .unwrap_or_default();
+        let count_value = match rule.map(|r| &r.end) {
+            Some(RecurrenceEnd::AfterCount { count }) => {
+                let consumed = if scope == RecurrenceScope::ThisAndFollowing {
+                    occurrence
+                        .as_ref()
+                        .and_then(|i| i.recurrence.as_ref())
+                        .map_or(0, |r| r.occurrence_index)
+                } else {
+                    0
+                };
+                count.saturating_sub(consumed).max(1).to_string()
+            }
+            _ => "1".into(),
+        };
+        let weekdays = rule.map(|r| r.weekly_days.clone()).unwrap_or_default();
+        let all_day = source.as_ref().is_some_and(|e| e.all_day);
+        let baseline = Draft {
+            fields: fields.clone(),
+            notes: notes_value.clone(),
+            count: count_value.clone(),
+            all_day,
+            frequency,
+            end_mode,
+            unit,
+            weekdays: weekdays.clone(),
+        };
+        Self {
+            snapshot,
+            day,
+            mode,
+            mount,
+            occurrence,
+            scope,
+            source,
+            initial_start: start,
+            initial_end: end,
+            lease: Arc::new(AtomicBool::new(true)),
+            error: None,
+            confirming_discard: false,
+            inputs: fields.map(|v| cx.new(|cx| InputState::new(window, cx).default_value(v))),
+            notes: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .default_value(notes_value)
+                    .auto_grow(3, 8)
+            }),
+            count: cx.new(|cx| InputState::new(window, cx).default_value(count_value)),
+            all_day,
+            frequency,
+            end_mode,
+            unit,
+            weekdays,
+            baseline,
+        }
+    }
+
+    fn draft(&self, cx: &App) -> Draft {
+        Draft {
+            fields: self
+                .inputs
+                .each_ref()
+                .map(|input| input.read(cx).value().to_string()),
+            notes: self.notes.read(cx).value().to_string(),
+            count: self.count.read(cx).value().to_string(),
+            all_day: self.all_day,
+            frequency: self.frequency,
+            end_mode: self.end_mode,
+            unit: self.unit,
+            weekdays: self.weekdays.clone(),
+        }
+    }
+    pub(super) fn dirty(&self, cx: &App) -> bool {
+        self.draft(cx) != self.baseline
+    }
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.inputs[0].focus_handle(cx).focus(window, cx);
+    }
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.inputs[0].focus_handle(cx)
+    }
+
+    pub(super) fn mutation(&self, cx: &App) -> Result<CalendarMutation, String> {
+        let draft = self.draft(cx);
+        let mut event = draft.event(self.source.as_ref())?;
+        // The controls display whole minutes. Preserve the original precision
+        // when the corresponding values were left untouched.
+        if !draft.all_day && !self.baseline.all_day && draft.fields[1..3] == self.baseline.fields[1..3] {
+            event.start = self.initial_start;
+        }
+        if draft.fields[3..5] == self.baseline.fields[3..5] {
+            event.end = self.initial_end;
+        }
+        Ok(match &self.occurrence {
+            Some(occurrence) => CalendarMutation::Edit {
+                occurrence: occurrence.clone(),
+                scope: self.scope,
+                event,
+            },
+            None => CalendarMutation::Create(event),
+        })
+    }
+
+    pub(super) fn render(&self, busy: bool, cx: &mut Context<CalendarView>) -> impl IntoElement {
+        let mut form = div()
+            .id("calendar-event-editor")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(if self.occurrence.is_some() {
+                "Edit event"
+            } else {
+                "New event"
+            }));
+        for (i, label) in LABELS.iter().enumerate().take(8) {
+            form = form.child(
+                div()
+                    .id(("calendar-field", i))
+                    .flex()
+                    .flex_col()
+                .child(Label::new(*label).id(("calendar-field-label", i)))
+                    .child(
+                        Input::new(&self.inputs[i])
+                            .aria_label(*label)
+                            .disabled(busy),
+                    ),
+            );
+        }
+        let lease = self.lease.clone();
+        form = form.child(
+            Button::new("calendar-all-day")
+                .label(if self.all_day {
+                    "All day: On"
+                } else {
+                    "All day: Off"
+                })
+                .disabled(busy)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.editor_action(&lease, EditorAction::AllDay, window, cx)
+                })),
+        );
+        form = form.child(Label::new("Notes")).child(
+            Textarea::new(&self.notes)
+                .aria_label("Notes")
+                .readonly(busy),
+        );
+        let lease = self.lease.clone();
+        form = form.child(
+            Button::new("calendar-repeat")
+                .label(format!("Repeat: {}", self.frequency.label()))
+                .disabled(busy)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.editor_action(&lease, EditorAction::Frequency, window, cx)
+                })),
+        );
+        if self.frequency != Frequency::None {
+            form = form.child(Label::new(LABELS[8])).child(
+                Input::new(&self.inputs[8])
+                    .aria_label(LABELS[8])
+                    .disabled(busy),
+            );
+            if self.frequency == Frequency::Custom {
+                let lease = self.lease.clone();
+                form = form.child(
+                    Button::new("calendar-repeat-unit")
+                        .label(format!("Unit: {}", self.unit.label()))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.editor_action(&lease, EditorAction::Unit, window, cx)
+                        })),
+                );
+            }
+            if self.frequency == Frequency::Weekly
+                || (self.frequency == Frequency::Custom && self.unit == Unit::Weeks)
+            {
+                let mut row = div().flex().flex_wrap().gap_1();
+                for day in DAYS {
+                    let lease = self.lease.clone();
+                    let label = format!(
+                        "{}{}",
+                        if self.weekdays.contains(&day) {
+                            "✓ "
+                        } else {
+                            ""
+                        },
+                        day
+                    );
+                    row = row.child(
+                        Button::new(format!("calendar-weekday-{day}"))
+                            .label(label)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.editor_action(&lease, EditorAction::Weekday(day), window, cx)
+                            })),
+                    );
+                }
+                form = form.child(row);
+            }
+            let lease = self.lease.clone();
+            form = form.child(
+                Button::new("calendar-repeat-end")
+                    .label(format!("End: {}", self.end_mode.label()))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.editor_action(&lease, EditorAction::EndMode, window, cx)
+                    })),
+            );
+            if self.end_mode == EndMode::Date {
+                form = form.child(
+                    Input::new(&self.inputs[9])
+                        .aria_label(LABELS[9])
+                        .disabled(busy),
+                );
+            } else if self.end_mode == EndMode::Count {
+                form = form.child(
+                    Input::new(&self.count)
+                        .aria_label("Repeat count")
+                        .disabled(busy),
+                );
+            }
+        }
+        if let Some(error) = &self.error {
+            form = form.child(Label::new(error.clone()));
+        }
+        if self.confirming_discard {
+            let lease = self.lease.clone();
+            let keep = self.lease.clone();
+            form =
+                form.child(Label::new("Discard this event draft?"))
+                    .child(
+                        Button::new("calendar-discard")
+                            .label("Discard")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.editor_action(&lease, EditorAction::Discard, window, cx)
+                            })),
+                    )
+                    .child(Button::new("calendar-keep").label("Keep editing").on_click(
+                        cx.listener(move |view, _, window, cx| {
+                            view.editor_action(&keep, EditorAction::Keep, window, cx)
+                        }),
+                    ));
+        } else {
+            let save = self.lease.clone();
+            let cancel = self.lease.clone();
+            form = form.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("calendar-save-event")
+                            .label("Save")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.save_editor(&save, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("calendar-cancel-event")
+                            .label("Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.editor_action(&cancel, EditorAction::Cancel, window, cx)
+                            })),
+                    ),
+            );
+        }
+        form.max_h(px(420.)).overflow_y_scroll()
+    }
+
+    pub(super) fn action(&mut self, action: EditorAction) {
+        match action {
+            EditorAction::AllDay => self.all_day = !self.all_day,
+            EditorAction::Frequency => self.frequency = self.frequency.next(),
+            EditorAction::Unit => self.unit = self.unit.next(),
+            EditorAction::EndMode => self.end_mode = self.end_mode.next(),
+            EditorAction::Weekday(day) => {
+                if self.weekdays.contains(&day) {
+                    self.weekdays.retain(|d| *d != day);
+                } else {
+                    self.weekdays.push(day);
+                }
+            }
+            EditorAction::Keep => self.confirming_discard = false,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EditorAction {
+    AllDay,
+    Frequency,
+    Unit,
+    EndMode,
+    Weekday(Weekday),
+    Cancel,
+    Discard,
+    Keep,
+}
+
+impl Draft {
+    fn event(&self, source: Option<&CalendarEvent>) -> Result<CalendarEvent, String> {
+        let f = &self.fields;
+        let date = |s: &str| {
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| "Use YYYY-MM-DD".to_owned())
+        };
+        let time = |s: &str| {
+            NaiveTime::parse_from_str(s.trim(), "%H:%M").map_err(|_| "Use HH:MM".to_owned())
+        };
+        if f[0].trim().is_empty() {
+            return Err("Title is required".into());
+        }
+        let start = date(&f[1])?.and_time(if self.all_day {
+            NaiveTime::MIN
+        } else {
+            time(&f[2])?
+        });
+        let end = if f[3].trim().is_empty() {
+            if !f[4].trim().is_empty() {
+                return Err("End date required".into());
+            }
+            None
+        } else {
+            Some(date(&f[3])?.and_time(if f[4].trim().is_empty() {
+                NaiveTime::MIN
+            } else {
+                time(&f[4])?
+            }))
+        };
+        if end.is_some_and(|end| end < start) {
+            return Err("End must be after start".into());
+        }
+        let duration_minutes = if f[5].trim().is_empty() {
+            None
+        } else {
+            let value = f[5]
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "Duration must be positive".to_owned())?;
+            if value <= 0
+                || chrono::Duration::try_minutes(value)
+                    .and_then(|d| start.checked_add_signed(d))
+                    .is_none()
+            {
+                return Err("Duration must be positive and within range".into());
+            }
+            Some(value)
+        };
+        let reminders = f[7]
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.parse::<i64>()
+                    .map(|minutes_before| Reminder { minutes_before })
+                    .map_err(|_| "Reminders must be minutes".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let frequency = match self.frequency {
+            Frequency::None => None,
+            Frequency::Daily => Some(RecurrenceFrequency::Daily),
+            Frequency::Weekly => Some(RecurrenceFrequency::Weekly),
+            Frequency::Monthly => Some(RecurrenceFrequency::Monthly),
+            Frequency::Yearly => Some(RecurrenceFrequency::Yearly),
+            Frequency::Custom => Some(RecurrenceFrequency::Custom),
+        };
+        let recurrence = if let Some(frequency) = frequency {
+            let interval = f[8]
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Repeat interval must be 1–365".to_owned())?;
+            if !(1..=365).contains(&interval) {
+                return Err("Repeat interval must be 1–365".into());
+            }
+            let end = match self.end_mode {
+                EndMode::Never => RecurrenceEnd::Never,
+                EndMode::Date => RecurrenceEnd::OnDate { date: date(&f[9])? },
+                EndMode::Count => {
+                    let count = self
+                        .count
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Repeat count must be 1–999".to_owned())?;
+                    if !(1..=999).contains(&count) {
+                        return Err("Repeat count must be 1–999".into());
+                    }
+                    RecurrenceEnd::AfterCount { count }
+                }
+            };
+            Some(RecurrenceRule {
+                nth_weekday: source
+                    .and_then(|e| e.recurrence.as_ref())
+                    .filter(|r| r.frequency == frequency)
+                    .and_then(|r| r.nth_weekday.clone()),
+                custom_unit: (frequency == RecurrenceFrequency::Custom).then(|| self.unit.rule()),
+                frequency,
+                interval,
+                weekly_days: self.weekdays.clone(),
+                end,
+            })
+        } else {
+            None
+        };
+        let now = Local::now().naive_local();
+        Ok(CalendarEvent {
+            id: source.map(|e| e.id.clone()).unwrap_or_else(new_event_id),
+            title: f[0].trim().to_owned(),
+            start,
+            end,
+            duration_minutes,
+            all_day: self.all_day,
+            notes: (!self.notes.trim().is_empty()).then(|| self.notes.clone()),
+            recurrence,
+            reminders,
+            tags: f[6]
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            category: source.and_then(|e| e.category.clone()),
+            created_at: source.map(|e| e.created_at).unwrap_or(now),
+            updated_at: Some(now),
+            entity_refs: source.map(|e| e.entity_refs.clone()).unwrap_or_default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Draft, EndMode, Frequency, RecurrenceEnd, Unit, Weekday};
+
+    fn draft() -> Draft {
+        Draft {
+            fields: [
+                "Meeting", "2026-09-06", "09:30", "2026-09-06", "10:00", "30",
+                "work, team", "5, 15", "2", "2026-10-01",
+            ].map(str::to_owned),
+            notes: "Agenda".into(), count: "4".into(), all_day: false,
+            frequency: Frequency::Weekly, end_mode: EndMode::Count, unit: Unit::Days,
+            weekdays: vec![Weekday::Mon, Weekday::Wed],
+        }
+    }
+
+    #[test]
+    fn draft_validates_fields_and_preserves_recurrence_settings() {
+        let original = draft();
+        let event = original.event(None).unwrap();
+        assert_eq!(event.title, "Meeting");
+        assert_eq!(event.duration_minutes, Some(30));
+        assert_eq!(event.tags, ["work", "team"]);
+        assert_eq!(event.reminders[1].minutes_before, 15);
+        assert!(matches!(event.recurrence.unwrap().end, RecurrenceEnd::AfterCount { count: 4 }));
+        let mut changed = original.clone();
+        changed.fields[3].clear();
+        assert!(changed.event(None).is_err());
+        changed = original.clone();
+        changed.fields[5] = "0".into();
+        assert!(changed.event(None).is_err());
+        changed = original.clone();
+        changed.count = "1000".into();
+        assert!(changed.event(None).is_err());
+        changed = original.clone();
+        changed.fields[0].clear();
+        assert!(changed.event(None).is_err());
+        assert!(changed != original);
+        changed = original.clone();
+        assert!(changed == original);
+    }
+}

@@ -5,28 +5,13 @@ use crate::gui::theme::widgets::{
 };
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
 use crate::plugins::calendar::{
-    CALENDAR_DATA, CalendarEvent, EventInstance, RecurrenceEnd, RecurrenceRule, expand_instances,
-    new_event_id, snooze_event_at, update_events,
+    CALENDAR_DATA, CalendarEvent, EventInstance, calendar_occurrence_is_current, calendar_occurrence_stamp, apply_delete_scope, duplicate_occurrence,
+    snooze_event_at, update_events,
 };
-use chrono::{Duration, Local, NaiveDateTime, Timelike};
+use chrono::{Duration, Local, NaiveDateTime};
 use eframe::egui;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecurrenceScope {
-    This,
-    ThisAndFollowing,
-    All,
-}
-
-impl RecurrenceScope {
-    fn label(self) -> &'static str {
-        match self {
-            RecurrenceScope::This => "This",
-            RecurrenceScope::ThisAndFollowing => "This & Following",
-            RecurrenceScope::All => "All",
-        }
-    }
-}
+pub use crate::plugins::calendar::RecurrenceScope;
 
 pub(crate) enum CalendarDetailsDispatch {
     OpenEditor(CalendarEvent, Option<(RecurrenceScope, NaiveDateTime)>),
@@ -99,19 +84,6 @@ impl CalendarEventDetails {
                     _ => false,
                 }
         })
-    }
-
-    fn event_duration(event: &CalendarEvent) -> Duration {
-        if let Some(end) = event.end {
-            end - event.start
-        } else if let Some(minutes) = event.duration_minutes {
-            Duration::minutes(minutes)
-        } else if event.all_day {
-            Duration::days(1)
-        } else {
-            let fallback_end = event.resolved_end();
-            fallback_end - event.start
-        }
     }
 
     #[cfg(test)]
@@ -544,28 +516,6 @@ impl CalendarEventDetails {
     }
 }
 
-pub(super) fn calendar_occurrence_stamp(value: NaiveDateTime) -> NaiveDateTime {
-    value.with_nanosecond(0).expect("whole seconds are valid")
-}
-
-pub(super) fn calendar_occurrence_is_current(
-    event: &CalendarEvent,
-    start: NaiveDateTime,
-    expected_end: Option<NaiveDateTime>,
-) -> bool {
-    let start = calendar_occurrence_stamp(start);
-    let expected_end = expected_end.map(calendar_occurrence_stamp);
-    let Some(range_end) = start.checked_add_signed(Duration::seconds(1)) else {
-        return false;
-    };
-    expand_instances(std::slice::from_ref(event), start, range_end, 64)
-        .iter()
-        .any(|instance| {
-            calendar_occurrence_stamp(instance.start) == start
-                && expected_end.is_none_or(|end| calendar_occurrence_stamp(instance.end) == end)
-        })
-}
-
 fn delete_event_with_scope_at(
     path: &str,
     event_id: &str,
@@ -595,61 +545,6 @@ fn delete_event_with_scope_at(
     Ok(())
 }
 
-fn apply_delete_scope(
-    events: &mut Vec<CalendarEvent>,
-    event: &CalendarEvent,
-    occurrence_start: NaiveDateTime,
-    scope: RecurrenceScope,
-) {
-    match (event.recurrence.clone(), scope) {
-        (_, RecurrenceScope::All) | (None, _) => {
-            events.retain(|e| e.id != event.id);
-        }
-        (Some(rule), RecurrenceScope::ThisAndFollowing) => {
-            if occurrence_start <= event.start {
-                events.retain(|e| e.id != event.id);
-            } else {
-                let end_date = occurrence_start.date() - chrono::Duration::days(1);
-                let mut updated = event.clone();
-                updated.recurrence = Some(RecurrenceRule {
-                    end: RecurrenceEnd::OnDate { date: end_date },
-                    ..rule
-                });
-                events.retain(|e| e.id != event.id);
-                events.push(updated);
-            }
-        }
-        (Some(rule), RecurrenceScope::This) => {
-            if occurrence_start <= event.start {
-                if let Some(next) = next_occurrence(event, occurrence_start) {
-                    let mut updated = event.clone();
-                    updated.start = next;
-                    events.retain(|e| e.id != event.id);
-                    events.push(updated);
-                } else {
-                    events.retain(|e| e.id != event.id);
-                }
-            } else {
-                let end_date = occurrence_start.date() - chrono::Duration::days(1);
-                let mut updated = event.clone();
-                updated.recurrence = Some(RecurrenceRule {
-                    end: RecurrenceEnd::OnDate { date: end_date },
-                    ..rule
-                });
-                events.retain(|e| e.id != event.id);
-                events.push(updated);
-                if let Some(next) = next_occurrence(event, occurrence_start) {
-                    let mut next_event = event.clone();
-                    next_event.id = new_event_id();
-                    next_event.start = next;
-                    next_event.updated_at = Some(Local::now().naive_local());
-                    events.push(next_event);
-                }
-            }
-        }
-    }
-}
-
 fn duplicate_event_at(
     path: &str,
     event_id: &str,
@@ -658,50 +553,20 @@ fn duplicate_event_at(
 ) -> anyhow::Result<()> {
     let event_id = event_id.to_owned();
     update_events(path, move |events| {
-        let source = events
-            .iter()
-            .find(|event| event.id == event_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("calendar event no longer exists: {event_id}"))?;
-        anyhow::ensure!(
-            calendar_occurrence_is_current(&source, start, expected_end),
-            "This calendar occurrence changed while Details was open."
-        );
-        let duration = CalendarEventDetails::event_duration(&source);
-        events.push(CalendarEvent {
-            id: new_event_id(),
-            title: source.title,
-            start,
-            end: source.end.is_some().then_some(start + duration),
-            duration_minutes: source.duration_minutes,
-            all_day: source.all_day,
-            notes: source.notes,
-            recurrence: None,
-            reminders: source.reminders,
-            tags: source.tags,
-            category: source.category,
-            created_at: Local::now().naive_local(),
-            updated_at: None,
-            entity_refs: source.entity_refs,
-        });
+        let source = events.iter().find(|event| event.id == event_id)
+            .cloned().ok_or_else(|| anyhow::anyhow!("calendar event no longer exists: {event_id}"))?;
+        anyhow::ensure!(calendar_occurrence_is_current(&source, start, expected_end),
+            "This calendar occurrence changed while Details was open.");
+        events.push(duplicate_occurrence(&source, start, Local::now().naive_local())?);
         Ok(true)
     })?;
     Ok(())
 }
-
-fn next_occurrence(event: &CalendarEvent, after: NaiveDateTime) -> Option<NaiveDateTime> {
-    let events = vec![event.clone()];
-    let start = after + Duration::seconds(1);
-    let end = after + Duration::days(400);
-    let instances = crate::plugins::calendar::expand_instances(&events, start, end, 2);
-    instances.first().map(|i| i.start)
-}
-
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
     use crate::common::persistence::save_json_atomic;
-    use crate::plugins::calendar::{calendar_test_guard, load_events, restore_calendar_test_data};
+    use crate::plugins::calendar::{calendar_test_guard, load_events, restore_calendar_test_data, RecurrenceEnd, RecurrenceRule};
     use chrono::NaiveDate;
 
     fn event() -> CalendarEvent {

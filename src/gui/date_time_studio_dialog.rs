@@ -2527,7 +2527,9 @@ impl DateTimeStudioDialog {
         response: &egui::Response,
     ) {
         let id = id.into();
-        if id == "schedule_prepare_calendar" && response.enabled() {
+        // A forced discarded first pass can consume the pointer release.
+        // Later passes must not overwrite the response the fixture is testing.
+        if id == "schedule_prepare_calendar" && response.enabled() && ui.ctx().current_pass_index() == 0 {
             self.test_prepare_observation = Some(TestPrepareUiObservation {
                 rect: response.rect,
                 clip_rect: ui.clip_rect(),

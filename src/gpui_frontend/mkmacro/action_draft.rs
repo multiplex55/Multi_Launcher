@@ -1,12 +1,98 @@
 use super::*;
+
+#[cfg(test)]
+mod window_action_tests {
+    use super::{Kind, Payload};
+    use multi_launcher::mkmacro::{MkAction, MkWaitOptions, MkWindowMatcher, MkWindowPayload};
+
+    #[test]
+    fn window_catalog_defaults_and_roundtrip() {
+        let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
+        let payload = MkWindowPayload {
+            matcher: matcher.clone(),
+            wait: Some(MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 }),
+        };
+        for (kind, action) in [
+            (Kind::WindowActivate, MkAction::WindowActivate(payload.clone())),
+            (Kind::WindowClose, MkAction::WindowClose(matcher)),
+            (Kind::WindowWait, MkAction::WindowWait(payload)),
+        ] {
+            assert!(Kind::ALL.contains(&kind));
+            assert_eq!(kind.category(), "Windows");
+            assert_eq!(kind.default_action(), action);
+            assert_eq!(Kind::of(&action), Some(kind));
+            let draft = Payload::from_action(action.clone()).unwrap();
+            let fields = draft.values();
+            let fields: Vec<_> = fields.iter().map(String::as_str).collect();
+            assert_eq!(draft.compose(fields), Ok(action));
+        }
+    }
+
+    #[test]
+    fn window_drafts_preserve_optional_fields_and_wait_and_edit_only_requested_values() {
+        let matcher = MkWindowMatcher {
+            title: Some("Original".into()),
+            title_regex: Some("^Original$".into()),
+            process: Some(String::new()),
+            class: None,
+        };
+        for wait in [None, Some(MkWaitOptions { timeout_ms: 0, poll_interval_ms: 10 })] {
+            for action in [
+                MkAction::WindowActivate(MkWindowPayload { matcher: matcher.clone(), wait: wait.clone() }),
+                MkAction::WindowWait(MkWindowPayload { matcher: matcher.clone(), wait: wait.clone() }),
+            ] {
+                let draft = Payload::from_action(action.clone()).unwrap();
+                let mut fields = draft.values();
+                assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
+                fields[3] = "EditedClass".into();
+                let edited = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+                let expected = MkWindowMatcher { class: Some("EditedClass".into()), ..matcher.clone() };
+                assert!(matches!(edited, MkAction::WindowActivate(ref p) | MkAction::WindowWait(ref p)
+                    if p.matcher == expected && p.wait == wait));
+            }
+        }
+    }
+
+    #[test]
+    fn window_matcher_and_wait_validation_are_safe_and_shared() {
+        let draft = Payload::from_action(Kind::WindowWait.default_action()).unwrap();
+        assert!(draft.compose(["", " ", "", "", "5000", "100"]).is_err());
+        let error = draft.compose(["", "", "secret[", "", "5000", "100"]).unwrap_err();
+        assert!(!error.contains("secret"));
+        assert!(draft.compose(["", "Window", "", "", "5000", "0"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "20", "100"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "invalid", "100"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "0", "100"]).is_ok());
+        let changed = draft.compose(["app.exe", "", "^New$", "", "5000", "100"]).unwrap();
+        assert!(matches!(changed, MkAction::WindowWait(p)
+            if p.matcher.title.is_none() && p.matcher.title_regex.as_deref() == Some("^New$")
+                && p.matcher.process.as_deref() == Some("app.exe")));
+    }
+
+    #[test]
+    fn window_wait_bounds_apply_only_to_changed_fields() {
+        let action = MkAction::WindowWait(MkWindowPayload {
+            matcher: MkWindowMatcher { title: Some("Window".into()), ..Default::default() },
+            wait: Some(MkWaitOptions { timeout_ms: 100_000_000, poll_interval_ms: 90_000_000 }),
+        });
+        let draft = Payload::from_action(action.clone()).unwrap();
+        assert_eq!(draft.compose(["", "Window", "", "", "100000000", "90000000"]), Ok(action));
+        assert!(draft.compose(["", "Other", "", "", "100000000", "90000000"]).is_ok());
+        assert!(draft.compose(["", "Window", "", "", "100000001", "90000000"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "100000000", "90000001"]).is_err());
+        assert!(draft.compose(["", "Window", "", "", "86400000", "86400000"]).is_ok());
+        assert!(draft.compose(["", "Window", "", "", "0", "1"]).is_ok());
+        assert!(draft.compose(["", "Window", "", "", "0", "86400001"]).is_err());
+    }
+}
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
     MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload, MkPromptInputPayload,
     MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
-    MkTextPayload, MkValue, MkValueSource, MkWriteClipboardTextPayload, MkWaitOptions, MkWindowMatcher, ScreenRect,
+    MkTextPayload, MkValue, MkValueSource, MkWriteClipboardTextPayload, MkWaitOptions, MkWindowMatcher, MkWindowPayload, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
-    validate_window_matcher,
+    validate_wait_options, validate_window_matcher,
     variables::validate_variable_name,
 };
 
@@ -85,6 +171,9 @@ pub(super) enum Kind {
     OpenFolder,
     OpenUrl,
     WaitUntil,
+    WindowActivate,
+    WindowClose,
+    WindowWait,
     SetVariable,
     UnsetVariable,
     PromptInput,
@@ -114,7 +203,7 @@ pub(super) const WRITE_CLIPBOARD_DESCRIPTION: &str = "Write literal text or a St
 pub(super) const READ_CLIPBOARD_DESCRIPTION: &str = "Read the current clipboard text into a String variable";
 
 impl Kind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -145,6 +234,9 @@ impl Kind {
         Self::PromptInput,
         Self::ReadClipboardText,
         Self::WriteClipboardText,
+        Self::WindowActivate,
+        Self::WindowClose,
+        Self::WindowWait,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -178,6 +270,9 @@ impl Kind {
             Self::PromptInput => 27,
             Self::ReadClipboardText => 28,
             Self::WriteClipboardText => 29,
+            Self::WindowActivate => 30,
+            Self::WindowClose => 31,
+            Self::WindowWait => 32,
         }
     }
     pub fn name(self) -> &'static str {
@@ -201,6 +296,9 @@ impl Kind {
             Self::Notify => "Notify",
             Self::PlaySound => "Play Sound",
             Self::WaitUntil => "Wait Until",
+            Self::WindowActivate => "Activate Window",
+            Self::WindowClose => "Close Window",
+            Self::WindowWait => "Wait for Window",
             Self::SetVariable => "Set Variable",
             Self::UnsetVariable => "Unset Variable",
             Self::Return => "Return",
@@ -235,6 +333,9 @@ impl Kind {
             MkAction::Notify(_) => Some(Self::Notify),
             MkAction::PlaySound(_) => Some(Self::PlaySound),
             MkAction::WaitUntil { .. } => Some(Self::WaitUntil),
+            MkAction::WindowActivate(_) => Some(Self::WindowActivate),
+            MkAction::WindowClose(_) => Some(Self::WindowClose),
+            MkAction::WindowWait(_) => Some(Self::WindowWait),
             MkAction::SetVariable { .. } => Some(Self::SetVariable),
             MkAction::UnsetVariable { .. } => Some(Self::UnsetVariable),
             MkAction::PromptInput(_) => Some(Self::PromptInput),
@@ -251,6 +352,18 @@ impl Kind {
     }
     pub fn default_action(self) -> MkAction {
         match self {
+            Self::WindowActivate | Self::WindowClose | Self::WindowWait => {
+                let matcher = MkWindowMatcher { title: Some("Window".into()), ..Default::default() };
+                let payload = MkWindowPayload {
+                    matcher: matcher.clone(),
+                    wait: Some(MkWaitOptions { timeout_ms: 5_000, poll_interval_ms: 100 }),
+                };
+                match self {
+                    Self::WindowActivate => MkAction::WindowActivate(payload),
+                    Self::WindowClose => MkAction::WindowClose(matcher),
+                    _ => MkAction::WindowWait(payload),
+                }
+            }
             Self::Delay => MkAction::Delay(MkDelayPayload::default()),
             Self::WaitUntil => MkAction::WaitUntil {
                 condition: MkCondition::All { conditions: vec![] },
@@ -335,6 +448,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
+            Self::WindowActivate | Self::WindowClose | Self::WindowWait => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable | Self::PromptInput | Self::ReadClipboardText | Self::WriteClipboardText => "Variables",
@@ -841,6 +955,7 @@ pub(super) enum Payload {
     If(multi_launcher::mkmacro::MkCondition),
     While(multi_launcher::mkmacro::MkCondition),
     WaitUntil { condition: MkCondition, wait: MkWaitOptions },
+    Window { kind: Kind, matcher: MkWindowMatcher, wait: Option<MkWaitOptions> },
     MouseButton {
         edge: MouseButtonEdge,
         button: MkMouseButton,
@@ -931,6 +1046,10 @@ impl Payload {
             MkAction::If(condition) => Self::If(condition),
             MkAction::WhileStart { condition } => Self::While(condition),
             MkAction::WaitUntil { condition, wait } => Self::WaitUntil { condition, wait },
+            MkAction::WindowActivate(payload) | MkAction::WindowWait(payload) => Self::Window {
+                kind, matcher: payload.matcher, wait: payload.wait,
+            },
+            MkAction::WindowClose(matcher) => Self::Window { kind, matcher, wait: None },
             MkAction::MouseDown(button) => Self::MouseButton { edge: MouseButtonEdge::Down, button },
             MkAction::MouseUp(button) => Self::MouseButton { edge: MouseButtonEdge::Up, button },
             MkAction::SetVariable { name, value } => Self::SetVariable { name, value },
@@ -984,6 +1103,18 @@ impl Payload {
             Self::MouseDrag(draft) => draft.values(),
             Self::Repeat(count) => vec![count.to_string()],
             Self::If(_) | Self::While(_) => Vec::new(),
+            Self::Window { matcher, wait, .. } => {
+                let mut values = vec![
+                    matcher.process.clone().unwrap_or_default(),
+                    matcher.title.clone().unwrap_or_default(),
+                    matcher.title_regex.clone().unwrap_or_default(),
+                    matcher.class.clone().unwrap_or_default(),
+                ];
+                if let Some(wait) = wait {
+                    values.extend([wait.timeout_ms.to_string(), wait.poll_interval_ms.to_string()]);
+                }
+                values
+            }
             Self::WaitUntil { wait, .. } => vec![
                 wait.timeout_ms.to_string(),
                 wait.poll_interval_ms.to_string(),
@@ -1144,6 +1275,7 @@ impl Payload {
                     | Kind::If
                     | Kind::While
                     | Kind::WaitUntil
+                    | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait
                     | Kind::SetVariable
                     | Kind::UnsetVariable
                     | Kind::PromptInput
@@ -1273,6 +1405,50 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::Window { kind, matcher, wait } => {
+                let expected = if wait.is_some() { 6 } else { 4 };
+                if fields.len() != expected { return Err("Window fields changed."); }
+                // Preserve explicitly empty optional fields until the corresponding input is edited.
+                fn update(original: &mut Option<String>, text: &str) -> bool {
+                    if original.as_deref().unwrap_or_default() == text { return false; }
+                    *original = if text.is_empty() { None } else { Some(text.to_owned()) };
+                    true
+                }
+                let mut matcher = matcher.clone();
+                update(&mut matcher.process, fields[0]);
+                let title_changed = update(&mut matcher.title, fields[1]);
+                let regex_changed = update(&mut matcher.title_regex, fields[2]);
+                update(&mut matcher.class, fields[3]);
+                if title_changed && matcher.title.is_some() {
+                    matcher.title_regex = None;
+                } else if regex_changed && matcher.title_regex.is_some() {
+                    matcher.title = None;
+                }
+                validate_window_matcher(&matcher).map_err(|error| match error.code {
+                    "invalid_regex" => "Window title regex is invalid.",
+                    _ => "Enter at least one non-whitespace window criterion.",
+                })?;
+                let wait = if wait.is_some() {
+                    let timeout_ms = fields[4].trim().parse::<u64>().map_err(|_| "Enter a whole timeout in milliseconds.")?;
+                    let poll_interval_ms = fields[5].trim().parse::<u64>().map_err(|_| "Enter a whole polling interval in milliseconds.")?;
+                    let original = wait.as_ref().ok_or("Window wait fields changed.")?;
+                    if fields[4] != original.timeout_ms.to_string() && timeout_ms > 86_400_000 {
+                        return Err("Timeout must be from 0 to 86400000 milliseconds.");
+                    }
+                    if fields[5] != original.poll_interval_ms.to_string() && !(1..=86_400_000).contains(&poll_interval_ms) {
+                        return Err("Polling must be from 1 to 86400000 milliseconds.");
+                    }
+                    let wait = MkWaitOptions { timeout_ms, poll_interval_ms };
+                    validate_wait_options(&wait)?;
+                    Some(wait)
+                } else { None };
+                match kind {
+                    Kind::WindowActivate => Ok(MkAction::WindowActivate(MkWindowPayload { matcher, wait })),
+                    Kind::WindowWait => Ok(MkAction::WindowWait(MkWindowPayload { matcher, wait })),
+                    Kind::WindowClose if wait.is_none() => Ok(MkAction::WindowClose(matcher)),
+                    _ => Err("The window action type changed."),
+                }
+            }
             Self::If(_) | Self::While(_) | Self::WaitUntil { .. } => Err("The condition editor is unavailable."),
             Self::Repeat(_) => {
                 let [count] = fields else {
@@ -2385,6 +2561,7 @@ mod tests {
                     | Kind::If
                 | Kind::While
                 | Kind::WaitUntil
+                | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait
                 | Kind::SetVariable
                 | Kind::UnsetVariable
                 | Kind::PromptInput

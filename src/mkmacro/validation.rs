@@ -2100,14 +2100,23 @@ mod delay_validation_tests {
     }
 }
 
-fn wait(w: &MkWaitOptions, m: u64, s: Option<u64>, o: &mut Vec<MkDiagnostic>) {
+/// Validate the polling interval shared by all ordinary wait actions.
+pub fn validate_wait_options(w: &MkWaitOptions) -> Result<(), &'static str> {
     if w.poll_interval_ms == 0 || (w.timeout_ms > 0 && w.poll_interval_ms > w.timeout_ms) {
+        Err("Polling interval must be positive and cannot exceed a finite timeout")
+    } else {
+        Ok(())
+    }
+}
+
+fn wait(w: &MkWaitOptions, m: u64, s: Option<u64>, o: &mut Vec<MkDiagnostic>) {
+    if let Err(message) = validate_wait_options(w) {
         push(
             o,
             m,
             s,
             "invalid_wait",
-            "Polling interval must be positive and cannot exceed a finite timeout",
+            message,
         )
     }
 }

@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Calendar authoring and MkMacro window actions
+
+Base `f0e8aa0b7` matched GitLab. Calendar ordinary create, edit, delete and duplicate use checked writes. Shared stock recurrence scope transforms bind the exact selected occurrence. Preimage checks and atomic writes preserve unknown metadata. The retained modal preserves draft fields, dirty state and Cancel. Semantic and index IDs remain stable. The opener avoids reentry and pending leases settle across retired mounts.
+
+MkMacro adds typed WindowActivate, WindowClose and WindowWait drafts with stock defaults, optional wait and exact matcher fields. The checked picker shares regex and wait validation with redacted diagnostics. Bounds apply to edited fields while untouched legacy values remain intact. Help explains regex precedence. Tests used disposable state and did not perform real window effects. Reviews cleared.
+
+The focused union passed 141/142 before a test-only first-pass observation corrected a forced-pass click fixture. The exact corrected test passed 1/1. PID 28184 remained at the confirmed stable executable path under elevated read-only inspection and was preserved. No native rebuild ran. Actual editor, native recurrence and window-picker interaction and visual acceptance remain pending. Coordinator acceptance remains pending. [Receipts](VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
 ## Interrupted File Operations and MkMacro clipboard write
 
 Base `c2a734ccd` matched GitLab. Interrupted history loads lazily through the persisted queue. Preview and explicit Discard bind full row equality, exact mount and token. The response drain and Busy state preserve confirmed irreversible discard through rehost, shutdown and terminal response. Unstarted queries settle as Unavailable on shutdown, and actual terminal responses are retained. No Start, approval or filesystem mutation is introduced.

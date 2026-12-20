@@ -566,6 +566,35 @@ impl Pane {
                 )
             })
             .collect();
+        if matches!(editor.payload, action_draft::Payload::Window { .. }) {
+            for (index, other) in [(1, 2), (2, 1)] {
+                self.click_matcher_observers.push(cx.subscribe_in(
+                    &editor.fields[index],
+                    window,
+                    move |pane, source, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::Change) || !pane.interactive(cx) {
+                            return;
+                        }
+                        if source.read(cx).value().is_empty() {
+                            cx.notify();
+                            return;
+                        }
+                        let Some(editor) = pane.editor.as_mut() else { return; };
+                        if !matches!(editor.payload, action_draft::Payload::Window { .. })
+                            || source.entity_id() != editor.fields[index].entity_id()
+                        {
+                            return;
+                        }
+                        editor.fields[other].update(cx, |input, cx| {
+                            if !input.value().is_empty() {
+                                input.set_value("", window, cx);
+                            }
+                        });
+                        cx.notify();
+                    },
+                ));
+            }
+        }
     }
 
     fn observe_launcher_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1424,6 +1453,7 @@ impl Pane {
                     (6, "Programs & Launcher"),
                     (5, "Variables"),
                     (3, "Logic"),
+                    (7, "Windows"),
                 ]
                     .into_iter()
                     .filter_map(|(index, heading)| {
@@ -2812,6 +2842,8 @@ impl Pane {
                             "This legacy action is unavailable for editing; its saved payload is preserved.",
                         ))
                         .into_any_element()
+                } else if matches!(delay.payload, action_draft::Payload::Window { .. }) {
+                    self.window_action_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::LauncherCommand(_)) {
                     self.launcher_command_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Process { .. }) {

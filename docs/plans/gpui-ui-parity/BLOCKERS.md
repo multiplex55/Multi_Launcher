@@ -1,5 +1,9 @@
 # Blockers
 
+### Calendar and MkMacro window readback
+
+PID 28184 remained at the exact stable executable path under elevated read-only inspection. Ownership remains unknown and the process was preserved. No native rebuild or replay ran. Calendar editor and recurrence interaction, MkMacro window picker interaction and visual acceptance remain pending. Establish an available stable executable slot for native verification. [Validation receipt](VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
 Independent implementation can continue. The current Windows environment leaves the following acceptance checks open.
 
 | Gate | Observed limitation | Capability needed |

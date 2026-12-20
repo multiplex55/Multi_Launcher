@@ -10,7 +10,7 @@ use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
 use crate::plugins::calendar::CALENDAR_EVENTS_FILE;
 use crate::plugins::calendar::{
     CalendarEvent, CustomRecurrenceUnit, RecurrenceEnd, RecurrenceFrequency, RecurrenceRule,
-    Reminder, new_event_id, update_events,
+    Reminder, new_event_id, update_events, apply_delete_scope, calendar_occurrence_is_current, calendar_occurrence_stamp,
 };
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
 use eframe::egui;
@@ -231,7 +231,11 @@ impl CalendarEventEditor {
                 }
                 RecurrenceEnd::AfterCount { count } => {
                     self.repeat_end_mode = RecurrenceEndMode::AfterCount;
-                    self.repeat_end_count = count;
+                    let consumed = split_scope.as_ref()
+                        .filter(|scope| scope.scope == RecurrenceScope::ThisAndFollowing)
+                        .and_then(|scope| crate::plugins::calendar::occurrence_index(event, scope.occurrence_start))
+                        .unwrap_or(0);
+                    self.repeat_end_count = count.saturating_sub(consumed).max(1);
                 }
             }
             self.repeat_custom_unit = rule
@@ -1154,7 +1158,7 @@ fn require_unchanged_source(
     current: &CalendarEvent,
     expected: &CalendarEvent,
 ) -> anyhow::Result<()> {
-    use super::calendar_event_details::calendar_occurrence_stamp as stamp;
+    use crate::plugins::calendar::calendar_occurrence_stamp as stamp;
     anyhow::ensure!(
         current.id == expected.id
             && current.title == expected.title
@@ -1251,80 +1255,16 @@ fn apply_split_scope(
     source: &CalendarEvent,
     scope: &SplitScope,
 ) -> anyhow::Result<()> {
-    let event = events
-        .iter()
-        .find(|e| e.id == scope.event_id)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!("The recurring event was removed while this editor was open.")
-        })?;
+    let event = events.iter().find(|e| e.id == scope.event_id).cloned()
+        .ok_or_else(|| anyhow::anyhow!("The recurring event was removed while this editor was open."))?;
     require_unchanged_source(&event, source)?;
-    anyhow::ensure!(
-        super::calendar_event_details::calendar_occurrence_is_current(
-            &event,
-            scope.occurrence_start,
-            None
-        ),
-        "The recurring occurrence changed while this editor was open."
-    );
-    let occurrence_start =
-        super::calendar_event_details::calendar_occurrence_stamp(scope.occurrence_start);
-    match (event.recurrence.clone(), scope.scope) {
-        (Some(rule), RecurrenceScope::ThisAndFollowing) => {
-            if occurrence_start <= event.start {
-                events.retain(|e| e.id != event.id);
-            } else {
-                let end_date = occurrence_start.date() - Duration::days(1);
-                let mut updated = event.clone();
-                updated.recurrence = Some(RecurrenceRule {
-                    end: RecurrenceEnd::OnDate { date: end_date },
-                    ..rule
-                });
-                events.retain(|e| e.id != event.id);
-                events.push(updated);
-            }
-        }
-        (Some(rule), RecurrenceScope::This) => {
-            if occurrence_start <= event.start {
-                if let Some(next) = next_occurrence(&event, occurrence_start) {
-                    let mut updated = event.clone();
-                    updated.start = next;
-                    events.retain(|e| e.id != event.id);
-                    events.push(updated);
-                } else {
-                    events.retain(|e| e.id != event.id);
-                }
-            } else {
-                let end_date = occurrence_start.date() - Duration::days(1);
-                let mut updated = event.clone();
-                updated.recurrence = Some(RecurrenceRule {
-                    end: RecurrenceEnd::OnDate { date: end_date },
-                    ..rule
-                });
-                events.retain(|e| e.id != event.id);
-                events.push(updated);
-                if let Some(next) = next_occurrence(&event, occurrence_start) {
-                    let mut next_event = event.clone();
-                    next_event.id = new_event_id();
-                    next_event.start = next;
-                    next_event.updated_at = Some(Local::now().naive_local());
-                    events.push(next_event);
-                }
-            }
-        }
-        _ => anyhow::bail!("This event no longer supports editing an individual occurrence."),
-    }
+    anyhow::ensure!(calendar_occurrence_is_current(&event, scope.occurrence_start, None),
+        "The recurring occurrence changed while this editor was open.");
+    anyhow::ensure!(event.recurrence.is_some() && scope.scope != RecurrenceScope::All,
+        "This event no longer supports editing an individual occurrence.");
+    apply_delete_scope(events, &event, calendar_occurrence_stamp(scope.occurrence_start), scope.scope);
     Ok(())
 }
-
-fn next_occurrence(event: &CalendarEvent, after: NaiveDateTime) -> Option<NaiveDateTime> {
-    let events = vec![event.clone()];
-    let start = after + Duration::seconds(1);
-    let end = after + Duration::days(400);
-    let instances = crate::plugins::calendar::expand_instances(&events, start, end, 2);
-    instances.first().map(|i| i.start)
-}
-
 fn event_duration(event: &CalendarEvent) -> Duration {
     if let Some(end) = event.end {
         end - event.start
