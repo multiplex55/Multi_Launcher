@@ -1,13 +1,17 @@
-//! Read-only Search and Replace. The shared engine owns snapshots and proposed bytes.
+//! Search and Replace. The shared engine owns snapshots, proposed bytes and recovery.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     batch_rename::ExplicitDirectoryRoot,
     commands::SearchReplaceCommand,
     plugin::Plugin,
+    replace_executor::{
+        ConfirmedReplacementRequest, ReplaceExecutor, ReplaceExecutorWorker, ReplaceRecoveryReceipt,
+        ReplaceTransactionStatus, REPLACE_RECOVERY_DIRECTORY,
+    },
     plugins::search_replace::SearchReplacePlugin,
     search_replace::{
-        MatchId, ReplacementCandidate, ReplacementMode, ReplacementRevision, ReplacementSpec,
+        MatchId, ReplacementCandidate, ReplacementCandidateReadiness, ReplacementMode, ReplacementRevision, ReplacementSpec,
         SearchCoordinator, SearchFilterSpec, SearchGeneration, SearchLimits, SearchPattern,
         SearchPatternMode, SearchRevision, SearchStatus, SearchTicket, TextSearchRequest,
         TextSearchResult,
@@ -253,6 +257,72 @@ fn preview(
         .map_err(|e| e.to_string())
 }
 
+pub(super) type ReplaceSlot = Arc<Mutex<ReplaceRuntime>>;
+
+pub(super) struct ReplaceRuntime {
+    worker: Option<ReplaceExecutorWorker>,
+    directory: PathBuf,
+    receipts: Vec<ReplaceRecoveryReceipt>,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl ReplaceRuntime {
+    fn accept_receipt(&mut self, receipt: ReplaceRecoveryReceipt) {
+        if let Some(existing) = self.receipts.iter_mut().find(|existing| existing.id() == receipt.id()) {
+            *existing = receipt;
+        } else {
+            self.receipts.push(receipt);
+        }
+    }
+
+    fn merge_loaded_receipts(&mut self, receipts: Vec<ReplaceRecoveryReceipt>) {
+        for receipt in receipts {
+            if !self.receipts.iter().any(|existing| existing.id() == receipt.id()) {
+                self.receipts.push(receipt);
+            }
+        }
+    }
+
+    fn blocks_apply(&self) -> bool {
+        self.receipts.iter().any(|receipt| receipt.status().blocks_new_apply())
+    }
+}
+
+pub(super) fn start_replace_runtime(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    activity: multi_launcher::activity::ActivityCenter,
+) -> ReplaceSlot {
+    let directory = root.path().join(REPLACE_RECOVERY_DIRECTORY);
+    let initialized = (|| -> Result<_, String> {
+        let executor = ReplaceExecutor::new(directory.clone())?;
+        let receipts = executor.receipts()?;
+        let mut worker = ReplaceExecutorWorker::new(executor).map_err(|e| e.to_string())?;
+        worker.attach_activity_center(activity);
+        Ok((worker, receipts))
+    })();
+    let (worker, receipts, error) = match initialized {
+        Ok((worker, receipts)) => (Some(worker), receipts, None),
+        Err(error) => (None, Vec::new(), Some(error)),
+    };
+    Arc::new(Mutex::new(ReplaceRuntime { worker, directory, receipts, error, busy: false }))
+}
+
+pub(super) fn shutdown_replace_runtime(slot: &ReplaceSlot) {
+    let worker = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worker.take();
+    if let Some(worker) = worker {
+        worker.request_shutdown();
+        if let Err(error) = worker.shutdown() {
+            tracing::error!(%error, "Replace worker shutdown failed");
+        }
+    }
+}
+
+enum Confirmation {
+    Apply { mount: MountIdentity, revision: u64, candidate: ReplacementCandidate },
+    Restore { mount: MountIdentity, id: String, status: ReplaceTransactionStatus, recovery: bool },
+}
+
 pub(super) struct SearchReplaceView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
@@ -268,6 +338,10 @@ pub(super) struct SearchReplaceView {
     pub(super) geometry_error: Option<String>,
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) admission: Arc<RestartAdmission>,
+    runtime: ReplaceSlot,
+    confirmation: Option<Confirmation>,
+    confirmation_revision: u64,
+    confirming: bool,
     scope: Scope,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
@@ -291,9 +365,208 @@ pub(super) struct SearchReplaceView {
 }
 
 impl SearchReplaceView {
+    fn begin_apply(&mut self, mount: MountIdentity, cx: &mut Context<Self>) {
+        let runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.current(mount) || runtime.busy || runtime.error.is_some() || runtime.worker.is_none()
+            || runtime.blocks_apply()
+        { return; }
+        let Some(candidate) = self.review.as_ref().and_then(|r| r.candidate.as_ref())
+            .filter(|c| c.readiness() == ReplacementCandidateReadiness::Ready && !c.selected_match_ids().is_empty())
+        else { return; };
+        self.confirmation = Some(Confirmation::Apply { mount, revision: self.revision, candidate: candidate.clone() });
+        self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn begin_restore(&mut self, mount: MountIdentity, id: &str, recovery: bool, cx: &mut Context<Self>) {
+        let runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.current(mount) || runtime.busy || runtime.error.is_some() { return; }
+        let Some(receipt) = runtime.receipts.iter().find(|r| r.id() == id) else { return; };
+        let status = receipt.status();
+        if if recovery { !status.blocks_new_apply() } else {
+            !matches!(status, ReplaceTransactionStatus::Applied | ReplaceTransactionStatus::Partial)
+        } { return; }
+        self.confirmation = Some(Confirmation::Restore { mount, id: id.into(), status, recovery });
+        self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn confirm_operation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) {
+        if !self.current(mount) || self.confirming || self.confirmation_revision != revision { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(confirmation) = self.confirmation.take() else { return; };
+        match confirmation {
+            Confirmation::Apply { mount: owner, revision, candidate } => {
+                if owner != mount || self.revision != revision { return; }
+                let search_revision = candidate.search_revision();
+                let generation = candidate.search_generation();
+                let replacement_revision = candidate.replacement_revision();
+                let selected = candidate.selected_match_ids().to_vec();
+                self.confirming = true;
+                let task = cx.background_executor().spawn(async move { ConfirmedReplacementRequest::confirm(candidate) });
+                cx.spawn(async move |weak, cx| {
+                    let request = task.await;
+                    let _ = weak.update(cx, |view, cx| {
+                        view.confirming = false;
+                        let matches = view.review.as_ref().and_then(|review| review.candidate.as_ref())
+                            .is_some_and(|current| current.search_revision() == search_revision
+                                && current.search_generation() == generation
+                                && current.replacement_revision() == replacement_revision
+                                && current.selected_match_ids() == selected);
+                        if !view.current(mount) || view.revision != revision || !matches { cx.notify(); return; }
+                        match request {
+                            Ok(request) => view.submit_operation(permit, |worker| worker.submit_apply(request), cx),
+                            Err(error) => { view.error = Some(error.to_string()); cx.notify(); }
+                        }
+                    });
+                }).detach();
+            }
+            Confirmation::Restore { mount: owner, id, status, recovery } => {
+                if owner != mount { return; }
+                let current = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .receipts.iter().any(|r| r.id() == id && r.status() == status);
+                if !current { return; }
+                self.submit_operation(permit, |worker| if recovery { worker.submit_recovery(id) } else { worker.submit_restore(id) }, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit_operation(&mut self, permit: EffectPermit, submit: impl FnOnce(&ReplaceExecutorWorker) -> std::io::Result<()>, cx: &mut Context<Self>) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runtime.busy || runtime.error.is_some() { return; }
+        let Some(worker) = runtime.worker.as_ref() else { return; };
+        if let Err(error) = submit(worker) {
+            self.error = Some(format!("Operation was not started: {error}"));
+            cx.notify();
+            return;
+        }
+        runtime.busy = true;
+        let slot = self.runtime.clone();
+        drop(runtime);
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            loop {
+                let (active, result, directory) = {
+                    let slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(worker) = slot.worker.as_ref() else { break; };
+                    let state = worker.snapshot();
+                    let result = if state.active { None } else { worker.take_result() };
+                    (state.active, result, slot.directory.clone())
+                };
+                if !active {
+                    let message = {
+                        let mut runtime = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match result {
+                            Some(result) => {
+                                runtime.accept_receipt(result.receipt);
+                                Some(result.message)
+                            }
+                            None => {
+                                runtime.error = Some("The replacement worker stopped without returning a receipt.".into());
+                                None
+                            }
+                        }
+                    };
+                    let loaded = cx.background_executor().spawn(async move {
+                        ReplaceExecutor::new(directory).and_then(|executor| executor.receipts())
+                    }).await;
+                    let mut runtime = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match loaded {
+                        Ok(receipts) => {
+                            runtime.merge_loaded_receipts(receipts);
+                            if message.is_some() { runtime.error = None; }
+                        }
+                        Err(error) => runtime.error = Some(error),
+                    }
+                    runtime.busy = false;
+                    drop(runtime);
+                    let _ = weak.update(cx, |view, cx| {
+                        if let Some(message) = message { view.status = message; }
+                        cx.notify();
+                    });
+                    break;
+                }
+                let _ = weak.update(cx, |_, cx| cx.notify());
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn operations(&self, cx: &mut Context<Self>) -> AnyElement {
+        let runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mount = self.mount;
+        let can_apply = !runtime.busy && runtime.error.is_none() && runtime.worker.is_some()
+            && !runtime.blocks_apply()
+            && self.review.as_ref().and_then(|r| r.candidate.as_ref())
+                .is_some_and(|c| c.readiness() == ReplacementCandidateReadiness::Ready && !c.selected_match_ids().is_empty());
+        let mut panel = div().flex().flex_col().gap_2()
+            .child(Button::new("replace-review-apply").label("Review Apply…").disabled(!can_apply)
+                .on_click(cx.listener(move |view, _, _, cx| view.begin_apply(mount, cx))));
+        if let Some(error) = &runtime.error {
+            panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")));
+        }
+        if runtime.busy {
+            let progress = runtime.worker.as_ref().and_then(|worker| worker.snapshot().progress);
+            panel = panel.child(Label::new(progress.map(|p| format!("{} — {}/{}", p.message, p.completed, p.total))
+                .unwrap_or_else(|| "Replacement operation running…".into())));
+            panel = panel.child(Button::new("replace-cancel-operation").label("Cancel operation")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.current(mount) && let Some(worker) = view.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worker.as_ref() {
+                        worker.cancel_active();
+                    }
+                    cx.notify();
+                })));
+        }
+        for (index, receipt) in runtime.receipts.iter().enumerate() {
+            let id = receipt.id().to_owned();
+            let recovery = receipt.status().blocks_new_apply();
+            let eligible = recovery || matches!(receipt.status(), ReplaceTransactionStatus::Applied | ReplaceTransactionStatus::Partial);
+            let mut row = div().flex().flex_col()
+                .child(Label::new(format!("{} — {:?} — {}", receipt.id(), receipt.status(), receipt.message())));
+            for entry in receipt.entries() {
+                row = row.child(Label::new(format!("{} — {:?}", entry.path().display(), entry.outcome())));
+            }
+            if eligible {
+                row = row.child(Button::new(("replace-receipt-action", index))
+                    .label(if recovery { "Recover…" } else { "Restore…" }).disabled(runtime.busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.begin_restore(mount, &id, recovery, cx))));
+            }
+            panel = panel.child(row);
+        }
+        if let Some(confirmation) = &self.confirmation {
+            let confirmation_revision = self.confirmation_revision;
+            let mut dialog = div().flex().flex_col().gap_2();
+            match confirmation {
+                Confirmation::Apply { candidate, .. } => {
+                    dialog = dialog.child(Label::new(format!("Confirm Search and Replace — {} files, {} approved matches",
+                        candidate.summary().affected_files(), candidate.summary().approved_matches())));
+                    for file in candidate.files() {
+                        dialog = dialog.child(Label::new(file.original_snapshot().path().display().to_string()));
+                    }
+                }
+                Confirmation::Restore { id, recovery, .. } => {
+                    dialog = dialog.child(Label::new(format!("Confirm {} for transaction {id}?", if *recovery { "Recovery" } else { "Restore" })));
+                }
+            }
+            dialog = dialog.child(Button::new("replace-confirm").label("Confirm")
+                .on_click(cx.listener(move |view, _, _, cx| view.confirm_operation(mount, confirmation_revision, cx))))
+                .child(Button::new("replace-cancel-confirm").label("Cancel")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.current(mount) && view.confirmation_revision == confirmation_revision { view.confirmation = None; cx.notify(); }
+                    })));
+            panel = panel.child(dialog);
+        } else if self.confirming {
+            panel = panel.child(Label::new("Validating confirmed replacement…"));
+        }
+        panel.into_any_element()
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
+        runtime: ReplaceSlot,
         mount: MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -361,6 +634,10 @@ impl SearchReplaceView {
             mount,
             root,
             admission,
+            runtime,
+            confirmation: None,
+            confirmation_revision: 0,
+            confirming: false,
             resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             scope: Default::default(),
@@ -386,7 +663,7 @@ impl SearchReplaceView {
         }
     }
 
-    pub(super) fn host_close_blocked(&self) -> bool { self.picker.is_some() || self.rehosting }
+    pub(super) fn host_close_blocked(&self) -> bool { self.picker.is_some() || self.rehosting || self.confirmation.is_some() || self.confirming }
 
     pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
         self.open && self.host_mount.is_current() && self.popout == popout && self.host.window_id() == id
@@ -403,7 +680,7 @@ impl SearchReplaceView {
     }
 
     pub(super) fn request_rehost(&mut self, target: bool, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.picker.is_some()
+        if !self.open || self.rehosting || self.picker.is_some() || self.confirmation.is_some() || self.confirming
             || self.admission.is_fenced() || self.popout == target || !self.host_mount.is_current() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
@@ -420,6 +697,7 @@ impl SearchReplaceView {
     }
 
     fn invalidate(&mut self, message: &str) {
+        self.confirmation = None;
         if let Some(ticket) = self.pending.take() {
             ticket.cancel();
             if let Some(worker) = &self.worker {
@@ -656,6 +934,7 @@ impl SearchReplaceView {
     }
 
     fn request_preview(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
         self.revision = self.revision.wrapping_add(1);
         if let Some(review) = &mut self.review {
             review.discard_preview();
@@ -1190,6 +1469,7 @@ impl Render for SearchReplaceView {
         if let Some(review) = &self.review {
             body = body.child(self.results(review, cx));
         }
+        body = body.child(self.operations(cx));
         div()
             .id("replace-pane")
             .role(Role::Group)
@@ -1226,7 +1506,7 @@ impl Render for SearchReplaceView {
                             });
                         },
                     ))
-                    .child(Label::new("Search and preview never write files.")),
+                    .child(Label::new("Apply requires confirmation. Recovery receipts retain backups.")),
             )
     }
 }
@@ -1283,8 +1563,9 @@ impl RootWindow {
             };
             let root = cx.weak_entity();
             let admission = self.restart_admission.clone();
+            let runtime = self.replace_runtime.clone();
             self.search_replace_view =
-                Some(cx.new(|cx| SearchReplaceView::new(root, admission, mount, window, cx)));
+                Some(cx.new(|cx| SearchReplaceView::new(root, admission, runtime, mount, window, cx)));
             mount
         };
         self.sync_search_replace_workspace_mount(cx);
@@ -1298,7 +1579,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.search_replace_view.as_ref().is_some_and(|view| { let view = view.read(cx); view.mount == mount && view.is_mounted_in(window.window_handle().window_id(), view.popout) && !view.rehosting && view.picker.is_none() }) {
+        if !self.search_replace_view.as_ref().is_some_and(|view| { let view = view.read(cx); view.mount == mount && view.is_mounted_in(window.window_handle().window_id(), view.popout) && !view.host_close_blocked() }) {
             return;
         }
         if let Some(view) = &self.search_replace_view {
@@ -1319,12 +1600,14 @@ impl RootWindow {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
-        let Some(view) = self.search_replace_view.as_ref().map(|v| v.read(cx)) else {
+        let Some((mount, focused, mounted, confirming)) = self.search_replace_view.as_ref().map(|v| {
+            let view = v.read(cx);
+            (view.mount, view.owns_focus(window, cx), view.is_mounted_in(window.window_handle().window_id(), view.popout), view.confirmation.is_some())
+        }) else {
             return false;
         };
-        let mount = view.mount;
-        if !view.owns_focus(window, cx)
-            || !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+        if !focused
+            || !mounted
             || window.has_active_dialog(cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
@@ -1332,7 +1615,13 @@ impl RootWindow {
         }
         if !held {
             self.pane_escape_latched = true;
-            self.close_search_replace_view(mount, window, cx);
+            if confirming {
+                if let Some(entity) = &self.search_replace_view {
+                    entity.update(cx, |view, cx| { view.confirmation = None; cx.notify(); });
+                }
+            } else {
+                self.close_search_replace_view(mount, window, cx);
+            }
         }
         true
     }
@@ -1510,6 +1799,17 @@ fn build_frame(
 mod tests {
     use super::{provider_is_current, search_providers};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn replacement_interrupted_statuses_require_recovery() {
+        use multi_launcher::replace_executor::ReplaceTransactionStatus as Status;
+        for status in [Status::Applying, Status::Restoring, Status::RecoveryRequired] {
+            assert!(status.blocks_new_apply());
+        }
+        for status in [Status::Applied, Status::Partial, Status::Restored, Status::Failed, Status::Cancelled, Status::Refused] {
+            assert!(!status.blocks_new_apply());
+        }
+    }
     #[test]
     fn search_replace_host_transfer_preserves_draft_and_revokes_old_mount() {
         use super::*;
@@ -1535,8 +1835,14 @@ mod tests {
             appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
         });
         let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let directory = temp.path().join("journal");
+        let runtime = Arc::new(Mutex::new(ReplaceRuntime {
+            worker: Some(ReplaceExecutorWorker::new(ReplaceExecutor::new(directory.clone()).unwrap()).unwrap()),
+            directory: directory.clone(), receipts: Vec::new(), error: None, busy: false,
+        }));
+        let test_runtime = runtime.clone();
         let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
-            SearchReplaceView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), mount, window, cx)
+            SearchReplaceView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), runtime, mount, window, cx)
         });
         handle.update(&mut app, |view, window, cx| {
             view.scope.recursive = true;
@@ -1560,7 +1866,101 @@ mod tests {
             view.replace_mount(host, None, cx);
             assert!(!destination.is_current());
             assert!(view.scope.recursive && view.scope.regex);
+            view.begin_apply(mount, cx);
+            assert!(view.confirmation.is_none()); // old mount cannot authorize an operation
+            let current = view.mount;
+            view.begin_apply(current, cx);
+            assert!(view.confirmation.is_some());
+            let revision = view.confirmation_revision;
+            view.request_rehost(true, cx);
+            assert!(!view.rehosting);
+            view.confirmation = None; // cancel revokes the confirmation
+            view.confirm_operation(current, revision, cx);
+            assert!(!view.confirming);
+            view.begin_apply(current, cx);
+            let revision = view.confirmation_revision;
+            view.revision = view.revision.wrapping_add(1);
+            view.confirm_operation(current, revision, cx);
+            assert!(!view.confirming && view.confirmation.is_none());
         }).unwrap();
+        #[cfg(windows)]
+        {
+            let wait = |app: &gpui_test::TestAppContext, ready: &dyn Fn() -> bool| {
+                let start = std::time::Instant::now();
+                loop {
+                    app.run_until_parked();
+                    if ready() { return; }
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    app.background_executor.advance_clock(Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            handle.update(&mut app, |view, _, cx| {
+                view.begin_apply(view.mount, cx);
+                view.confirm_operation(view.mount, view.confirmation_revision, cx);
+                view.revision = view.revision.wrapping_add(1); // stale while freezing
+            }).unwrap();
+            app.run_until_parked();
+            handle.update(&mut app, |view, _, cx| {
+                assert!(!view.confirming);
+                assert!(test_runtime.lock().unwrap().receipts.is_empty());
+                view.begin_apply(view.mount, cx);
+                let revision = view.confirmation_revision;
+                view.confirm_operation(view.mount, revision, cx);
+                view.confirm_operation(view.mount, revision, cx); // duplicate
+            }).unwrap();
+            wait(&app, &|| {
+                let slot = test_runtime.lock().unwrap();
+                slot.busy || !slot.receipts.is_empty()
+            });
+            handle.update(&mut app, |view, _, cx| {
+                view.retire(); // the operation and journal survive closing the view
+                cx.notify();
+            }).unwrap();
+            wait(&app, &|| {
+                let slot = test_runtime.lock().unwrap();
+                !slot.busy && !slot.receipts.is_empty()
+            });
+            let applied = {
+                let slot = test_runtime.lock().unwrap();
+                assert!(slot.error.is_none(), "{:?}", slot.error);
+                assert_eq!(slot.receipts.len(), 1);
+                assert_eq!(slot.receipts[0].status(), ReplaceTransactionStatus::Applied);
+                slot.receipts[0].clone()
+            };
+            let id = applied.id().to_owned();
+            handle.update(&mut app, |view, _, cx| {
+                let old = view.mount;
+                view.open = true;
+                view.host_mount = view.owner.attach();
+                view.mount.generation += 1;
+                view.mount.session_epoch += 1;
+                view.begin_restore(old, &id, false, cx);
+                assert!(view.confirmation.is_none());
+                view.begin_restore(view.mount, &id, true, cx);
+                assert!(view.confirmation.is_none());
+                view.begin_restore(view.mount, &id, false, cx);
+                assert!(view.confirmation.is_some());
+                let revision = view.confirmation_revision;
+                view.confirm_operation(old, revision, cx);
+                assert!(view.confirmation.is_some());
+                view.confirm_operation(view.mount, revision, cx);
+                view.confirm_operation(view.mount, revision, cx);
+            }).unwrap();
+            wait(&app, &|| {
+                let slot = test_runtime.lock().unwrap();
+                !slot.busy && slot.receipts.iter().any(|r| r.id() == id && r.status() == ReplaceTransactionStatus::Restored)
+            });
+            {
+                let mut slot = test_runtime.lock().unwrap();
+                slot.merge_loaded_receipts(vec![applied]);
+                assert_eq!(slot.receipts[0].status(), ReplaceTransactionStatus::Restored);
+            }
+            assert_eq!(std::fs::read(temp.path().join("example.txt")).unwrap(), b"needle needle");
+        }
+        #[cfg(not(windows))]
+        let _ = directory;
+        shutdown_replace_runtime(&test_runtime);
     }
 
     #[test]

@@ -18,3 +18,5 @@ GPUI now exposes stock literal and regex modes, case sensitivity, capture substi
 GPUI supports path filtering, Path/Match Count sorting and visible-only bulk approval and clearing. Hidden approvals and inspected files are retained. Focused disposable tests passed. Native and visual checks remain pending. See [verification](../VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results).
 
 Checkpoint evidence and remaining native gates are recorded in [Search/Replace hosting and Downloads Triage](../VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).
+
+Guarded Apply, Restore and Recovery use the retained shared executor and journal. Reviewed candidates bind the current mount and revision. Returned receipts survive journal reload, and interrupted Applying and Restoring receipts remain eligible for recovery. Hosted disposable Apply/Restore and stale-request checks passed. Native recovery and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#guarded-replacement-and-downloads-mutations)

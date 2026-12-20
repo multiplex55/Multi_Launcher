@@ -5362,3 +5362,11 @@ Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --l
 `cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher` passed in 9m13s, exit 0. SHA256 11074C069C7825C0D1B306188437411FB8543F46F92A688F0003FE0DB32E9762.
 
 Paired disposable profiles disabled both Paste shortcuts. GPUI Pop Out created a separate Search/Replace window. Typing alpha into the focused pattern and Dock restored the attached tree. Accessibility omitted the input value and capture was cropped to 402 × 252, leaving exact text and approval retention unproven. Egui Pop Out created Search and Replace — 0 with only the titlebar accessible. No Apply ran. Both sample.txt hashes remained B79EFFD9EC7C1424C08C7BD1006914D268219D2BDE87A1FE7483842ADB05FB7C. Owned processes closed and no GPUI panic was observed. Native exact retention, paired visual acceptance and Downloads mutations remain pending.
+
+## Guarded replacement and Downloads mutations
+
+Search/Replace hosted tests exercise actual asynchronous confirmation, disposable Apply/Restore after close/reopen, stale and duplicate requests, and exact byte restoration. The executor receipt is preserved through journal reload and uncertain recovery stays fail-closed. Downloads tests cover persisted review marks, stale snapshots, canceled or occupied renames and retired inline confirmation. Independent reviews cleared both corrected paths.
+
+Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(search_replace) | test(replace_executor) | test(downloads_triage) | test(rename_downloads_entry)'` initially hit borrow errors. Corrected run `0544748f-2c7c-4dbd-ac42-90163f63973c` passed 56/57, build 16m05s, execution 5.051s. The hosted Downloads draft required native window activation. Draft creation was corrected while mutation admission retains active-window, modal, receipt and restart guards.
+
+Exact `test(downloads_triage_hosted_rename_rejects_retired_confirmation_and_occupied_name)` passed 1/1, exit 0, UUID `19f7995e-77a2-42a3-b1e8-d3e03760191f`, build 36.87s, execution 0.280s. Native recovery, successful Downloads rename, Recycle and visual acceptance remain pending.

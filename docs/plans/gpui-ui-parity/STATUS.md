@@ -83,3 +83,8 @@ Checked Pop Out and Dock now preserve the retained view and use mount-aware defe
 GitLab matched `fc2ef35c7` before these changes. Dashboard pinned results now offer installed, enabled Bookmarks with retained atomic page identity, exact unique persisted row checks and checked HTTP(S) association dispatch. Fill Query remains independent of launch authority. Note task labels preserve the visible alias for empty-target wiki markup, including Unicode source ranges. Independent reviews cleared both changes.
 
 Focused verification and corrections are recorded in [VALIDATION_LOG](VALIDATION_LOG.md#pinned-bookmarks-and-task-label-verification). Native interaction and visual acceptance remain pending. Continue the priority-ordered source work and preserve the P0 activation and FileOps native queue.
+## Guarded replacement and Downloads mutations
+
+Base `b2543a530`. Search/Replace retains the app-owned executor and journal, freezes reviewed candidates with mount and revision checks, and exposes progress, cancellation, Restore and Recovery. Returned receipts survive older or failed journal reloads. Interrupted Applying and Restoring receipts remain eligible for checked recovery.
+
+Downloads Triage now supports canonical review marks and guarded single-entry rename. Mutation cancellation and busy-state receipt checks protect Inspect and ZIP. Native verification, successful Downloads rename through the UI, Recycle and full acceptance remain pending. See the [verification receipt](VALIDATION_LOG.md#guarded-replacement-and-downloads-mutations).

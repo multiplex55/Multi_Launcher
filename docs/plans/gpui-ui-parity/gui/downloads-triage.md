@@ -28,3 +28,5 @@ Use scoped locked fast-dev checks, one focused Nextest batch and an owned Window
 GPUI offers Extract ZIP for one observed regular ZIP and uses the retained extractor's exact-open request. Windows verified the attached catalog, handoff to the same existing popup, and a retained Dock return. Preview required an explicit action and the proposed sibling remained absent. [Replay](../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)
 
 Checkpoint evidence and remaining native gates are recorded in [Search/Replace hosting and Downloads Triage](../VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).
+
+GPUI supports canonical review marks and guarded single-entry rename through the shared no-replace operation. Cancellation and mutation-state checks revoke stale Inspect and ZIP authority. Hosted cancellation and stale confirmation tests passed. Successful native rename and Recycle remain pending. [Verification](../VALIDATION_LOG.md#guarded-replacement-and-downloads-mutations)

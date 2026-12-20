@@ -303,7 +303,7 @@ pub enum ReplaceTransactionStatus {
 }
 
 impl ReplaceTransactionStatus {
-    fn blocks_new_apply(self) -> bool {
+    pub fn blocks_new_apply(self) -> bool {
         matches!(
             self,
             Self::Applying | Self::Restoring | Self::RecoveryRequired

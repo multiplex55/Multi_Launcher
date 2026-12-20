@@ -2,9 +2,9 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::{
-    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_root},
+    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_root, set_profile_reviewed},
     file_operations::ScanCancellation,
-    file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, recheck_source_metadata},
+    file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, TransferLeaf, recheck_source_metadata, rename_downloads_entry},
     platform::app_data::AppDataRoot,
 };
 use std::time::SystemTime;
@@ -200,6 +200,10 @@ pub(super) struct DownloadsTriageView {
     sort: RowSort,
     picker: Option<Arc<AtomicBool>>,
     preferences_write: Arc<std::sync::Mutex<()>>,
+    mutation: Option<ScanCancellation>,
+    rename_edit: Option<(InspectReceipt, Entity<InputState>)>,
+    restore_selection: Option<PathBuf>,
+    mutation_notice: Option<String>,
     now: Option<i64>,
 }
 
@@ -240,6 +244,10 @@ impl DownloadsTriageView {
             sort: RowSort::default(),
             picker: None,
             preferences_write: Arc::new(std::sync::Mutex::new(())),
+            mutation: None,
+            rename_edit: None,
+            restore_selection: None,
+            mutation_notice: None,
             now: None,
         }
     }
@@ -273,6 +281,7 @@ impl DownloadsTriageView {
     }
 
     fn retire_inspect(&mut self) {
+        self.rename_edit = None;
         self.inspect_owner.retire();
         self.selection_revision = self.selection_revision.wrapping_add(1).max(1);
         self.inspect_error = None;
@@ -283,6 +292,9 @@ impl DownloadsTriageView {
     }
 
     fn receipt(&self, owner: EntityId) -> Option<InspectReceipt> {
+        if self.mutation.is_some() {
+            return None;
+        }
         let index = self.selected?;
         if !current_row(
             self.open,
@@ -304,7 +316,7 @@ impl DownloadsTriageView {
     }
 
     pub fn receipt_is_current(&self, receipt: &InspectReceipt, owner: EntityId) -> bool {
-        receipt.owner == owner
+        self.mutation.is_none() && receipt.owner == owner
             && inspect_selection_current(
                 self.open,
                 self.generation,
@@ -443,6 +455,9 @@ impl DownloadsTriageView {
 
     pub fn shutdown(&mut self) {
         self.open = false;
+        if let Some(cancel) = &self.mutation {
+            cancel.cancel();
+        }
         if let Some(picker) = self.picker.take() {
             picker.store(false, Ordering::Release);
         }
@@ -465,7 +480,7 @@ impl DownloadsTriageView {
     }
 
     fn refresh_with_root(&mut self, root: Option<Option<PathBuf>>, cx: &mut Context<Self>) {
-        if !self.open || self.cancellation.is_some() || self.picker.is_some() {
+        if !self.open || self.cancellation.is_some() || self.picker.is_some() || self.mutation.is_some() {
             return;
         }
         self.retire();
@@ -500,6 +515,9 @@ impl DownloadsTriageView {
                 this.cancellation = None;
                 match result {
                     Ok(scan) => {
+                        if let Some(path) = this.restore_selection.take() {
+                            this.selected = scan.rows().iter().position(|row| row.entry().path() == path);
+                        }
                         let completion = match scan.completion() {
                             DownloadsScanCompletion::Complete => "Complete".to_owned(),
                             DownloadsScanCompletion::Limited => "Limited".to_owned(),
@@ -526,8 +544,114 @@ impl DownloadsTriageView {
         cx.notify();
     }
 
+    fn run_mutation(
+        &mut self,
+        receipt: InspectReceipt,
+        rename: Option<TransferLeaf>,
+        reviewed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active() || window.has_active_dialog(cx)
+            || self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+            || self.inspect_cancel.is_some() || !self.receipt_is_current(&receipt, cx.entity_id())
+        {
+            return;
+        }
+        let Some(permit) = self.admission.admit() else { return; };
+        let cancellation = ScanCancellation::new();
+        let worker_cancel = cancellation.clone();
+        self.mutation = Some(cancellation);
+        self.retire_inspect();
+        self.mutation_notice = None;
+        self.status = "Updating Downloads…".into();
+        let profile = self.profile.clone();
+        let write = self.preferences_write.clone();
+        let entry = receipt.entry;
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let _write = write.lock().map_err(|_| anyhow::anyhow!("Downloads preferences are unavailable."))?;
+            if let Some(leaf) = rename {
+                let path = rename_downloads_entry(&entry, &leaf, &worker_cancel)?;
+                Ok((format!("Renamed to {}.", path.display()), None))
+            } else {
+                let path = entry.path();
+                set_profile_reviewed(&profile, &[entry], reviewed, &worker_cancel)?;
+                Ok((if reviewed { "Marked reviewed." } else { "Marked unreviewed." }.to_owned(), Some(path)))
+            }
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result: anyhow::Result<(String, Option<PathBuf>)> = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.mutation = None;
+                match result {
+                    Ok((notice, path)) => {
+                        view.mutation_notice = Some(notice);
+                        view.restore_selection = path;
+                    }
+                    Err(error) => {
+                        view.mutation_notice = Some(format!("Downloads update failed: {error:#}. Refresh to check the current folder."));
+                        view.restore_selection = None;
+                    }
+                }
+                if view.open {
+                    view.refresh(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn begin_rename(&mut self, receipt: InspectReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutation.is_some() || self.picker.is_some() || self.cancellation.is_some()
+            || self.inspect_cancel.is_some()
+            || !self.receipt_is_current(&receipt, cx.entity_id())
+        {
+            return;
+        }
+        let initial = receipt.entry.leaf().as_os_str().to_string_lossy().into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+        self.rename_edit = Some((receipt, input));
+        cx.notify();
+    }
+
+    fn confirm_rename(
+        &mut self,
+        receipt: InspectReceipt,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rename_edit.as_ref().is_some_and(|(_, current)| current.entity_id() == input.entity_id())
+            || !self.receipt_is_current(&receipt, cx.entity_id())
+        {
+            return;
+        }
+        let name = input.read(cx).value().to_string();
+        match TransferLeaf::new(std::ffi::OsStr::new(&name)) {
+            Ok(leaf) => self.run_mutation(receipt, Some(leaf), false, window, cx),
+            Err(error) => {
+                self.mutation_notice = Some(format!("Invalid name: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_rename(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
+        if self.rename_edit.as_ref().is_some_and(|(_, current)| current.entity_id() == input.entity_id()) {
+            self.rename_edit = None;
+            cx.notify();
+        }
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.cancellation.is_some() {
+        if let Some(cancel) = &self.mutation {
+            cancel.cancel();
+            self.status = "Cancellation requested. Checking the operation outcome…".into();
+            cx.notify();
+        } else if self.cancellation.is_some() {
             self.retire();
             self.status = "Downloads scan cancelled.".into();
             cx.notify();
@@ -535,7 +659,7 @@ impl DownloadsTriageView {
     }
 
     fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open || self.picker.is_some() || self.cancellation.is_some() {
+        if !self.open || self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some() {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window).ok().flatten() else {
@@ -727,24 +851,24 @@ impl Render for DownloadsTriageView {
                     .flex_wrap()
                     .gap_2()
                     .child(Button::new("downloads-triage-root").label("Choose root…").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some())
+                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
                         .on_click(cx.listener(|view, _, window, cx| view.choose_root(window, cx))))
                     .child(Button::new("downloads-triage-windows-root").label("Use Windows Downloads").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some())
+                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_with_root(Some(None), cx))))
                     .child(
                         Button::new("downloads-triage-refresh")
                             .track_focus(&self.refresh_focus)
                             .tab_stop(true)
                             .label("Refresh")
-                            .disabled(self.cancellation.is_some() || self.picker.is_some())
+                            .disabled(self.cancellation.is_some() || self.picker.is_some() || self.mutation.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
                         Button::new("downloads-triage-cancel")
                             .tab_stop(true)
-                            .label("Cancel scan")
-                            .disabled(self.cancellation.is_none())
+                            .label(if self.mutation.is_some() { "Cancel update" } else { "Cancel scan" })
+                            .disabled(self.cancellation.is_none() && self.mutation.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
@@ -753,9 +877,12 @@ impl Render for DownloadsTriageView {
                             .tab_stop(true)
                             .label("Inspect")
                             .disabled(inspect_receipt.is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(receipt) = inspect_receipt.clone() {
-                                    this.inspect(receipt, window, cx);
+                            .on_click(cx.listener({
+                                let receipt = inspect_receipt.clone();
+                                move |this, _, window, cx| {
+                                    if let Some(receipt) = receipt.clone() {
+                                        this.inspect(receipt, window, cx);
+                                    }
                                 }
                             })),
                     )
@@ -778,7 +905,58 @@ impl Render for DownloadsTriageView {
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
+            .child(
+                div().flex().flex_wrap().gap_2()
+                    .child(Button::new("downloads-triage-reviewed").label("Mark reviewed").tab_stop(true)
+                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                        .on_click(cx.listener({
+                            let receipt = inspect_receipt.clone();
+                            move |view, _, window, cx| {
+                                if let Some(receipt) = receipt.clone() {
+                                    view.run_mutation(receipt, None, true, window, cx);
+                                }
+                            }
+                        })))
+                    .child(Button::new("downloads-triage-unreviewed").label("Mark unreviewed").tab_stop(true)
+                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                        .on_click(cx.listener({
+                            let receipt = inspect_receipt.clone();
+                            move |view, _, window, cx| {
+                                if let Some(receipt) = receipt.clone() {
+                                    view.run_mutation(receipt, None, false, window, cx);
+                                }
+                            }
+                        })))
+                    .child(Button::new("downloads-triage-rename").label("Rename…").tab_stop(true)
+                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                        .on_click(cx.listener({
+                            let receipt = inspect_receipt.clone();
+                            move |view, _, window, cx| {
+                                if let Some(receipt) = receipt.clone() {
+                                    view.begin_rename(receipt, window, cx);
+                                }
+                            }
+                        })))
+            )
+            .children(self.rename_edit.as_ref().map(|(receipt, input)| {
+                let receipt = receipt.clone();
+                let input = input.clone();
+                let confirm_input = input.clone();
+                let cancel_input = input.clone();
+                div().flex().flex_col().gap_2()
+                    .child(Label::new(format!("Rename {} to", receipt.entry.path().display())))
+                    .child(Input::new(&input).aria_label("New name"))
+                    .child(Button::new("downloads-triage-confirm-rename").label("Confirm rename").tab_stop(true)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.confirm_rename(receipt.clone(), confirm_input.clone(), window, cx);
+                        })))
+                    .child(Button::new("downloads-triage-cancel-rename").label("Cancel rename").tab_stop(true)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.cancel_rename(&cancel_input, cx);
+                        })))
+            }))
             .child(Label::new(self.status.clone()).id("downloads-triage-status"))
+            .children(self.mutation_notice.as_ref().map(|notice| Label::new(notice.clone())))
             .children(self.search.as_ref().map(|search| Input::new(search).aria_label("Search names")))
             .child(div().flex().flex_wrap().gap_2().children([
                 (Filter::All, "All"), (Filter::Unreviewed, "Unreviewed"), (Filter::Reviewed, "Reviewed"),
@@ -1062,6 +1240,61 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
+
+    #[test]
+    fn downloads_triage_hosted_rename_rejects_retired_confirmation_and_occupied_name() {
+        use super::*;
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        std::fs::write(root.path().join("alpha.txt"), b"alpha").unwrap();
+        std::fs::write(root.path().join("occupied.txt"), b"occupied").unwrap();
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let scan = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        let index = scan.rows().iter().position(|row| row.entry().leaf().as_os_str() == "alpha.txt").unwrap();
+        let entry = scan.rows()[index].entry().clone();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            super::super::appearance::apply_saved_theme(
+                &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+            );
+        });
+        let handle = app.open_window(size(px(800.), px(650.)), |_, cx| {
+            DownloadsTriageView::new(cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            window.activate_window();
+            view.open = true;
+            view.generation = 1;
+            view.scan = Some(Arc::new(scan));
+            view.selected = Some(index);
+            let receipt = view.receipt(cx.entity_id()).unwrap();
+            view.begin_rename(receipt.clone(), window, cx);
+            let (_, input) = view.rename_edit.clone().expect("rename confirmation");
+            input.update(cx, |input, cx| input.set_value("occupied.txt", window, cx));
+            view.cancel_rename(&input, cx);
+            view.confirm_rename(receipt.clone(), input, window, cx);
+            assert!(view.mutation.is_none());
+
+            view.begin_rename(receipt.clone(), window, cx);
+            let (_, input) = view.rename_edit.clone().unwrap();
+            view.retire_inspect();
+            view.selected = None;
+            view.confirm_rename(receipt, input, window, cx);
+            assert!(view.mutation.is_none());
+        }).unwrap();
+        let occupied = TransferLeaf::new(std::ffi::OsStr::new("occupied.txt")).unwrap();
+        assert!(rename_downloads_entry(&entry, &occupied, &ScanCancellation::new()).is_err());
+        let cancelled = ScanCancellation::new();
+        cancelled.cancel();
+        let vacant = TransferLeaf::new(std::ffi::OsStr::new("vacant.txt")).unwrap();
+        assert!(rename_downloads_entry(&entry, &vacant, &cancelled).is_err());
+        assert_eq!(std::fs::read(root.path().join("alpha.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(root.path().join("occupied.txt")).unwrap(), b"occupied");
+        assert!(!root.path().join("vacant.txt").exists());
+    }
 
     #[test]
     fn downloads_triage_filters_keep_original_scan_indices() {

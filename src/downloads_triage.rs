@@ -128,6 +128,17 @@ pub fn scan_profile(
     Ok(current)
 }
 
+/// Persist review marks for the exact observed entries.
+pub fn set_profile_reviewed(
+    profile: &AppDataRoot,
+    entries: &[EntrySnapshot],
+    reviewed: bool,
+    cancellation: &ScanCancellation,
+) -> anyhow::Result<()> {
+    let mut store = DownloadsStore::open(profile)?;
+    store.set_reviewed(&entries.iter().collect::<Vec<_>>(), reviewed, cancellation)
+}
+
 /// Save a root selection while preserving other profile preferences.
 pub fn set_profile_root(profile: &AppDataRoot, root: Option<&Path>) -> anyhow::Result<()> {
     if let Some(path) = root {
@@ -310,6 +321,33 @@ fn parse_zone(bytes: &[u8]) -> Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn downloads_profile_review_marks_exact_entries_and_rejects_cancelled_updates() {
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(profile_dir.path());
+        let path = root_dir.path().join("review.txt");
+        std::fs::write(&path, b"fixture").unwrap();
+        set_profile_root(&profile, Some(root_dir.path())).unwrap();
+        let cancel = ScanCancellation::new();
+        let scan = scan_profile(&profile, &cancel, SystemTime::now()).unwrap();
+        let entry = scan.rows()[0].entry().clone();
+        set_profile_reviewed(&profile, std::slice::from_ref(&entry), true, &cancel).unwrap();
+        assert!(scan_profile(&profile, &cancel, SystemTime::now()).unwrap().rows()[0].reviewed());
+        let cancelled = ScanCancellation::new();
+        cancelled.cancel();
+        assert!(set_profile_reviewed(&profile, std::slice::from_ref(&entry), false, &cancelled).is_err());
+        assert!(scan_profile(&profile, &cancel, SystemTime::now()).unwrap().rows()[0].reviewed());
+        std::fs::write(&path, b"changed fixture contents").unwrap();
+        assert!(set_profile_reviewed(&profile, std::slice::from_ref(&entry), false, &cancel).is_err());
+        let changed = scan_profile(&profile, &cancel, SystemTime::now()).unwrap();
+        assert!(!changed.rows()[0].reviewed());
+        let entry = changed.rows()[0].entry().clone();
+        set_profile_reviewed(&profile, std::slice::from_ref(&entry), true, &cancel).unwrap();
+        set_profile_reviewed(&profile, &[entry], false, &cancel).unwrap();
+        assert!(!scan_profile(&profile, &cancel, SystemTime::now()).unwrap().rows()[0].reviewed());
+        assert_eq!(std::fs::read(path).unwrap(), b"changed fixture contents");
+    }
     #[test]
     fn downloads_selected_root_preserves_destination_and_rejects_relative_paths() {
         let profile_dir = tempfile::tempdir().unwrap();
