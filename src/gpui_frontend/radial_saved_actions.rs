@@ -18,6 +18,7 @@ pub(super) struct Reveal {
     pub(super) note_history: Option<NoteHistory>,
     pub(super) mention: Option<MentionReveal>,
     pub(super) todo: Option<TodoReveal>,
+    pub(super) missing: Option<(Arc<super::missing_search::RadialProjection>, usize)>,
     pub(super) current: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(super) _permit: EffectPermit,
 }
@@ -154,6 +155,7 @@ impl RootWindow {
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let command = multi_launcher::commands::parse_action(todo.selected.action()).map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            missing: None,
             window_close: None, file_search: None, note_history: None, mention: None, todo: Some(todo), current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial Todo destination.");
@@ -232,6 +234,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            missing: None,
             window_close: None, file_search: None, note_history: None, mention: Some(mention), todo: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial mention.");
         Ok(())
@@ -274,6 +277,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            missing: None,
             window_close: None, file_search: Some(receipt), note_history: None, mention: None, todo: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial File Search request.");
         Ok(())
@@ -291,6 +295,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            missing: None,
             window_close: Some(close), file_search: None, note_history: None, mention: None, todo: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial close review.");
         Ok(())
@@ -427,7 +432,7 @@ impl RootWindow {
         let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, file_search: None, note_history, mention: None, todo: None, current, _permit: permit };
+        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, file_search: None, note_history, mention: None, todo: None, missing: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial destination.");
         Ok(())

@@ -357,3 +357,7 @@ Reviews cleared corrections. Focused verification passed 212/212. Native clipboa
 Timer pause/resume results retain the exact session occurrence and operation through checked mutation and completion. Designer presentation preferences restore checked native geometry and preserve pane, section, mode and preview transforms independently of authored changes. Hidden gallery resources suspend demand. Failed settings writes retain dirty state with bounded retries.
 
 Independent reviews cleared corrections. Focused Nextest passed 186/186. Native geometry, interaction, visual and formal acceptance remain pending. Missing, Temporary files and other remaining providers require source work. [Receipt](VALIDATION_LOG.md#radial-timer-and-designer-work-area)
+
+## Radial Missing Items
+
+G20 projects Missing Items asynchronously and opens the existing editor only for uniquely bound custom saved actions. Expired or absent authority rejects dispatch before generic execution. Focused verification passed 70/70 after compilation corrections. Live expiry, native editor admission, visual and formal acceptance remain pending. Temporary Files and explicit Designer action testing remain open. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-missing-items)

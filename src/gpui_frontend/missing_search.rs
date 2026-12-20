@@ -1,5 +1,6 @@
 //! Checked projection of the existing asynchronous Missing provider.
 use super::*;
+use std::future::Future;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::missing::{MissingFrontend, MissingProjection, MissingRowSource, MissingStatus};
 
@@ -39,8 +40,20 @@ pub(super) fn retained_metadata(query: &str) -> Result<Vec<Action>, String> {
     }
 }
 
+pub(super) fn edit_command(action: &Action) -> Option<multi_launcher::commands::Command> {
+    let external = external_launch::saved_external(action).or_else(|| {
+        #[cfg(windows)] { external_launch::saved_shortcut(action) }
+        #[cfg(not(windows))] { None }
+    })?;
+    Some(multi_launcher::commands::Command::External(external))
+}
+
 fn unique_custom_index(projection: &MissingProjection, actions: &[Action], action: &Action) -> Option<usize> {
-    let mut matches = projection.rows.iter().filter(|row| row.action == *action);
+    unique_custom_row(&projection.rows, actions, action)
+}
+
+fn unique_custom_row(rows: &[multi_launcher::plugins::missing::MissingRow], actions: &[Action], action: &Action) -> Option<usize> {
+    let mut matches = rows.iter().filter(|row| row.action == *action);
     let row = matches.next()?;
     if matches.next().is_some() { return None; }
     let MissingRowSource::Custom { index } = row.source else { return None; };
@@ -85,6 +98,108 @@ impl Owner {
     }
 }
 
+/// An independent scan retains its own frontend and exact canonical input.
+pub(super) struct RadialProjection {
+    frontend: Arc<MissingFrontend>,
+    projection: Arc<MissingProjection>,
+    query: String,
+    revision: u64,
+    actions: Arc<[Action]>,
+    rows: Vec<(String, Action)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RadialDispatch {
+    Other,
+    Reject,
+    Edit(usize),
+}
+
+pub(super) fn radial_dispatch(row: &LauncherSearchResult, projection: Option<&RadialProjection>) -> RadialDispatch {
+    if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
+        return RadialDispatch::Other;
+    }
+    match projection.and_then(|projection| projection.select(row)) {
+        Some(index) => RadialDispatch::Edit(index),
+        None => RadialDispatch::Reject,
+    }
+}
+
+impl RadialProjection {
+    pub(super) async fn project<F: Future<Output = ()>>(
+        root: multi_launcher::platform::app_data::AppDataRoot,
+        query: String, revision: u64, actions: Arc<[Action]>,
+        plugins: Option<HashSet<String>>, caps: Option<HashMap<String, Vec<String>>>,
+        current: impl Fn() -> bool, tick: impl Fn() -> F,
+    ) -> Result<Self, String> {
+        let wake = Arc::new(HashWakeSignal::default());
+        let signal = wake.clone();
+        let frontend = Arc::new(MissingFrontend::new(&root, Arc::new(move || signal.notify())));
+        let scan_actions = Arc::new(actions.to_vec());
+        let effective = multi_launcher::common::query::split_action_filters(&query).0;
+        loop {
+            if !current() { return Err("Missing request retired".into()); }
+            let projection = frontend.request(&effective, scan_actions.clone())
+                .ok_or_else(|| "Missing request unavailable".to_owned())?;
+            if projection.status != MissingStatus::Checking {
+                if projection.status == MissingStatus::Unavailable {
+                    return Err("Missing scan unavailable".into());
+                }
+                let rows = search_providers::search_routed(
+                    [&Rows(&projection) as &dyn Plugin], &query, plugins.as_ref(), caps.as_ref());
+                return Ok(Self { frontend, projection, query, revision, actions, rows });
+            }
+            // A cancelled invocation must release the query slot even if a
+            // filesystem scan has yet to publish its completion.
+            let notification = wake.wait();
+            let mut notification = std::pin::pin!(notification);
+            loop {
+                if !current() { return Err("Missing request retired".into()); }
+                let timer = tick();
+                let mut timer = std::pin::pin!(timer);
+                let notified = std::future::poll_fn(|cx| {
+                    if let Poll::Ready(open) = notification.as_mut().poll(cx) {
+                        return Poll::Ready(Some(open));
+                    }
+                    if timer.as_mut().poll(cx).is_ready() { return Poll::Ready(None); }
+                    Poll::Pending
+                }).await;
+                match notified {
+                    Some(true) => break,
+                    Some(false) => return Err("Missing scan retired".into()),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn rows(&self) -> Vec<(String, Action)> { self.rows.clone() }
+
+    pub(super) fn current(&self) -> bool {
+        self.frontend.is_current(&self.projection, &self.actions)
+    }
+
+    pub(super) fn select(&self, row: &LauncherSearchResult) -> Option<usize> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "missing")
+            || !self.current() { return None; }
+        unique_custom_index(&self.projection, &self.actions, &row.action)
+    }
+
+    pub(super) fn matches(&self, query: &str, revision: u64, actions: &[Action], action: &Action, index: usize) -> bool {
+        self.query == query && self.revision == revision && self.actions.as_ref() == actions
+            && self.current() && unique_custom_index(&self.projection, actions, action) == Some(index)
+    }
+
+    pub(super) fn invalidate(&self) { self.frontend.invalidate(&self.projection); }
+
+    pub(super) fn root_matches(&self, root: &RootWindow, action: &Action, index: usize) -> bool {
+        enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && root.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "missing")
+            && self.matches(&self.query, root.search_catalog.canonical_revision,
+                &root.search_catalog.canonical_saved, action, index)
+    }
+}
+
 impl RootWindow {
     pub(super) fn start_missing_watch(&mut self, cx: &mut Context<Self>) {
         if self.missing_search.watching { return; }
@@ -111,7 +226,34 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    use super::*;
+    use multi_launcher::plugins::missing::MissingRow;
+
+    #[::core::prelude::v1::test]
+    fn radial_missing_without_live_projection_rejects_dispatch() {
+        let row = LauncherSearchResult {
+            action: Action { label: "Missing".into(), desc: "App".into(), action: "gone.exe".into(), args: None },
+            origin: LauncherResultOrigin::Provider("missing".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        assert!(matches!(radial_dispatch(&row, None), RadialDispatch::Reject));
+        let other = LauncherSearchResult { origin: LauncherResultOrigin::Provider("other".into()), ..row };
+        assert!(matches!(radial_dispatch(&other, None), RadialDispatch::Other));
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_missing_requires_unique_custom_saved_row() {
+        let action = Action { label: "Missing".into(), desc: "App".into(),
+            action: r"C:\fixture\gone.exe".into(), args: None };
+        let custom = MissingRow { action: action.clone(), source: MissingRowSource::Custom { index: 0 } };
+        let diagnostic = MissingRow { action: action.clone(), source: MissingRowSource::Diagnostic };
+        assert_eq!(unique_custom_row(&[custom.clone()], &[action.clone()], &action), Some(0));
+        assert_eq!(unique_custom_row(&[diagnostic], &[action.clone()], &action), None);
+        assert_eq!(unique_custom_row(&[custom.clone(), custom.clone()], &[action.clone()], &action), None);
+        assert_eq!(unique_custom_row(&[custom], &[action.clone(), action.clone()], &action), None);
+    }
+    #[::core::prelude::v1::test]
     fn missing_query_and_capability_require_exact_route() {
         assert!(super::query_is_missing("check missing"));
         assert!(super::query_is_missing("!id:other check missing"));

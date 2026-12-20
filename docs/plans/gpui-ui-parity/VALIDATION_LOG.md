@@ -5681,3 +5681,11 @@ Corrected run 8360f603-69c6-4690-a317-b6b79a2c219e passed 233/233, skipped 11,37
 The initial build exited 101 with E0277 for an unsupported tuple button ID. A stable formatted ID corrected the build. Corrected run 94c79ab5-3280-4140-9f9e-e1ad23cde227 passed 186/186 across three binaries, skipped 11,437, build 5m28s, tests 13.462s, exit 0 with VERIFY_EXIT. Log gpui-radial-timer-workarea-verification-fixed.log.
 
 Independent reviews cleared corrections. Owner gate and gallery tests exercise partial pure behavior. Native executable access previously failed with Access Denied while the stable executable was running as PID 28184. Native, visual and formal acceptance remain pending.
+
+## Radial Missing Items
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(missing_search) | test(missing_app_sheet_requires_exact_unique_custom_ordinal_and_never_executes) | test(radial_saved_actions) | test(action_sheet)'
+
+Initial builds exited 101 for recursive test attribute expansion and then E0658/E0308 canonical snapshot type errors. Logs gpui-radial-missing-verification.log and gpui-radial-missing-verification-fixed.log. Corrected run 7ec741ad-c990-46a2-af05-7bc5983b3c36 passed 70/70 across three binaries, skipped 11,555, build 1m52s, tests 5.591s, exit 0 with VERIFY_EXIT. Log gpui-radial-missing-verification-final.log.
+
+Review cleared the stale dispatch fail-open correction. The absent-authority test exercises the missing selection path. Live expiry and native editor admission remain unverified.

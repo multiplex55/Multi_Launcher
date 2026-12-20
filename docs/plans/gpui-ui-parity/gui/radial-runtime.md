@@ -68,3 +68,7 @@ Todo direct/edit and Links project terminal results read-only using stock provid
 ## Timer pause and resume
 
 Timer queries project stock pause/resume results without effects. Activation binds the exact session ID, generation, kind and paused state to the requested operation. Configuration, invocation, restart and epoch guard the single-use checked mutation and completion. Native interaction and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)
+
+## Missing Items
+
+Missing queries use an independent asynchronous projection. Only unique custom saved external or shortcut rows can open the existing editor. Canonical snapshot, missing target, current projection and native admission guard the single-use handoff. Missing-origin rows reject absent or expired authority before generic execution. The absent-authority regression passed in the focused suite. Live expiry and native editor admission remain pending. [Verification](../VALIDATION_LOG.md#radial-missing-items)

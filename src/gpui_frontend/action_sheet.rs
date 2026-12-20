@@ -4,6 +4,135 @@ use multi_launcher::gui::action_sheet::ActionSheetChoices;
 use multi_launcher::history::{self, HistoryPin};
 use multi_launcher::universal_actions::{PinCapability, UniversalAction};
 
+impl RootWindow {
+    pub(super) fn queue_radial_missing(
+        &mut self, binding: multi_launcher::radial::dynamic::FrozenBinding,
+        projection: Arc<missing_search::RadialProjection>, index: usize,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
+        foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
+        config: multi_launcher::radial::model::ConfigRevision, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use multi_launcher::radial::dynamic::FrozenBinding;
+        let FrozenBinding::Runtime { selected_action, action_id, .. } = &binding else {
+            anyhow::bail!("The radial Missing target changed.");
+        };
+        anyhow::ensure!(current() && *action_id == multi_launcher::universal_actions::action_ids::RESULT_EXECUTE
+            && projection.root_matches(self, selected_action, index), "The radial Missing target changed.");
+        if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && window.is_window_active() {
+            return self.dispatch_radial_missing(&binding, projection, index, current, window, cx);
+        }
+        let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
+        let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
+        let command = missing_search::edit_command(selected_action).ok_or_else(|| anyhow::anyhow!("The Missing target cannot be edited."))?;
+        let reveal = radial_saved_actions::Reveal {
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), config, foreground,
+            keyboard_target: None, binding, command, snippet: None, window_close: None,
+            file_search: None, note_history: None, mention: None, todo: None,
+            missing: Some((projection, index)), current, _permit: permit,
+        };
+        anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
+            "The launcher could not accept the radial Missing target.");
+        Ok(())
+    }
+
+    pub(super) fn dispatch_radial_missing(
+        &mut self, binding: &multi_launcher::radial::dynamic::FrozenBinding,
+        projection: Arc<missing_search::RadialProjection>, index: usize,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use multi_launcher::radial::dynamic::FrozenBinding;
+        let FrozenBinding::Runtime { selected_action: action, action_id, .. } = binding else {
+            anyhow::bail!("The radial Missing target changed.");
+        };
+        let action = action.clone();
+        let native = self.native_window.ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let focus = window.focused(cx).ok_or_else(|| anyhow::anyhow!("The launcher has no focus."))?;
+        let host_current = |root: &RootWindow, window: &mut Window, cx: &mut Context<Self>| {
+            current() && projection.root_matches(root, &action, index)
+                && !root.restart_admission.is_fenced() && root.native_window == Some(native)
+                && root.root_window == Some(window.window_handle()) && window.is_window_active()
+                && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                && checked_native_window(window) == Ok(Some(native))
+                && current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                && focus.is_focused(window) && root.external_owner_is_current(Some(&focus), window, cx)
+                && root.app_editor.accepts_external_drop() && root.app_editor.sheet_lease.is_none()
+        };
+        anyhow::ensure!(*action_id == multi_launcher::universal_actions::action_ids::RESULT_EXECUTE && host_current(self, window, cx),
+            "The launcher cannot accept the radial Missing target.");
+        let target = multi_launcher::actions::custom_action_row_target(&self.search_catalog.canonical_saved, index)
+            .ok_or_else(|| anyhow::anyhow!("The saved target changed."))?;
+        let permit = self.restart_admission.admit().ok_or_else(|| anyhow::anyhow!("The launcher is restarting."))?;
+        let canonical = self.search_catalog.canonical_saved.clone();
+        let canonical_revision = self.search_catalog.canonical_revision;
+        let path = self.app_data_root.path().to_path_buf();
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let blur_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let inactive = lease.clone();
+        let active_guard = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+        });
+        self.app_editor.sheet_lease = Some(lease.clone());
+        let worker_action = action.clone();
+        let task = cx.background_executor().spawn(async move {
+            anyhow::ensure!(matches!(multi_launcher::target_repair::inspect_target(&worker_action.action),
+                multi_launcher::target_repair::TargetInspection::Missing), "Missing target changed; check again");
+            add_action::load_canonical_app_catalog(&path).map(|(_, snapshot)| snapshot).map_err(anyhow::Error::msg)
+        });
+        let host = window.window_handle();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let _guards = (blur_guard, active_guard);
+            let result = task.await;
+            let fallback = root.clone();
+            let fallback_lease = lease.clone();
+            let delivered = host.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.app_editor.sheet_lease.as_ref().is_some_and(|value| Arc::ptr_eq(value, &lease)) { return; }
+                    root.app_editor.sheet_lease = None;
+                    let valid = lease.load(Ordering::Acquire) && current()
+                        && root.search_catalog.canonical_revision == canonical_revision
+                        && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
+                        && projection.root_matches(root, &action, index)
+                        && !root.restart_admission.is_fenced() && root.native_window == Some(native)
+                        && root.root_window == Some(window.window_handle()) && window.is_window_active()
+                        && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                        && focus.is_focused(window) && root.external_owner_is_current(Some(&focus), window, cx)
+                        && checked_native_window(window) == Ok(Some(native))
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                        && root.app_editor.accepts_external_drop();
+                    if valid && lease.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        match result {
+                            Ok(snapshot) if snapshot.rows.as_slice() == canonical.as_ref() => {
+                                root.install_saved_app_action(snapshot, index, action, target, false, focus, window, cx);
+                            }
+                            _ => {
+                                projection.invalidate();
+                                root.launcher_search_error = Some("Missing target changed; check again.".into());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            if delivered.is_err() {
+                let _ = fallback.update(cx, |root, cx| {
+                    if root.app_editor.sheet_lease.as_ref().is_some_and(|value| Arc::ptr_eq(value, &fallback_lease)) {
+                        root.app_editor.sheet_lease = None;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+        Ok(())
+    }
+}
+
 pub(super) struct Sheet {
     serial: u64,
     generation: u64,

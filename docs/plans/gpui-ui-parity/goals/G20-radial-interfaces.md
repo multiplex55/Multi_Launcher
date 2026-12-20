@@ -171,3 +171,7 @@ Reviews cleared corrections and focused verification passed 233/233. Native, vis
 Timer pause/resume queries use stock projection and bind activation to the exact live session occurrence and operation. Checked mutation and completion preserve existing ownership and history. Designer restores logical client size and native outer position with DPI-aware geometry, and persists presentation preferences separately from the draft. Pane, section, mode and preview transforms retain ownership gates. Hidden gallery demand is suspended and failed preference writes retain dirty state with bounded retries.
 
 Independent review cleared corrections. Focused verification passed 186/186. Native geometry and interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)
+
+## Missing Items terminal query
+
+An independent asynchronous projection binds unique custom saved external or shortcut rows to the existing editor. Canonical snapshot, query, invocation, configuration and native admission guard the single-use handoff. Missing-origin rows reject absent or expired authority before generic execution. Focused verification passed 70/70 after compilation corrections. Native editor admission, visual and formal acceptance remain pending. Temporary Files and explicit Designer action testing remain open. [Verification](../VALIDATION_LOG.md#radial-missing-items)
