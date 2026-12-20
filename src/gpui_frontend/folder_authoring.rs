@@ -59,7 +59,7 @@ fn completion(receipt: &CompletionData, command: StorageCommand) -> external_lau
             clear_query_after_run: receipt.settings.clear_query_after_run,
             hide_after_run: receipt.settings.hide_after_run, refocus: true,
         }, Ok(()));
-    external_launch::bookkeep_folder(outcome, action, receipt.query.clone(), receipt.source, receipt.settings.history_limit)
+    external_launch::bookkeep_checked_action(outcome, action, receipt.query.clone(), receipt.source, receipt.settings.history_limit)
 }
 
 #[derive(Clone, Copy)]

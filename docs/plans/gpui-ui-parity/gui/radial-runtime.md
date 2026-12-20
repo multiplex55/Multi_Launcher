@@ -19,3 +19,7 @@ Select `show_and_close_issue_one_typed_request_and_preserve_root_state`, `exact_
 GPUI prepares frozen bindings and dispatches checked action handoffs through shared routes. KeepOpen retains an action token and restart admission is checked at dispatch. Dynamic application and eligible launcher rows are available. Other dynamic sources and automatic ExecuteFirst need further integration with a terminal provider snapshot. Designer and native acceptance remain pending.
 
 Retained dynamic source projections include dashboard informational rows. Clipboard and window rows are captured with their source revisions and checked against current identity. Window, clipboard, macro, note and snippet operations remain unavailable until checked execution handoffs are integrated. Automatic ExecuteFirst requires an isolated terminal query snapshot. Designer and native acceptance remain pending.
+
+## Checked owner dispatch
+
+Window switching uses the captured native foreground identity. Clipboard and snippet copying use checked source receipts and shared outcome bookkeeping while preserving ordinary launcher state. Prompted snippets, macro and note dispatch and automatic ExecuteFirst remain pending. Native hidden-launcher and KeepOpen validation remains pending.

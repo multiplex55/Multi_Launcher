@@ -63,6 +63,7 @@ fn unavailable(source: &str, reason: &str) -> DynamicCandidate {
 
 fn clipboard_candidate(entry: &ResolvedActionTarget, index: usize, stamp: (u64, u64)) -> DynamicCandidate {
     let mut candidate = dynamic_candidate(entry);
+    retain_runtime_binding(&mut candidate, entry);
     candidate.stable_id = format!("clipboard:{index}");
     candidate.runtime_identity = Some(RuntimeTargetIdentity::ClipboardSnapshot {
         epoch: stamp.0, catalog_version: stamp.1,
@@ -70,12 +71,24 @@ fn clipboard_candidate(entry: &ResolvedActionTarget, index: usize, stamp: (u64, 
     candidate
 }
 
-fn window_candidate(entry: &ResolvedActionTarget, window: &multi_launcher::window_catalog::WindowDescriptor, generation: u64) -> DynamicCandidate {
+fn retain_runtime_binding(candidate: &mut DynamicCandidate, entry: &ResolvedActionTarget) {
+    if candidate.runtime_action.is_none() {
+        candidate.action = None;
+        candidate.runtime_action = Some((entry.target.clone(), entry.selected_action.clone(), action_ids::RESULT_EXECUTE));
+    }
+}
+
+fn window_candidate(entry: &ResolvedActionTarget, window: &multi_launcher::window_catalog::WindowDescriptor, generation: u64,
+    native: Option<multi_launcher::window_catalog::WindowNativeIdentity>) -> DynamicCandidate {
     let mut candidate = dynamic_candidate(entry);
-    candidate.runtime_identity = Some(RuntimeTargetIdentity::Window {
-        target: multi_launcher::window_catalog::WindowTargetIdentity::from_descriptor(window),
-        catalog_generation: generation,
-    });
+    if let Some(native) = native.filter(|native| native.hwnd == window.hwnd && native.pid == window.pid) {
+        candidate.runtime_identity = Some(RuntimeTargetIdentity::WindowNativeSnapshot {
+            target: multi_launcher::window_catalog::WindowTargetIdentity::from_descriptor(window),
+            native, catalog_generation: generation,
+        });
+    } else {
+        candidate.unavailable_reason = Some("The native window identity is unavailable".into());
+    }
     candidate
 }
 
@@ -83,11 +96,12 @@ impl RootWindow {
     pub(super) fn radial_identity_current(&mut self, binding: &FrozenBinding) -> bool {
         let FrozenBinding::Runtime { target, identity, selected_action, .. } = binding else { return true; };
         match (target, identity) {
-            (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::Window { target, catalog_generation })) => {
+            (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation })) => {
                 usize::try_from(*hwnd).is_ok_and(|hwnd| {
                     let owner = self.shared_window_catalog();
                     let catalog = owner.window_catalog();
-                    hwnd == target.hwnd && catalog.generation() == *catalog_generation
+                    hwnd == target.hwnd && multi_launcher::window_catalog::native_window_identity(hwnd) == Some(*native)
+                        && catalog.generation() == *catalog_generation
                         && catalog.describe_current(hwnd).is_some_and(|window| target.matches(&window))
                         && catalog.generation() == *catalog_generation
                 })
@@ -97,7 +111,14 @@ impl RootWindow {
                     stamp == (*epoch, *catalog_version) && rows.get(*index) == Some(&selected_action.label)
                 })
             }
-            (ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Todo { .. }, _) => false,
+            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version })) => {
+                self.search_catalog.providers.snippets_owner().is_some_and(|owner| {
+                    let snapshot = owner.snapshot();
+                    snapshot.healthy && snapshot.generation == *catalog_version
+                        && snapshot.entries.iter().any(|entry| entry.alias == *alias)
+                })
+            }
+            (ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. } | ActionTarget::Todo { .. }, _) => false,
             (_, identity) => identity.is_none(),
         }
     }
@@ -123,11 +144,13 @@ mod tests {
             process_path: None, class_name: Some("EditorClass".into()),
         };
         let item = entry(ActionTarget::Window { hwnd: 42 }, window.title.clone(), "Windows", "window:switch:42".into());
-        let candidate = window_candidate(&item, &window, 9);
-        assert_eq!(candidate.runtime_identity, Some(RuntimeTargetIdentity::Window {
+        let native = multi_launcher::window_catalog::WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 };
+        let candidate = window_candidate(&item, &window, 9, Some(native));
+        assert_eq!(candidate.runtime_identity, Some(RuntimeTargetIdentity::WindowNativeSnapshot {
             target: multi_launcher::window_catalog::WindowTargetIdentity::from_descriptor(&window),
-            catalog_generation: 9,
+            native, catalog_generation: 9,
         }));
+        assert!(window_candidate(&item, &window, 9, None).unavailable_reason.is_some());
     }
 
     #[::core::prelude::v1::test]
@@ -183,7 +206,15 @@ impl RootWindow {
             let snapshot = owner.snapshot();
             if snapshot.healthy {
                 snapshots.snippets = snapshot.entries.iter().map(|snippet| {
-                    add(entry(ActionTarget::Snippet { alias: snippet.alias.clone() }, snippet.alias.clone(), "Snippet", multi_launcher::plugins::snippets::snippet_run_action(&snippet.alias)))
+                    let item = entry(ActionTarget::Snippet { alias: snippet.alias.clone() }, snippet.alias.clone(), "Snippet", multi_launcher::plugins::snippets::snippet_run_action(&snippet.alias));
+                    let mut candidate = add(item.clone());
+                    retain_runtime_binding(&mut candidate, &item);
+                    candidate.runtime_identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: snapshot.generation });
+                    if matches!(multi_launcher::snippet_prompt::prepare(snippet),
+                        Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_))) {
+                        candidate.unavailable_reason = Some("This snippet requires the launcher parameter form".into());
+                    }
+                    candidate
                 }).collect();
             } else {
                 snapshots.snippets.push(unavailable("Snippets", "The snippet catalog is unavailable"));
@@ -211,7 +242,7 @@ impl RootWindow {
             let (rows, generation) = windows.snapshot_and_refresh_with_generation();
             snapshots.windows = rows.iter().map(|window| {
                 let item = entry(ActionTarget::Window { hwnd: window.hwnd as isize }, window.title.clone(), "Windows", format!("window:switch:{}", window.hwnd));
-                let candidate = window_candidate(&item, window, generation);
+                let candidate = window_candidate(&item, window, generation, multi_launcher::window_catalog::native_window_identity(window.hwnd));
                 add(item);
                 candidate
             }).collect();

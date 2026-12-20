@@ -93,3 +93,8 @@ GPUI preparation and dispatch use shared binding resolution, frozen action hando
 ## Retained dynamic source projection
 
 Retained sources now project favorites, recent, clipboard, snippets, notes, macros, windows and dashboard rows. Clipboard and window snapshots pair rows with their revisions. Static re-review cleared the identity correction. Window, clipboard, macro, note and snippet execution remains unavailable pending checked owner handoffs. Automatic ExecuteFirst and Designer remain pending. Focused Nextest passed 60/60. Native acceptance remains pending. [Receipt](../VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)
+
+## Checked dispatch and Designer foundation
+
+Checked window, clipboard and plain/automatic snippet copy routes retain source identity and record shared command outcomes once. Static review cleared hidden-launcher dispatch, catalog receipt and history handling findings. The retained Designer supports stable-ID menu, ring and cell editing and shared persistence with guarded navigation and close. Property buffers bind to selection and generation. Focused verification is pending. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview and acceptance remain pending.
+Focused Nextest passed 205/205 after Designer compilation corrections. Native acceptance remains pending. [Receipt](../VALIDATION_LOG.md#radial-designer-and-checked-dispatch)

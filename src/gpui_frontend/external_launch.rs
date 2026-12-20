@@ -4196,7 +4196,7 @@ fn bookkeep_action(
     WorkerResult { outcome, history_error, usage_result }
 }
 
-pub(super) fn bookkeep_folder(outcome: Result<CommandOutcome, CommandError>, action: Action,
+pub(super) fn bookkeep_checked_action(outcome: Result<CommandOutcome, CommandError>, action: Action,
     query: String, source: ActivationSource, limit: usize) -> WorkerResult {
     bookkeep_action(outcome, action, query, source, limit,
         |entry, limit| multi_launcher::history::append_history(entry, limit).map_err(|error| error.to_string()),
@@ -4214,6 +4214,29 @@ pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radial_completion_records_once_without_root_mutations() {
+        use multi_launcher::commands::{QueryPolicy, VisibilityPolicy};
+        let outcome = CommandOutcome { history: HistoryPolicy::Record,
+            visibility: VisibilityPolicy::Hide, query: QueryPolicy::Set("replacement".into()),
+            ..CommandOutcome::default() };
+        let outcome = multi_launcher::commands::normalize_outcome_for_root_policy(
+            outcome, multi_launcher::universal_actions::RootLauncherPolicy::PreserveOrdinaryState,
+        );
+        assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        let action = Action { label: "Snippet".into(), desc: "Snippet".into(), action: "snippet:run:test".into(), args: None };
+        let receipt = bookkeep_action(Ok(outcome), action, "original query".into(), ActivationSource::RadialRelease, 10,
+            |entry, limit| {
+                assert_eq!(entry.query, "original query");
+                assert_eq!(entry.source.as_deref(), Some("radial_release"));
+                assert_eq!(limit, 10);
+                Ok(())
+            }, |key| { assert_eq!(key, "snippet:run:test"); Ok(1) });
+        assert!(receipt.outcome.is_ok() && receipt.history_error.is_none());
+        assert!(matches!(receipt.usage_result, Some(Ok(1))));
+    }
 
     #[test]
     fn window_sheet_close_focus_retirement_is_permanent_and_spares_direct_close() {

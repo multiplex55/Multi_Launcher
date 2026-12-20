@@ -62,6 +62,7 @@ mod settings_screenshot;
 mod settings_color_picker;
 mod settings_calculator;
 mod settings_radial;
+mod radial_designer;
 mod settings_file_search;
 mod settings_search;
 mod settings_hotkey;
@@ -3133,6 +3134,7 @@ struct RootWindow {
     settings_color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     settings_calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
     settings_radial: Option<Entity<settings_radial::RadialSettings>>,
+    radial_designer: Option<(AnyWindowHandle, Entity<radial_designer::Designer>)>,
     settings_file_search: Option<Entity<settings_file_search::FileSearchSection>>,
     app_editor: add_action::AppEditorState,
     omni_search: omni_search::Owner,
@@ -5062,6 +5064,7 @@ const TOAST_LOG_OPEN_PENDING_STATUS: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootCloseBlocker {
+    RadialDesigner,
     HashClipboard(&'static str),
     HashFilePicker,
     XmlFilePicker,
@@ -10286,6 +10289,7 @@ impl RootWindow {
         if self.color_picker_reconciliation { return Err("Color Picker Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_color_picker::WAIT.to_owned()); }
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
+        if self.radial_designer.as_ref().is_some_and(|(_, view)| view.read(cx).blocks_close()) { return Err("Close Radial Designer before restarting.".into()); }
         if self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_radial::WAIT.to_owned()); }
         if self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_calculator::WAIT.to_owned()); }
@@ -15778,11 +15782,15 @@ impl RootWindow {
         match route {
             #[cfg(windows)]
             InstalledSearchRoute::Radial => {
-                if let Command::Radial(command) = invocation.command
-                    && let Err(error) = self.radial_runtime.command(&command)
-                {
-                    self.launcher_search_error = Some(error);
-                    cx.notify();
+                if let Command::Radial(command) = invocation.command {
+                    match command {
+                        multi_launcher::commands::RadialCommand::Edit => self.open_radial_designer(false, cx),
+                        multi_launcher::commands::RadialCommand::Skins => self.open_radial_designer(true, cx),
+                        command => if let Err(error) = self.radial_runtime.command(&command) {
+                            self.launcher_search_error = Some(error);
+                            cx.notify();
+                        },
+                    }
                 }
             }
             InstalledSearchRoute::HashOpen | InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help => {
@@ -18237,6 +18245,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsColorPickerSave) => { self.restart_status = Some(settings_color_picker::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsColorPickerDraft) => { self.restart_status = Some("Save Color Picker Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsCalculatorSave) => { self.restart_status = Some(settings_calculator::WAIT.to_owned()); }
+            Some(RootCloseBlocker::RadialDesigner) => { self.restart_status = Some("Close Radial Designer before quitting.".into()); }
             Some(RootCloseBlocker::SettingsRadialSave) => { self.restart_status = Some(settings_radial::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsFileSearchSave) => { self.restart_status = Some(settings_file_search::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsFileSearchDraft) => { self.restart_status = Some(settings_file_search::DIRTY.to_owned()); }
@@ -18726,6 +18735,7 @@ impl RootWindow {
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::SettingsColorPickerDraft); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsCalculatorSave); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsCalculatorDraft); }
+        if self.radial_designer.as_ref().is_some_and(|(_, view)| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::RadialDesigner); }
         if self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsRadialSave); }
         if self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::SettingsRadialDraft); }
         if self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsFileSearchSave); }
@@ -23366,6 +23376,7 @@ pub(crate) fn run_foundation_window(
                 settings_color_picker: None,
                 settings_calculator: None,
                 settings_radial: None,
+                radial_designer: None,
                 settings_file_search: None,
                 app_editor: add_action::AppEditorState::new(cx),
                 omni_search: omni_search::Owner::default(),
@@ -24219,6 +24230,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsColorPickerSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_color_picker::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsColorPickerDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Color Picker Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsCalculatorSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_calculator::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::RadialDesigner) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Close Radial Designer before quitting.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsRadialSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_radial::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsFileSearchSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_file_search::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsFileSearchDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_file_search::DIRTY.to_owned()); cx.notify(); }); false }

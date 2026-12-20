@@ -9,3 +9,7 @@ G20 owns `radial-designer`. `radial edit` and the File → Apps authoring route 
 | RADIAL-DESIGNER-03 | Apply publishes the exact current draft and updates the baseline. Save publishes and closes. Cancel/OS close respects dirty decision and checked revert of Apply where available. Reject stale/disk-conflicting work and retain required publication receipts through close. |
 
 Select `designer_viewport_identity_and_duplicate_open_reuse_one_draft`, `closed_show_deferred_frames_skip_catalog_and_real_retained_callback_drains_close`, `apply_resets_checkpoint_save_closes_and_dirty_close_prompts`, `dirty_external_publish_conflicts_clean_publish_refreshes`, `cancel_after_apply_requests_checked_revert_of_last_apply` and `resetting_designer_layout_does_not_touch_dirty_document_or_selection`. `G20-EGUI-RADIAL-AUTHORING-ROUTES` covers both native route entries and clean window retirement. Child contents, editing, save, runtime and GPUI remain pending.
+
+## GPUI foundation
+
+Edit and Skins open the retained Designer host using the shared authoring session. The tree, scaled canvas and menu, ring and cell controls support stable-ID edits, guarded deletion and Apply/Save/revert/conflict handling. Selection and generation fence text and property buffers after history or document changes. Full skin editing, resource and action pickers, native preview and visual acceptance remain pending. Focused verification is running.

@@ -157,6 +157,11 @@ pub enum RuntimeTargetIdentity {
         target: crate::window_catalog::WindowTargetIdentity,
         catalog_generation: u64,
     },
+    WindowNativeSnapshot {
+        target: crate::window_catalog::WindowTargetIdentity,
+        native: crate::window_catalog::WindowNativeIdentity,
+        catalog_generation: u64,
+    },
     ClipboardEntry {
         catalog_version: u64,
     },
@@ -165,6 +170,7 @@ pub enum RuntimeTargetIdentity {
         epoch: u64,
         catalog_version: u64,
     },
+    SnippetSnapshot { catalog_version: u64 },
     Todo {
         catalog_version: u64,
     },

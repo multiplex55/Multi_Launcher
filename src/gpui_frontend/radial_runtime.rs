@@ -118,6 +118,7 @@ pub(super) struct Runtime {
     pending: Vec<InvocationIntent>,
     work: Vec<Work>,
     lease: Lease,
+    foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
     external: HashMap<InvocationId, (MenuId, InteractionMode, u64)>,
 }
 
@@ -169,6 +170,7 @@ impl Runtime {
             pending: Vec::new(),
             work: Vec::new(),
             lease: Lease::default(),
+            foreground: None,
             external: HashMap::new(),
         }
     }
@@ -405,13 +407,23 @@ impl Runtime {
     }
 }
 
+fn catalog_command(command: &Command) -> bool {
+    matches!(command,
+        Command::System(multi_launcher::commands::SystemCommand::WindowSwitch(_))
+        | Command::Clipboard(multi_launcher::commands::ClipboardCommand::Copy { .. })
+        | Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(_))
+    )
+}
+
+fn catalog_receipt_matches(binding: &FrozenBinding) -> bool {
+    use multi_launcher::radial::dynamic::RuntimeTargetIdentity as Identity;
+    matches!(binding,
+        FrozenBinding::Runtime { target: ActionTarget::Window { .. }, identity: Some(Identity::WindowNativeSnapshot { .. }), .. }
+        | FrozenBinding::Runtime { target: ActionTarget::ClipboardEntry { .. }, identity: Some(Identity::ClipboardSnapshot { .. }), .. }
+        | FrozenBinding::Runtime { target: ActionTarget::Snippet { .. }, identity: Some(Identity::SnippetSnapshot { .. }), .. })
+}
+
 fn supported(command: &Command) -> bool {
-    if matches!(
-        command,
-        Command::Radial(RadialCommand::Edit | RadialCommand::Skins)
-    ) {
-        return false;
-    }
     super::external_launch::ordinary_external(command).is_some()
         || super::classify_installed_search_command(
             command,
@@ -432,7 +444,7 @@ fn operation(operation: UniversalActionOperation) -> Option<(Action, Command)> {
         } => (original_action, command),
         UniversalActionOperation::UiIntent(_) => return None,
     };
-    supported(&command).then_some((action, command))
+    (supported(&command) || catalog_command(&command)).then_some((action, command))
 }
 
 fn prepare(
@@ -468,6 +480,15 @@ fn prepare(
                 effective_after_action(document, menu, policy),
                 query,
             );
+            if !catalog_receipt_matches(&cell.binding)
+                && resolver.resolve(binding, &request.context, query).ok()
+                    .and_then(|resolved| operation(resolved.action.operation))
+                    .is_some_and(|(_, command)| catalog_command(&command))
+            {
+                cell.availability = FrozenAvailability::Unavailable {
+                    reason: "This action requires a current radial catalog receipt".into(),
+                };
+            }
             if let FrozenBinding::Deferred {
                 parsed_command: Some(command),
                 ..
@@ -489,12 +510,25 @@ fn prepare(
                     let mut frozen = snapshots.freeze(source, Some(query));
                     for entry in &mut frozen.entries {
                         if let Some(binding) = &entry.binding {
+                            let needs_foreground = matches!(binding, FrozenBinding::Runtime {
+                                target: ActionTarget::Window { .. } | ActionTarget::Snippet { .. }, ..
+                            });
+                            let foreground_available = request.context.foreground.as_ref().is_some_and(|window|
+                                multi_launcher::window_catalog::native_window_identity(window.hwnd)
+                                    .is_some_and(|native| native.pid == window.pid));
+                            if needs_foreground && !foreground_available {
+                                entry.availability = FrozenAvailability::Unavailable {
+                                    reason: "The radial invocation has no native foreground identity".into(),
+                                };
+                                continue;
+                            }
                             match resolver.resolve_frozen(
                                 binding,
                                 &request.context,
                                 &entry.history_query,
                             ) {
-                                Ok(item) if operation(item.action.operation.clone()).is_some() => {
+                                Ok(item) if operation(item.action.operation.clone()).is_some_and(|(_, command)|
+                                    !catalog_command(&command) || catalog_receipt_matches(binding)) => {
                                     entry.requirement = item.requirement
                                 }
                                 _ => {
@@ -723,7 +757,8 @@ fn dispatch_command(
     if resolved.requirement != request.requirement {
         return None;
     }
-    operation(resolved.action.operation)
+    let result = operation(resolved.action.operation)?;
+    (!catalog_command(&result.1) || catalog_receipt_matches(&request.binding)).then_some(result)
 }
 
 impl Runtime {
@@ -733,6 +768,125 @@ impl Runtime {
 }
 
 impl RootWindow {
+    fn dispatch_radial_catalog_action(
+        &mut self, binding: &FrozenBinding, action: Action, command: Command, query: String,
+        source: multi_launcher::commands::ActivationSource, permit: super::EffectPermit,
+        turn: &invocation::Turn, cx: &mut Context<Self>,
+    ) {
+        use multi_launcher::commands::{ClipboardCommand, StorageCommand, SystemCommand};
+        use multi_launcher::radial::dynamic::RuntimeTargetIdentity;
+        let FrozenBinding::Runtime { target, identity, .. } = binding else { return; };
+        let foreground = self.radial_runtime.foreground;
+        let admission = self.restart_admission.clone();
+        let turn = turn.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || turn.current() && !admission.is_fenced());
+        let preferences = self.external_launch_preferences.clone();
+        let effect: Box<dyn FnOnce() -> Result<(), String> + Send> = match (target, identity, command) {
+            (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }), Command::System(SystemCommand::WindowSwitch(selected)))
+                if *hwnd == selected && usize::try_from(*hwnd).ok() == Some(target.hwnd) => {
+                let Some(initiating) = foreground else { self.launcher_search_error = Some("The radial invocation has no native foreground identity.".into()); return; };
+                let catalog = self.shared_window_catalog();
+                let target = target.clone();
+                let native = *native;
+                let generation = *catalog_generation;
+                Box::new(move || {
+                    let is_current = Arc::new(move || current() && catalog.window_catalog().generation() == generation);
+                    let selected = multi_launcher::window_catalog::current_switch_window(target.hwnd)
+                        .map(|(_, identity)| identity).filter(|identity| identity.native == native && identity.descriptor == target)
+                        .ok_or("The radial window target changed.")?;
+                    let result = multi_launcher::window_activation::activate_checked_window_switch(
+                        multi_launcher::window_activation::CheckedWindowSwitch { initiating, selected: selected.clone(), is_current },
+                    ).map_err(anyhow::Error::new);
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_window_switch(
+                        selected.native.hwnd as isize, &action, source, result,
+                        multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
+                            hide_after_run: preferences.hide_after_run, refocus: false },
+                    );
+                    Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                })
+            }
+            (ActionTarget::ClipboardEntry { index }, Some(RuntimeTargetIdentity::ClipboardSnapshot { epoch, catalog_version }), Command::Clipboard(ClipboardCommand::Copy { index: selected }))
+                if *index == selected => {
+                let FrozenBinding::Runtime { selected_action, .. } = binding else { return; };
+                let Some(origin) = super::dashboard::ClipboardHistoryCopyOrigin::radial(
+                    self.dashboard_source.clone(), (*epoch, *catalog_version), *index, &selected_action.label,
+                ) else { self.launcher_search_error = Some("Clipboard history changed.".into()); return; };
+                let index = *index;
+                Box::new(move || {
+                    use multi_launcher::plugins::clipboard::GuardedHistoryOutcome;
+                    let guarded = || current() && origin.current();
+                    let effect = match origin.copy(&multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend, &guarded) {
+                        GuardedHistoryOutcome::Updated => Ok(()),
+                        _ => Err(anyhow::anyhow!("Clipboard history entry {index} could not be copied.")),
+                    };
+                    let action = multi_launcher::dashboard::widgets::clipboard_history_widget_action(index).action;
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_dashboard_clipboard_copy(
+                        index, &action, multi_launcher::commands::LauncherRunPreferences {
+                            clear_query_after_run: preferences.clear_query_after_run,
+                            hide_after_run: preferences.hide_after_run, refocus: false,
+                        }, effect,
+                    );
+                    Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                })
+            }
+            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version }), Command::Storage(StorageCommand::SnippetRun(selected)))
+                if *alias == selected => {
+                let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
+                let snapshot = owner.snapshot();
+                if !snapshot.healthy || snapshot.generation != *catalog_version { return; }
+                let Some(index) = super::snippets::exact_named_index(&snapshot.entries, &snapshot.entries, alias) else { return; };
+                let entry = snapshot.entries[index].clone();
+                let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
+                Box::new(move || {
+                    use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
+                    let guarded: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || current()
+                        && multi_launcher::plugins::snippets::SnippetSearchOwner::snapshot_is_current(&owner, &snapshot)
+                        && foreground.is_some_and(|native| super::current_foreground_identity().is_some_and(|actual|
+                            actual.hwnd == native.hwnd && actual.process_id == native.pid && actual.thread_id == native.tid)));
+                    let definition = match multi_launcher::snippet_prompt::prepare(&entry).map_err(|error| format!("Snippet preparation failed: {error:?}"))? {
+                        PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition) => definition,
+                        PreparedInvocation::Prompted(_) => return Err("This snippet requires the launcher parameter form.".into()),
+                    };
+                    let timestamp = chrono::Local::now().fixed_offset();
+                    let context = definition.has_system_variables().then(|| multi_launcher::snippet_prompt::capture_protected_context_guarded(
+                        timestamp, definition.uses_clipboard(), definition.uses_window_title(), guarded.clone(),
+                        multi_launcher::active_window::capture_external_foreground_window,
+                    )).flatten();
+                    let mut session = definition.begin_execution(path, context, PromptAttribution {
+                        source, history_query: query.clone(), root_policy: multi_launcher::universal_actions::RootLauncherPolicy::PreserveOrdinaryState,
+                    }).map_err(|error| format!("Snippet preparation failed: {error:?}"))?;
+                    let completion = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, guarded.as_ref())
+                        .map_err(|error| format!("Snippet copy failed: {error:?}"))?;
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_snippet_run(completion,
+                        multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
+                            hide_after_run: preferences.hide_after_run, refocus: false });
+                    Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                })
+            }
+            _ => { self.launcher_search_error = Some("The radial target is no longer available.".into()); return; }
+        };
+        let task = cx.background_executor().spawn(async move { let _permit = permit; effect() });
+        cx.spawn(async move |root, cx| {
+            if let Err(error) = task.await {
+                let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+            }
+        }).detach();
+    }
+
+    fn bookkeep_radial_outcome(
+        outcome: Result<multi_launcher::commands::CommandOutcome, multi_launcher::commands::CommandError>,
+        action: Action, query: String, source: multi_launcher::commands::ActivationSource, limit: usize,
+    ) -> Result<(), String> {
+        let outcome = outcome.map(|outcome| multi_launcher::commands::normalize_outcome_for_root_policy(
+            outcome, multi_launcher::universal_actions::RootLauncherPolicy::PreserveOrdinaryState,
+        ));
+        let receipt = super::external_launch::bookkeep_checked_action(outcome, action, query, source, limit);
+        for error in receipt.history_error.iter().chain(receipt.usage_result.as_ref().and_then(|result| result.as_ref().err())) {
+            tracing::warn!(%error, "Radial action bookkeeping failed");
+        }
+        receipt.outcome.map(|_| ()).map_err(|error| error.to_string())
+    }
+
     fn radial_catalog(
         &mut self,
         query: &str,
@@ -816,6 +970,10 @@ impl RootWindow {
                     {
                         continue;
                     }
+                    self.radial_runtime.foreground = request.context.foreground.as_ref().and_then(|window| {
+                        multi_launcher::window_catalog::native_window_identity(window.hwnd)
+                            .filter(|native| native.pid == window.pid)
+                    });
                     request.invocation_query = self.query.read(cx).value().to_string();
                     let (catalog, snapshots) =
                         self.radial_catalog(&request.invocation_query, request.generation.0);
@@ -874,6 +1032,11 @@ impl RootWindow {
                     );
                     let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
                     match dispatch_command(&request, &resolver) {
+                        Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
+                            target: ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }, ..
+                        }) => {
+                            self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, turn, cx);
+                        }
                         Some((action, Command::External(command))) => {
                             let indexed =
                                 &self.search_catalog.actions[self.search_catalog.saved_count..];
@@ -1040,6 +1203,22 @@ impl RadialCommandHost for Runtime {
 mod tests {
     use super::*;
 
+    #[::core::prelude::v1::test]
+    fn catalog_actions_require_a_matching_runtime_receipt() {
+        use multi_launcher::radial::dynamic::RuntimeTargetIdentity;
+        let action = Action { label: "Snippet".into(), desc: "Snippet".into(), action: "snippet:run:test".into(), args: None };
+        let mut binding = FrozenBinding::Runtime {
+            target: ActionTarget::Snippet { alias: "test".into() }, selected_action: action,
+            action_id: action_ids::RESULT_EXECUTE, identity: None,
+        };
+        assert!(!catalog_receipt_matches(&binding));
+        if let FrozenBinding::Runtime { identity, .. } = &mut binding {
+            *identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: 4 });
+        }
+        assert!(catalog_receipt_matches(&binding));
+        assert!(!catalog_receipt_matches(&FrozenBinding::Informational));
+    }
+
     fn dispatch() -> RadialDispatchRequest {
         RadialDispatchRequest {
             identity: RadialDispatchIdentity {
@@ -1205,6 +1384,7 @@ mod tests {
             pending: Vec::new(),
             work: Vec::new(),
             lease: Lease::default(),
+            foreground: None,
             external: HashMap::new(),
         };
         runtime.command(&RadialCommand::ShowDefault).unwrap();

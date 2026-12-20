@@ -111,7 +111,7 @@ impl Watch {
 pub(in crate::gpui_frontend) struct CopyOrigin {
     source: Arc<Source>,
     selection: Selection,
-    slot: SlotIdentity,
+    slot: Option<SlotIdentity>,
     generation: u64,
     epoch: u64,
     revision: u64,
@@ -130,19 +130,34 @@ impl Selection {
 }
 
 impl CopyOrigin {
+    pub(in crate::gpui_frontend) fn is_radial(&self) -> bool { self.slot.is_none() }
+
+    pub(in crate::gpui_frontend) fn radial(source: Arc<Source>, stamp: (u64, u64), index: usize, text: &str) -> Option<Self> {
+        let painted = source.current_clipboard_history()?;
+        if painted.stamp != stamp || painted.rows.get(index).map(String::as_str) != Some(text) {
+            return None;
+        }
+        Some(Self { source, selection: Selection { painted, index }, slot: None, generation: 0, epoch: 0, revision: 0 })
+    }
+
     pub(in crate::gpui_frontend) fn index(&self) -> usize { self.selection.index }
 
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
+        let Some(identity) = &self.slot else { return self.current_snapshot(); };
         self.source.claim(|snapshot| {
             snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
-                slot.identity == self.slot
+                &slot.identity == identity
                     && slot.widget.clipboard_count().is_some_and(|count| self.index() < count)
             })
         })
     }
 
     pub(in crate::gpui_frontend) fn current(&self) -> bool {
-        self.layout_current() && self.source.current_clipboard_history().is_some_and(|live| {
+        self.layout_current() && self.current_snapshot()
+    }
+
+    fn current_snapshot(&self) -> bool {
+        self.source.current_clipboard_history().is_some_and(|live| {
             live.stamp == self.selection.painted.stamp && Arc::ptr_eq(&live.rows, &self.selection.painted.rows)
         })
     }
@@ -326,7 +341,7 @@ impl RootWindow {
                 }
             })
             .children(painted.rows.iter().take(count).enumerate().map(|(index, text)| {
-                let origin = CopyOrigin { source: self.dashboard_source.clone(), selection: Selection { painted: painted.clone(), index }, slot: slot.identity.clone(), generation, epoch, revision };
+                let origin = CopyOrigin { source: self.dashboard_source.clone(), selection: Selection { painted: painted.clone(), index }, slot: Some(slot.identity.clone()), generation, epoch, revision };
                 Button::new(("dashboard-clipboard-history-row", index)).label(preview(text))
                     .tooltip(SharedString::from(text.clone())).small().flex_shrink_0()
                     .h(px(metrics.row_min_height)).px(px(metrics.button_padding_x)).tab_stop(true)
@@ -351,7 +366,7 @@ impl RootWindow {
         &self, origin: &CopyOrigin, window: &Window, cx: &App,
     ) -> bool {
         Arc::ptr_eq(&self.dashboard_source, &origin.source) && origin.layout_current()
-            && self.dashboard_action_current(origin.generation, &origin.slot, origin.epoch, origin.revision, window, cx)
+            && origin.slot.as_ref().is_none_or(|slot| self.dashboard_action_current(origin.generation, slot, origin.epoch, origin.revision, window, cx))
     }
 }
 
@@ -431,9 +446,13 @@ mod tests {
         let (stamp, rows) = source.radial_clipboard_rows().unwrap();
         assert_eq!(stamp, painted.stamp);
         assert!(Arc::ptr_eq(&rows, &painted.rows));
+        let radial = CopyOrigin::radial(source.clone(), stamp, 0, &rows[0]).unwrap();
+        assert!(radial.is_radial() && radial.current());
+        assert!(CopyOrigin::radial(source.clone(), stamp, 0, "different text").is_none());
+        assert!(CopyOrigin::radial(source.clone(), (stamp.0.wrapping_add(1), stamp.1), 0, &rows[0]).is_none());
         let origin = CopyOrigin {
             source: source.clone(), selection: Selection { painted, index: 0 },
-            slot: first.slots[0].identity.clone(), generation: first.generation, epoch: 1, revision: 1,
+            slot: Some(first.slots[0].identity.clone()), generation: first.generation, epoch: 1, revision: 1,
         };
         let backend = Fake::default();
         assert_eq!(origin.copy(&backend, &|| origin.current()), GuardedHistoryOutcome::Updated);
@@ -468,6 +487,7 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(!origin.current());
+        assert!(!radial.current());
         let (new_stamp, new_rows) = refreshed.selection.painted.rows_with_version();
         assert_ne!(new_stamp, stamp);
         assert_eq!(new_rows.as_slice(), rows.as_slice());
@@ -479,7 +499,7 @@ mod tests {
         let rebound = CopyOrigin { generation: combined.generation, ..refreshed };
         assert!(!rebound.layout_current());
         let combined_origin = CopyOrigin {
-            slot: combined.slots[0].identity.clone(),
+            slot: Some(combined.slots[0].identity.clone()),
             selection: Selection { painted: source.current_clipboard_history().unwrap(), index: 0 },
             ..rebound
         };

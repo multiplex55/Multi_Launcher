@@ -5578,3 +5578,9 @@ The initial focused build exited 101 before tests with E0283 at clipboard_histor
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial::dynamic) | test(window_catalog) | test(dashboard::clipboard_history) | test(mkmacro::children::condition) | test(mkmacro::children::image_assets) | test(mkmacro::children::region)'` passed 60/60 across three binaries, with 11472 skipped. Build took 7m11s and tests 4.368s. Run `bd120251-191b-4eca-aaff-fc8a70483d59` exited 0 with an explicit exit marker. Log `gpui-radial-dynamic-nested-image-verification-fixed.log`.
 
 Static review cleared the nested filename exception and paired clipboard and window identity corrections. Checked dispatch for additional radial sources, automatic query execution and Designer remain pending. Native interaction, visual and formal acceptance remain pending.
+
+## Radial Designer and checked dispatch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::authoring) | test(radial::dynamic) | test(dashboard::clipboard_history) | test(external_launch) | test(folder_authoring) | test(window_catalog) | test(gpui_frontend::invocation)'`
+
+Initial exit 101 reported six Designer E0308 errors involving owned rename_menu IDs and view.update return types. After correction, 205/205 passed, 11333 skipped across 3 binaries. Build 7m18s, tests 14.661s, run 273de30c-0d22-4612-8eb2-4010089c8789, exit 0 with explicit marker in gpui-radial-designer-dispatch-verification-fixed.log. Native and visual acceptance remain pending.

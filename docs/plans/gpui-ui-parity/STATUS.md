@@ -280,3 +280,8 @@ G19 connects nested condition region, window, point and color pickers with exact
 G19 now routes nested image import and capture through managed asset persistence and collision handling. The exact nested target and outer editor receipt remain fenced through completion. Static review corrected the top-level filename exception for nested offers.
 
 G20 projects retained dynamic catalogs including dashboard status rows. Clipboard and window rows carry paired source identities and revisions. Window, clipboard, macro, note and snippet dispatch still require checked owner handoffs. Automatic query execution and Designer remain pending. Static re-review cleared the paired snapshot correction. Focused Nextest passed 60/60 after a test compilation correction. Native, visual and formal acceptance remain pending. [Receipt](VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)
+
+## Radial checked dispatch and Designer foundation
+
+G20 adds checked window switching, clipboard copying and plain or automatic snippet copying using original invocation foreground identity, source receipts and shared completion bookkeeping. The retained Designer opens through Edit and Skins and uses the shared authoring session, stable-ID editing, guarded deletion and persistence. Static re-review cleared dispatch identity, completion and stale property buffer findings. Focused verification is running. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview, visual and formal acceptance remain pending.
+Focused Nextest passed 205/205 after correcting Designer rename_menu argument and view.update return types. Native acceptance remains pending. [Receipt](VALIDATION_LOG.md#radial-designer-and-checked-dispatch)
