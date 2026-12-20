@@ -329,3 +329,9 @@ File Search now uses an isolated terminal projection with the stock typed classi
 Designer tree and search retain stable IDs. Canvas and tree modifier selection tracks primary and member identity. Scoped bulk edits apply label, style and policies atomically, including managed media, mixed values, reset and blockers.
 
 Independent review cleared the changes. Focused verification passed 718/718 with expanded access after earlier failures and test-only fixture corrections. See the [verification receipt](VALIDATION_LOG.md#radial-file-search-and-bulk-verification). Native, visual and formal acceptance remain pending, as do Calculator and other query owners. Coordinator acceptance remains pending.
+
+## G20 Calculator and cell input authoring checkpoint
+
+Calculator projects read-only scalar results and exact stock history. Scalar activation defers one stock append before checked copy in both save-on-enter modes. Saved history is copy-only with exact index and entry revalidation. Settings epoch, invocation, catalog and restart guard authority. Designer cell shortcuts and hotstrings support add, edit and remove with stable IDs and scope, gesture and case validation. Guarded modals retain selection, generation and ownership; edits validate atomically and support undo and explicit Save without live registration.
+
+Reviews cleared corrections. Focused verification passed 212/212. Native clipboard, modal and focus behavior, visual evidence and formal acceptance remain pending, as do relationship, Todo, remaining providers and appearance gallery/source gates. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)

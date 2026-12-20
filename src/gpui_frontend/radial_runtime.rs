@@ -834,6 +834,11 @@ fn dispatch_command(
             return (correct_action && matches!(origin, DeferredDispatchOrigin::Query { selected_action: Some(_), .. }) && window_command_receipt_matches(&request.binding, &command)).then(|| (action.clone(), command));
         }
         if *action_id != action_ids::RESULT_EXECUTE { return None; }
+        if let FrozenBinding::Runtime { identity: Some(identity @ (RuntimeTargetIdentity::CalculatorScalar { .. } | RuntimeTargetIdentity::CalculatorHistory { .. })), .. } = &request.binding {
+            return (matches!(origin, DeferredDispatchOrigin::Query { selected_action: Some(_), .. })
+                && super::calculator_search::radial_command_matches(identity, action, &command))
+                .then(|| (action.clone(), command));
+        }
         return (supported(&command) || super::external_launch::url_external(action, &command).is_some())
             .then(|| (action.clone(), command));
     }
@@ -863,8 +868,11 @@ impl Runtime {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RadialQueryOwner { Windows, File, Calculator }
+
 impl RootWindow {
-    fn start_radial_window_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, file_query: bool, turn: &invocation::Turn, cx: &mut Context<Self>) {
+    fn start_radial_owner_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, provider: RadialQueryOwner, turn: &invocation::Turn, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
         if self.radial_runtime.query_active {
             if envelope.reply.send(DeferredResolutionReply { identity: envelope.identity, attempt: envelope.attempt,
@@ -880,6 +888,8 @@ impl RootWindow {
         let caps = self.enabled_capabilities.clone();
         let membership_pending = self.plugin_membership_pending;
         let require_confirmation = self.require_confirm_destructive;
+        let calculator_settings = self.search_catalog.calculator_settings.clone();
+        let worker_calculator_settings = calculator_settings.clone();
         let configuration = query::QueryConfigurationWitness::capture(self);
         let worker_configuration = configuration.clone();
         let catalog = self.shared_window_catalog();
@@ -896,13 +906,17 @@ impl RootWindow {
             let (filtered, _) = multi_launcher::common::query::split_action_filters(&worker_query);
             let current = || worker_configuration.current() && worker_invocation() && worker_turn.current()
                 && !admission.is_fenced() && !cancellation.load(Ordering::Acquire);
-            let result = if file_query {
-                if !current() { Err("File Search request retired") } else {
+            let result = if !current() { Err("Launcher query request retired".to_owned()) } else { match provider {
+                RadialQueryOwner::File => {
                     let receipt = super::file_search::project_radial_typed_search(&worker_query);
-                    if current() { Ok((None, Some(receipt))) } else { Err("File Search request retired") }
+                    if current() { Ok((None, Some(receipt), None)) } else { Err("File Search request retired".to_owned()) }
                 }
-            } else { worker_catalog.resolve_operations_if_current(&filtered, current)
-                .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None)) };
+                RadialQueryOwner::Calculator => super::calculator_search::RadialProjection::project(&worker_query, worker_calculator_settings.as_ref())
+                    .and_then(|projection| if current() { Ok((None, None, Some(projection))) } else { Err("Calculator request retired".to_owned()) }),
+                RadialQueryOwner::Windows => worker_catalog.resolve_operations_if_current(&filtered, current)
+                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None))
+                    .map_err(str::to_owned),
+            }};
             (result, permit)
         });
         let owner = cx.entity().downgrade();
@@ -912,10 +926,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
-                let result = projection.map_err(str::to_owned).and_then(|(window, file)| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file };
+                let result = projection.and_then(|(window, file, calculator)| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, calculator_settings };
                     if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref())?;
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -960,10 +974,36 @@ impl RootWindow {
         let foreground = self.radial_runtime.foreground;
         let admission = self.restart_admission.clone();
         let turn = turn.clone();
-        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !admission.is_fenced()
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced()
             && query_configuration.as_ref().is_none_or(query::QueryConfigurationWitness::current));
         let preferences = self.external_launch_preferences.clone();
         let effect: Box<dyn FnOnce() -> Result<(), String> + Send> = match (target, identity, command) {
+            (_, Some(identity @ (RuntimeTargetIdentity::CalculatorScalar { .. } | RuntimeTargetIdentity::CalculatorHistory { .. })), Command::Calculator(command)) => {
+                let FrozenBinding::Runtime { selected_action, .. } = binding else { return; };
+                if !super::calculator_search::radial_command_matches(identity, selected_action, &Command::Calculator(command.clone())) { return; }
+                let identity = identity.clone();
+                Box::new(move || {
+                    let effect = match &identity {
+                        RuntimeTargetIdentity::CalculatorScalar { expression, result, .. } =>
+                            multi_launcher::actions::calc::copy_result_checked(result, expression, current.as_ref()),
+                        RuntimeTargetIdentity::CalculatorHistory { .. } => {
+                            let history = super::calculator_search::radial_history_result(&identity)
+                                .ok_or_else(|| "Calculator history receipt changed".to_owned())?;
+                            super::calculator_search::copy_checked_history_with(&history,
+                                || multi_launcher::plugins::calc_history::load_history(multi_launcher::plugins::calc_history::CALC_HISTORY_FILE),
+                                |value| {
+                                    anyhow::ensure!(current(), "The Calculator request changed");
+                                    multi_launcher::actions::clipboard::calc_to_clipboard(value)
+                                })
+                        }
+                        _ => unreachable!(),
+                    };
+                    let outcome = multi_launcher::commands::CommandBus.complete_checked_calculator_result(command, &action, source, effect,
+                        multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: preferences.clear_query_after_run,
+                            hide_after_run: preferences.hide_after_run, refocus: false });
+                    Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                })
+            }
             (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }), Command::System(SystemCommand::WindowSwitch(selected)))
                 if *hwnd == selected && usize::try_from(*hwnd).ok() == Some(target.hwnd) => {
                 let Some(initiating) = foreground else { self.launcher_search_error = Some("The radial invocation has no native foreground identity.".into()); return; };
@@ -1212,12 +1252,19 @@ impl RootWindow {
                         {
                             if super::window_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::window_search::query_is_windows(query) {
                                 let query = query.clone();
-                                self.start_radial_window_query(envelope, query, false, turn, cx);
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Windows, turn, cx);
                                 continue;
                             }
                             if super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::file_search::typed_query(query) {
                                 let query = query.clone();
-                                self.start_radial_window_query(envelope, query, true, turn, cx);
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::File, turn, cx);
+                                continue;
+                            }
+                            if self.enabled_plugins.as_ref().is_none_or(|set| set.contains("calculator"))
+                                && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "calculator")
+                                && super::calculator_search::eligible_query(query) {
+                                let query = query.clone();
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Calculator, turn, cx);
                                 continue;
                             }
                             match self.freeze_radial_first(query) {
@@ -1260,7 +1307,7 @@ impl RootWindow {
                                     window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
                                     typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref()).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1354,6 +1401,8 @@ impl RootWindow {
                             ) { self.launcher_search_error = Some(error.to_string()); cx.notify(); }
                         }
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
+                            identity: Some(RuntimeTargetIdentity::CalculatorScalar { .. } | RuntimeTargetIdentity::CalculatorHistory { .. }), ..
+                        } | FrozenBinding::Runtime {
                             target: ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }, ..
                         }) => {
                             self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, window_close_row, query_configuration, turn, invocation_current, cx);

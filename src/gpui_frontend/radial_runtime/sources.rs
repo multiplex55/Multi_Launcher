@@ -102,6 +102,10 @@ impl RootWindow {
     pub(super) fn radial_identity_current(&mut self, binding: &FrozenBinding) -> bool {
         let FrozenBinding::Runtime { target, identity, selected_action, .. } = binding else { return true; };
         match (target, identity) {
+            (_, Some(identity @ (RuntimeTargetIdentity::CalculatorScalar { .. } | RuntimeTargetIdentity::CalculatorHistory { .. }))) => {
+                multi_launcher::commands::parse_action(selected_action).is_ok_and(|command|
+                    super::super::calculator_search::radial_command_matches(identity, selected_action, &command))
+            }
             (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation })) => {
                 usize::try_from(*hwnd).is_ok_and(|hwnd| {
                     let owner = self.shared_window_catalog();

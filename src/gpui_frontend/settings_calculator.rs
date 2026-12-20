@@ -300,7 +300,6 @@ impl CalculatorSettings {
             if saved {
                 if let Some(root) = root.upgrade() {
                     let _ = root.update(cx, |root, cx| {
-                        root.search_catalog.calculator_settings = Some(serde_json::json!({"save_on_enter":desired}));
                         root.apply_calculator_preview(desired, cx);
                     });
                 }
@@ -378,6 +377,9 @@ impl RootWindow {
     }
 
     pub(super) fn apply_calculator_preview(&mut self, save_on_enter: bool, cx: &mut Context<Self>) {
+        if self.search_catalog.calculator_settings.as_ref().and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false) != save_on_enter {
+            self.radial_runtime.invalidate_query_configuration();
+        }
         self.search_catalog.calculator_settings =
             Some(serde_json::json!({"save_on_enter":save_on_enter}));
         self.search_catalog

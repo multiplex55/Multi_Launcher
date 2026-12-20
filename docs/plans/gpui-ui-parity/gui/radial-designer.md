@@ -38,3 +38,9 @@ The picker offers searchable persisted and contextual actions and typed query an
 ## Tree selection and bulk editing
 
 Tree and search retain stable IDs. Modifier selection on canvas and tree tracks primary and member identity. Bulk edits operate on the exact selected scope and validate label, style and policies atomically, including managed media. Mixed values, reset and blockers are represented in the editor. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)
+
+## Cell shortcut and hotstring authoring
+
+Per-cell shortcuts and hotstrings support add, edit and remove using stable IDs. Whole-candidate validation checks scope, gesture and case and reports path-specific errors. Guarded modals retain ownership, selection and generation and handle focused Escape. Edits are atomic and undoable. Save is explicit and editing does not register live inputs.
+
+Reviews cleared corrections. Native modal and focus behavior and visual acceptance remain unverified. Appearance gallery/source gates remain pending. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)

@@ -141,3 +141,11 @@ Asynchronous Windows results retain invocation, configuration, catalog, membersh
 File Search projects terminal results independently using the stock typed classifier, canonical root, provider ordering and filters. Checked popup and reveal handoffs require actual admission and retain modal, focus, native scope, rehost, picker, restart and epoch guards through asynchronous validation. Settings acknowledgement invalidates the receipt.
 
 Designer tree and search use stable IDs. Modifier selection tracks primary and member identity across canvas and tree. Scoped bulk label, style and policy edits validate atomically, including managed media, mixed values, reset and blockers. Independent review cleared the changes. Focused verification passed 718/718 with expanded access. Calculator and other query owners, native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)
+
+## Calculator and cell input authoring
+
+Calculator projects read-only scalar results and exact stock history. Scalar activation defers one stock append before checked copy for both save-on-enter modes. Saved history copies only after exact index and entry revalidation. Settings epoch, invocation, catalog and restart guard authority.
+
+Designer cell shortcuts and hotstrings support add, edit and remove using stable IDs. Whole-candidate validation checks scope, gesture and case and reports path-specific errors. Modal ownership, selection, generation and focused Escape are guarded. Atomic edits support undo and explicit Save without live registration.
+
+Independent reviews cleared corrections. Focused verification passed 212/212. Native clipboard, modal and focus behavior, visual and formal acceptance remain pending. Relationship, Todo, remaining providers and appearance gallery/source gates remain open. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)

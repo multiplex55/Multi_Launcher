@@ -9,6 +9,7 @@ use multi_launcher::radial::model::{ActionBinding, CellContent, Control, Dynamic
 mod appearance;
 mod actions;
 mod bulk;
+mod item_inputs;
 mod packages;
 mod preview;
 mod tree;
@@ -39,6 +40,10 @@ pub(super) struct Designer {
     bulk_field: Option<(authoring::menu::BulkCellEditRequest, String, String)>,
     bulk_input_scope: Option<bulk::BulkInputScope>,
     bulk_picker_token: Option<Arc<()>>,
+    item_input: Option<item_inputs::Editor>,
+    item_input_text: Entity<InputState>,
+    item_input_focus: FocusHandle,
+    designer_focus: FocusHandle,
     admission: Arc<crate::gpui_restart::RestartAdmission>,
 }
 
@@ -61,7 +66,10 @@ impl Designer {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         }).detach();
         let bulk_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bulk value"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, admission }
+        let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
+        let item_input_focus = cx.focus_handle();
+        let designer_focus = cx.focus_handle();
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -120,6 +128,11 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.item_input.take().is_some() {
+            self.designer_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         self.action_picker = None;
         if self.native_preview_active() {
             self.close_after_native_preview(cx);
@@ -315,8 +328,23 @@ impl Render for Designer {
             self.refresh_property_fields(window, cx);
         }
         self.sync_bulk_input(window, cx);
-        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
-        let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
+        if self.item_input.is_some() {
+            let focus = self.item_input_focus.clone();
+            return div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
+                .track_focus(&self.item_input_focus)
+                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if !focus.contains_focused(window, cx) || event.keystroke.modifiers != Modifiers::default() { return; }
+                    if event.keystroke.key == "escape" && !event.is_held {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        view.cancel_item_input(window, cx);
+                    }
+                }))
+                .child(self.item_input_panel(cx))
+                .when_some(self.status.clone(), |panel, status| panel.child(Label::new(status)));
+        }
+        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && self.item_input.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
+        let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3().track_focus(&self.designer_focus)
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
                 .child(Button::new("menus").label("Menus").on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.skins = false; cx.notify(); } })))
@@ -426,6 +454,7 @@ impl Render for Designer {
                 panel = panel.child(self.bulk_panel(cx));
             }
             panel = panel.child(self.appearance_panel(window, cx));
+            panel = panel.child(self.item_input_list(cx));
             if !matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
                 panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))
                     .child(Button::new("apply-name").label("Update name").on_click(cx.listener(|view, _, _, cx| { view.apply_name(cx); })));

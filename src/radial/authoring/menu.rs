@@ -12,6 +12,71 @@ use crate::radial::model::{
 };
 use crate::radial::skin::StyleField;
 
+/// One item input change, addressed by its persistent ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemInputEdit {
+    Shortcut { id: Option<crate::radial::model::ShortcutId>, chord: String,
+        gesture: crate::radial::model::ClickGesture, scope: crate::radial::model::TriggerScope },
+    Hotstring { id: Option<crate::radial::model::HotstringId>, text: String,
+        gesture: crate::radial::model::ClickGesture, case_sensitive: bool, scope: crate::radial::model::TriggerScope },
+    RemoveShortcut(crate::radial::model::ShortcutId),
+    RemoveHotstring(crate::radial::model::HotstringId),
+}
+
+/// Apply a single input edit to the captured cell. Validation checks chord and
+/// hotstring conflicts across the whole document before the undo boundary.
+pub fn edit_cell_input(
+    session: &mut RadialAuthoringSession,
+    selection: &StableSelection,
+    generation: DraftGeneration,
+    edit: ItemInputEdit,
+) -> Result<(), MenuEditError> {
+    use crate::radial::model::{ItemHotstring, ItemShortcut};
+    if session.selection.as_ref() != Some(selection) || session.generation != generation
+        || session.pending_request.is_some() {
+        return Err(MenuEditError::StaleGeneration);
+    }
+    let StableSelection::Cell { menu_id, ring_id, cell_id } = selection else {
+        return Err(MenuEditError::InvalidDestination);
+    };
+    let mut document = (*session.draft).clone();
+    let cell = find_ring_mut(&mut document, menu_id, ring_id)?.cells.iter_mut()
+        .find(|cell| &cell.id == cell_id).ok_or(MenuEditError::MissingEntity)?;
+    match edit {
+        ItemInputEdit::Shortcut { id, chord, gesture, scope } => {
+            if let Some(id) = id {
+                let entry = cell.shortcuts.iter_mut().find(|entry| entry.id == id).ok_or(MenuEditError::MissingEntity)?;
+                *entry = ItemShortcut { id, chord, gesture, scope };
+            } else {
+                cell.shortcuts.push(ItemShortcut { id: session.allocate_shortcut_id("shortcut"), chord, gesture, scope });
+            }
+        }
+        ItemInputEdit::Hotstring { id, text, gesture, case_sensitive, scope } => {
+            if let Some(id) = id {
+                let entry = cell.hotstrings.iter_mut().find(|entry| entry.id == id).ok_or(MenuEditError::MissingEntity)?;
+                *entry = ItemHotstring { id, text, gesture, case_sensitive, scope };
+            } else {
+                cell.hotstrings.push(ItemHotstring { id: session.allocate_hotstring_id("hotstring"), text, gesture, case_sensitive, scope });
+            }
+        }
+        ItemInputEdit::RemoveShortcut(id) => {
+            let index = cell.shortcuts.iter().position(|entry| entry.id == id).ok_or(MenuEditError::MissingEntity)?;
+            cell.shortcuts.remove(index);
+        }
+        ItemInputEdit::RemoveHotstring(id) => {
+            let index = cell.hotstrings.iter().position(|entry| entry.id == id).ok_or(MenuEditError::MissingEntity)?;
+            cell.hotstrings.remove(index);
+        }
+    }
+    crate::radial::validation::validate(&document).map_err(|errors| {
+        MenuEditError::InvalidItemInput(errors.0.iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.message))
+            .collect::<Vec<_>>().join("\n"))
+    })?;
+    session.replace_document_atomic(document)
+        .map_err(|error| MenuEditError::InvalidGeometry(format!("{error:?}")))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmenuDuplication {
     LinkExisting,
@@ -189,6 +254,7 @@ pub fn set_cell_gesture_action(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEditError {
+    InvalidItemInput(String),
     MissingEntity,
     DuplicateId,
     LastMenu,
@@ -1901,6 +1967,101 @@ fn find_ring_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_inputs_preserve_ids_and_unrelated_fields_with_atomic_history() {
+        use crate::radial::model::{ClickGesture, TriggerScope};
+        let mut session = session();
+        let target = select_first_cells(&mut session, 1).remove(0);
+        let selection = StableSelection::Cell {
+            menu_id: target.menu_id, ring_id: target.ring_id, cell_id: target.cell_id,
+        };
+        session.select(Some(selection.clone()));
+        let before = (*session.draft).clone();
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::Shortcut {
+            id: None, chord: "Ctrl+Alt+1".into(), gesture: ClickGesture::Primary, scope: TriggerScope::MenuLocal,
+        }).unwrap();
+        let cell = &session.draft.menus[0].rings[0].cells[0];
+        let id = cell.shortcuts[0].id.clone();
+        let after_add = (*session.draft).clone();
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::Shortcut {
+            id: Some(id.clone()), chord: "Ctrl+Alt+2".into(),
+            gesture: ClickGesture::Primary, scope: TriggerScope::Global,
+        }).unwrap();
+        assert_eq!(session.draft.menus[0].rings[0].cells[0].shortcuts[0].id, id);
+        assert!(session.undo());
+        assert_eq!(*session.draft, after_add);
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::RemoveShortcut(id)).unwrap();
+        assert_eq!(*session.draft, before);
+        assert!(session.undo());
+        assert_eq!(*session.draft, after_add);
+    }
+
+    #[test]
+    fn item_input_conflicts_invalid_values_and_stale_receipts_do_not_mutate() {
+        use crate::radial::model::{ClickGesture, TriggerScope};
+        let mut session = session();
+        let targets = select_first_cells(&mut session, 2);
+        let selection = StableSelection::Cell {
+            menu_id: targets[0].menu_id.clone(), ring_id: targets[0].ring_id.clone(), cell_id: targets[0].cell_id.clone(),
+        };
+        session.select(Some(selection.clone()));
+        let generation = session.generation;
+        let hotstring = |text: &str| ItemInputEdit::Hotstring {
+            id: None, text: text.into(), gesture: ClickGesture::Primary,
+            case_sensitive: false, scope: TriggerScope::MenuLocal,
+        };
+        edit_cell_input(&mut session, &selection, generation, hotstring(";radial")).unwrap();
+        let before = (*session.draft).clone();
+        let generation = session.generation;
+        assert!(matches!(edit_cell_input(&mut session, &selection, generation, hotstring(";RADIAL")),
+            Err(MenuEditError::InvalidItemInput(message)) if message.contains("duplicate hotstring") || message.contains("hotstring conflicts")));
+        assert!(edit_cell_input(&mut session, &selection, generation, hotstring("")).is_err());
+        assert!(edit_cell_input(&mut session, &selection, generation, ItemInputEdit::Shortcut {
+            id: None, chord: "not-a-chord".into(), gesture: ClickGesture::Primary, scope: TriggerScope::MenuLocal,
+        }).is_err());
+        assert_eq!(*session.draft, before);
+        assert_eq!(edit_cell_input(&mut session, &selection, DraftGeneration(generation.0 - 1), hotstring(";other")),
+            Err(MenuEditError::StaleGeneration));
+        session.select(Some(StableSelection::Cell {
+            menu_id: targets[1].menu_id.clone(), ring_id: targets[1].ring_id.clone(), cell_id: targets[1].cell_id.clone(),
+        }));
+        assert_eq!(edit_cell_input(&mut session, &selection, generation, hotstring(";other")), Err(MenuEditError::StaleGeneration));
+        assert_eq!(*session.draft, before);
+    }
+
+    #[test]
+    fn hotstring_edit_preserves_identity_and_roundtrips() {
+        use crate::radial::model::{ClickGesture, TriggerScope};
+        let mut session = session();
+        let target = select_first_cells(&mut session, 1).remove(0);
+        let selection = StableSelection::Cell {
+            menu_id: target.menu_id, ring_id: target.ring_id, cell_id: target.cell_id,
+        };
+        session.select(Some(selection.clone()));
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::Hotstring {
+            id: None, text: ";radial".into(), gesture: ClickGesture::Primary,
+            case_sensitive: false, scope: TriggerScope::MenuLocal,
+        }).unwrap();
+        let id = session.draft.menus[0].rings[0].cells[0].hotstrings[0].id.clone();
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::Hotstring {
+            id: Some(id.clone()), text: ";Radial".into(), gesture: ClickGesture::Primary,
+            case_sensitive: true, scope: TriggerScope::Global,
+        }).unwrap();
+        let edited = (*session.draft).clone();
+        let decoded: RadialDocument = serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();
+        assert_eq!(decoded, edited);
+        assert_eq!(decoded.menus[0].rings[0].cells[0].hotstrings[0].id, id);
+        let generation = session.generation;
+        edit_cell_input(&mut session, &selection, generation, ItemInputEdit::RemoveHotstring(id)).unwrap();
+        assert!(session.undo());
+        assert_eq!(*session.draft, edited);
+    }
 
     #[test]
     fn menu_and_gesture_actions_are_atomic_and_preserve_arguments() {

@@ -143,6 +143,107 @@ fn configured_calculator(settings: Option<&serde_json::Value>) -> CalculatorPlug
     plugin
 }
 
+/// A terminal, read-only Calculator result. The stock search normally appends
+/// immediately when Save on Enter is off. Radial queries defer that append until
+/// the selected result is explicitly activated.
+#[derive(Clone, Debug)]
+pub(super) struct RadialProjection {
+    pub rows: Vec<Action>,
+    history: Option<Vec<HistoryEntry>>,
+    scalar: Option<ScalarResult>,
+    save_on_enter: bool,
+}
+
+impl RadialProjection {
+    pub(super) fn project(query: &str, settings: Option<&serde_json::Value>) -> Result<Self, String> {
+        Self::project_with(query, settings, || {
+            multi_launcher::plugins::calc_history::load_history(CALC_HISTORY_FILE)
+                .map(|entries| entries.into_iter().collect())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn project_with(
+        query: &str, settings: Option<&serde_json::Value>,
+        read_history: impl FnOnce() -> Result<Vec<HistoryEntry>, String>,
+    ) -> Result<Self, String> {
+        let calculator = configured_calculator(settings);
+        let save_on_enter = calculator.save_on_enter();
+        let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+        let (history, scalar) = if history_query(query) {
+            (Some(read_history()?), None)
+        } else if let Some((action, _)) = calculator.project_scalar(&effective) {
+            let scalar = classify("calculator", query, &action).ok_or_else(|| "Invalid Calculator projection".to_owned())?;
+            (None, Some(ScalarResult { result: scalar.result, expression: scalar_expression(query) }))
+        } else {
+            (None, None)
+        };
+        struct ProjectionPlugin<'a> { history: Option<&'a [HistoryEntry]>, scalar: Option<Action> }
+        impl Plugin for ProjectionPlugin<'_> {
+            fn name(&self) -> &str { "calculator" }
+            fn description(&self) -> &str { "Calculator" }
+            fn capabilities(&self) -> &[&str] { &["search"] }
+            fn search(&self, _: &str) -> Vec<Action> {
+                if let Some(history) = self.history {
+                    multi_launcher::plugins_builtin::calculator_history_rows(history)
+                } else {
+                    self.scalar.iter().cloned().collect()
+                }
+            }
+        }
+        let scalar_action = scalar.as_ref().map(|value| Action {
+            label: format!("{} = {}", value.expression.as_deref().unwrap_or_default(), value.result),
+            desc: "Calculator".into(), action: format!("calc:{}", value.result),
+            args: save_on_enter.then(|| value.expression.clone()).flatten(),
+        });
+        let plugin = ProjectionPlugin { history: history.as_deref(), scalar: scalar_action };
+        let rows = super::search_providers::search_routed([&plugin as &dyn Plugin], query, None, None)
+            .into_iter().map(|(_, action)| action).collect();
+        Ok(Self { rows, history, scalar, save_on_enter })
+    }
+
+    pub(super) fn identity(&self, action: &Action) -> Option<multi_launcher::radial::dynamic::RuntimeTargetIdentity> {
+        use multi_launcher::radial::dynamic::RuntimeTargetIdentity as Identity;
+        if !self.rows.contains(action) { return None; }
+        if let Some(history) = &self.history {
+            let index = action.action.strip_prefix("calc:history:")?.parse::<usize>().ok()?;
+            let entry = history.get(index)?;
+            return (multi_launcher::plugins_builtin::calculator_history_row(index, entry) == *action)
+                .then(|| Identity::CalculatorHistory { index, expression: entry.expr.clone(), result: entry.result.clone(), save_on_enter: self.save_on_enter });
+        }
+        let scalar = self.scalar.as_ref()?;
+        Some(Identity::CalculatorScalar { expression: scalar.expression.clone()?, result: scalar.result.clone(), save_on_enter: self.save_on_enter })
+    }
+}
+
+/// Verify the frozen wire action and typed command against the projection.
+pub(super) fn radial_command_matches(
+    identity: &multi_launcher::radial::dynamic::RuntimeTargetIdentity, action: &Action, command: &Command,
+) -> bool {
+    use multi_launcher::radial::dynamic::RuntimeTargetIdentity as Identity;
+    match (identity, command) {
+        (Identity::CalculatorScalar { expression, result, save_on_enter },
+         Command::Calculator(CalculatorCommand::CopyResult { result: selected, expression: selected_expr })) => {
+            selected == result && selected_expr.as_ref() == save_on_enter.then_some(expression)
+                && action.desc == "Calculator" && action.label == format!("{expression} = {result}")
+                && action.action == format!("calc:{result}") && action.args.as_ref() == selected_expr.as_ref()
+        }
+        (Identity::CalculatorHistory { index, expression, result, .. },
+         Command::Calculator(CalculatorCommand::CopyHistory { index: selected })) => {
+            selected == index && *action == multi_launcher::plugins_builtin::calculator_history_row(*index,
+                &HistoryEntry { expr: expression.clone(), result: result.clone() })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn radial_history_result(
+    identity: &multi_launcher::radial::dynamic::RuntimeTargetIdentity,
+) -> Option<HistoryResult> {
+    let multi_launcher::radial::dynamic::RuntimeTargetIdentity::CalculatorHistory { index, expression, result, .. } = identity else { return None; };
+    Some(HistoryResult { index: *index, entry: HistoryEntry { expr: expression.clone(), result: result.clone() } })
+}
+
 // Route evaluation through the same capability and action filters as stock.
 // Each request owns one provider invocation, before any row filtering.
 struct ScalarPlugin {
@@ -346,6 +447,50 @@ mod tests {
     use super::{classify, classify_dropcalc, explicit_dropcalc_copy, scalar_expression};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::ActivationSource;
+
+    #[::core::prelude::v1::test]
+    fn radial_projection_is_read_only_and_retains_exact_scalar_mode() {
+        use super::{RadialProjection, radial_command_matches};
+        use multi_launcher::commands::parse_action;
+        use multi_launcher::radial::dynamic::RuntimeTargetIdentity as Identity;
+        for save in [false, true] {
+            let settings = serde_json::json!({"save_on_enter": save});
+            let projection = RadialProjection::project_with("= 6 * 7", Some(&settings), || panic!("scalar must not read history")).unwrap();
+            let row = &projection.rows[0];
+            assert_eq!(row.args.as_deref(), save.then_some("6 * 7"));
+            let identity = projection.identity(row).unwrap();
+            assert_eq!(identity, Identity::CalculatorScalar { expression: "6 * 7".into(), result: "42".into(), save_on_enter: save });
+            assert!(radial_command_matches(&identity, row, &parse_action(row).unwrap()));
+            let mut stale = row.clone();
+            stale.label.push('!');
+            assert!(projection.identity(&stale).is_none());
+            assert!(!radial_command_matches(&identity, &stale, &parse_action(&stale).unwrap()));
+        }
+        let filtered = RadialProjection::project_with("id:unrelated = 42", None, || panic!("unexpected history read")).unwrap();
+        assert!(filtered.rows.is_empty());
+        let invalid = RadialProjection::project_with("= (", None, || panic!("unexpected history read")).unwrap();
+        assert!(invalid.rows.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_history_preserves_wire_index_and_rejects_failed_reads() {
+        use super::{HistoryEntry, RadialProjection, radial_command_matches, radial_history_result};
+        use multi_launcher::commands::parse_action;
+        let entries = vec![
+            HistoryEntry { expr: "first".into(), result: "1".into() },
+            HistoryEntry { expr: "second".into(), result: "2".into() },
+        ];
+        let projection = RadialProjection::project_with("id:calc:history:1 = list", None, || Ok(entries.clone())).unwrap();
+        assert_eq!(projection.rows.len(), 1);
+        let row = &projection.rows[0];
+        let identity = projection.identity(row).unwrap();
+        assert!(radial_command_matches(&identity, row, &parse_action(row).unwrap()));
+        let history = radial_history_result(&identity).unwrap();
+        assert_eq!(history.index, 1);
+        assert_eq!(history.entry, entries[1]);
+        assert!(RadialProjection::project_with("= history", None, || Err("read failed".into())).is_err());
+        assert!(RadialProjection::project_with("= history", None, || Ok(vec![])).unwrap().rows.is_empty());
+    }
 
     #[test]
     fn save_on_enter_stock_search_publishes_exact_expression_without_copy() {

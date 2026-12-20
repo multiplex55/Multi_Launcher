@@ -173,6 +173,9 @@ pub enum FrozenBinding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeTargetIdentity {
+    /// Exact Calculator projection retained until radial activation.
+    CalculatorScalar { expression: String, result: String, save_on_enter: bool },
+    CalculatorHistory { index: usize, expression: String, result: String, save_on_enter: bool },
     Window {
         target: crate::window_catalog::WindowTargetIdentity,
         catalog_generation: u64,

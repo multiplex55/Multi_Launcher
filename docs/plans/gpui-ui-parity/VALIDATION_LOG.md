@@ -5651,3 +5651,9 @@ Existing test-only fixtures were corrected for canonical Explorer directory casi
 Broad run c3c3897a-68e9-496d-9cd6-694f108df858 passed 717/718, skipped 10,873, build 2.21s, tests 56.887s, exit 100. Studio focus aborted with 0xc0000008 invalid handle despite passing in isolation. Log gpui-radial-file-bulk-verification-final.log.
 
 The same command with expanded access passed 718/718, skipped 10,873. Run 8bd84ef7-1ba9-4d8e-9651-e06b60f4e32b, build 1.43s, tests 53.233s, exit 0 with explicit VERIFY_EXIT tool stdout. Log gpui-radial-file-bulk-verification-elevated.log. No source changes occurred between broad reruns. The exact sandbox mechanism is unconfirmed. Native, visual and formal acceptance remain pending.
+
+## Radial Calculator and cell input authoring
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::authoring) | test(radial::dynamic) | test(calculator_search) | test(settings_calculator) | test(actions::calc) | test(calculator) | test(radial::validation) | test(radial::handoff)'
+
+Run 9473911b-30ad-4853-8eaf-375b7ccca2ff passed 212/212, skipped 11,385, build 17m59s, tests 15.240s, exit 0 with explicit VERIFY_EXIT. Log gpui-radial-calculator-item-inputs-verification.log. Independent reviews cleared corrections. Native clipboard, modal and focus behavior, visual evidence and formal acceptance remain pending.

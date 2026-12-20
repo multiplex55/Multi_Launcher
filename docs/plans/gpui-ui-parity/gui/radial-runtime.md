@@ -50,3 +50,9 @@ Windows discovery runs asynchronously with invocation, configuration, catalog, m
 ## File Search terminal handoff
 
 The isolated File Search projection uses the stock typed classifier and canonical root, preserving provider ordering and filters. Checked popup and reveal require actual admission. Modal, focus, native scope, rehost, picker, restart and epoch guards remain active through asynchronous validation. Settings acknowledgement invalidates the receipt. Calculator and other query owners remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-file-search-and-bulk-verification)
+
+## Calculator terminal projection
+
+Scalar results and exact stock history are projected read-only. Scalar activation defers one stock append before checked copy in both save-on-enter modes. Saved history selection copies only after exact index and entry revalidation. Settings epoch, invocation, catalog and restart guard authority. Queries do not mutate history or clipboard.
+
+Relationship, Todo and remaining providers remain pending. Native clipboard and focus behavior and visual acceptance remain unverified. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)
