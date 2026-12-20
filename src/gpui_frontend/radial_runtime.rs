@@ -50,6 +50,7 @@ use std::{
 };
 
 mod sources;
+mod query;
 
 const FIRST_COMMAND: u64 = 1 << 63;
 
@@ -746,9 +747,14 @@ fn dispatch_command(
                     argument: None,
                 })
             }
+            DeferredDispatchOrigin::Query {
+                selected_action: Some(selected),
+                ..
+            } if action == selected => parse_action(action).ok()?,
             _ => return None,
         };
-        return supported(&command).then(|| (action.clone(), command));
+        return (supported(&command) || super::external_launch::url_external(action, &command).is_some())
+            .then(|| (action.clone(), command));
     }
     let resolved = resolver
         .resolve_frozen(&request.binding, &request.context, &request.history_query)
@@ -759,6 +765,15 @@ fn dispatch_command(
     }
     let result = operation(resolved.action.operation)?;
     (!catalog_command(&result.1) || catalog_receipt_matches(&request.binding)).then_some(result)
+}
+
+fn external_root_policy(request: &RadialDispatchRequest) -> multi_launcher::universal_actions::RootLauncherPolicy {
+    use multi_launcher::universal_actions::RootLauncherPolicy;
+    if matches!(&request.deferred_origin, Some(DeferredDispatchOrigin::Query { selected_action: Some(_), .. })) {
+        RootLauncherPolicy::PreserveOrdinaryState
+    } else {
+        RootLauncherPolicy::Legacy
+    }
 }
 
 impl Runtime {
@@ -992,12 +1007,24 @@ impl RootWindow {
                         let _ = self.radial_runtime.wake.send(());
                     }
                 }
-                Work::Resolve(envelope) => {
+                Work::Resolve(mut envelope) => {
                     if envelope.cancellation.load(Ordering::Acquire) {
                         continue;
                     }
                     let result = if self.radial_runtime.lease.matches(&envelope.identity) {
-                        deferred(&envelope)
+                        if let FrozenBinding::Deferred { binding: ActionBinding::LauncherQuery {
+                            query, mode: multi_launcher::radial::model::QueryRunMode::ExecuteFirst,
+                        }, .. } = &envelope.binding
+                            && envelope.force_open_query.is_none()
+                        {
+                            match self.freeze_radial_first(query) {
+                                Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
+                                Err(reason) => {
+                                    envelope.force_open_query = Some(reason);
+                                    deferred(&envelope)
+                                }
+                            }
+                        } else { deferred(&envelope) }
                     } else {
                         DeferredResolutionResult::Cancelled
                     };
@@ -1014,7 +1041,32 @@ impl RootWindow {
                         let _ = envelope.wake.send(());
                     }
                 }
-                Work::Dispatch(request) => {
+                Work::Dispatch(mut request) => {
+                    let mut query_row = None;
+                    if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
+                        let query = query.clone();
+                        let current = self.freeze_radial_first(&query).ok().filter(|(selection, _)| {
+                            &selection.origin == origin && selection.binding == request.binding
+                                && selection.requirement == request.requirement
+                        });
+                        query_row = current.map(|(_, row)| row);
+                        if query_row.is_none() {
+                            let reason = "The first launcher result changed before dispatch.";
+                            self.launcher_search_error = Some(reason.into());
+                            if request.after_action != AfterActionPolicy::CloseTree { cx.notify(); continue; }
+                            let action = Action { label: query.clone(), action: format!("query:{query}"),
+                                desc: "Saved launcher query".into(), args: None };
+                            request.binding = FrozenBinding::Runtime { target: ActionTarget::Generic { action: action.clone() },
+                                selected_action: action, action_id: action_ids::RESULT_EXECUTE, identity: None };
+                            request.requirement = InteractionRequirement::LauncherUi;
+                            request.deferred_origin = Some(DeferredDispatchOrigin::Query {
+                                query, mode: multi_launcher::radial::model::QueryRunMode::ExecuteFirst,
+                                selected_action: None, provider_revision: None, result_catalog_versions: None,
+                                explanation: Some(reason.into()),
+                            });
+                            query_row = None;
+                        }
+                    }
                     if !self.radial_identity_current(&request.binding) {
                         self.launcher_search_error = Some("The radial target is no longer available.".into());
                         continue;
@@ -1038,11 +1090,17 @@ impl RootWindow {
                             self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, turn, cx);
                         }
                         Some((action, Command::External(command))) => {
+                            let root_policy = external_root_policy(&request);
                             let indexed =
                                 &self.search_catalog.actions[self.search_catalog.saved_count..];
-                            if request.deferred_origin.is_none()
-                                && let Some(index) = indexed.iter().position(|row| row == &action)
-                            {
+                            let exact_index = query_row.as_ref().and_then(|row| match row.origin {
+                                super::LauncherResultOrigin::Indexed { generation, index }
+                                    if self.search_catalog.index_generation == Some(generation)
+                                    && indexed.get(index) == Some(&action) => Some(index),
+                                _ => None,
+                            });
+                            let legacy_index = request.deferred_origin.is_none().then(|| indexed.iter().position(|row| row == &action)).flatten();
+                            if let Some(index) = exact_index.or(legacy_index) {
                                 let Some(generation) = self.search_catalog.index_generation else {
                                     continue;
                                 };
@@ -1062,25 +1120,36 @@ impl RootWindow {
                                         indexed,
                                     )
                                 {
-                                    self.start_indexed_launch(
+                                    self.start_indexed_launch_with_policy(
                                         action,
                                         command,
                                         authority,
                                         request.history_query,
                                         request.source,
                                         None,
+                                        root_policy,
                                         window,
                                         cx,
                                     );
                                 }
                             } else {
-                                self.start_external_launch(
+                                if query_row.as_ref().is_some_and(|row| matches!(row.origin, super::LauncherResultOrigin::Indexed { .. })) {
+                                    self.launcher_search_error = Some("The indexed first result is no longer available.".into());
+                                    cx.notify();
+                                    continue;
+                                }
+                                let association = query_row.as_ref().and_then(|row| {
+                                    super::external_launch::provider_association(&row.origin, &row.action).map(|(kind, _)| kind)
+                                        .or_else(|| row.saved_url().map(|_| super::external_launch::AssociationKind::SavedUrl))
+                                });
+                                self.start_external_launch_with_policy(
                                     action,
                                     command,
                                     request.history_query,
                                     request.source,
+                                    association,
                                     None,
-                                    None,
+                                    root_policy,
                                     window,
                                     cx,
                                 );
@@ -1241,6 +1310,23 @@ mod tests {
             after_action: AfterActionPolicy::CloseTree,
             source: multi_launcher::commands::ActivationSource::RadialRelease,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn automatic_query_preserves_root_even_when_radial_remains_open() {
+        use multi_launcher::universal_actions::RootLauncherPolicy;
+        let mut request = dispatch();
+        request.deferred_origin = Some(DeferredDispatchOrigin::Query {
+            query: "tool".into(), mode: multi_launcher::radial::model::QueryRunMode::ExecuteFirst,
+            selected_action: Some(Action { label: "Tool".into(), desc: String::new(), action: "tool.exe".into(), args: None }),
+            provider_revision: Some(1), result_catalog_versions: None, explanation: None,
+        });
+        for policy in [AfterActionPolicy::KeepOpen, AfterActionPolicy::CloseTree] {
+            request.after_action = policy;
+            assert_eq!(external_root_policy(&request), RootLauncherPolicy::PreserveOrdinaryState);
+        }
+        request.deferred_origin = None;
+        assert_eq!(external_root_policy(&request), RootLauncherPolicy::Legacy);
     }
 
     #[::core::prelude::v1::test]

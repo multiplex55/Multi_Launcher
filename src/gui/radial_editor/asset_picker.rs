@@ -1,12 +1,10 @@
 //! Media reference authoring and reference-aware managed asset deletion.
 
-use crate::radial::authoring::{AssetMutations, ManagedAssetAddition, RadialAuthoringSession};
+use crate::radial::authoring::RadialAuthoringSession;
 use crate::radial::model::{
-    AssetId, AssetRecord, MediaKind, MediaReference, RADIAL_ASSETS_DIRECTORY,
+    AssetId, MediaReference, RADIAL_ASSETS_DIRECTORY,
 };
-use crate::radial::package::sha256_hex;
 use crate::radial::store::{ReferenceImpact, references_to_asset};
-use std::sync::Arc;
 
 pub(super) fn read_bounded(path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
@@ -26,104 +24,7 @@ pub(super) fn read_bounded(path: &std::path::Path, max: u64) -> Result<Vec<u8>, 
     std::fs::read(path).map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ResourceChoice {
-    Managed {
-        record: AssetRecord,
-        bytes: Arc<[u8]>,
-    },
-    External {
-        path: String,
-    },
-    SearchPath {
-        file_name: String,
-    },
-    IconResource {
-        path: String,
-        index: u32,
-    },
-}
-
-impl ResourceChoice {
-    pub(super) fn from_selected_file(
-        path: &std::path::Path,
-        bytes: Vec<u8>,
-        kind: MediaKind,
-        managed: bool,
-    ) -> Result<Self, String> {
-        crate::radial::assets::validate_packaged_media(&bytes, kind)
-            .map_err(|error| error.to_string())?;
-        if !managed {
-            return Ok(Self::External {
-                path: path.to_string_lossy().to_string(),
-            });
-        }
-        let digest = sha256_hex(&bytes);
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .filter(|value| {
-                value
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric())
-            })
-            .map(|value| format!(".{}", value.to_ascii_lowercase()))
-            .unwrap_or_default();
-        let prefix = match kind {
-            MediaKind::Image => "image",
-            MediaKind::Sound => "sound",
-        };
-        let id = AssetId::new(format!("{prefix}-{}", &digest[..16]));
-        Ok(Self::Managed {
-            record: AssetRecord {
-                id,
-                kind,
-                relative_path: format!("{digest}{extension}"),
-                content_sha256: digest,
-                byte_len: bytes.len() as u64,
-            },
-            bytes: bytes.into(),
-        })
-    }
-
-    pub(super) fn media_reference(&self) -> MediaReference {
-        match self {
-            Self::Managed { record, .. } => MediaReference::Managed {
-                asset_id: record.id.clone(),
-            },
-            Self::External { path } => MediaReference::ExternalFile { path: path.clone() },
-            Self::SearchPath { file_name } => MediaReference::SearchPath {
-                file_name: file_name.clone(),
-            },
-            Self::IconResource { path, index } => MediaReference::IconResource {
-                path: path.clone(),
-                index: *index,
-            },
-        }
-    }
-
-    pub(super) fn portability_diagnostic(&self) -> &'static str {
-        match self {
-            Self::Managed { .. } => "Managed and portable",
-            Self::External { .. } => "External path; excluded from portable packages",
-            Self::SearchPath { .. } => "Search-path reference; excluded from portable packages",
-            Self::IconResource { .. } => "System icon resource; excluded from portable packages",
-        }
-    }
-
-    pub(super) fn stage(&self, mutations: &mut AssetMutations) {
-        if let Self::Managed { record, bytes } = self {
-            mutations
-                .additions
-                .retain(|addition| addition.record.id != record.id);
-            mutations.deletions.retain(|id| id != &record.id);
-            mutations.additions.push(ManagedAssetAddition {
-                record: record.clone(),
-                bytes: Arc::clone(bytes),
-            });
-        }
-    }
-}
+pub(super) use crate::radial::authoring::skin::ResourceChoice;
 
 pub(super) fn add_resource(
     session: &mut RadialAuthoringSession,
@@ -178,8 +79,10 @@ pub(super) fn delete_managed_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radial::model::{AssetRecord, MediaKind};
     use crate::radial::authoring::{AuthoringSnapshot, DiskSha256};
     use crate::radial::model::{Override, RadialDocument};
+    use std::sync::Arc;
 
     #[test]
     fn usage_query_blocks_delete_and_lists_references() {

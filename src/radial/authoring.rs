@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 pub mod menu;
+pub mod skin;
 pub mod native_preview;
 
 pub const MAX_UNDO_ENTRIES: usize = 128;

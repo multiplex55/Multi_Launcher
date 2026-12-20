@@ -285,3 +285,11 @@ G20 projects retained dynamic catalogs including dashboard status rows. Clipboar
 
 G20 adds checked window switching, clipboard copying and plain or automatic snippet copying using original invocation foreground identity, source receipts and shared completion bookkeeping. The retained Designer opens through Edit and Skins and uses the shared authoring session, stable-ID editing, guarded deletion and persistence. Static re-review cleared dispatch identity, completion and stale property buffer findings. Focused verification is running. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview, visual and formal acceptance remain pending.
 Focused Nextest passed 205/205 after correcting Designer rename_menu argument and view.update return types. Native acceptance remains pending. [Receipt](VALIDATION_LOG.md#radial-designer-and-checked-dispatch)
+
+## Skin authoring and automatic query resolution
+
+G20 shares skin editing operations with the legacy editor. GPUI supports skin creation, duplication, guarded deletion, assignment, inherited style editing and managed asset import. Picker ownership guards closure and commit. Static review cleared parent-style resolution and picker lifetime findings.
+
+ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
+
+Focused Nextest passed 277/277 after compilation corrections. [Receipt](VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native, visual and formal acceptance remain pending.

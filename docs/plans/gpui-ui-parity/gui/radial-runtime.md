@@ -23,3 +23,7 @@ Retained dynamic source projections include dashboard informational rows. Clipbo
 ## Checked owner dispatch
 
 Window switching uses the captured native foreground identity. Clipboard and snippet copying use checked source receipts and shared outcome bookkeeping while preserving ordinary launcher state. Prompted snippets, macro and note dispatch and automatic ExecuteFirst remain pending. Native hidden-launcher and KeepOpen validation remains pending.
+
+## ExecuteFirst terminal queries
+
+The isolated resolver ranks terminal local and stateless web results, freezes only the first result and checks its identity before dispatch. Automatic launch completion preserves ordinary launcher state even when the visible query matches. Retained and asynchronous provider adapters remain pending, so ordinary default queries may open manual search. Prompted snippets, macro and note dispatch remain open. Focused verification is running.

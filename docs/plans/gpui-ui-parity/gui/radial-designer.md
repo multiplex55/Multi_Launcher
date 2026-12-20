@@ -13,3 +13,7 @@ Select `designer_viewport_identity_and_duplicate_open_reuse_one_draft`, `closed_
 ## GPUI foundation
 
 Edit and Skins open the retained Designer host using the shared authoring session. The tree, scaled canvas and menu, ring and cell controls support stable-ID edits, guarded deletion and Apply/Save/revert/conflict handling. Selection and generation fence text and property buffers after history or document changes. Full skin editing, resource and action pickers, native preview and visual acceptance remain pending. Focused verification is running.
+
+## GPUI skin authoring
+
+The retained Designer supports skin creation, duplication, rename, reference-checked deletion, menu assignment and scoped inherited style editing. Managed asset import retains the Designer through picker completion and guards closure and commit. Parent style values resolve through the applicable ancestor layers. Native picker and visual acceptance remain pending. Package, audio and preview workflows remain open.

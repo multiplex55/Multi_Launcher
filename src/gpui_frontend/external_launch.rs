@@ -8,6 +8,7 @@ use multi_launcher::commands::{
     ExternalCommandHost, HistoryPolicy,
 };
 use multi_launcher::history::HistoryEntry;
+use multi_launcher::universal_actions::RootLauncherPolicy;
 
 use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility_mount, window_search};
 use crate::gpui_restart::{EffectPermit, RestartAdmission};
@@ -741,9 +742,9 @@ pub(super) enum RunCommand {
         origin: DashboardAssociation,
         guard: OmniGuard,
     },
-    External { command: ExternalCommand, association: Option<AssociationKind> },
+    External { command: ExternalCommand, association: Option<AssociationKind>, root_policy: RootLauncherPolicy },
     Omni { command: ExternalCommand, target: OmniTarget, guard: OmniGuard },
-    Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority },
+    Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority, root_policy: RootLauncherPolicy },
     Favorite(ExternalCommand),
     FavoriteAssociation { command: ExternalCommand, origin: super::favorite_search::AssociationOrigin, guard: OmniGuard },
     TempfileCreate { command: multi_launcher::commands::StorageCommand, guard: OmniGuard },
@@ -935,6 +936,13 @@ pub(super) struct Request {
 }
 
 impl Request {
+    fn root_policy(&self) -> RootLauncherPolicy {
+        match &self.command {
+            RunCommand::External { root_policy, .. } | RunCommand::Indexed { root_policy, .. } => *root_policy,
+            _ => RootLauncherPolicy::Legacy,
+        }
+    }
+
     fn dashboard_query_override(&self) -> Option<&str> {
         let from_dashboard_card = match &self.command {
             RunCommand::DashboardTimer { operation, .. } => return Some(operation.query()),
@@ -1861,7 +1869,7 @@ fn execute_request(
         RunCommand::Omni { command, target, guard } => CommandBus.dispatch_external(
             command, &request.action, request.source, None, &mut OmniHost { host, target, guard },
         ),
-        RunCommand::Indexed { command, authority } => {
+        RunCommand::Indexed { command, authority, .. } => {
             CommandBus.dispatch_external(command, &request.action, request.source, None,
                 &mut IndexedHost { host, authority })
         }
@@ -2856,7 +2864,16 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_run(action, RunCommand::External { command, association }, query, source, history_label, window, cx);
+        self.start_external_launch_with_policy(action, command, query, source, association,
+            history_label, RootLauncherPolicy::Legacy, window, cx);
+    }
+
+    pub(super) fn start_external_launch_with_policy(
+        &mut self, action: Action, command: ExternalCommand, query: String,
+        source: ActivationSource, association: Option<AssociationKind>, history_label: Option<String>,
+        root_policy: RootLauncherPolicy, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::External { command, association, root_policy }, query, source, history_label, window, cx);
     }
 
     pub(super) fn start_history_replay(
@@ -3011,7 +3028,16 @@ impl RootWindow {
         query: String, source: ActivationSource, history_label: Option<String>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_run(action, RunCommand::Indexed { command, authority }, query, source, history_label, window, cx);
+        self.start_indexed_launch_with_policy(action, command, authority, query, source,
+            history_label, RootLauncherPolicy::Legacy, window, cx);
+    }
+
+    pub(super) fn start_indexed_launch_with_policy(
+        &mut self, action: Action, command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority,
+        query: String, source: ActivationSource, history_label: Option<String>, root_policy: RootLauncherPolicy,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::Indexed { command, authority, root_policy }, query, source, history_label, window, cx);
     }
 
     pub(super) fn start_date_launch(
@@ -3768,7 +3794,9 @@ impl RootWindow {
             // or focus behavior for an unverified ranking.
             Ok(_) if frequent_audit_failed => {}
             Ok(outcome) => {
-                self.launcher_search_error = None;
+                if receipt.request.root_policy() == RootLauncherPolicy::Legacy {
+                    self.launcher_search_error = None;
+                }
                 let snippet = matches!(&receipt.request.command, RunCommand::SnippetRun { .. });
                 if snippet && outcome.focus && focus_owned && switch_target.is_none() {
                     self.query.focus_handle(cx).focus(window, cx);
@@ -4161,6 +4189,9 @@ fn bookkeep(
     history: impl FnOnce(HistoryEntry, usize) -> Result<(), String>,
     usage: impl FnOnce(&str) -> Result<u32, String>,
 ) -> WorkerResult {
+    let outcome = outcome.map(|outcome| {
+        multi_launcher::commands::normalize_outcome_for_root_policy(outcome, request.root_policy())
+    });
     let query = match &request.command {
         RunCommand::ClipboardExecute { canonical, .. } => canonical.clone(),
         RunCommand::SnippetRun { history_query, .. } => history_query.clone(),
@@ -4214,6 +4245,43 @@ pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_radial_external_result_keeps_an_exact_matching_visible_root() {
+        use multi_launcher::commands::{QueryPolicy, VisibilityPolicy};
+        let query = "tool";
+        let stamp = Stamp { root: WindowId::from(1), generation: 4, visibility_revision: 8,
+            query: query.into(), focus: None };
+        assert!(stamp.presentation_is_current(WindowId::from(1), 4, 8, query, true));
+        assert!(stamp.may_refocus(WindowId::from(1), true));
+        let request = Request {
+            action: Action { label: "Tool".into(), desc: String::new(), action: "tool.exe".into(), args: None },
+            history_label: None,
+            command: RunCommand::External {
+                command: ExternalCommand { target: "tool.exe".into(), args: None, namespace: None },
+                association: None, root_policy: RootLauncherPolicy::PreserveOrdinaryState,
+            },
+            query: query.into(), source: ActivationSource::RadialRelease,
+            settings: Settings { preserve_command: false, clear_query_after_run: true, hide_after_run: true,
+                history_limit: 10, enable_toasts: false, show_error_toasts: false, show_inline_errors: false,
+                toast_duration: 1.0, clipboard_modify_hide_after_apply: true },
+        };
+        let outcome = CommandOutcome { history: HistoryPolicy::Record, query: QueryPolicy::Set(String::new()),
+            visibility: VisibilityPolicy::Hide, focus: true, search: true, move_cursor_end: true,
+            ..CommandOutcome::default() };
+        let result = bookkeep(Ok(outcome), &request, |entry, limit| {
+            assert_eq!(entry.query, query);
+            assert_eq!(entry.source.as_deref(), Some("radial_release"));
+            assert_eq!(limit, 10);
+            Ok(())
+        }, |key| { assert_eq!(key, "tool.exe"); Ok(1) });
+        let outcome = result.outcome.unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+        assert!(!outcome.focus && !outcome.search && !outcome.move_cursor_end);
+        assert!(result.history_error.is_none());
+        assert!(matches!(result.usage_result, Some(Ok(1))));
+    }
 
     #[test]
     fn radial_completion_records_once_without_root_mutations() {
@@ -5745,7 +5813,7 @@ mod tests {
                 target: "tool.exe".into(),
                 args: None,
                 namespace: None,
-            }, association: None },
+            }, association: None, root_policy: RootLauncherPolicy::Legacy },
             query: "tool".into(),
             source: ActivationSource::Enter,
             settings: Settings {
@@ -5834,6 +5902,7 @@ mod tests {
                     target: r"C:\Data\Project".into(), args: Some(" ".into()), namespace: None,
                 },
                 association: Some(AssociationKind::SavedFolder),
+                root_policy: RootLauncherPolicy::Legacy,
             },
             query: " \t".into(),
             source: ActivationSource::Click,
@@ -5873,7 +5942,7 @@ mod tests {
                 target: "tool.exe".into(),
                 args: Some("--arg".into()),
                 namespace: None,
-            }, association: None },
+            }, association: None, root_policy: RootLauncherPolicy::Legacy },
             query: "tool".into(),
             source: ActivationSource::Click,
             settings: Settings {

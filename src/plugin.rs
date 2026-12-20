@@ -1675,6 +1675,19 @@ pub fn search_filtered_plugins_with_origin<'a>(
     )
 }
 
+/// Query routing without invoking a provider. Consumers that need a terminal
+/// result must account for every admitted provider before ranking any rows.
+pub fn plugin_admitted_for_search(
+    plugin: &dyn Plugin,
+    query: &str,
+    enabled_plugins: Option<&HashSet<String>>,
+    enabled_caps: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> bool {
+    let (filtered, _) = split_action_filters(query);
+    let plan = plugin_query_plan(plugin, query, &filtered);
+    plugin_matches_search(plugin, plan.query_head, enabled_plugins, enabled_caps)
+}
+
 fn search_filtered_plugins_mapped<'a, R>(
     plugins: impl IntoIterator<Item = &'a dyn Plugin>,
     query: &str,

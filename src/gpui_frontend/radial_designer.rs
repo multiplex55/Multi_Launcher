@@ -6,6 +6,8 @@ use multi_launcher::radial::authoring::{
 };
 use multi_launcher::radial::model::{ActionBinding, CellContent, Control, DynamicSource, InteractionMode, LayoutKind, QueryRunMode, RadialDocument, SubmenuPresentation};
 
+mod appearance;
+
 pub(super) struct Designer {
     root: WeakEntity<RootWindow>,
     client: AuthoringClient,
@@ -21,6 +23,9 @@ pub(super) struct Designer {
     skins: bool,
     retired: bool,
     status: Option<String>,
+    style_input: Entity<InputState>,
+    style_field: Option<appearance::FieldSelection>,
+    style_picker: Option<Arc<()>>,
 }
 
 impl Designer {
@@ -36,7 +41,8 @@ impl Designer {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None }
+        let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -70,7 +76,7 @@ impl Designer {
             changed |= self.session.accept_reply(reply);
         }
         if changed { cx.notify(); }
-        !self.session.is_closed()
+        !self.session.is_closed() || self.style_picker.is_some()
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
@@ -86,7 +92,12 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.skins && !self.apply_name(cx) { return; }
+        if self.style_picker.is_some() {
+            self.status = Some("Wait for the media picker to finish.".into());
+            cx.notify();
+            return;
+        }
+        if !self.apply_name(cx) { return; }
         match self.session.close_decision() {
             CloseDecision::AwaitingRequest => self.status = Some("Wait for the current operation to finish.".into()),
             CloseDecision::PromptDirty => self.prompt_close = true,
@@ -96,7 +107,7 @@ impl Designer {
     }
 
     fn discard_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.pending_request.is_some() { return; }
+        if self.session.pending_request.is_some() || self.style_picker.is_some() { return; }
         match self.session.request_commit(CommitDisposition::RevertAppliedAndClose) {
             Err(authoring::AuthoringError::NothingToRevert) => {
                 self.retire(cx);
@@ -110,7 +121,7 @@ impl Designer {
     }
 
     fn select(&mut self, selection: StableSelection, name: String, skins: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.skins && !self.apply_name(cx) { return; }
+        if !self.apply_name(cx) { return; }
         self.session.select(Some(selection));
         self.skins = skins;
         let name = match self.session.selection.as_ref() {
@@ -162,7 +173,12 @@ impl Designer {
     }
 
     fn commit(&mut self, disposition: CommitDisposition, cx: &mut Context<Self>) {
-        if !self.skins && !self.apply_name(cx) { return; }
+        if self.style_picker.is_some() {
+            self.status = Some("Wait for the media picker to finish.".into());
+            cx.notify();
+            return;
+        }
+        if !self.apply_name(cx) { return; }
         let request = self.session.request_commit(disposition);
         self.send(request);
         cx.notify();
@@ -175,6 +191,7 @@ impl Designer {
         let name = self.name.read(cx).value().to_string();
         let current = match self.session.selection.as_ref() {
             Some(StableSelection::Menu(id)) => self.session.draft.menus.iter().find(|menu| &menu.id == id).map(|menu| &menu.name),
+            Some(StableSelection::Skin(id)) => self.session.draft.skins.iter().find(|skin| &skin.id == id).map(|skin| &skin.name),
             Some(StableSelection::Cell { menu_id, ring_id, cell_id }) => self.session.draft.menus.iter()
                 .find(|menu| &menu.id == menu_id).and_then(|menu| menu.rings.iter().find(|ring| &ring.id == ring_id))
                 .and_then(|ring| ring.cells.iter().find(|cell| &cell.id == cell_id)).map(|cell| &cell.label),
@@ -182,17 +199,18 @@ impl Designer {
         };
         if current.is_none_or(|current| current == &name) { return true; }
         let result = match self.session.selection.clone() {
-            Some(StableSelection::Menu(id)) => authoring::menu::rename_menu(&mut self.session, id, name, EditPhase::End),
+            Some(StableSelection::Menu(id)) => authoring::menu::rename_menu(&mut self.session, id, name, EditPhase::End).map_err(|error| format!("{error:?}")),
+            Some(StableSelection::Skin(id)) => authoring::skin::rename_skin(&mut self.session, &id, name, EditPhase::End),
             Some(StableSelection::Cell { menu_id, ring_id, cell_id }) => authoring::menu::set_cell_label(
                 &mut self.session, &menu_id, &ring_id, &cell_id, name, EditPhase::End,
-            ),
+            ).map_err(|error| format!("{error:?}")),
             _ => return true,
         };
         let success = result.is_ok();
         if success {
             self.name_receipt = self.session.selection.clone().map(|selection| (selection, self.session.generation));
         }
-        self.status = result.err().map(|error| format!("{error:?}"));
+        self.status = result.err();
         cx.notify();
         success
     }
@@ -227,10 +245,22 @@ fn name_receipt_current(session: &RadialAuthoringSession, receipt: Option<&(Stab
 
 impl Render for Designer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.session.is_initial_snapshot_pending() {
+            if self.skins && !matches!(self.session.selection, Some(StableSelection::Skin(_))) {
+                let skin = self.session.draft.skins.first().map(|skin| StableSelection::Skin(skin.id.clone()));
+                self.session.select(skin);
+            } else if !self.skins && matches!(self.session.selection, Some(StableSelection::Skin(_))) {
+                let menu = self.session.draft.menus.iter()
+                    .find(|menu| menu.id == self.session.draft.default_menu_id)
+                    .map(|menu| StableSelection::Menu(menu.id.clone()));
+                self.session.select(menu);
+            }
+        }
         let receipt = self.session.selection.clone().map(|selection| (selection, self.session.generation));
         if self.name_receipt != receipt {
             let name = match self.session.selection.as_ref() {
                 Some(StableSelection::Menu(id)) => self.session.draft.menus.iter().find(|menu| &menu.id == id).map(|menu| menu.name.clone()),
+                Some(StableSelection::Skin(id)) => self.session.draft.skins.iter().find(|skin| &skin.id == id).map(|skin| skin.name.clone()),
                 Some(StableSelection::Cell { menu_id, ring_id, cell_id }) => self.session.draft.menus.iter()
                     .find(|menu| &menu.id == menu_id).and_then(|menu| menu.rings.iter().find(|ring| &ring.id == ring_id))
                     .and_then(|ring| ring.cells.iter().find(|cell| &cell.id == cell_id)).map(|cell| cell.label.clone()),
@@ -242,7 +272,7 @@ impl Render for Designer {
         if self.property_receipt != self.session.selection.clone().map(|selection| (selection, self.session.generation)) {
             self.refresh_property_fields(window, cx);
         }
-        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none();
+        let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none();
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
@@ -286,6 +316,9 @@ impl Render for Designer {
             }
         }
         panel = panel.child(tree);
+        if ready && self.skins {
+            panel = panel.child(self.appearance_panel(window, cx));
+        }
         if ready && !self.skins {
             let menu_id = match self.session.selection.as_ref() {
                 Some(StableSelection::Menu(id)) => Some(id),
@@ -293,6 +326,7 @@ impl Render for Designer {
                 _ => None,
             };
             if let Some(menu) = menu_id.and_then(|id| self.session.draft.menus.iter().find(|menu| &menu.id == id)) {
+                panel = panel.child(self.skin_assignment(menu.id.clone(), cx));
                 let extent = menu.rings.iter().map(|ring| ring.radius + ring.cell_radius).fold(1.0_f32, f32::max);
                 let scale = 112.0 / extent;
                 let mut canvas = div().id("radial-menu-canvas").relative().w(px(250.)).h(px(250.)).border_1().rounded_full();
@@ -314,6 +348,7 @@ impl Render for Designer {
                 }
                 panel = panel.child(canvas);
             }
+            panel = panel.child(self.appearance_panel(window, cx));
             panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))
                 .child(Button::new("apply-name").label("Update name").on_click(cx.listener(|view, _, _, cx| { view.apply_name(cx); })));
             if let Some(StableSelection::Menu(id)) = self.session.selection.clone() {

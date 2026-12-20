@@ -98,3 +98,11 @@ Retained sources now project favorites, recent, clipboard, snippets, notes, macr
 
 Checked window, clipboard and plain/automatic snippet copy routes retain source identity and record shared command outcomes once. Static review cleared hidden-launcher dispatch, catalog receipt and history handling findings. The retained Designer supports stable-ID menu, ring and cell editing and shared persistence with guarded navigation and close. Property buffers bind to selection and generation. Focused verification is pending. Prompted snippets, macro and note dispatch, ExecuteFirst, full skin/resource and action selection, native preview and acceptance remain pending.
 Focused Nextest passed 205/205 after Designer compilation corrections. Native acceptance remains pending. [Receipt](../VALIDATION_LOG.md#radial-designer-and-checked-dispatch)
+
+## Skin authoring and automatic query resolution
+
+G20 shares skin editing operations with the legacy editor. GPUI supports skin creation, duplication, guarded deletion, assignment, inherited style editing and managed asset import. Picker ownership guards closure and commit. Static review cleared parent-style resolution and picker lifetime findings.
+
+ExecuteFirst resolves terminal local and stateless web searches while preserving ordinary launcher state. It freezes the first result and revalidates its identity. Default queries can fall back to manual search until retained and asynchronous provider adapters are implemented. Package workflows, audio, preview, prompted snippets, macro and note dispatch remain open. Focused verification is running. Native, visual and formal acceptance remain pending.
+
+Focused Nextest passed 277/277 after compilation corrections. [Receipt](../VALIDATION_LOG.md#radial-skin-authoring-and-terminal-query-resolution) records the command and results. Native acceptance and full provider coverage remain pending.

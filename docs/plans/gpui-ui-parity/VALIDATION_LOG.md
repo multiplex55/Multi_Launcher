@@ -5584,3 +5584,11 @@ Static review cleared the nested filename exception and paired clipboard and win
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::authoring) | test(radial::dynamic) | test(dashboard::clipboard_history) | test(external_launch) | test(folder_authoring) | test(window_catalog) | test(gpui_frontend::invocation)'`
 
 Initial exit 101 reported six Designer E0308 errors involving owned rename_menu IDs and view.update return types. After correction, 205/205 passed, 11333 skipped across 3 binaries. Build 7m18s, tests 14.661s, run 273de30c-0d22-4612-8eb2-4010089c8789, exit 0 with explicit marker in gpui-radial-designer-dispatch-verification-fixed.log. Native and visual acceptance remain pending.
+
+## Radial skin authoring and terminal query resolution
+
+Focused Nextest passed 277/277 across 3 binaries, with 11,269 skipped. Build took 14m13s and tests took 19.663s. Run ID 4514563e-8ac8-4bda-8bc5-55279fc43d0a. Exit 0 was recorded by VERIFY_EXIT in gpui-radial-skin-query-verification-final.log.
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(skin_editor) | test(asset_picker) | test(radial_runtime) | test(radial::controller) | test(actions::search) | test(external_launch) | test(plugin::)'
+
+The first build exited 101 for E0283 in appearance.rs:200 and E0308 in radial_designer.rs:203. The second exited 101 for E0599 because MenuEditError lacks Display at lines 202 and 206. The conversion, result types and error formatting were corrected before the passing run. Native, visual and formal acceptance and retained/asynchronous provider coverage remain pending.
