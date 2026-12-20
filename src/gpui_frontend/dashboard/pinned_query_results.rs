@@ -10,6 +10,7 @@ use multi_launcher::plugins::bookmarks::{self, BookmarkEntry};
 use multi_launcher::plugins::folders::{self, FolderEntry};
 use multi_launcher::plugins::omni_search::OmniSource;
 use std::time::Instant;
+use super::super::search_providers;
 
 /// A result card's full typed settings are part of its publication authority.
 /// Query List admits only explicitly routed documents or Folders, never Fill.
@@ -138,6 +139,11 @@ enum Engine {
     OmniApps(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
     Bookmarks(Arc<bookmarks::BookmarksPlugin>),
+    Notes {
+        owner: Arc<search_providers::QuickNotesBare>,
+        todos: search_providers::TodoOwnerSlot,
+        query: String,
+    },
     Unavailable,
 }
 
@@ -147,6 +153,7 @@ enum Stamp {
     Unavailable,
     Folders(u64),
     Bookmarks(u64),
+    Notes(u64, bool, bool, bool, Option<u64>),
     OmniApps {
         catalog: (u64, u64),
         generation: u64,
@@ -209,6 +216,13 @@ impl Provider {
                 .unwrap_or(Engine::Unavailable),
             "omni_search" => Engine::Omni(providers.omni.clone()),
             "bookmarks" => providers.pinned_bookmarks().map(Engine::Bookmarks).unwrap_or(Engine::Unavailable),
+            "notes" => providers.pinned_notes()
+                .map(|notes| Engine::Notes {
+                    owner: Arc::new(notes),
+                    todos: root.todo_owner.clone(),
+                    query: multi_launcher::common::query::split_action_filters(cfg.query()).0.trim().to_owned(),
+                })
+                .unwrap_or(Engine::Unavailable),
             "folders" => providers
                 .pinned_folders()
                 .map(Engine::Folders)
@@ -232,6 +246,10 @@ impl Provider {
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
             Engine::Bookmarks(_) => Stamp::Bookmarks(self.watch.bookmarks_revision.load(Ordering::Acquire)),
+            Engine::Notes { owner, todos, query } => {
+                let (version, backlinks, aliases, templates, todo_generation) = owner.pinned_stamp(query, todos);
+                Stamp::Notes(version, backlinks, aliases, templates, todo_generation)
+            },
             Engine::OmniApps(apps) => {
                 if !apps.authority.load(Ordering::Acquire) || !apps.owner.settings().include_apps {
                     return Stamp::Unavailable;
@@ -291,6 +309,7 @@ impl Provider {
         // conceal a changed label even before the catalog watcher catches up.
         let mut folders = None;
         let mut bookmarks = None;
+        let mut notes = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::OmniApps(apps)
@@ -318,6 +337,21 @@ impl Provider {
                     };
                     Ok((rows, None))
                 }
+                Engine::Notes { owner, todos, .. } if id == "notes" => {
+                    let mut owner = owner.fork_pinned();
+                    if !owner.prepare_pinned_relationship(query, todos) {
+                        return Err("Notes relationship results are unavailable.");
+                    }
+                    let rows = owner.search(query);
+                    if config.click() == ClickBehavior::RunAction {
+                        for action in &rows {
+                            if let Some(source) = owner.pinned_source(query, action) {
+                                notes.push((action.clone(), source));
+                            }
+                        }
+                    }
+                    Ok((rows, None))
+                }
                 Engine::Folders(owner) if owner.name() == id => {
                     let rows = if config.click() == ClickBehavior::RunAction {
                         let (rows, page) = owner.search_with_folder_page(query);
@@ -343,6 +377,10 @@ impl Provider {
                     .map(RowSource::Omni)
                     .or_else(|| direct_folder_source(folders.as_ref()?, &action))
                     .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
+                let source = source.or_else(|| {
+                    let (_, (version, note)) = notes.iter().find(|(row, _)| row == &action)?;
+                    Some(RowSource::Note { version: *version, note: note.clone() })
+                });
                 if let Engine::OmniApps(apps) = &self.engine {
                     let RowSource::Omni(issued) = source.as_ref()? else {
                         return None;
@@ -371,6 +409,10 @@ impl Provider {
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     Omni(OmniSource),
+    Note {
+        version: u64,
+        note: Arc<multi_launcher::plugins::note::Note>,
+    },
     Bookmark {
         page: Arc<[BookmarkEntry]>,
         command: ExternalCommand,
@@ -754,6 +796,7 @@ impl Origin {
             && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
                 || self.bookmark_command().is_some()
+                || self.note_source().is_some()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -823,6 +866,19 @@ impl Origin {
             && matches!(self.publication.provider.engine, Engine::Bookmarks(_))
             && matches!(self.publication.stamp, Stamp::Bookmarks(_)))
         .then_some(command)
+    }
+
+    pub(in crate::gpui_frontend) fn note_source(&self) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
+        let RowSource::Note { version, note } = self.row.source.as_ref()? else {
+            return None;
+        };
+        (self.published_row()
+            && self.scope.config.engine() == Some("notes")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && matches!(self.publication.provider.engine, Engine::Notes { .. })
+            && matches!(self.publication.stamp, Stamp::Notes(current, ..) if current == *version)
+            && multi_launcher::plugins::note::note_version() == *version)
+        .then(|| (*version, note.clone()))
     }
 
     pub(in crate::gpui_frontend) fn bookmark_handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
@@ -1253,6 +1309,14 @@ impl RootWindow {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
                 } else if let Some(command) = origin.bookmark_command().cloned() {
                     self.start_dashboard_pinned_bookmark(command, origin, window, cx);
+                } else if let Some((version, note)) = origin.note_source() {
+                    self.open_checked_note(
+                        note.as_ref().clone(),
+                        version,
+                        super::super::note_editor::OpenOrigin::PinnedDashboard { source: origin },
+                        window,
+                        cx,
+                    );
                 } else if let Some(command) = origin.document(self) {
                     self.start_dashboard_document(
                         command,

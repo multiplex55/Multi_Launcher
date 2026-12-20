@@ -579,6 +579,9 @@ impl Editor {
         if enabled("bookmarks") && root.search_catalog.providers.pinned_bookmarks().is_some() {
             choices.push("bookmarks".to_owned());
         }
+        if enabled("notes") && root.search_catalog.providers.pinned_notes().is_some() {
+            choices.push("notes".to_owned());
+        }
         if enabled("omni_search") {
             choices.push("omni_search".to_owned());
         }

@@ -649,6 +649,58 @@ fn template_list_name(action: &Action) -> Option<String> {
 }
 
 impl QuickNotesBare {
+    pub(super) fn fork_pinned(&self) -> Self {
+        Self {
+            features: self.features.clone(),
+            owner: self.owner.clone(),
+            snapshots: self.snapshots.clone(),
+            ..Default::default()
+        }
+    }
+    pub(super) fn pinned_stamp(&self, query: &str, slot: &TodoOwnerSlot) -> (u64, bool, bool, bool, Option<u64>) {
+        let todos = (self.features.backlinks_enabled && note_mentions_query(query))
+            .then(|| MentionTodos::checked(slot).map(|(_, snapshot)| snapshot.generation))
+            .flatten();
+        (multi_launcher::plugins::note::note_version(), self.features.backlinks_enabled,
+            self.features.aliases_enabled, self.features.templates_enabled, todos)
+    }
+
+    pub(super) fn prepare_pinned_relationship(&mut self, query: &str, slot: &TodoOwnerSlot) -> bool {
+        if !note_relationship_query(query) {
+            return true;
+        }
+        let request = NoteRelationshipRequest {
+            query: query.to_owned(),
+            enabled: self.features.backlinks_enabled,
+            todos: (self.features.backlinks_enabled && note_mentions_query(query)).then(|| MentionTodos {
+                slot: slot.clone(),
+                checked: MentionTodos::checked(slot),
+            }),
+        };
+        self.relationship = request.project();
+        self.current_relationship(query).is_some()
+    }
+
+    pub(super) fn pinned_source(&self, query: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
+        if note_relationship_query(query) {
+            self.current_relationship(query)?;
+        }
+        let projection = self.projected.lock().ok()?;
+        let (projected_query, version, rows) = projection.as_ref()?;
+        if projected_query != query || *version != multi_launcher::plugins::note::note_version() {
+            return None;
+        }
+        let mut matches = rows.get(&action.action)?.iter().filter(|(row, _)| row == action);
+        let (_, note) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let command = multi_launcher::commands::parse_action(action).ok()?;
+        if !matches!(command, multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::Open { ref slug }) if slug == &note.slug) {
+            return None;
+        }
+        Some((*version, note.clone()))
+    }
     fn current_relationship(&self, effective: &str) -> Option<&NoteRelationshipProjection> {
         self.relationship.as_ref().filter(|projection| projection.query == effective
             && projection.enabled == self.features.backlinks_enabled
@@ -1325,6 +1377,12 @@ impl InstalledLauncherProviders {
     #[cfg(test)]
     pub(super) fn test_without_persisted_providers() -> Self {
         Self::with_providers(None, None, false, Default::default())
+    }
+
+    /// Keep dashboard projections separate from the launcher's mutable search rows.
+    pub(super) fn pinned_notes(&self) -> Option<QuickNotesBare> {
+        self.quick_notes.owner.lock().ok()?.as_ref()?;
+        Some(self.quick_notes.fork_pinned())
     }
 
     pub(super) fn pinned_bookmarks(&self) -> Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>> {
@@ -2083,12 +2141,28 @@ mod tests {
         let rows = provider.search("note search needle");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "note:open:alpha");
+        let (version, note) = provider.pinned_source("note search needle", &rows[0]).unwrap();
+        assert_eq!(version, multi_launcher::plugins::note::note_version());
+        assert_eq!(note.slug, "alpha");
+        assert!(provider.pinned_source("note search other", &rows[0]).is_none());
+        let mut forged_open = rows[0].clone();
+        forged_open.label.push('!');
+        assert!(provider.pinned_source("note search needle", &forged_open).is_none());
+        {
+            let mut projection = provider.projected.lock().unwrap();
+            let (_, _, projected) = projection.as_mut().unwrap();
+            let matches = projected.get_mut(&rows[0].action).unwrap();
+            matches.push(matches[0].clone());
+        }
+        assert!(provider.pinned_source("note search needle", &rows[0]).is_none(),
+            "duplicate projected rows cannot authorize a pinned note");
         assert!(provider
             .commands()
             .contains(&multi_launcher::plugins::note::note_remove_command_action()));
         let remove_rows = provider.search("note rm Alpha");
         assert_eq!(remove_rows.len(), 1);
         assert_eq!(remove_rows[0].action, "note:remove:alpha");
+        assert!(provider.pinned_source("note rm Alpha", &remove_rows[0]).is_none());
         let (remove_version, remove_note) = provider
             .note_remove_source("note rm Alpha", &remove_rows[0])
             .expect("the exact installed Remove row is bound to its Notes snapshot");

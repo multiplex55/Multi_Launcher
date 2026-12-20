@@ -1,5 +1,8 @@
 # GPUI parity continuation status
 
+## Current checkpoint
+
+Base `3fe159f92`. Direct pinned Dashboard Notes now uses isolated search projections with checked Open authority and feature, note and Todo stamps. Backlinks and mentions use the shared relationship projection. Search/Replace now exposes regex, case sensitivity, capture substitution and advanced filters through the shared preview engine. Independent reviews cleared both slices. Focused Nextest passed 49/49. Native interaction and visual checks remain pending. See [verification](VALIDATION_LOG.md#dashboard-notes-and-searchreplace-modes).
 ## Current continuation
 
 GitLab and the local branch matched at `7f7b83024f79950fd7ecf60f2b6f15f692816963` before current changes. Batch Rename now retains its journal and Activity Center across pane lifetime, with frozen mount/revision-bound confirmation and shared guarded Apply/Undo/Recovery. Escape dismisses confirmation. Disposable hosted tests passed for stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Checked native host integration is implemented. Native Pop Out/Dock replay remains pending.

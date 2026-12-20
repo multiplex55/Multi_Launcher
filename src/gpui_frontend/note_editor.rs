@@ -199,6 +199,9 @@ pub(super) enum OpenOrigin {
     Dashboard {
         source: super::dashboard::RecentNoteOrigin,
     },
+    PinnedDashboard {
+        source: super::dashboard::PinnedResultOrigin,
+    },
 }
 
 #[derive(Clone)]
@@ -6996,7 +6999,7 @@ impl RootWindow {
                             })
                     })
             }
-            OpenOrigin::Dashboard { .. } => true,
+            OpenOrigin::Dashboard { .. } | OpenOrigin::PinnedDashboard { .. } => true,
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
             | OpenOrigin::QuickNative { .. } => {
@@ -7340,6 +7343,9 @@ impl RootWindow {
             || !self.note_origin_enabled(&origin, &expected, version)
             || matches!(&origin, OpenOrigin::Dashboard { source }
                 if !self.dashboard_recent_note_current(source, &expected, version, window, cx))
+            || matches!(&origin, OpenOrigin::PinnedDashboard { source }
+                if !source.current(self, window, cx)
+                    || !source.note_source().is_some_and(|(current, note)| current == version && *note == expected))
         {
             return;
         }
@@ -7462,6 +7468,8 @@ impl RootWindow {
                         OpenOrigin::Dashboard { source } => root.dashboard_recent_note_current(
                             source, &expected, version, window, cx,
                         ),
+                        OpenOrigin::PinnedDashboard { source } => source.current(root, window, cx)
+                            && source.note_source().is_some_and(|(current, note)| current == version && *note == expected),
                     };
                     if !origin_current {
                         return;

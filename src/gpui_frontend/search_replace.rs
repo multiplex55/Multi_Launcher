@@ -75,6 +75,9 @@ struct Scope {
     root: Option<ExplicitDirectoryRoot>,
     recursive: bool,
     generation: u64,
+    regex: bool,
+    case_sensitive: bool,
+    filters: Option<SearchFilterSpec>,
 }
 
 impl Scope {
@@ -83,12 +86,13 @@ impl Scope {
             .root
             .clone()
             .ok_or("Choose an explicit folder before searching.")?;
-        let pattern = SearchPattern::compile(query, SearchPatternMode::Literal, false)
+        let mode = if self.regex { SearchPatternMode::RustRegex } else { SearchPatternMode::Literal };
+        let pattern = SearchPattern::compile(query, mode, self.case_sensitive)
             .map_err(|e| e.to_string())?;
-        let filters = SearchFilterSpec {
+        let filters = self.filters.clone().unwrap_or_else(|| SearchFilterSpec {
             include_extensions: EXTENSIONS.split(", ").map(str::to_owned).collect(),
             ..Default::default()
-        };
+        });
         self.generation = self.generation.saturating_add(1);
         TextSearchRequest::new(
             vec![root],
@@ -181,6 +185,7 @@ fn preview(
     result: &TextSearchResult,
     approved: &HashSet<MatchId>,
     text: String,
+    mode: ReplacementMode,
     revision: u64,
 ) -> Result<ReplacementCandidate, String> {
     let selected: Vec<_> = result
@@ -196,7 +201,7 @@ fn preview(
     }
     let spec = ReplacementSpec::new(
         text,
-        ReplacementMode::Literal,
+        mode,
         ReplacementRevision(revision),
     );
     let compiled = spec.compile(result.pattern()).map_err(|e| e.to_string())?;
@@ -215,7 +220,10 @@ pub(super) struct SearchReplaceView {
     scope: Scope,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    filter_inputs: [Entity<TextareaState>; 4],
+    replacement_captures: bool,
+    advanced: bool,
+    _subscriptions: Vec<Subscription>,
     picker: Option<Arc<AtomicBool>>,
     worker: Option<SearchCoordinator>,
     pending: Option<Rc<SearchTicket>>,
@@ -238,7 +246,13 @@ impl SearchReplaceView {
     ) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx));
         let replacement = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = [
+        let filter_inputs = [
+            cx.new(|cx| TextareaState::new(window, cx).default_value(EXTENSIONS)),
+            cx.new(|cx| TextareaState::new(window, cx)),
+            cx.new(|cx| TextareaState::new(window, cx)),
+            cx.new(|cx| TextareaState::new(window, cx)),
+        ];
+        let mut subscriptions = vec![
             cx.subscribe(&query, |view: &mut Self, _, event: &InputEvent, cx| {
                 if view.open && matches!(event, InputEvent::Change) {
                     view.invalidate("Search pattern changed. Run Search to refresh.");
@@ -254,6 +268,14 @@ impl SearchReplaceView {
                 },
             ),
         ];
+        for input in &filter_inputs {
+            subscriptions.push(cx.subscribe(input, |view: &mut Self, _, event: &InputEvent, cx| {
+                if view.open && matches!(event, InputEvent::Change) {
+                    view.invalidate("Search filters changed. Run Search to refresh.");
+                    cx.notify();
+                }
+            }));
+        }
         cx.on_release(|view, app| {
             view.retire();
             if let Some(worker) = view.worker.take() {
@@ -278,6 +300,9 @@ impl SearchReplaceView {
             scope: Default::default(),
             query,
             replacement,
+            filter_inputs,
+            replacement_captures: false,
+            advanced: false,
             _subscriptions: subscriptions,
             picker: None,
             worker: None,
@@ -444,6 +469,14 @@ impl SearchReplaceView {
         self.invalidate("Searching only the selected root…");
         cx.notify();
         let started = (|| -> Result<_, String> {
+            let values = self.filter_inputs.each_ref().map(|input| input.read(cx).value().to_string());
+            let lines = |value: &str| value.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+            self.scope.filters = Some(SearchFilterSpec {
+                include_extensions: values[0].split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+                include_path_globs: lines(&values[1]),
+                exclude_paths: lines(&values[2]).into_iter().map(std::path::PathBuf::from).collect(),
+                exclude_path_globs: lines(&values[3]),
+            });
             let request = self.scope.request(self.query.read(cx).value().as_str())?;
             if self.worker.is_none() {
                 self.worker = Some(SearchCoordinator::new().map_err(|e| e.to_string())?);
@@ -547,10 +580,11 @@ impl SearchReplaceView {
         let mount = self.mount;
         let revision = self.revision;
         let replacement = self.replacement.read(cx).value().to_string();
+        let mode = if self.replacement_captures { ReplacementMode::RustRegexCaptures } else { ReplacementMode::Literal };
         self.preview_running = true;
         let task = cx
             .background_executor()
-            .spawn(async move { preview(&result, &approved, replacement, revision) });
+            .spawn(async move { preview(&result, &approved, replacement, mode, revision) });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let outcome = task.await;
@@ -951,7 +985,10 @@ impl Render for SearchReplaceView {
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(Label::new(intro))
-            .child(Label::new("Search and Replace settings (1 filters active)"))
+            .child(Button::new("replace-advanced").label(if self.advanced { "Hide Advanced Filters" } else { "Advanced Filters" }).on_click(cx.listener(|view, _, _, cx| {
+                view.advanced = !view.advanced;
+                cx.notify();
+            })))
             .child(Label::new("Search for"))
             .child(
                 div()
@@ -959,7 +996,16 @@ impl Render for SearchReplaceView {
                     .flex_shrink_0()
                     .child(Input::new(&self.query).aria_label("Search pattern")),
             )
-            .child(Label::new("Literal · Case insensitive"))
+            .child(Button::new("replace-pattern-mode").label(if self.scope.regex { "Search mode: Rust regex" } else { "Search mode: Literal" }).on_click(cx.listener(|view, _, _, cx| {
+                view.scope.regex = !view.scope.regex;
+                view.invalidate("Search mode changed. Run Search to refresh.");
+                cx.notify();
+            })))
+            .child(Button::new("replace-case").label(if self.scope.case_sensitive { "Case sensitive: On" } else { "Case sensitive: Off" }).on_click(cx.listener(|view, _, _, cx| {
+                view.scope.case_sensitive = !view.scope.case_sensitive;
+                view.invalidate("Case sensitivity changed. Run Search to refresh.");
+                cx.notify();
+            })))
             .child(Label::new("Replace with"))
             .child(
                 div()
@@ -967,8 +1013,22 @@ impl Render for SearchReplaceView {
                     .flex_shrink_0()
                     .child(Input::new(&self.replacement).aria_label("Replacement text")),
             )
-            .child(Label::new("Literal replacement"))
-            .child(Label::new(format!("Supported extensions: {EXTENSIONS}")))
+            .child(Button::new("replace-replacement-mode").label(if self.replacement_captures { "Rust capture substitution" } else { "Literal replacement" }).on_click(cx.listener(|view, _, _, cx| {
+                view.replacement_captures = !view.replacement_captures;
+                view.request_preview(cx);
+            })))
+            .when(self.replacement_captures, |body| body.child(Label::new("Capture syntax: $1, ${name}, $$")))
+            .when(self.advanced, |mut body| {
+                for (input, label, hint) in [
+                    (&self.filter_inputs[0], "Extensions", "Comma separated; empty means all supported text extensions"),
+                    (&self.filter_inputs[1], "Include globs", "One root-relative path glob per line"),
+                    (&self.filter_inputs[2], "Exclude paths", "Root-relative file or folder paths, one per line"),
+                    (&self.filter_inputs[3], "Exclude globs", "One root-relative path glob per line"),
+                ] {
+                    body = body.child(Label::new(label)).child(Textarea::new(input).aria_label(label)).child(Label::new(hint));
+                }
+                body
+            })
             .child(Label::new(status))
             .when_some(self.error.clone(), |body, error| {
                 body.child(Label::new(error))
@@ -1408,7 +1468,7 @@ mod tests {
         assert!(!review.approve(0, 0, &second, true));
         assert!(review.approve(0, 1, &second, true));
         assert_eq!(review.inspected, Some(0));
-        let candidate = preview(&review.result, &review.approved, "$1".into(), 1).unwrap();
+        let candidate = preview(&review.result, &review.approved, "$1".into(), super::ReplacementMode::Literal, 1).unwrap();
         assert_eq!(
             candidate.selected_match_ids(),
             std::slice::from_ref(&second)
@@ -1421,5 +1481,51 @@ mod tests {
         assert!(review.approve(0, 1, &second, false));
         assert!(review.candidate.is_none() && review.approved.is_empty());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn search_replace_regex_filters_and_capture_preview_are_checked() {
+        use super::{ExplicitDirectoryRoot, ReplacementMode, Review, Scope, SearchCoordinator, SearchFilterSpec, preview};
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("direct.txt");
+        std::fs::write(&path, "Needle 42\r\nneedle 7\r\n").unwrap();
+        std::fs::write(temp.path().join("excluded.txt"), "Needle 9").unwrap();
+        let mut scope = Scope {
+            root: Some(ExplicitDirectoryRoot::new(temp.path().to_owned()).unwrap()),
+            regex: true,
+            case_sensitive: true,
+            filters: Some(SearchFilterSpec {
+                include_extensions: vec!["txt".into()],
+                exclude_paths: vec!["excluded.txt".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(scope.request("[").is_err());
+        let request = scope.request(r"Needle (\d+)").unwrap();
+        assert!(request.pattern().case_sensitive());
+        let worker = SearchCoordinator::new().unwrap();
+        let ticket = worker.submit(request).unwrap();
+        let start = Instant::now();
+        let result = loop {
+            if let Some(result) = ticket.try_recv().unwrap() {
+                break result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        worker.shutdown().unwrap();
+        let mut review = Review::accept(result, ticket.generation()).unwrap();
+        assert_eq!(review.result.matched_files().len(), 1);
+        let id = review.result.matched_files()[0].matches()[0].id().clone();
+        assert!(review.approve(0, 0, &id, true));
+        let candidate = preview(&review.result, &review.approved, "Value $1".into(), ReplacementMode::RustRegexCaptures, 1).unwrap();
+        assert_eq!(candidate.files()[0].output_bytes().as_ref(), b"Value 42\r\nneedle 7\r\n");
+        assert!(preview(&review.result, &review.approved, "$9".into(), ReplacementMode::RustRegexCaptures, 2).is_err());
+        assert!(review.approve(0, 0, &id, false));
+        assert!(review.candidate.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"Needle 42\r\nneedle 7\r\n");
     }
 }
