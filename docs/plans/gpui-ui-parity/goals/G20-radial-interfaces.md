@@ -124,3 +124,9 @@ The Designer embeds a static draft preview and owns a native preview lease. Prod
 Dynamic macro and note reveal checks source identity. Macro enablement is checked during projection, identity validation, dispatch and before and after preparation. Saved macro execution carries the external keyboard target captured at radial preparation through Reveal or direct execution. `KeyboardRun::capture_radial` rejects a missing target and does not consult an unrelated global reveal origin. Static re-review cleared the correction.
 
 Combined focused Nextest passed 357/357 after a test-only boxed Note Editor fixture correction and an elevated PDF filesystem check. Interactive embedded cascades, animation and live refresh, prompted snippets, remaining active asynchronous query owners, native focus and visual evidence, and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)
+
+### Interactive preview and prompted snippets
+
+Embedded preview uses shared navigation and composition for cascades, animation and live draft refresh. Paint receipts reject stale handlers and stable geometry preserves clicks across animation frames. Invalid and outside releases retire presses. Native preview and restart admission fence embedded input.
+
+Prompted and system-only snippets retain checked alias, command and snapshot identity through reveal and submission. The original external context and ordinary launcher state are preserved. Invocation receipts fence queued dispatch and copying through supersession, restart and native preview takeover. Independent review cleared corrections. The corrected combined rerun passed 483/483. Active asynchronous providers and native, visual and formal acceptance remain open. [Verification](../VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)

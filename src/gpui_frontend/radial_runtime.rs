@@ -28,6 +28,7 @@ use multi_launcher::{
         UniversalActionOperation, UniversalActionRegistry, action_ids,
     },
 };
+use multi_launcher::radial::dynamic::RuntimeTargetIdentity;
 use multi_launcher::{
     commands::{RadialCommand, RadialCommandHost, handlers::handle_radial},
     hotkey::launcher_invocation::LauncherInvocationService,
@@ -57,7 +58,7 @@ const FIRST_COMMAND: u64 = 1 << 63;
 enum Work {
     Prepare(RadialPrepareEnvelope),
     Resolve(DeferredResolutionEnvelope),
-    Dispatch(RadialDispatchRequest),
+    Dispatch(RadialDispatchRequest, Arc<dyn Fn() -> bool + Send + Sync>),
 }
 
 #[derive(Default)]
@@ -122,6 +123,7 @@ pub(super) struct Runtime {
     foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
     keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
     external: HashMap<InvocationId, (MenuId, InteractionMode, u64)>,
+    saved_invocation_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Runtime {
@@ -175,7 +177,19 @@ impl Runtime {
             foreground: None,
             keyboard_target: None,
             external: HashMap::new(),
+            saved_invocation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Retire any saved destination from an earlier radial invocation.
+    pub(super) fn invalidate_saved_invocation(&self) {
+        self.saved_invocation_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn saved_invocation_current(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let epoch = self.saved_invocation_epoch.clone();
+        let issued = epoch.load(std::sync::atomic::Ordering::Acquire);
+        Arc::new(move || epoch.load(std::sync::atomic::Ordering::Acquire) == issued)
     }
 
     pub(super) fn command(&mut self, command: &RadialCommand) -> Result<(), String> {
@@ -192,6 +206,7 @@ impl Runtime {
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), String> {
+        self.invalidate_saved_invocation();
         self.available = false;
         self.work.clear();
         self.lease = Lease::default();
@@ -222,6 +237,7 @@ impl Runtime {
                         error = Some(message);
                     }
                     if notice.cancellation == Some(LifecycleCancellation::HookFailure) {
+                        self.invalidate_saved_invocation();
                         hook_failed = true;
                         self.available = false;
                         self.work.clear();
@@ -286,6 +302,11 @@ impl Runtime {
             }
         }
         for intent in &intents {
+            if matches!(intent, InvocationIntent::OpenRadial { .. } | InvocationIntent::OpenExternalRadial { .. }
+                | InvocationIntent::ToggleDirectMenu { .. } | InvocationIntent::ToggleLegacyLauncher { .. }
+                | InvocationIntent::CancelRadialLifecycle { .. }) {
+                self.invalidate_saved_invocation();
+            }
             if let Some((id, menu, interaction, token)) =
                 crate::external_radial_lifecycle_metadata(intent, &self.document)
             {
@@ -377,6 +398,7 @@ impl Runtime {
                     error = Some(message);
                 }
                 E::PrepareRequested(envelope) => {
+                    self.invalidate_saved_invocation();
                     let request = &envelope.request;
                     self.lease = Lease {
                         current: Some((
@@ -393,7 +415,8 @@ impl Runtime {
                 }
                 E::DispatchRequested(request) => {
                     if self.lease.consume(&request) {
-                        self.work.push(Work::Dispatch(request));
+                        let current = self.saved_invocation_current();
+                        self.work.push(Work::Dispatch(request, current));
                     } else {
                         error = Some("Radial dispatch has no current native handoff.".into());
                     }
@@ -494,6 +517,25 @@ fn prepare(
                 effective_after_action(document, menu, policy),
                 query,
             );
+            // Persisted primary snippet bindings acquire the same invocation
+            // receipt as dynamic entries, including center and alternate cells.
+            if matches!(cell.binding, FrozenBinding::Stable(_))
+                && let Ok(resolved) = resolver.resolve(binding, &request.context, query)
+                && let ActionTarget::Snippet { alias } = &resolved.action.target
+                && resolved.action.id == action_ids::RESULT_EXECUTE
+                && let UniversalActionOperation::InvokePrimary(primary) = &resolved.action.operation
+                && primary.args.is_none()
+                && multi_launcher::plugins::snippets::decode_snippet_run_action(&primary.action).as_deref() == Some(alias.as_str())
+                && let Some(candidate) = snapshots.snippets.iter().find(|candidate|
+                    candidate.runtime_action.as_ref().is_some_and(|(target, action, id)|
+                        target == &resolved.action.target && action.action == primary.action
+                            && action.args == primary.args && id == &resolved.action.id))
+            {
+                if let Some((target, selected_action, action_id)) = candidate.runtime_action.clone() {
+                    cell.binding = FrozenBinding::Runtime { target, selected_action, action_id, identity: candidate.runtime_identity.clone() };
+                    cell.requirement = super::radial_saved_actions::requirement(&cell.binding, cell.requirement);
+                }
+            }
             if !catalog_receipt_matches(&cell.binding)
                 && resolver.resolve(binding, &request.context, query).ok()
                     .and_then(|resolved| operation(resolved.action.operation))
@@ -802,13 +844,16 @@ impl RootWindow {
         anyhow::ensure!(self.radial_runtime.document.revision == reveal.config
             && (reveal.current)() && self.radial_identity_current(&reveal.binding),
             "The radial saved target changed before the launcher opened.");
+        if let Some(snippet) = &reveal.snippet {
+            return self.start_radial_snippet_run(&reveal.binding, &reveal.command, snippet, reveal.current.clone(), window, cx);
+        }
         self.dispatch_radial_saved_action(&reveal.binding, &reveal.command, reveal.keyboard_target, reveal.current.clone(), window, cx)
     }
 
     fn dispatch_radial_catalog_action(
         &mut self, binding: &FrozenBinding, action: Action, command: Command, query: String,
         source: multi_launcher::commands::ActivationSource, permit: super::EffectPermit,
-        turn: &invocation::Turn, cx: &mut Context<Self>,
+        turn: &invocation::Turn, invocation_current: Arc<dyn Fn() -> bool + Send + Sync>, cx: &mut Context<Self>,
     ) {
         use multi_launcher::commands::{ClipboardCommand, StorageCommand, SystemCommand};
         use multi_launcher::radial::dynamic::RuntimeTargetIdentity;
@@ -816,7 +861,7 @@ impl RootWindow {
         let foreground = self.radial_runtime.foreground;
         let admission = self.restart_admission.clone();
         let turn = turn.clone();
-        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || turn.current() && !admission.is_fenced());
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current() && turn.current() && !admission.is_fenced());
         let preferences = self.external_launch_preferences.clone();
         let effect: Box<dyn FnOnce() -> Result<(), String> + Send> = match (target, identity, command) {
             (ActionTarget::Window { hwnd }, Some(RuntimeTargetIdentity::WindowNativeSnapshot { target, native, catalog_generation }), Command::System(SystemCommand::WindowSwitch(selected)))
@@ -866,7 +911,7 @@ impl RootWindow {
                     Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
                 })
             }
-            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version }), Command::Storage(StorageCommand::SnippetRun(selected)))
+            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version, .. }), Command::Storage(StorageCommand::SnippetRun(selected)))
                 if *alias == selected => {
                 let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
                 let snapshot = owner.snapshot();
@@ -1066,7 +1111,8 @@ impl RootWindow {
                         let _ = envelope.wake.send(());
                     }
                 }
-                Work::Dispatch(mut request) => {
+                Work::Dispatch(mut request, invocation_current) => {
+                    if !invocation_current() { continue; }
                     let mut query_row = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
@@ -1114,22 +1160,26 @@ impl RootWindow {
                         continue;
                     }
                     match dispatch_command(&request, &resolver) {
-                        Some((_, command)) if matches!(&request.binding, FrozenBinding::Runtime {
+                        Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
                             target: ActionTarget::MkMacro { .. } | ActionTarget::Note { .. }, ..
+                        } | FrozenBinding::Runtime {
+                            target: ActionTarget::Snippet { .. }, identity: Some(RuntimeTargetIdentity::SnippetSnapshot { requires_launcher: true, .. }), ..
                         }) => {
                             let turn = turn.clone();
                             let admission = self.restart_admission.clone();
+                            let invocation_current = invocation_current.clone();
                             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
-                                turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced());
+                                invocation_current() && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced());
                             if let Err(error) = self.queue_radial_saved_action(
                                 request.binding, command, current, permit, self.radial_runtime.foreground,
-                                self.radial_runtime.keyboard_target, self.radial_runtime.document.revision, window, cx,
+                                self.radial_runtime.keyboard_target, action, request.history_query, request.source,
+                                self.radial_runtime.document.revision, window, cx,
                             ) { self.launcher_search_error = Some(error.to_string()); cx.notify(); }
                         }
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {
                             target: ActionTarget::Window { .. } | ActionTarget::ClipboardEntry { .. } | ActionTarget::Snippet { .. }, ..
                         }) => {
-                            self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, turn, cx);
+                            self.dispatch_radial_catalog_action(&request.binding, action, command, request.history_query, request.source, permit, turn, invocation_current, cx);
                         }
                         Some((action, Command::External(command))) => {
                             let root_policy = external_root_policy(&request);
@@ -1305,6 +1355,7 @@ impl RadialCommandHost for Runtime {
             self.pending.pop();
             return Err("Radial runtime has stopped.".into());
         }
+        self.invalidate_saved_invocation();
         Ok(())
     }
 
@@ -1353,7 +1404,7 @@ mod tests {
         };
         assert!(!catalog_receipt_matches(&binding));
         if let FrozenBinding::Runtime { identity, .. } = &mut binding {
-            *identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: 4 });
+            *identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: 4, requires_launcher: false });
         }
         assert!(catalog_receipt_matches(&binding));
         assert!(!catalog_receipt_matches(&FrozenBinding::Informational));
@@ -1544,11 +1595,21 @@ mod tests {
             foreground: None,
             keyboard_target: None,
             external: HashMap::new(),
+            saved_invocation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
+        let old_invocation = runtime.saved_invocation_current();
+        assert!(old_invocation());
+        runtime.work.push(Work::Dispatch(dispatch(), old_invocation.clone()));
         runtime.command(&RadialCommand::ShowDefault).unwrap();
+        assert!(!old_invocation(), "a new request retires the prior prompt before preparation");
+        let Some(Work::Dispatch(_, queued_current)) = runtime.work.pop() else { panic!("queued dispatch"); };
+        assert!(!queued_current(), "a queued dispatch retains its original invocation receipt");
+        let next_invocation = runtime.saved_invocation_current();
+        assert!(next_invocation());
         runtime
             .command(&RadialCommand::Show(default_menu.as_str().into()))
             .unwrap();
+        assert!(!next_invocation(), "a second request retires the preceding invocation");
         runtime.command(&RadialCommand::Close).unwrap();
         assert!(
             runtime

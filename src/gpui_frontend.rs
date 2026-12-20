@@ -11000,6 +11000,7 @@ impl RootWindow {
             cx.notify();
             return false;
         }
+        self.radial_runtime.invalidate_saved_invocation();
 
         let workspace_draft = self.multi_manager_restart_draft(cx);
         let snapshot = match self.capture_restart_snapshot(workspace_draft.is_some(), cx) {

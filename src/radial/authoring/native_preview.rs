@@ -1895,7 +1895,7 @@ fn active_cell_role(
     }
 }
 
-fn cell_role(
+pub fn cell_role(
     document: &RadialDocument,
     menu_id: &MenuId,
     cell_id: &CellId,
@@ -2004,7 +2004,7 @@ fn control_role(control: crate::radial::model::Control) -> CellRole {
     }
 }
 
-fn submenu_target(document: &RadialDocument, menu_id: &MenuId, cell_id: &CellId) -> Option<MenuId> {
+pub fn submenu_target(document: &RadialDocument, menu_id: &MenuId, cell_id: &CellId) -> Option<MenuId> {
     document
         .menus
         .iter()

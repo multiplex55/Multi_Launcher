@@ -5622,3 +5622,13 @@ Initial combined run 155508f-45a9-4bb3-9eb5-b0799c3bdfa7 passed 355/357 with 11
 The isolated PDF test passed 1/1 outside the sandbox in dd313ac2-1e2f-44a6-9701-f2d4ca65f5bb with unchanged PDF source. The Note Editor test reused the boxed fixture. Targeted run 5c231b0a-488b-4b6c-bc0b-9630ac22abaa passed 1/1 with 11,562 skipped, build 8m03s, tests 1.809s, exit 0. Log gpui-radial-preview-note-stack-verification.log. The detached filter matched no tests.
 
 The original combined command outside the sandbox passed 357/357 with 11,206 skipped. Run 2e2b909d-a010-45cb-8316-416098e46002, build 1.45s, tests 24.653s, exit 0. Log gpui-radial-preview-saved-action-verification-repaired.log. Native, visual and formal acceptance remain pending.
+
+## Interactive radial preview and prompted snippets
+
+Independent review cleared the preview input, animation and invocation receipt corrections. The initial combined builds exited 101 due to the Command type import and signature.
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(radial_saved_actions) | test(radial_runtime) | test(radial::dynamic) | test(radial::session) | test(radial::compositor) | test(radial::preparation) | test(external_launch) | test(active_window) | test(snippet) | test(gpui_frontend::invocation)'
+
+Run a8527148-d80a-4545-ad30-236306f022a6 passed 482/483, with 11,088 skipped. Build 7m33s, tests 37.487s, exit 100. Log gpui-radial-interactive-snippet-verification-final.log. The sole failure was the Note Panel oracle expecting a historical UTF-8 panic. Its assertion now checks the exact safe output from the existing shared implementation. The correction passed static review. The broad rerun in gpui-radial-interactive-snippet-verification-oracle-fixed.log passed 483/483 with 11,088 skipped. Run 4ac8252f-51ce-4b63-93a6-f9264d1dd778, build 5m50s, tests 36.539s, exit 0 with VERIFY_EXIT.
+
+Native, visual and formal acceptance and remaining asynchronous provider integration remain pending.

@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Interactive radial preview and prompted snippets
+
+G20 implements embedded cascade navigation, animated media and live draft refresh using the shared reducer and compositor. Paint receipts fence stale handlers while stable interaction geometry permits clicks across animation frames. Admission and mouse release handling retire stale input. Prompted and system-only snippets use checked identity and the original external context. Invocation receipts guard queued dispatch, prompt submission and copying through restart and native preview takeover.
+
+Independent review cleared the corrections. The corrected broad verification passed 483/483. Active asynchronous query owners, native focus, visual evidence and formal acceptance remain pending. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)
+
 ## Radial draft preview and saved actions
 
 G20 adds embedded static draft preview and a guarded native preview lease. An early native update failure retires only the exact live lease with a strictly newer sequence before failure clears frontend exclusivity. Production invocation is suppressed during native preview. Checked dynamic macro and note reveal uses source identity, with macro enablement checked through preparation and dispatch. Saved macro execution carries the exact external keyboard target captured at radial preparation through reveal or direct dispatch; missing targets are rejected. Static re-review cleared both corrections.

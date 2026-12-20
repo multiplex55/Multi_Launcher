@@ -91,6 +91,7 @@ impl Designer {
 
     fn retire(&mut self, cx: &mut Context<Self>) {
         if self.retired { return; }
+        self.retire_embedded_preview();
         self.retired = true;
         self.stop_package_audition();
         self.client.release_resources(self.session.editor_session());
@@ -113,6 +114,7 @@ impl Designer {
             cx.notify();
             return;
         }
+        self.retire_embedded_preview();
         if !self.apply_name(cx) { return; }
         match self.session.close_decision() {
             CloseDecision::AwaitingRequest => self.status = Some("Wait for the current operation to finish.".into()),

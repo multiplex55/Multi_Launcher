@@ -1,9 +1,108 @@
 use super::*;
 use multi_launcher::radial::{
-    geometry::{PhysicalPoint, PhysicalRect, ScaleFactor},
-    model::{CellId, MenuId, SkinId},
+    geometry::{LogicalPoint, LogicalRect, PhysicalPoint, PhysicalRect, ScaleFactor, CascadeDirection, cascade_placement_with_direction},
+    model::{CellId, MenuId, SkinId, SessionId, InvocationId, SubmenuPresentation},
+    preparation::{PreparedFrameInput, PreparedPlacement, PreviewPlacement, ensure_preview_center_back},
+    render::{SceneLayer, InputOwner, input_owner, compose_layered_scene},
+    session::{FrameId, SessionReducer, SessionEvent, CellRole, visible_frame_ids},
 };
 use gpui_kit::RenderImage;
+use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+
+fn work_area() -> PhysicalRect {
+    PhysicalRect { min: PhysicalPoint { x: 0.0, y: 0.0 }, max: PhysicalPoint { x: 800.0, y: 600.0 } }
+}
+
+fn image_point(bounds: LogicalRect, x: f32, y: f32) -> Option<LogicalPoint> {
+    if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+        return None;
+    }
+    Some(LogicalPoint {
+        x: bounds.min.x + x * (bounds.max.x - bounds.min.x),
+        y: bounds.min.y + y * (bounds.max.y - bounds.min.y),
+    })
+}
+
+#[derive(Clone)]
+struct Frame {
+    menu: MenuId,
+    input: Arc<PreparedFrameInput>,
+    presentation: SubmenuPresentation,
+}
+
+struct Navigation {
+    reducer: SessionReducer,
+    frames: BTreeMap<FrameId, Frame>,
+}
+
+enum Destination {
+    Root,
+    Child { menu: MenuId, presentation: SubmenuPresentation, direction: Option<CascadeDirection> },
+    Page,
+}
+
+fn effective_presentation(requested: SubmenuPresentation, placement: PreparedPlacement) -> SubmenuPresentation {
+    if requested == SubmenuPresentation::Cascade && placement != PreparedPlacement::Cascade {
+        SubmenuPresentation::SameCenter
+    } else {
+        requested
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewCommand {
+    Open,
+    Back,
+    NextPage,
+    PreviousPage,
+    SelectOnly,
+}
+
+fn owns_paint(current: Option<(u64, &Key)>, receipt: u64, expected: &Key) -> bool {
+    current.is_some_and(|(serial, key)| serial == receipt && key == expected)
+}
+
+fn matches_press(pressed: Option<(u64, InputOwner)>, interaction: u64, owner: &InputOwner) -> bool {
+    pressed.as_ref().is_some_and(|(serial, pressed_owner)| *serial == interaction && pressed_owner == owner)
+}
+
+fn release_press(pressed: &mut Option<(u64, InputOwner)>, hit: Option<(u64, InputOwner)>) -> Option<InputOwner> {
+    let pressed = pressed.take();
+    let (interaction, owner) = hit?;
+    matches_press(pressed, interaction, &owner).then_some(owner)
+}
+
+fn preview_command(role: CellRole) -> PreviewCommand {
+    match role {
+        CellRole::Submenu => PreviewCommand::Open,
+        CellRole::Back => PreviewCommand::Back,
+        CellRole::NextPage => PreviewCommand::NextPage,
+        CellRole::PreviousPage => PreviewCommand::PreviousPage,
+        _ => PreviewCommand::SelectOnly,
+    }
+}
+
+fn restore_frame(reducer: &mut SessionReducer, target: Option<FrameId>, generation: u64, center: LogicalPoint) -> Option<(usize, usize)> {
+    let event = match target {
+        Some(frame_id) => SessionEvent::NavigateToFrame { frame_id, geometry_generation: generation, pointer_baseline: center },
+        None => SessionEvent::Back { geometry_generation: generation, pointer_baseline: center },
+    };
+    reducer.reduce(event);
+    reducer.state.stack.last().map(|frame| (frame.page, frame.page_count))
+}
+
+struct Displayed {
+    receipt: u64,
+    interaction: u64,
+    token: u64,
+    key: Key,
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    bounds: LogicalRect,
+    layout: multi_launcher::radial::geometry::LayoutSnapshot,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
@@ -16,7 +115,15 @@ struct Key {
 pub(super) struct Preview {
     wanted: Option<Key>,
     token: u64,
-    image: Option<(Key, Arc<RenderImage>, u32, u32)>,
+    paint_serial: u64,
+    interaction_serial: u64,
+    image: Option<Displayed>,
+    navigation: Option<Navigation>,
+    destination: Option<Destination>,
+    started: Option<Instant>,
+    deadline: Option<Instant>,
+    pressed: Option<(u64, InputOwner)>,
+    redraw: bool,
     pages: usize,
     error: Option<String>,
     rasterizing: bool,
@@ -47,8 +154,28 @@ fn target(session: &RadialAuthoringSession) -> (MenuId, Option<CellId>, Option<S
 impl Designer {
     pub(super) fn native_preview_active(&self) -> bool { self.preview.native.is_some() }
 
+    fn embedded_allowed(&self) -> bool {
+        !self.retired && !self.prompt_close && !self.session.is_closed()
+            && self.session.conflict.is_none() && self.style_picker.is_none()
+            && !self.admission.is_fenced() && !self.native_preview_active()
+            && !self.preview.close_after_native && exclusive_owners() == 0
+    }
+
+    pub(super) fn retire_embedded_preview(&mut self) {
+        if self.preview.wanted.is_none() { return; }
+        self.preview.token = self.preview.token.wrapping_add(1);
+        self.preview.wanted = None;
+        self.preview.image = None;
+        self.preview.navigation = None;
+        self.preview.destination = None;
+        self.preview.pressed = None;
+        self.preview.deadline = None;
+        self.preview.started = None;
+        self.preview.redraw = false;
+    }
+
     fn start_native_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.apply_name(cx) || self.native_preview_active() || self.session.pending_request.is_some() || self.style_picker.is_some() || self.admission.is_fenced() { return; }
+        if !self.embedded_allowed() || !self.apply_name(cx) || self.session.pending_request.is_some() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         if exclusive_owners() != 0 || !root.read(cx).radial_runtime.idle() {
             self.status = Some("Close the current radial or exclusive tool before previewing.".into());
@@ -58,6 +185,8 @@ impl Designer {
         let (menu, _, skin) = target(&self.session);
         match self.session.request_start_native_preview(menu, false, skin) {
             Ok(request) => {
+                self.retire_embedded_preview();
+                root.update(cx, |root, _| root.radial_runtime.invalidate_saved_invocation());
                 set_exclusive_owner(ExclusiveOwner::RadialDesignerPreview, true);
                 self.preview.native = Some(self.preview_key(0));
                 self.preview.stop_requested = false;
@@ -118,52 +247,289 @@ impl Designer {
     }
 
     fn request_preview(&mut self, page: usize, cx: &mut Context<Self>) {
-        if !self.apply_name(cx) || self.session.pending_request.is_some() || self.style_picker.is_some() || self.preview.rasterizing { return; }
+        if !self.embedded_allowed() || !self.apply_name(cx) || self.session.pending_request.is_some() { return; }
         let key = self.preview_key(page);
         let (menu, cell, skin) = target(&self.session);
+        self.preview.navigation = None;
+        self.preview.started = Some(Instant::now());
+        self.prepare_preview(key, menu, cell, skin, PhysicalPoint { x: 400.0, y: 300.0 }, PreviewPlacement::FlexibleRoot, Destination::Root, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_preview(&mut self, key: Key, menu: MenuId, cell: Option<CellId>, skin: Option<SkinId>, anchor: PhysicalPoint, placement: PreviewPlacement, destination: Destination, cx: &mut Context<Self>) {
+        if !self.embedded_allowed() || self.session.pending_request.is_some() { return; }
         self.preview.token = self.preview.token.wrapping_add(1);
         self.preview.wanted = Some(key);
+        self.preview.destination = Some(destination);
         self.preview.error = None;
         self.preview.image = None;
+        self.preview.pressed = None;
+        self.preview.deadline = None;
+        self.preview.redraw = false;
         let token = self.preview.token.to_string();
-        let request = self.session.request_embedded_preview(
-            Arc::clone(&self.session.draft), menu, cell,
-            PhysicalPoint { x: 400.0, y: 300.0 },
-            PhysicalRect { min: PhysicalPoint { x: 0.0, y: 0.0 }, max: PhysicalPoint { x: 800.0, y: 600.0 } },
-            ScaleFactor::new(1.0).expect("unit scale"), token, page, skin,
+        let page = self.preview.wanted.as_ref().map_or(0, |key| key.page);
+        let request = self.session.request_embedded_preview_placed(
+            Arc::clone(&self.session.draft), menu, cell, anchor, work_area(),
+            ScaleFactor::new(1.0).expect("unit scale"), token, page, skin, placement,
         );
         self.send(request);
         cx.notify();
     }
 
+    fn install_preview(&mut self, input: Arc<PreparedFrameInput>, key: &Key) {
+        if !self.embedded_allowed() { self.retire_embedded_preview(); return; }
+        let Some(destination) = self.preview.destination.take() else { return; };
+        let (root_menu, _, _) = target(&self.session);
+        let generation = self.preview.token;
+        let mut input = (*input).clone();
+        match destination {
+            Destination::Root => {
+                let mut reducer = SessionReducer::new(
+                    SessionId::new("embedded-preview"), self.session.draft.revision, root_menu.clone(),
+                    input.layout.origin, generation, InteractionMode::StickyClick,
+                    InvocationId(generation), input.layout.center,
+                );
+                if let Some(frame) = reducer.state.stack.last_mut() {
+                    frame.page = input.page;
+                    frame.page_count = input.page_count;
+                }
+                if let (_, Some(cell), _) = target(&self.session) {
+                    reducer.reduce(SessionEvent::SelectKeyboard { cell });
+                }
+                self.preview.navigation = Some(Navigation {
+                    reducer,
+                    frames: BTreeMap::from([(FrameId(1), Frame { menu: root_menu, input: Arc::new(input.clone()), presentation: SubmenuPresentation::SameCenter })]),
+                });
+            }
+            Destination::Child { menu, presentation, direction } => {
+                let Some(nav) = self.preview.navigation.as_mut() else { return; };
+                let Some(definition) = self.session.draft.menus.iter().find(|entry| entry.id == menu) else { return; };
+                ensure_preview_center_back(&mut input.layout, definition);
+                let presentation = effective_presentation(presentation, input.placement);
+                if !nav.reducer.reduce(SessionEvent::OpenChild {
+                    menu_id: menu.clone(), origin: input.layout.origin,
+                    geometry_generation: generation, pointer_baseline: input.layout.center,
+                }).is_empty() { return; }
+                let Some(frame) = nav.reducer.state.stack.last_mut() else { return; };
+                frame.cascade_direction = direction;
+                frame.page = input.page;
+                frame.page_count = input.page_count;
+                nav.frames.insert(frame.frame_id, Frame { menu, input: Arc::new(input), presentation });
+            }
+            Destination::Page => {
+                let Some(nav) = self.preview.navigation.as_mut() else { return; };
+                let Some(frame) = nav.reducer.state.stack.last_mut() else { return; };
+                let id = frame.frame_id;
+                frame.page_count = input.page_count;
+                frame.page = input.page;
+                nav.reducer.reduce(SessionEvent::DisplayRelayout { geometry_generation: generation, pointer_baseline: input.layout.center });
+                if nav.reducer.state.stack.len() > 1 {
+                    if let Some(frame) = self.session.draft.menus.iter().find(|menu| nav.frames.get(&id).is_some_and(|f| f.menu == menu.id)) {
+                        ensure_preview_center_back(&mut input.layout, frame);
+                    }
+                }
+                if let Some(frame) = nav.frames.get_mut(&id) { frame.input = Arc::new(input); }
+            }
+        }
+        self.preview.pages = self.preview.navigation.as_ref()
+            .and_then(|nav| nav.reducer.state.stack.last()).map_or(1, |frame| frame.page_count);
+        self.preview.redraw = true;
+        let _ = key;
+    }
+
+    fn preview_navigate(&mut self, owner: InputOwner, cx: &mut Context<Self>) {
+        if !self.embedded_allowed() { self.retire_embedded_preview(); return; }
+        let Some(key) = self.preview.wanted.clone() else { return; };
+        if self.preview_key(key.page) != key || self.session.pending_request.is_some() { return; }
+        let Some(nav) = self.preview.navigation.as_mut() else { return; };
+        let Some(current) = nav.reducer.state.stack.last().cloned() else { return; };
+        let Some(frame) = nav.frames.get(&current.frame_id).cloned() else { return; };
+        let generation = current.geometry_generation;
+        let center = frame.input.layout.center;
+        match owner {
+            InputOwner::NavigateToFrame(id) => {
+                let page = restore_frame(&mut nav.reducer, Some(id), self.preview.token.wrapping_add(1), center);
+                let ids: Vec<_> = nav.reducer.state.stack.iter().map(|entry| entry.frame_id).collect();
+                nav.frames.retain(|id, _| ids.contains(id));
+                if let Some((page, count)) = page {
+                    if let Some(key) = self.preview.wanted.as_mut() { key.page = page; }
+                    self.preview.pages = count;
+                }
+                self.preview.token = self.preview.token.wrapping_add(1);
+                self.preview.image = None;
+                self.preview.redraw = true;
+            }
+            InputOwner::Actionable(cell) => {
+                let role = multi_launcher::radial::authoring::native_preview::cell_role(
+                    &self.session.draft, &frame.menu, &cell, &frame.input.provenance, None);
+                let role = if nav.reducer.state.stack.len() > 1 && cell.as_str() == "__center" { CellRole::Back } else { role };
+                nav.reducer.reduce(SessionEvent::SelectKeyboard { cell: cell.clone() });
+                let command = preview_command(role);
+                match command {
+                    PreviewCommand::Open => {
+                        let Some(menu) = multi_launcher::radial::authoring::native_preview::submenu_target(&self.session.draft, &frame.menu, &cell) else { return; };
+                        let Some(parent) = self.session.draft.menus.iter().find(|entry| entry.id == frame.menu) else { return; };
+                        let Some(child) = self.session.draft.menus.iter().find(|entry| entry.id == menu) else { return; };
+                        let (anchor, presentation, direction, placement) = match parent.submenu_presentation {
+                            SubmenuPresentation::SameCenter => (frame.input.layout.origin, SubmenuPresentation::SameCenter, None, PreviewPlacement::FixedCenter),
+                            SubmenuPresentation::Cascade => {
+                                let Ok(choice) = cascade_placement_with_direction(&self.session.draft, &frame.input.layout, child, work_area(), ScaleFactor::new(1.0).unwrap(), 0.55, current.cascade_direction) else { return; };
+                                let placement = if choice.presentation == SubmenuPresentation::Cascade {
+                                    PreviewPlacement::Cascade { fallback_center: frame.input.layout.origin }
+                                } else { PreviewPlacement::FixedCenter };
+                                (choice.anchor, choice.presentation, choice.direction, placement)
+                            }
+                        };
+                        let (_, _, skin) = target(&self.session);
+                        self.prepare_preview(self.preview_key(0), menu.clone(), None, skin, anchor, placement, Destination::Child { menu, presentation, direction }, cx);
+                        return;
+                    }
+                    PreviewCommand::Back => {
+                        let page = restore_frame(&mut nav.reducer, None, self.preview.token.wrapping_add(1), center);
+                        let ids: Vec<_> = nav.reducer.state.stack.iter().map(|entry| entry.frame_id).collect();
+                        nav.frames.retain(|id, _| ids.contains(id));
+                        if let Some((page, count)) = page {
+                            if let Some(key) = self.preview.wanted.as_mut() { key.page = page; }
+                            self.preview.pages = count;
+                        }
+                        self.preview.token = self.preview.token.wrapping_add(1);
+                        self.preview.image = None;
+                        self.preview.redraw = true;
+                    }
+                    PreviewCommand::NextPage | PreviewCommand::PreviousPage => {
+                        let page = if command == PreviewCommand::NextPage { current.page.saturating_add(1) } else { current.page.saturating_sub(1) };
+                        self.preview_page(page, cx);
+                        return;
+                    }
+                    PreviewCommand::SelectOnly => {
+                        let _ = nav.reducer.reduce(SessionEvent::PointerMoved { point: center, hovered: Some(cell), geometry_generation: generation });
+                        self.preview.token = self.preview.token.wrapping_add(1);
+                        self.preview.image = None;
+                        self.preview.redraw = true;
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn preview_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if !self.embedded_allowed() || self.session.pending_request.is_some() { return; }
+        let Some(key) = self.preview.wanted.as_ref() else { return; };
+        if self.preview_key(key.page) != *key { return; }
+        let Some(nav) = self.preview.navigation.as_ref() else { return; };
+        let Some(current) = nav.reducer.state.stack.last() else { return; };
+        let Some(frame) = nav.frames.get(&current.frame_id) else { return; };
+        if page >= current.page_count { return; }
+        let menu = frame.menu.clone();
+        let anchor = frame.input.layout.origin;
+        let (_, _, skin) = target(&self.session);
+        self.prepare_preview(self.preview_key(page), menu, None, skin, anchor, PreviewPlacement::FixedCenter, Destination::Page, cx);
+    }
+
+    fn preview_hit(&self, receipt: u64, bounds: Option<gpui::Bounds<gpui::Pixels>>, position: gpui::Point<gpui::Pixels>) -> Option<(u64, InputOwner)> {
+        if !self.embedded_allowed() || self.session.pending_request.is_some() { return None; }
+        let display = self.preview.image.as_ref()?;
+        if !owns_paint(Some((display.receipt, &display.key)), receipt, &self.preview_key(display.key.page)) { return None; }
+        let bounds = bounds?;
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width <= 0.0 || height <= 0.0 { return None; }
+        let relative = position - bounds.origin;
+        let x = relative.x.as_f32() / width;
+        let y = relative.y.as_f32() / height;
+        let point = image_point(display.bounds, x, y)?;
+        Some((display.interaction, input_owner(&display.layout, point, false)))
+    }
+
     pub(super) fn poll_preview(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.preview.wanted.clone() else { return; };
-        if self.preview_key(key.page) != key {
-            self.preview.wanted = None;
-            self.preview.image = None;
+        if !self.embedded_allowed() {
+            self.retire_embedded_preview();
+            cx.notify();
             return;
         }
-        let Some((token, frame)) = self.session.embedded_preview.take() else { return; };
-        if token != self.preview.token.to_string() { return; }
-        self.preview.pages = frame.page_count;
+        if self.preview_key(key.page) != key {
+            self.preview.image = None;
+            self.preview.navigation = None;
+            self.preview.deadline = None;
+            self.preview.pressed = None;
+            if self.session.pending_request.is_none() {
+                self.request_preview(0, cx);
+            }
+            return;
+        }
+        if let Some((token, frame)) = self.session.embedded_preview.take() {
+            if token == self.preview.token.to_string() {
+                self.install_preview(frame, &key);
+            }
+        }
+        if !self.preview.redraw || self.preview.rasterizing { return; }
+        let Some(nav) = self.preview.navigation.as_ref() else { return; };
+        let layers: Vec<_> = visible_frame_ids(&nav.reducer.state.stack, |id| {
+            nav.frames.get(&id).map_or(SubmenuPresentation::SameCenter, |frame| frame.presentation)
+        }).into_iter().filter_map(|id| {
+            let frame = nav.frames.get(&id)?;
+            let selected = nav.reducer.state.stack.iter().find(|entry| entry.frame_id == id)?.selected.clone();
+            Some(SceneLayer { frame_id: id, layout: frame.input.layout.clone(), resources: frame.input.resources.clone(), selected, visible_tooltip: None })
+        }).collect();
+        let Some(layered) = compose_layered_scene(&layers, self.preview.token, work_area()) else { return; };
+        let token = self.preview.token;
+        let started = self.preview.started.unwrap_or_else(Instant::now);
+        let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.preview.redraw = false;
         self.preview.rasterizing = true;
         let task = cx.background_executor().spawn(async move {
-            let raster = multi_launcher::radial::compositor::rasterize(&frame.scene, ScaleFactor::new(1.0).expect("unit scale"), 0)
+            let raster = multi_launcher::radial::compositor::rasterize(&layered.scene, ScaleFactor::new(1.0).expect("unit scale"), elapsed)
                 .map_err(|error| format!("{error:?}"))?;
             let width = raster.image.width();
             let height = raster.image.height();
             let pixels = super::super::screenshot_editor::bgra_for_render_image(&raster.image)
                 .ok_or("Could not display the radial preview.")?;
-            Ok::<_, String>((Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])), width, height))
+            Ok::<_, String>((Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])), width, height, raster.logical_bounds, layered.layout, raster.animation_deadline_ms))
         });
         cx.spawn(async move |owner, cx| {
             let result = task.await;
             let _ = owner.update(cx, |view, cx| {
                 view.preview.rasterizing = false;
-                if view.retired { return; }
-                if view.preview.wanted.as_ref() != Some(&key) || view.preview_key(key.page) != key { cx.notify(); return; }
+                if !view.embedded_allowed() {
+                    view.retire_embedded_preview();
+                    cx.notify();
+                    return;
+                }
+                if view.preview.token != token || view.preview.wanted.as_ref() != Some(&key) || view.preview_key(key.page) != key { cx.notify(); return; }
                 match result {
-                    Ok((image, width, height)) => view.preview.image = Some((key, image, width, height)),
+                    Ok((image, width, height, bounds, layout, deadline)) => {
+                        view.preview.paint_serial = view.preview.paint_serial.wrapping_add(1);
+                        let receipt = view.preview.paint_serial;
+                        let interaction = view.preview.image.as_ref().filter(|previous| {
+                            previous.token == token && previous.key == key
+                                && previous.bounds == bounds && previous.layout == layout
+                        }).map(|previous| previous.interaction);
+                        let interaction = interaction.unwrap_or_else(|| {
+                            view.preview.interaction_serial = view.preview.interaction_serial.wrapping_add(1);
+                            view.preview.pressed = None;
+                            view.preview.interaction_serial
+                        });
+                        view.preview.image = Some(Displayed { receipt, interaction, token, key, image, width, height, bounds, layout });
+                        view.preview.deadline = deadline.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
+                        if let Some(deadline) = view.preview.deadline {
+                            let delay = deadline.saturating_duration_since(Instant::now());
+                            cx.spawn(async move |owner, cx| {
+                                cx.background_executor().timer(delay).await;
+                                let _ = owner.update(cx, |view, cx| {
+                                    if view.embedded_allowed() && view.preview.token == token
+                                        && view.preview.image.as_ref().is_some_and(|image| image.receipt == receipt)
+                                        && view.preview.deadline == Some(deadline) {
+                                        view.preview.deadline = None;
+                                        view.preview.redraw = true;
+                                        view.poll_preview(cx);
+                                    }
+                                });
+                            }).detach();
+                        }
+                    }
                     Err(error) => view.preview.error = Some(error),
                 }
                 cx.notify();
@@ -177,15 +543,35 @@ impl Designer {
         let busy = self.preview.rasterizing || self.session.pending_request.is_some();
         let mut body = div().flex().flex_col().gap_2().child(div().flex().gap_2()
             .child(Button::new("radial-preview-refresh").label("Preview draft").disabled(!ready || busy)
-                .on_click(cx.listener(move |view, _, _, cx| view.request_preview(page, cx))))
+                .on_click(cx.listener(move |view, _, _, cx| view.request_preview(0, cx))))
             .child(Button::new("radial-preview-back").label("Previous preview page").disabled(!ready || busy || page == 0)
-                .on_click(cx.listener(move |view, _, _, cx| view.request_preview(page.saturating_sub(1), cx))))
+                .on_click(cx.listener(move |view, _, _, cx| view.preview_page(page.saturating_sub(1), cx))))
             .child(Button::new("radial-preview-next").label("Next preview page").disabled(!ready || busy || current.is_none() || page + 1 >= self.preview.pages)
-                .on_click(cx.listener(move |view, _, _, cx| view.request_preview(page + 1, cx)))));
-        if let Some((key, image, width, height)) = &self.preview.image {
-            if self.preview_key(key.page) == *key {
-                let fit = (400.0 / *width as f32).min(320.0 / *height as f32).min(1.0);
-                body = body.child(gpui::img(image.clone()).w(px(*width as f32 * fit)).h(px(*height as f32 * fit)));
+                .on_click(cx.listener(move |view, _, _, cx| view.preview_page(page + 1, cx)))));
+        if self.embedded_allowed() && let Some(display) = &self.preview.image {
+            if self.preview_key(display.key.page) == display.key {
+                let fit = (400.0 / display.width as f32).min(320.0 / display.height as f32).min(1.0);
+                let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
+                let painted_bounds = bounds.clone();
+                let canvas = gpui::canvas(|_, _, _| (), move |rect, _, _, _| painted_bounds.set(Some(rect)))
+                    .absolute().size_full();
+                let token = display.receipt;
+                let down_bounds = bounds.clone();
+                let down = cx.listener(move |view: &mut Self, event: &gpui::MouseDownEvent, _, cx| {
+                    let owner = view.preview_hit(token, down_bounds.get(), event.position);
+                    view.preview.pressed = owner;
+                    cx.notify();
+                });
+                let up = cx.listener(move |view: &mut Self, event: &gpui::MouseUpEvent, _, cx| {
+                    let owner = view.preview_hit(token, bounds.get(), event.position);
+                    if let Some(owner) = release_press(&mut view.preview.pressed, owner) {
+                        view.preview_navigate(owner, cx);
+                    }
+                });
+                body = body.child(div().relative().w(px(display.width as f32 * fit)).h(px(display.height as f32 * fit))
+                    .child(gpui::img(display.image.clone()).size_full()).child(canvas)
+                    .on_mouse_down(gpui::MouseButton::Left, down).on_mouse_up(gpui::MouseButton::Left, up)
+                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|view, _, _, _| { view.preview.pressed = None; })));
             }
         }
         body = body.child(div().flex().gap_2()
@@ -203,6 +589,92 @@ impl Designer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn navigation_fixture() -> SessionReducer {
+        SessionReducer::new(
+            SessionId::new("test-preview"), Default::default(), MenuId::new("root"),
+            PhysicalPoint::default(), 1, InteractionMode::StickyClick, InvocationId(1),
+            LogicalPoint::default(),
+        )
+    }
+
+    fn open_test_child(reducer: &mut SessionReducer, name: &str, generation: u64) {
+        let intents = reducer.reduce(SessionEvent::OpenChild {
+            menu_id: MenuId::new(name), origin: PhysicalPoint::default(),
+            geometry_generation: generation, pointer_baseline: LogicalPoint::default(),
+        });
+        assert!(intents.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn cascade_fallback_and_retained_back_restore_frame_page() {
+        assert_eq!(effective_presentation(SubmenuPresentation::Cascade, PreparedPlacement::Cascade), SubmenuPresentation::Cascade);
+        assert_eq!(effective_presentation(SubmenuPresentation::Cascade, PreparedPlacement::SameCenterFallback), SubmenuPresentation::SameCenter);
+        let mut reducer = navigation_fixture();
+        let root = reducer.state.stack[0].frame_id;
+        reducer.state.stack[0].page = 2;
+        reducer.state.stack[0].page_count = 4;
+        open_test_child(&mut reducer, "child", 2);
+        let child = reducer.state.stack[1].frame_id;
+        reducer.state.stack[1].page_count = 3;
+        open_test_child(&mut reducer, "grandchild", 3);
+        assert_eq!(restore_frame(&mut reducer, None, 4, LogicalPoint::default()), Some((0, 3)));
+        assert_eq!(reducer.state.stack.last().unwrap().frame_id, child);
+        assert_eq!(restore_frame(&mut reducer, Some(root), 5, LogicalPoint::default()), Some((2, 4)));
+        assert_eq!(reducer.state.stack.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn preview_commands_never_dispatch_or_close_the_application() {
+        for role in [CellRole::Action, CellRole::Close, CellRole::Drag, CellRole::Spacer, CellRole::Unavailable] {
+            assert_eq!(preview_command(role), PreviewCommand::SelectOnly);
+        }
+        assert_eq!(preview_command(CellRole::Submenu), PreviewCommand::Open);
+        assert_eq!(preview_command(CellRole::NextPage), PreviewCommand::NextPage);
+        assert_eq!(preview_command(CellRole::PreviousPage), PreviewCommand::PreviousPage);
+        assert_eq!(preview_command(CellRole::Back), PreviewCommand::Back);
+    }
+
+    #[::core::prelude::v1::test]
+    fn paint_receipt_rejects_old_rasters_and_changed_drafts() {
+        let key = Key { generation: authoring::DraftGeneration(1), selection: None, page: 0 };
+        let changed = Key { generation: authoring::DraftGeneration(2), ..key.clone() };
+        assert!(owns_paint(Some((8, &key)), 8, &key));
+        assert!(!owns_paint(Some((9, &key)), 8, &key));
+        assert!(!owns_paint(Some((8, &key)), 8, &changed));
+        assert!(!owns_paint(None, 8, &key));
+    }
+
+    #[::core::prelude::v1::test]
+    fn press_survives_animation_repaint_but_not_interaction_change() {
+        let owner = InputOwner::Actionable(CellId::new("cell"));
+        let press = Some((42, owner.clone()));
+        // Paint receipts may change while the interaction geometry remains 42.
+        assert!(matches_press(press.clone(), 42, &owner));
+        assert!(!matches_press(press.clone(), 43, &owner));
+        assert!(!matches_press(press, 42, &InputOwner::Actionable(CellId::new("other"))));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_release_retires_press_before_later_valid_release() {
+        let owner = InputOwner::Actionable(CellId::new("cell"));
+        let mut pressed = Some((42, owner.clone()));
+        assert_eq!(release_press(&mut pressed, None), None);
+        assert_eq!(release_press(&mut pressed, Some((42, owner.clone()))), None);
+        pressed = Some((42, owner.clone()));
+        assert_eq!(release_press(&mut pressed, Some((42, owner.clone()))), Some(owner));
+        assert!(pressed.is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn image_mapping_preserves_logical_origin_and_rejects_outside_points() {
+        let bounds = LogicalRect {
+            min: LogicalPoint { x: -20.0, y: 50.0 },
+            max: LogicalPoint { x: 180.0, y: 150.0 },
+        };
+        assert_eq!(image_point(bounds, 0.5, 0.25), Some(LogicalPoint { x: 80.0, y: 75.0 }));
+        assert!(image_point(bounds, 1.0, 0.5).is_none());
+        assert!(image_point(bounds, f32::NAN, 0.5).is_none());
+    }
     #[::core::prelude::v1::test]
     fn preview_key_carries_unreferenced_skin_override() {
         let mut session = RadialAuthoringSession::new(AuthoringSnapshot::new(Arc::new(RadialDocument::starter()), ""));

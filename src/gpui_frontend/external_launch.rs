@@ -784,6 +784,7 @@ pub(super) enum RunCommand {
         lease: Arc<std::sync::atomic::AtomicBool>,
     },
     SnippetRun {
+        radial: bool,
         entry: multi_launcher::plugins::snippets::SnippetEntry,
         dashboard: Option<super::dashboard::ClipboardSnippetOrigin>,
         path: std::path::PathBuf,
@@ -939,6 +940,7 @@ impl Request {
     fn root_policy(&self) -> RootLauncherPolicy {
         match &self.command {
             RunCommand::External { root_policy, .. } | RunCommand::Indexed { root_policy, .. } => *root_policy,
+            RunCommand::SnippetRun { radial: true, .. } => RootLauncherPolicy::PreserveOrdinaryState,
             _ => RootLauncherPolicy::Legacy,
         }
     }
@@ -2101,7 +2103,7 @@ fn execute_request(
             );
             clipboard_execute_outcome(result, &request.action.label, *hide)
         }
-        RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, .. } => {
+        RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, radial, .. } => {
             use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
             let definition = match multi_launcher::snippet_prompt::prepare(entry) {
                 Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition)) => definition,
@@ -2113,9 +2115,12 @@ fn execute_request(
             let context = definition.has_system_variables().then(|| {
                 multi_launcher::snippet_prompt::capture_protected_context_guarded(
                     *timestamp, definition.uses_clipboard(),
-                    definition.uses_window_title(), current.clone(), || multi_launcher::snippet_prompt::select_origin_window(
-                        request.source, true, multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone(),
-                    ),
+                    definition.uses_window_title(), current.clone(), || {
+                        if *radial { return origin.clone(); }
+                        multi_launcher::snippet_prompt::select_origin_window(
+                            request.source, true, multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone(),
+                        )
+                    },
                 )
             }).flatten();
             if !current() {
@@ -2123,14 +2128,14 @@ fn execute_request(
             }
             let mut session = definition.begin_execution(path, context, PromptAttribution {
                 source: request.source, history_query: history_query.clone(),
-                root_policy: multi_launcher::universal_actions::RootLauncherPolicy::Legacy,
+                root_policy: if *radial { RootLauncherPolicy::PreserveOrdinaryState } else { RootLauncherPolicy::Legacy },
             }).map_err(|_| CommandError::new("snippet", "The snippet could not be prepared.").with_gui_failure_policy())?;
             let completion = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, current.as_ref())
                 .map_err(|_| CommandError::new("snippet", "The snippet could not be copied. Refresh and try again.").with_gui_failure_policy())?;
             CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
                 clear_query_after_run: request.settings.clear_query_after_run,
                 hide_after_run: request.settings.hide_after_run,
-                refocus: true,
+                refocus: !*radial,
             })
         }
         RunCommand::SnippetUpsert { alias, text, owner, snapshot, current, .. } => {
@@ -2474,7 +2479,7 @@ impl RootWindow {
         let worker_request = request.clone();
         let task = cx.background_executor().spawn(async move {
             use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
-            let RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, snapshot, .. } = &worker_request.command else { return None; };
+            let RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, snapshot, radial, .. } = &worker_request.command else { return None; };
             if !current() { return None; }
             let rows = match multi_launcher::plugins::snippets::load_snippets_for_reload(path) {
                 Ok(multi_launcher::common::persistence::LoadState::Loaded(rows)) => rows,
@@ -2485,13 +2490,14 @@ impl RootWindow {
             let Ok(PreparedInvocation::Prompted(definition)) = multi_launcher::snippet_prompt::prepare(entry) else { return None; };
             let context = definition.has_system_variables().then(|| {
                 multi_launcher::snippet_prompt::capture_protected_context_guarded(*timestamp, definition.uses_clipboard(), definition.uses_window_title(), current.clone(), || {
+                    if *radial { return origin.clone(); }
                     multi_launcher::snippet_prompt::select_origin_window(worker_request.source, true,
                         multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone())
                 })
             }).flatten();
             if !current() { return None; }
             definition.begin_execution(path, context, PromptAttribution { source: worker_request.source,
-                history_query: history_query.clone(), root_policy: multi_launcher::universal_actions::RootLauncherPolicy::Legacy }).ok()
+                history_query: history_query.clone(), root_policy: if *radial { RootLauncherPolicy::PreserveOrdinaryState } else { RootLauncherPolicy::Legacy } }).ok()
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2571,9 +2577,14 @@ impl RootWindow {
         let worker_lease = lease.clone();
         let worker_mount = mount.clone();
         let dashboard_copy_source = dashboard.clone();
+        let radial_current = match &request.command {
+            RunCommand::SnippetRun { radial: true, current, .. } => Some(current.clone()),
+            _ => None,
+        };
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_lease.load(Ordering::Acquire) && worker_mount.is_current()
             && !admission.is_fenced() && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
+            && radial_current.as_ref().is_none_or(|current| current())
             && dashboard.as_ref().is_none_or(|(origin, owner, snapshot)| {
                 origin.layout_current() && super::snippets::search_snapshot_current(owner, snapshot)
             }));
@@ -2601,7 +2612,7 @@ impl RootWindow {
             let (outcome, error, written) = match copied {
                 Ok(completion) => (CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
                         clear_query_after_run: worker_request.settings.clear_query_after_run,
-                        hide_after_run: worker_request.settings.hide_after_run, refocus: true,
+                        hide_after_run: worker_request.settings.hide_after_run, refocus: !matches!(&worker_request.command, RunCommand::SnippetRun { radial: true, .. }),
                     }), None, true),
                 Err(error) => {
                     use multi_launcher::snippet_prompt::PromptError;
@@ -2651,6 +2662,63 @@ impl RootWindow {
         query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
     ) {
         self.start_snippet_run(action, entry, snapshot, query.clone(), query, source, None, window, cx);
+    }
+
+    pub(super) fn start_radial_snippet_run(
+        &mut self, binding: &multi_launcher::radial::dynamic::FrozenBinding, command: &multi_launcher::commands::Command,
+        snippet: &super::radial_saved_actions::SnippetReveal, turn_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use multi_launcher::commands::Command;
+        use multi_launcher::radial::dynamic::{FrozenBinding, RuntimeTargetIdentity};
+        use multi_launcher::universal_actions::ActionTarget;
+        let (FrozenBinding::Runtime { target: ActionTarget::Snippet { alias },
+            identity: Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version, requires_launcher: true }), .. },
+            Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(selected))) = (binding, command)
+        else { anyhow::bail!("The radial snippet target changed."); };
+        anyhow::ensure!(alias == selected && *catalog_version == snippet.snapshot.generation
+            && self.search_catalog.providers.snippets_owner().is_some_and(|owner| Arc::ptr_eq(&owner, &snippet.owner))
+            && super::snippets::search_snapshot_current(&snippet.owner, &snippet.snapshot)
+            && turn_current() && !self.restart_admission.is_fenced(), "The radial snippet changed.");
+        let index = super::snippets::exact_named_index(&snippet.snapshot.entries, &snippet.snapshot.entries, alias)
+            .ok_or_else(|| anyhow::anyhow!("The radial snippet changed."))?;
+        let entry = snippet.snapshot.entries[index].clone();
+        let native = self.native_window.ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        anyhow::ensure!(self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+            && super::json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity) && window.is_window_active()
+            && !window.has_active_dialog(cx) && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && !self.clipboard_modify_startup.pending
+            && !self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            && !self.snippets_view.as_ref().is_some_and(|view| view.read(cx).blocks_snippet_run())
+            && !self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open), "The launcher cannot accept this snippet.");
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let owner = snippet.owner.clone();
+        let snapshot = snippet.snapshot.clone();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+            worker_lease.load(Ordering::Acquire) && turn_current() && !admission.is_fenced()
+            && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity)
+            && super::snippets::search_snapshot_current(&worker_owner, &worker_snapshot));
+        let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
+        let prompted = matches!(multi_launcher::snippet_prompt::prepare(&entry),
+            Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_)));
+        let command = RunCommand::SnippetRun { radial: true, entry, dashboard: None, path,
+            history_query: snippet.query.clone(), timestamp: chrono::Local::now().fixed_offset(),
+            origin: snippet.origin.clone(), owner, snapshot, current, lease };
+        let query = self.query.read(cx).value().to_string();
+        if prompted {
+            self.prepare_snippet_fill(snippet.action.clone(), command, query, snippet.source, window, cx);
+        } else {
+            self.start_run(snippet.action.clone(), command, query, snippet.source, None, window, cx);
+        }
+        Ok(())
     }
 
     pub(super) fn start_dashboard_snippet_run(
@@ -2711,7 +2779,7 @@ impl RootWindow {
         #[cfg(not(windows))]
         let path = std::path::PathBuf::from(multi_launcher::plugins::snippets::SNIPPETS_FILE);
         let prompted = matches!(multi_launcher::snippet_prompt::prepare(&entry), Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_)));
-        let command = RunCommand::SnippetRun { entry, dashboard, path, history_query, timestamp: chrono::Local::now().fixed_offset(), origin, owner, snapshot, current, lease };
+        let command = RunCommand::SnippetRun { radial: false, entry, dashboard, path, history_query, timestamp: chrono::Local::now().fixed_offset(), origin, owner, snapshot, current, lease };
         if prompted {
             self.prepare_snippet_fill(action, command, query, source, window, cx);
         } else {

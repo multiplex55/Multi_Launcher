@@ -14209,15 +14209,10 @@ mod tests {
     }
 
     #[test]
-    fn track_c_oracle_records_existing_utf8_snippet_boundary_panic() {
+    fn track_c_oracle_preserves_utf8_snippet_boundary() {
         let content = format!("界{}@note:synthetic-note-00000", "a".repeat(43));
-        let result = std::panic::catch_unwind(|| {
-            extract_snippet_around(&content, "@note:synthetic-note-00000")
-        });
-        assert!(
-            result.is_err(),
-            "this input places WINDOW inside 界's UTF-8 bytes"
-        );
+        let snippet = extract_snippet_around(&content, "@note:synthetic-note-00000");
+        assert_eq!(snippet, content);
     }
 
     #[test]

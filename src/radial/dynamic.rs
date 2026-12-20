@@ -190,7 +190,7 @@ pub enum RuntimeTargetIdentity {
         epoch: u64,
         catalog_version: u64,
     },
-    SnippetSnapshot { catalog_version: u64 },
+    SnippetSnapshot { catalog_version: u64, requires_launcher: bool },
     Todo {
         catalog_version: u64,
     },

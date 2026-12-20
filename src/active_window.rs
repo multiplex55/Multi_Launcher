@@ -122,6 +122,37 @@ pub fn capture_external_foreground_window() -> Option<ExternalForegroundWindow> 
     }
 }
 
+/// Capture a previously observed external window only while its native identity
+/// still matches. Radial UI may own foreground focus when this is called.
+pub fn capture_external_window_identity(
+    hwnd: usize, process_id: u32, thread_id: u32,
+) -> Option<ExternalForegroundWindow> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId};
+        if hwnd == 0 || process_id == 0 || process_id == std::process::id() || thread_id == 0 {
+            return None;
+        }
+        let handle = HWND(hwnd as *mut std::ffi::c_void);
+        let mut actual_process = 0;
+        let actual_thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut actual_process)) };
+        if actual_process != process_id || actual_thread != thread_id { return None; }
+        let length = unsafe { GetWindowTextLengthW(handle) }.max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let read = unsafe { GetWindowTextW(handle, &mut buffer) }.max(0) as usize;
+        let mut verified_process = 0;
+        let verified_thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut verified_process)) };
+        if verified_process != process_id || verified_thread != thread_id { return None; }
+        Some(ExternalForegroundWindow {
+            hwnd: hwnd as isize, process_id, thread_id,
+            title: (read > 0).then(|| String::from_utf16_lossy(&buffer[..read])),
+        })
+    }
+    #[cfg(not(windows))]
+    { let _ = (hwnd, process_id, thread_id); None }
+}
+
 pub fn observe_foreground_window() -> ForegroundWindowObservation {
     #[cfg(windows)]
     {

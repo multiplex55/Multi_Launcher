@@ -25,3 +25,7 @@ The retained Designer previews .mlradial and legacy Radify/RM4 imports without p
 ## GPUI draft preview
 
 The Designer embeds a static preview of its current draft and owns the native preview lease. Production invocation is suppressed while the native preview owns the lease. An early update failure retires only the exact live lease with a strictly newer sequence before releasing frontend exclusivity. Static re-review cleared the lease correction. Interactive embedded cascades, animation and live refresh remain pending, along with native focus and visual evidence and formal acceptance. [Verification](../VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)
+
+## Interactive embedded preview
+
+The embedded preview navigates shared cascade and back controls without dispatching production actions. Animated raster updates preserve presses only across unchanged interaction geometry. Stale paint handlers and invalid or outside releases retire input. Draft refresh and preview admission use current ownership receipts. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)

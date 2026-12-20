@@ -37,3 +37,7 @@ ExecuteFirst projects retained providers and applies foreground publication chec
 Native draft preview owns a guarded lease and suppresses production invocation. Early update failure retires the exact live lease with a strictly newer sequence before frontend exclusivity is cleared. Dynamic macro and note reveal validates source identity. Macro enablement is checked during projection, identity validation, dispatch and before and after preparation. Saved macro execution carries the external keyboard target captured at radial preparation through Reveal or direct execution. `KeyboardRun::capture_radial` rejects missing targets and does not use an unrelated global reveal origin. Static re-review cleared the corrections.
 
 Prompted snippets and remaining active asynchronous query owners remain open. Native focus, visual evidence and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-draft-preview-and-saved-actions)
+
+## Prompted snippet dispatch
+
+Checked prompted and system-only snippet dispatch preserves the external foreground context and ordinary launcher state. A frozen invocation receipt guards queued dispatch, prompt submission and copying. New invocations, restart and native preview takeover retire stale authority. Active asynchronous query providers and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#interactive-radial-preview-and-prompted-snippets)

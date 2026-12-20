@@ -79,6 +79,11 @@ fn retain_runtime_binding(candidate: &mut DynamicCandidate, entry: &ResolvedActi
     }
 }
 
+fn snippet_requires_launcher(entry: &multi_launcher::plugins::snippets::SnippetEntry) -> bool {
+    !matches!(multi_launcher::snippet_prompt::prepare(entry),
+        Ok(multi_launcher::snippet_prompt::PreparedInvocation::Plain(_)))
+}
+
 fn window_candidate(entry: &ResolvedActionTarget, window: &multi_launcher::window_catalog::WindowDescriptor, generation: u64,
     native: Option<multi_launcher::window_catalog::WindowNativeIdentity>) -> DynamicCandidate {
     let mut candidate = dynamic_candidate(entry);
@@ -112,11 +117,12 @@ impl RootWindow {
                     stamp == (*epoch, *catalog_version) && rows.get(*index) == Some(&selected_action.label)
                 })
             }
-            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version })) => {
+            (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version, requires_launcher })) => {
                 self.search_catalog.providers.snippets_owner().is_some_and(|owner| {
                     let snapshot = owner.snapshot();
                     snapshot.healthy && snapshot.generation == *catalog_version
-                        && snapshot.entries.iter().any(|entry| entry.alias == *alias)
+                        && super::super::snippets::exact_named_index(&snapshot.entries, &snapshot.entries, alias)
+                            .is_some_and(|index| snippet_requires_launcher(&snapshot.entries[index]) == *requires_launcher)
                 })
             }
             (ActionTarget::Note { slug }, Some(RuntimeTargetIdentity::Note { catalog_version })) => {
@@ -139,6 +145,22 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn snippet_modes_require_launcher_for_automatic_prompted_and_invalid_templates() {
+        use multi_launcher::plugins::snippets::{SnippetEntry, SnippetFieldDefinition};
+        let mut entry = SnippetEntry { alias: "ticket".into(), text: "literal".into(),
+            hide_contents: false, prompt_for_fields: false, fields: vec![], tags: vec![] };
+        assert!(!snippet_requires_launcher(&entry));
+        entry.text = "{{sys.window_title}}".into();
+        assert!(snippet_requires_launcher(&entry));
+        entry.text = "{{name}}".into();
+        entry.prompt_for_fields = true;
+        entry.fields = vec![SnippetFieldDefinition::new("name")];
+        assert!(snippet_requires_launcher(&entry));
+        entry.text = "{{unfinished".into();
+        assert!(snippet_requires_launcher(&entry));
+    }
 
     #[::core::prelude::v1::test]
     fn clipboard_projection_keeps_index_and_version() {
@@ -221,11 +243,8 @@ impl RootWindow {
                     let item = entry(ActionTarget::Snippet { alias: snippet.alias.clone() }, snippet.alias.clone(), "Snippet", multi_launcher::plugins::snippets::snippet_run_action(&snippet.alias));
                     let mut candidate = add(item.clone());
                     retain_runtime_binding(&mut candidate, &item);
-                    candidate.runtime_identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: snapshot.generation });
-                    if matches!(multi_launcher::snippet_prompt::prepare(snippet),
-                        Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_))) {
-                        candidate.unavailable_reason = Some("This snippet requires the launcher parameter form".into());
-                    }
+                    let requires_launcher = snippet_requires_launcher(snippet);
+                    candidate.runtime_identity = Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version: snapshot.generation, requires_launcher });
                     candidate
                 }).collect();
             } else {

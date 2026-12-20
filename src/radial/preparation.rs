@@ -375,7 +375,7 @@ pub(crate) fn augment_preview_special_cells(layout: &mut LayoutSnapshot, menu: &
 /// Child menus reserve their center hit target for navigation Back even when
 /// the authored menu has no center action or control. Runtime native roles
 /// decide the child-center semantics; this helper only guarantees geometry.
-pub(crate) fn ensure_preview_center_back(layout: &mut LayoutSnapshot, menu: &MenuDefinition) {
+pub fn ensure_preview_center_back(layout: &mut LayoutSnapshot, menu: &MenuDefinition) {
     let center_id = CellId::new("__center");
     if let Some(center) = layout
         .cells
