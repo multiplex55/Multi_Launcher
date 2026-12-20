@@ -5279,3 +5279,21 @@ GPUI admits the stock Notes Reload command through the typed Search handler. Que
 The worker reported 12/12 focused cases and 1/1 isolated focus case. Test run IDs, exact commands/selectors, timings, and candidate identity were not supplied. Independent re-review is clear. The worker verified `cargo build --locked --release -p multi_launcher --bin multi_launcher` passed in 15m 23s with four existing `vendor/image` warnings.
 
 **Native gate pending.** The Notes Reload replay has not run. Keep it pending and preserve the ordered P0 and G07/G11 native replay queue. No successor source slice is authorized at this checkpoint.
+
+## Jump and MkMacro correction verification
+
+The combined fast-dev Nextest selection passed 210/215. Two egui tests overflowed the default 4 MiB stack and passed with `RUST_MIN_STACK=16777216` in diagnostic run `ec84edfb-1b02-40e8-8b9d-72e645a01d6b`. The egui File Search fixture failed to expose Include extensions after expanding Filters. The source was unchanged and the cause remains unproven.
+
+Correction run `00079208-5330-45c7-8173-5b42312aef4f` passed 6/9 with the default stack. Corrected Help and MkMacro tests passed. The two stack cases and File Search fixture remained failing at the default setting. Independent reviews cleared the corrected Jump publication and MkMacro capture behavior.
+
+`cargo build --locked --profile fast-dev --jobs 1 --bin multi_launcher` passed in 8m51s. Stable artifact SHA256 `F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2`. Native replay is in progress. Jump and MkMacro native and visual gates remain pending.
+
+## Paired activation and FileOps preflight
+
+Both frontends used the stable artifact SHA256 `F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2` with separate disposable profiles and both Paste Sequences shortcuts null.
+
+An owned witness window was used for activation. GPUI accessibility reported Search edit focused after the controller hotkey. The screenshot was occluded and cropped, and controller typing activates its target, leaving immediate first-keystroke behavior unproven. Repeated invocation, minimized restoration, virtual desktop and plugin focus remain pending.
+
+GPUI FileOps moved from attached to a distinct Pop Out host. Native Choose files opened and Escape canceled with Sources 0. Dock returned to attached, and Close/reopen worked. The root capture was 402 × 252 and cropped with Duplicate offscreen. Populated GPUI rehosting remains unverified.
+
+In egui, detached Duplicate selected exact `rehost-sample.txt`. Review showed `(copy).txt — Ready`. Dock removed the native host and the root tree retained Sources 1 and Duplicate Ready. No transfer began. Fixture hashes remained `63F56DE25239CE1D4AD979C507E3987E103C99526745E7A5E86CD7A2223BC15C`. Hidden-root/tray rollback and singleton checks remain pending. All owned processes were closed.

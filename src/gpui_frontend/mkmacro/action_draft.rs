@@ -1372,6 +1372,90 @@ pub(super) fn toggle_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
     }
 }
 
+pub(super) fn captured_key(key: &str, modifiers: gpui_kit::Modifiers) -> Option<Vec<MkKey>> {
+    let primary = match key {
+        "enter" => MkKey::Enter,
+        "tab" => MkKey::Tab,
+        "space" => MkKey::Space,
+        "backspace" => MkKey::Backspace,
+        "delete" => MkKey::Delete,
+        "insert" => MkKey::Insert,
+        "up" => MkKey::Up,
+        "down" => MkKey::Down,
+        "left" => MkKey::Left,
+        "right" => MkKey::Right,
+        "home" => MkKey::Home,
+        "end" => MkKey::End,
+        "pageup" => MkKey::PageUp,
+        "pagedown" => MkKey::PageDown,
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
+            MkKey::Character(key.to_ascii_uppercase())
+        }
+        _ => {
+            let number = key.strip_prefix('f')?.parse::<u8>().ok()?;
+            if !(1..=24).contains(&number) {
+                return None;
+            }
+            MkKey::Function(number)
+        }
+    };
+    let mut keys = Vec::with_capacity(5);
+    if modifiers.control {
+        keys.push(MkKey::Control);
+    }
+    if modifiers.alt {
+        keys.push(MkKey::Alt);
+    }
+    if modifiers.shift {
+        keys.push(MkKey::Shift);
+    }
+    if modifiers.platform {
+        keys.push(MkKey::Meta);
+    }
+    keys.push(primary);
+    Some(keys)
+}
+
+impl Payload {
+    pub(super) fn apply_captured_keys(&mut self, mut keys: Vec<MkKey>) -> Result<(), &'static str> {
+        if keys.is_empty() {
+            return Err("Capture at least one key.");
+        }
+        match self {
+            Self::Key { kind: Kind::Down | Kind::Up, .. } if keys.len() != 1 => {
+                Err("Key Down and Key Up require exactly one key.")
+            }
+            Self::Key { kind: Kind::Press, picker, .. } if keys.len() > 1 => {
+                *self = Self::Hotkey {
+                    keys,
+                    picker: *picker,
+                    extended: false,
+                };
+                Ok(())
+            }
+            Self::Key { key, extended, .. } if keys.len() == 1 => {
+                *key = keys.remove(0);
+                *extended = false;
+                Ok(())
+            }
+            Self::Hotkey { picker, .. } if keys.len() == 1 => {
+                *self = Self::Key {
+                    kind: Kind::Press,
+                    key: keys.remove(0),
+                    picker: *picker,
+                    extended: false,
+                };
+                Ok(())
+            }
+            Self::Hotkey { keys: current, .. } => {
+                *current = keys;
+                Ok(())
+            }
+            _ => Err("The key action changed."),
+        }
+    }
+}
+
 pub(super) fn append_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
     if !keys.contains(&key) {
         keys.push(key);
@@ -1431,6 +1515,43 @@ mod tests {
         MkWaitOptions,
     };
     use multi_launcher::actions::Action;
+
+    #[test]
+    fn mkmacro_captured_key_orders_modifiers_and_rejects_unsupported_keys() {
+        let modifiers = gpui_kit::Modifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::captured_key("k", modifiers),
+            Some(vec![MkKey::Control, MkKey::Alt, MkKey::Shift, MkKey::Meta, MkKey::Character("K".into())])
+        );
+        assert_eq!(super::captured_key("f24", Default::default()), Some(vec![MkKey::Function(24)]));
+        assert_eq!(super::captured_key("pageup", Default::default()), Some(vec![MkKey::PageUp]));
+        assert_eq!(super::captured_key("escape", modifiers), None);
+        assert_eq!(super::captured_key("f25", modifiers), None);
+    }
+
+    #[test]
+    fn mkmacro_captured_chords_preserve_stock_action_rules() {
+        let chord = vec![MkKey::Control, MkKey::Character("K".into())];
+        let mut press = Payload::from_action(MkAction::KeyPress(MkKey::Enter)).unwrap();
+        press.apply_captured_keys(chord.clone()).unwrap();
+        assert_eq!(press.compose(&[]).unwrap(), MkAction::Hotkey(chord.clone()));
+        press.apply_captured_keys(vec![MkKey::Space]).unwrap();
+        assert_eq!(press.compose(&[]).unwrap(), MkAction::KeyPress(MkKey::Space));
+
+        for action in [MkAction::KeyDown(MkKey::Enter), MkAction::KeyUp(MkKey::Enter)] {
+            let mut draft = Payload::from_action(action.clone()).unwrap();
+            assert!(draft.apply_captured_keys(chord.clone()).is_err());
+            assert_eq!(draft.compose(&[]).unwrap(), action);
+            draft.apply_captured_keys(vec![MkKey::Space]).unwrap();
+            assert_ne!(draft.compose(&[]).unwrap(), action);
+        }
+    }
 
     #[test]
     fn mkmacro_launcher_command_catalog_uses_stock_default_and_canonical_payload() {
@@ -2102,13 +2223,13 @@ mod tests {
         toggle_hotkey_key(&mut keys, MkKey::Character("C".into()));
         assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
         toggle_hotkey_key(&mut keys, MkKey::Control);
-        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
+        assert_eq!(keys, vec![MkKey::Character("V".into())]);
         let raw = raw_key("A3", "1D", true).unwrap();
         append_hotkey_key(&mut keys, raw.clone());
         append_hotkey_key(&mut keys, raw.clone());
         assert_eq!(
             keys,
-            vec![MkKey::Control, MkKey::Character("V".into()), raw]
+            vec![MkKey::Character("V".into()), raw]
         );
 
         let empty = Payload::Hotkey {

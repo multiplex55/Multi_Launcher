@@ -33,6 +33,14 @@ impl MenuState {
 enum MenuKind { Widget, Overflow }
 
 impl LabelField {
+    pub(super) fn sync_jump_focus(&mut self, enabled: bool, cx: &mut Context<Editor>) {
+        if !enabled {
+            self.header_focus = None;
+        } else if self.header_focus.is_none() {
+            self.header_focus = Some(std::array::from_fn(|_| cx.focus_handle()));
+        }
+    }
+
     pub(super) fn action_handle(&self, control: SlotControl) -> Option<&FocusHandle> {
         let index = match control {
             SlotControl::Widget => return Some(&self.widget_menu.focus),

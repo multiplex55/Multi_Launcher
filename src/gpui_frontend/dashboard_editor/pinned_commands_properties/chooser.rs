@@ -721,7 +721,7 @@ mod tests {
                 visible_bounds,
             });
         }
-        let frame = draft.finish(None, &[], &jump.controller.alphabet, metrics);
+        let frame = draft.finish(None, &[], &jump.controller.alphabet(), metrics);
         assert_eq!(frame.targets.len(), 3);
         assert!(jump.controller.start(&frame));
         for (index, code) in ["A", "B", "C"].into_iter().enumerate() {

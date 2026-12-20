@@ -315,12 +315,12 @@ impl Render for HashGeneratorWindow {
         let jump_draft = self
             .jump
             .controller
-            .enabled
+            .enabled()
             .then(|| Rc::new(RefCell::new(JumpGeometryDraft::new(generation))));
         let jump_frame = Rc::clone(&self.jump.frame);
         let expected_generation = self.jump.controller.session_generation();
         let expected_ids = Rc::new(self.jump.controller.target_ids().to_vec());
-        let alphabet = self.jump.controller.alphabet.clone();
+        let alphabet = self.jump.controller.alphabet();
         let jump_render = hash_jump::HashJumpRender {
             jump: &self.jump,
             generation,

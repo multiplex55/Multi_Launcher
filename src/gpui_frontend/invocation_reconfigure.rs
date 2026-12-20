@@ -4,7 +4,7 @@ use multi_launcher::hotkey::reconfiguration::{
     AppliedHotkeyReconfiguration, HotkeyReconfigurationError as Error, HotkeyReconfigurationId,
     HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
 };
-use multi_launcher::settings::{PlaybackChordSnapshot, Settings};
+use multi_launcher::settings::{JumpPreferences, PlaybackChordSnapshot, Settings};
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
     PlaybackShortcutInstallation, PlaybackShortcutReducer, PlaybackShortcutReplacementError, PlaybackShortcutRoute,
 };
@@ -23,6 +23,19 @@ fn exact_launcher_leaf(
 }
 
 fn launcher_only_candidate(current: &Settings, candidate: &Settings) -> bool {
+    same_other_routes(current, candidate)
+        && JumpPreferences::from_settings(current) == JumpPreferences::from_settings(candidate)
+}
+
+fn jump_only_candidate(current: &Settings, candidate: &Settings) -> bool {
+    same_other_routes(current, candidate) && current.hotkey == candidate.hotkey
+}
+
+fn launcher_changes_active_help(jump_edit: bool, active: Option<Hotkey>, proposed: Option<Hotkey>) -> bool {
+    !jump_edit && active.is_some() && proposed != active
+}
+
+fn same_other_routes(current: &Settings, candidate: &Settings) -> bool {
     current.quit_hotkey == candidate.quit_hotkey
         && current.help_hotkey == candidate.help_hotkey
         && current.recording_stop_hotkey == candidate.recording_stop_hotkey
@@ -38,8 +51,6 @@ fn launcher_only_candidate(current: &Settings, candidate: &Settings) -> bool {
                 .is_none_or(|plugins| plugins.contains("paste_sequence"))
         && current.plugin_settings.get("screen_draw")
             == candidate.plugin_settings.get("screen_draw")
-        && current.experimental_jump_mode_enabled == candidate.experimental_jump_mode_enabled
-        && current.jump_mode_activation_chord == candidate.jump_mode_activation_chord
         && serde_json::to_value(&current.radial).ok()
             == serde_json::to_value(&candidate.radial).ok()
 }
@@ -51,6 +62,7 @@ struct Prepared {
     fingerprint: RouteDependencies,
     launcher: Hotkey,
     hotkey_value: Option<String>,
+    help: QuickHelpShortcutAdmission,
     candidate: Option<invocation::Installed>,
     fallback: Option<invocation::Installed>,
 }
@@ -58,8 +70,7 @@ struct Prepared {
 #[derive(Clone, Debug, PartialEq)]
 struct RouteDependencies {
     stock: crate::HotkeyRouteDependencies,
-    jump_enabled: bool,
-    jump: JumpModeChord,
+    jump: JumpPreferences,
 }
 
 fn saved_bindings(root: &std::path::Path, settings: &Settings) -> Result<Vec<SequenceHotkeyBinding>, Error> {
@@ -82,6 +93,13 @@ fn read_route_reservations(
 fn read_route_reservations_with_bindings(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings, bindings: &[SequenceHotkeyBinding],
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    let mut effective = settings.clone();
+    let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), settings.hotkey(),
+        settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord);
+    if help.shortcut.is_none() {
+        effective.help_hotkey = None;
+    }
+    let settings = &effective;
     let radial = read_radial_reservations(root, settings)?;
     let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
         .map_err(|error| Error::Validation(error.to_string()))?;
@@ -565,7 +583,30 @@ pub(super) fn settle_passive_policy(
     proof
 }
 
+// The listener is replaced off the UI thread. Acknowledge Jump only once
+// the foreground owner has also published the new local configuration.
+pub(super) struct JumpPublication {
+    pub values: JumpPreferences,
+    pub help: QuickHelpShortcutAdmission,
+    pub launcher_display: Option<String>,
+    request: multi_launcher::hotkey::reconfiguration::HotkeyApplicationRequest,
+    applied: AppliedHotkeyReconfiguration,
+    playback_settlement: Option<(Arc<invocation::Owner>, multi_launcher::platform::app_data::AppDataRoot, String, Arc<RestartAdmission>)>,
+}
+
+impl JumpPublication {
+    pub fn complete(self) {
+        if let Some((owner, root, path, admission)) = self.playback_settlement {
+            physical_paste_bridge().finish_source_publication();
+            let _ = settle_passive_policy(&owner, &root, &path, &admission);
+        }
+        let _ = self.request.complete_applied(self.applied);
+    }
+}
+
 pub(super) struct Runtime {
+    active_jump: JumpPreferences,
+    publication: Option<JumpPublication>,
     owner: Arc<invocation::Owner>,
     root: multi_launcher::platform::app_data::AppDataRoot,
     settings_path: String,
@@ -640,10 +681,11 @@ impl Coordinator {
             self.defer(message);
         }
     }
-    pub fn handle_claimed(&mut self) {
+    pub fn handle_claimed(&mut self) -> Option<JumpPublication> {
         if let Some(message) = self.claimed.take() {
             self.handle(message);
         }
+        self.runtime.publication.take()
     }
     pub fn defer(&mut self, message: HotkeyRuntimeMessage) {
         if self.pending.is_some() {
@@ -678,6 +720,10 @@ impl Coordinator {
             .or_else(|| self.receiver.recv_timeout(timeout).ok().flatten());
         if let Some(message) = message {
             self.handle(message);
+            // During shutdown the local surfaces have already been retired.
+            if let Some(publication) = self.runtime.publication.take() {
+                publication.complete();
+            }
         }
     }
 }
@@ -691,8 +737,11 @@ impl Runtime {
         native: NativeWindow,
         admission: Arc<RestartAdmission>,
         wake: Sender<()>,
+        active_jump: JumpPreferences,
     ) -> Self {
         Self {
+            active_jump,
+            publication: None,
             owner,
             root,
             settings_path,
@@ -748,10 +797,11 @@ impl Runtime {
                 "launcher key is unsupported by the GPUI polling listener".into(),
             ));
         }
+        // The canonical route resolver rejects custom conflicts and omits
+        // conflicting optional defaults. The observer is reconciled on Apply.
         let fingerprint = RouteDependencies {
             stock: crate::HotkeyRouteDependencies::from_routes(settings, &routes, &sequences),
-            jump_enabled: settings.experimental_jump_mode_enabled,
-            jump: settings.jump_mode_activation_chord,
+            jump: JumpPreferences::from_settings(settings),
         };
         Ok((routes.launcher, fingerprint))
     }
@@ -776,10 +826,15 @@ impl Runtime {
                     let current = Settings::read_current(&self.settings_path)
                         .map_err(|error| Error::Validation(error.to_string()))?;
                     let proposed = request.settings().clone();
-                    if !launcher_only_candidate(&current, &proposed) {
-                        return Err(Error::Validation(
-                            "only the launcher shortcut can be changed".into(),
-                        ));
+                    if self.active_jump != JumpPreferences::from_settings(&current) {
+                        return Err(Error::StaleGeneration);
+                    }
+                    let in_scope = match request.jump_baseline() {
+                        Some(baseline) => baseline == &self.active_jump && jump_only_candidate(&current, &proposed),
+                        None => launcher_only_candidate(&current, &proposed),
+                    };
+                    if !in_scope {
+                        return Err(Error::Validation("Shortcut settings changed outside the requested scope.".into()));
                     }
                     if current.hotkey() != active.1 {
                         return Err(Error::StaleGeneration);
@@ -793,15 +848,14 @@ impl Runtime {
                             "launcher shortcut conflicts with an active Paste Sequence shortcut".into(),
                         ));
                     }
-                    let proposed_help = admit_quick_help_shortcut(
+                    let help = admit_quick_help_shortcut(
                         proposed.help_hotkey.as_deref(),
                         launcher,
                         proposed.experimental_jump_mode_enabled,
                         proposed.jump_mode_activation_chord,
-                    )
-                    .shortcut
-                    .map(|shortcut| shortcut.hotkey);
-                    if active.2.is_some() && proposed_help != active.2 {
+                    );
+                    let proposed_help = help.shortcut.as_ref().map(|shortcut| shortcut.hotkey);
+                    if launcher_changes_active_help(request.jump_baseline().is_some(), active.2, proposed_help) {
                         return Err(Error::Validation(
                             "launcher shortcut conflicts with the current Quick Help route".into(),
                         ));
@@ -809,7 +863,7 @@ impl Runtime {
                     let generation = active.0.checked_add(1).ok_or_else(|| {
                         Error::RuntimeTransition("hotkey generation exhausted".into())
                     })?;
-                    let candidate = self.listener(launcher, active.2)?;
+                    let candidate = self.listener(launcher, proposed_help)?;
                     let fallback = self.listener(active.1, active.2)?;
                     Ok(Prepared {
                         id,
@@ -818,6 +872,7 @@ impl Runtime {
                         fingerprint,
                         launcher,
                         hotkey_value: proposed.hotkey.clone(),
+                        help,
                         candidate: Some(candidate),
                         fallback: Some(fallback),
                     })
@@ -852,6 +907,8 @@ impl Runtime {
                     return;
                 }
                 let mut owner_error: Option<(bool, String)> = None;
+                let mut playback_swap = None;
+                let mut playback_fenced = false;
                 let claim = Settings::with_current(&self.settings_path, |current, recheck| {
                     if self.admission.is_fenced() || self.owner.playback_edit_blocked() {
                         return Err("hotkey transaction cancelled".into());
@@ -881,6 +938,39 @@ impl Runtime {
                     {
                         return Err("hotkey settings changed before replacement".into());
                     }
+                    if self.active_jump != prepared.fingerprint.jump {
+                        if let Some((_, previous)) = self.owner.playback_installation() {
+                            let (_, routes, _) = read_route_reservations(&self.root, current)
+                                .map_err(|error| error.to_string())?;
+                            let desired = supported_playback_routes(&routes, current).into_iter()
+                                .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey })
+                                .filter(|route| !matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+                                    || previous.routes.contains(route))
+                                .collect::<Vec<_>>();
+                            if previous.routes.iter().any(|route| {
+                                matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+                                    && !desired.contains(route)
+                            }) {
+                                return Err("A saved playback shortcut changed before Apply.".into());
+                            }
+                            if desired != previous.routes {
+                                physical_paste_bridge().begin_source_publication();
+                                playback_fenced = true;
+                                match replace_playback_installation(&self.owner, &previous, &desired) {
+                                    PlaybackReplacement::Applied(installed) => playback_swap = Some((previous, installed)),
+                                    PlaybackReplacement::NotApplied(reason) => return Err(reason),
+                                    PlaybackReplacement::Unknown(reason) => {
+                                        owner_error = Some((false, reason));
+                                        return Err("Playback shortcut replacement was unconfirmed.".into());
+                                    }
+                                }
+                            }
+                        } else if self.active_jump.enabled != prepared.fingerprint.jump.enabled
+                            || self.active_jump.chord != prepared.fingerprint.jump.chord
+                        {
+                            return Err("The playback shortcut observer is unavailable.".into());
+                        }
+                    }
                     match self.owner.replace(
                         prepared.base_revision,
                         &mut prepared.candidate,
@@ -900,6 +990,20 @@ impl Runtime {
                         }
                     }
                 });
+                if !matches!(claim, Ok(Some(_))) && let Some((previous, installed)) = playback_swap {
+                    if !matches!(replace_playback_installation(&self.owner, &installed, &previous.routes),
+                        PlaybackReplacement::Applied(restored) if restored.routes == previous.routes)
+                    {
+                        owner_error = Some((false, "The prior playback shortcuts could not be restored.".into()));
+                    }
+                }
+                if matches!(claim, Ok(None)) && let Some((false, detail)) = owner_error.as_ref() {
+                    let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(detail.clone()));
+                    return;
+                }
+                if playback_fenced && !matches!(claim, Ok(Some(_))) && !matches!(owner_error, Some((false, _))) {
+                    physical_paste_bridge().finish_source_publication();
+                }
                 match claim {
                     Ok(None) => {
                         self.prepared = Some(prepared);
@@ -907,11 +1011,21 @@ impl Runtime {
                     }
                     Ok(Some(generation)) if generation == prepared.generation => {
                         self.applied = Some(prepared.id);
-                        let _ = request.complete_applied(AppliedHotkeyReconfiguration {
+                        let applied = AppliedHotkeyReconfiguration {
                             request_id: prepared.id,
                             generation: HotkeyRuntimeGeneration(generation),
+                        };
+                        self.active_jump = prepared.fingerprint.jump;
+                        self.publication = Some(JumpPublication {
+                            values: self.active_jump.clone(), help: prepared.help,
+                            launcher_display: prepared.hotkey_value, request, applied,
+                            playback_settlement: playback_fenced.then(|| (
+                                self.owner.clone(), self.root.clone(), self.settings_path.clone(), self.admission.clone(),
+                            )),
                         });
-                        let _ = settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
+                        if !playback_fenced {
+                            let _ = settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
+                        }
                     }
                     Ok(Some(_)) => {
                         let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(
@@ -952,6 +1066,15 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launcher_help_change_preserves_active_route() {
+        let active = super::parse_hotkey("F8").unwrap();
+        let other = super::parse_hotkey("F9").unwrap();
+        assert!(super::launcher_changes_active_help(false, Some(active), None));
+        assert!(super::launcher_changes_active_help(false, Some(active), Some(other)));
+        assert!(!super::launcher_changes_active_help(false, Some(active), Some(active)));
+        assert!(!super::launcher_changes_active_help(true, Some(active), None));
+    }
     use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
     use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
     use multi_launcher::settings::Settings;
@@ -1337,6 +1460,22 @@ mod tests {
         assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
         settings.enabled_plugins = Some(["MultiManager".to_owned()].into_iter().collect());
         assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
+    }
+
+    #[test]
+    fn jump_preferences_scope_preserves_launcher_and_rejects_sibling_route_changes() {
+        let mut baseline = Settings::default();
+        baseline.paste_sequence.next_hotkey = None;
+        baseline.paste_sequence.cancel_hotkey = None;
+        let mut candidate = baseline.clone();
+        candidate.jump_mode_hint_alphabet = multi_launcher::settings::HintAlphabet::parse("QWER").unwrap();
+        assert!(!launcher_only_candidate(&baseline, &candidate));
+        assert!(super::jump_only_candidate(&baseline, &candidate));
+        candidate.hotkey = Some("Ctrl+F8".into());
+        assert!(!super::jump_only_candidate(&baseline, &candidate));
+        candidate.hotkey = baseline.hotkey.clone();
+        candidate.paste_sequence.next_hotkey = Some("Ctrl+F9".into());
+        assert!(!super::jump_only_candidate(&baseline, &candidate));
     }
 
     #[test]

@@ -786,7 +786,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-fn fixed_slots() -> [InputSlot; 18 + settings_file_search::INPUTS.len()] {
+fn fixed_slots() -> [InputSlot; 20 + settings_file_search::INPUTS.len()] {
     let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -799,6 +799,8 @@ fn fixed_slots() -> [InputSlot; 18 + settings_file_search::INPUTS.len()] {
         InputSlot::Search(7),
         InputSlot::Search(8),
         InputSlot::Search(9),
+        InputSlot::Search(10),
+        InputSlot::Search(11),
         InputSlot::ActionsDuration,
         InputSlot::LauncherHotkey,
         InputSlot::ScreenshotDirectory,
@@ -2665,10 +2667,10 @@ impl RootWindow {
         }
         let navigation = controls[0].input.clone();
         let search = std::array::from_fn(|index| controls[index + 1].input.clone());
-        let actions = controls[11].input.clone();
-        let hotkey = controls[12].input.clone();
-        let screenshot = controls[13].input.clone();
-        let color_picker_controls = &controls[14..18];
+        let actions = controls[13].input.clone();
+        let hotkey = controls[14].input.clone();
+        let screenshot = controls[15].input.clone();
+        let color_picker_controls = &controls[16..20];
         let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
@@ -2682,7 +2684,7 @@ impl RootWindow {
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
         screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         color_picker_owner.update(cx, |view, _| view.install_native_transfer_controls(color_picker_controls))?;
-        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[18..], cx));
+        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[20..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
@@ -2696,7 +2698,7 @@ impl RootWindow {
             && self.settings_hotkey.is_some()
             && self.settings_screenshot.is_some()
             && self.settings_color_picker.is_some()
-            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[18..]))
+            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[20..]))
     }
 }
 
@@ -2714,11 +2716,11 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 26);
-        for index in 0..10 {
+        assert_eq!(slots.len(), 28);
+        for index in 0..12 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
-        assert_eq!(&slots[18..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(&slots[20..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

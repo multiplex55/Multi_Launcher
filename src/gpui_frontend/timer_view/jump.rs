@@ -358,7 +358,7 @@ mod tests {
             }
         }
         let metrics = resolve_theme(&Default::default(), SystemAppearance::Dark).metrics;
-        draft.finish(None, &[], &core.controller.alphabet, metrics)
+        draft.finish(None, &[], &core.controller.alphabet(), metrics)
     }
 
     #[test]

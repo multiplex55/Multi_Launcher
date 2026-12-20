@@ -1014,7 +1014,7 @@ impl RootWindow {
                     .as_ref()
                     .is_none_or(|view| !view.read(cx).open);
                 if !todo_view_closed
-                    || self.search_jump_mode.enabled
+                    || self.search_jump_mode.enabled()
                     || !window.is_window_active()
                     || window.has_active_dialog(cx)
                     || !self.floating_workspace_host_is_current()

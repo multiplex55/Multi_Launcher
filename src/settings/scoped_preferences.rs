@@ -10,6 +10,93 @@ use crate::settings::{ClipboardModifyPluginSettings, NoteViewMode};
 use std::collections::HashSet;
 use std::io::Write;
 
+/// These three options configure one local Jump session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpPreferences {
+    pub enabled: bool,
+    pub chord: crate::settings::JumpModeChord,
+    pub alphabet: crate::settings::HintAlphabet,
+}
+
+impl JumpPreferences {
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            enabled: settings.experimental_jump_mode_enabled,
+            chord: settings.jump_mode_activation_chord,
+            alphabet: settings.jump_mode_hint_alphabet.clone(),
+        }
+    }
+
+    pub fn parse(enabled: bool, chord: &str, alphabet: &str) -> Result<Self, String> {
+        Ok(Self {
+            enabled,
+            chord: crate::settings::JumpModeChord::parse(chord)
+                .map_err(|error| format!("Jump activation chord: {error}"))?,
+            alphabet: crate::settings::HintAlphabet::parse(alphabet)
+                .map_err(|error| format!("Jump hint alphabet: {error}"))?,
+        })
+    }
+
+    pub(crate) fn validate_for(&self, settings: &Settings) -> Result<(), String> {
+        self.validate_routes(
+            Some(settings.hotkey()),
+            settings.quit_hotkey(),
+            settings.help_hotkey(),
+            settings.recording_stop_hotkey.as_deref().and_then(crate::hotkey::parse_hotkey),
+            settings.enabled_plugins.as_ref()
+                .is_none_or(|plugins| plugins.contains("paste_sequence"))
+                .then_some(&settings.paste_sequence),
+        )
+    }
+
+    pub(crate) fn validate_routes(
+        &self,
+        launcher: Option<crate::hotkey::Hotkey>,
+        quit: Option<crate::hotkey::Hotkey>,
+        help: Option<crate::hotkey::Hotkey>,
+        recording_stop: Option<crate::hotkey::Hotkey>,
+        paste: Option<&crate::settings::PasteSequencePreferences>,
+    ) -> Result<(), String> {
+        use crate::hotkey::{parse_hotkey, validation::jump_chord_conflict};
+        if !self.enabled { return Ok(()); }
+        let bindings = [
+            ("launcher hotkey", launcher),
+            ("quit hotkey", quit),
+            ("help hotkey", help),
+            ("recording Stop hotkey", recording_stop),
+        ];
+        if let Some(message) = jump_chord_conflict(self.chord,
+            bindings.into_iter().filter_map(|(name, value)| value.map(|hotkey| (name, hotkey))))
+        {
+            return Err(message);
+        }
+        if let Some(preferences) = paste {
+            // The final resolver may omit optional defaults on conflict.
+            // Saved Starts are checked against the current sequence store there.
+            let defaults = crate::settings::PasteSequencePreferences::default();
+            let controls = [
+                ("Paste Sequence Next", preferences.next_hotkey.as_deref(), defaults.next_hotkey.as_deref()),
+                ("Paste Sequence Cancel", preferences.cancel_hotkey.as_deref(), defaults.cancel_hotkey.as_deref()),
+            ];
+            if let Some(message) = jump_chord_conflict(self.chord,
+                controls.into_iter().filter_map(|(name, configured, default)| {
+                    let hotkey = configured.and_then(parse_hotkey)?;
+                    (Some(hotkey) != default.and_then(parse_hotkey)).then_some((name, hotkey))
+                }))
+            {
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_to(&self, settings: &mut Settings) {
+        settings.experimental_jump_mode_enabled = self.enabled;
+        settings.jump_mode_activation_chord = self.chord;
+        settings.jump_mode_hint_alphabet = self.alphabet.clone();
+    }
+}
+
 const SCREENSHOT_KEYS: [&str; 4] = [
     "screenshot_dir",
     "screenshot_save_file",

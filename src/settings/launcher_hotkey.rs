@@ -14,6 +14,118 @@ enum RawDocument {
     Positional(Vec<Box<serde_json::value::RawValue>>),
 }
 
+const JUMP_KEYS: [&str; 3] = [
+    "experimental_jump_mode_enabled",
+    "jump_mode_activation_chord",
+    "jump_mode_hint_alphabet",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpPreferencesSnapshot {
+    pub values: JumpPreferences,
+    raw: [Option<String>; 3],
+    positional_len: Option<usize>,
+}
+
+impl JumpPreferencesSnapshot {
+    pub fn replacement(&self, values: JumpPreferences) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        if values.enabled != self.values.enabled {
+            next.raw[0] = Some(serde_json::to_string(&values.enabled)?);
+        }
+        if values.chord != self.values.chord {
+            next.raw[1] = Some(serde_json::to_string(&values.chord)?);
+        }
+        if values.alphabet != self.values.alphabet {
+            next.raw[2] = Some(serde_json::to_string(&values.alphabet)?);
+        }
+        next.values = values;
+        Ok(next)
+    }
+}
+
+fn jump_snapshot(settings: &Settings, document: &RawDocument) -> anyhow::Result<JumpPreferencesSnapshot> {
+    let (raw, positional_len) = match document {
+        RawDocument::Object(members) => (
+            JUMP_KEYS.map(|key| members.get(key).map(|raw| raw.get().to_owned())), None,
+        ),
+        RawDocument::Positional(values) => {
+            let fields = super::omni_preferences::ordered_fields(settings)?;
+            let mut raw = [None, None, None];
+            for (slot, key) in JUMP_KEYS.into_iter().enumerate() {
+                let index = fields.iter().position(|(name, _)| name == key)
+                    .context("missing Jump preference position")?;
+                raw[slot] = values.get(index).map(|raw| raw.get().to_owned());
+            }
+            (raw, Some(values.len()))
+        }
+    };
+    Ok(JumpPreferencesSnapshot { values: JumpPreferences::from_settings(settings), raw, positional_len })
+}
+
+impl Settings {
+    pub fn jump_preferences_snapshot(path: impl AsRef<Path>) -> anyhow::Result<JumpPreferencesSnapshot> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        jump_snapshot(&settings, &playback_document(bytes.as_deref())?)
+    }
+
+    pub(crate) fn compare_exchange_jump_preferences(
+        path: impl AsRef<Path>, expected: &JumpPreferencesSnapshot, replacement: &JumpPreferencesSnapshot,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<(JumpPreferencesSnapshot, Settings)> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        let mut document = playback_document(bytes.as_deref())?;
+        anyhow::ensure!(jump_snapshot(&settings, &document)? == *expected, "Jump preferences changed on disk.");
+        anyhow::ensure!(expected.positional_len.is_some() == replacement.positional_len.is_some(),
+            "Jump Settings representation changed.");
+        let candidate = match &mut document {
+            RawDocument::Object(members) => {
+                for (key, raw) in JUMP_KEYS.into_iter().zip(&replacement.raw) {
+                    if let Some(raw) = raw {
+                        members.insert(key.into(), serde_json::value::RawValue::from_string(raw.clone())?);
+                    } else {
+                        members.remove(key);
+                    }
+                }
+                serde_json::to_vec(members)?
+            }
+            RawDocument::Positional(values) => {
+                let fields = super::omni_preferences::ordered_fields(&settings)?;
+                for (key, raw) in JUMP_KEYS.into_iter().zip(&replacement.raw) {
+                    let index = fields.iter().position(|(name, _)| name == key)
+                        .context("missing Jump preference position")?;
+                    if let Some(raw) = raw {
+                        while values.len() <= index { values.push(fields[values.len()].1.clone()); }
+                        values[index] = serde_json::value::RawValue::from_string(raw.clone())?;
+                    }
+                }
+                if let Some(len) = replacement.positional_len.filter(|len| *len < expected.positional_len.unwrap_or(0)) {
+                    // Only remove the suffix supplied by this transaction.
+                    let defaults = super::omni_preferences::ordered_fields(&Settings::default())?;
+                    for (index, raw) in values.iter().enumerate().skip(len) {
+                        if !JUMP_KEYS.iter().any(|key| fields[index].0 == *key) {
+                            anyhow::ensure!(raw.get() == defaults[index].1.get(), "Positional Settings changed after save.");
+                        }
+                    }
+                    values.truncate(len);
+                }
+                serde_json::to_vec(values)?
+            }
+        };
+        let settings = parse_effective_settings(path, &candidate)?;
+        let committed = jump_snapshot(&settings, &document)?;
+        anyhow::ensure!(committed.values == replacement.values, "Invalid Jump preferences replacement.");
+        write_if_current(path, &bytes, &candidate, current, "Settings changed or Jump preference save was cancelled.")?;
+        Ok((committed, settings))
+    }
+}
+
 const PLAYBACK_CHORD_KEYS: [&str; 2] = ["next_hotkey", "cancel_hotkey"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +430,49 @@ impl LauncherHotkeySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jump_preferences_cas_preserves_opaque_siblings_and_checks_all_raw_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"jump_mode_hint_alphabet":"\u0041sdf","opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let before = Settings::jump_preferences_snapshot(&path).unwrap();
+        let desired = JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap();
+        let replacement = before.replacement(desired.clone()).unwrap();
+        std::fs::write(&path, original.replace(r"\u0041sdf", "ASDF")).unwrap();
+        assert!(Settings::compare_exchange_jump_preferences(&path, &before, &replacement, || panic!("stale edit committed")).is_err());
+        std::fs::write(&path, original.replace("opaque", "new_sibling")).unwrap();
+        let (written, _) = Settings::compare_exchange_jump_preferences(&path, &before, &replacement, || true).unwrap();
+        assert_eq!(written.values, desired);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""jump_mode_hint_alphabet":"\u0041sdf""#));
+        assert!(raw.contains(r#""new_sibling":123456789012345678901"#));
+        assert!(Settings::compare_exchange_jump_preferences(&path, &written, &before, || false).is_err());
+        Settings::compare_exchange_jump_preferences(&path, &written, &before, || true).unwrap();
+        assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap(), before);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+    }
+
+    #[test]
+    fn jump_preferences_preserve_positional_settings_across_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let bytes = legacy_positional_settings(&settings);
+        std::fs::write(&path, &bytes).unwrap();
+        let before = Settings::jump_preferences_snapshot(&path).unwrap();
+        let replacement = before.replacement(JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap()).unwrap();
+        let (written, _) = Settings::compare_exchange_jump_preferences(&path, &before, &replacement, || true).unwrap();
+        assert_eq!(written.values, replacement.values);
+        Settings::compare_exchange_jump_preferences(&path, &written, &before, || true).unwrap();
+        let restored = std::fs::read(&path).unwrap();
+        let raw = |bytes: &[u8]| serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(bytes)
+            .unwrap().into_iter().map(|raw| raw.get().to_owned()).collect::<Vec<_>>();
+        assert_eq!(raw(&restored), raw(&bytes));
+    }
+
     #[test]
     fn actions_preferences_read_retains_typed_values_if_chord_object_is_ambiguous() {
         let directory = tempfile::tempdir().unwrap();

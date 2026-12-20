@@ -512,7 +512,7 @@ mod tests {
                 let mut draft = JumpGeometryDraft::new(core.generation);
                 draft.targets.push(target.clone());
                 let mut controller = core.controller.fresh();
-                let frame = draft.finish(None, &[], &controller.alphabet, metrics);
+                let frame = draft.finish(None, &[], &controller.alphabet(), metrics);
                 assert!(controller.start(&frame));
                 let hint = controller.hint_for(target.metadata.id()).unwrap();
                 let placement = jump_mode::jump_badge_placement(&target, hint, metrics).unwrap();
@@ -563,7 +563,7 @@ mod tests {
                 });
             }
         }
-        let frame = draft.finish(None, &[], &jump.controller.alphabet, metrics);
+        let frame = draft.finish(None, &[], &jump.controller.alphabet(), metrics);
         assert_eq!(frame.targets.len(), 8);
         assert!(jump.controller.start(&frame));
         for (letter, index) in (b'A'..).zip(4..=11) {

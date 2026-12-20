@@ -221,7 +221,7 @@ impl HashJump {
         palette: SemanticPalette,
         metrics: ThemeMetrics,
     ) -> AnyElement {
-        if !self.controller.enabled {
+        if !self.controller.enabled() {
             return element.into_any_element();
         }
         // Scope each control and its hint to the same stable element path,

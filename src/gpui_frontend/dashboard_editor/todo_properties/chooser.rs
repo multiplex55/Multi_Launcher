@@ -830,7 +830,7 @@ mod tests {
         let frame = draft.finish(
             None,
             &[],
-            &jump.controller.alphabet,
+            &jump.controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         );
         assert_eq!(frame.targets.len(), 6);

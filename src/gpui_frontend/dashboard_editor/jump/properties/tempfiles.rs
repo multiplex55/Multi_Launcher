@@ -198,7 +198,7 @@ mod tests {
         draft.finish(
             None,
             &[],
-            &core.controller.alphabet,
+            &core.controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
     }

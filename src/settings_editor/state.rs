@@ -405,75 +405,22 @@ impl SettingsEditor {
         ),
         String,
     > {
-        let chord = crate::settings::JumpModeChord::parse(&self.jump_mode_activation_chord)
-            .map_err(|error| format!("Jump activation chord: {error}"))?;
-        let alphabet = crate::settings::HintAlphabet::parse(&self.jump_mode_hint_alphabet)
-            .map_err(|error| format!("Jump hint alphabet: {error}"))?;
-        if self.experimental_jump_mode_enabled {
-            let bindings = [
-                ("launcher hotkey", Some(self.hotkey.as_str())),
-                (
-                    "quit hotkey",
-                    self.quit_hotkey_enabled
-                        .then_some(self.quit_hotkey.as_str()),
-                ),
-                (
-                    "help hotkey",
-                    self.help_hotkey_enabled
-                        .then_some(self.help_hotkey.as_str()),
-                ),
-                (
-                    "recording Stop hotkey",
-                    self.recording_stop_hotkey_enabled
-                        .then_some(self.recording_stop_hotkey.as_str()),
-                ),
-            ];
-            if let Some(message) = crate::hotkey::validation::jump_chord_conflict(
-                chord,
-                bindings.into_iter().filter_map(|(name, text)| {
-                    text.and_then(parse_hotkey).map(|hotkey| (name, hotkey))
-                }),
-            ) {
-                return Err(message);
-            }
-            if !self
-                .baseline_settings
-                .enabled_plugins
-                .as_ref()
-                .is_some_and(|plugins| !plugins.contains("paste_sequence"))
-            {
-                let preferences = self.paste_sequence_preferences();
-                let defaults = crate::settings::PasteSequencePreferences::default();
-                // The final resolver may omit optional defaults on conflict;
-                // custom controls must be refused. Saved Starts are resolved
-                // there from the current store, not from this editor draft.
-                let controls = [
-                    (
-                        "Paste Sequence Next",
-                        preferences.next_hotkey.as_deref(),
-                        defaults.next_hotkey.as_deref(),
-                    ),
-                    (
-                        "Paste Sequence Cancel",
-                        preferences.cancel_hotkey.as_deref(),
-                        defaults.cancel_hotkey.as_deref(),
-                    ),
-                ];
-                if let Some(message) = crate::hotkey::validation::jump_chord_conflict(
-                    chord,
-                    controls
-                        .into_iter()
-                        .filter_map(|(name, configured, default)| {
-                            let hotkey = configured.and_then(parse_hotkey)?;
-                            (Some(hotkey) != default.and_then(parse_hotkey))
-                                .then_some((name, hotkey))
-                        }),
-                ) {
-                    return Err(message);
-                }
-            }
-        }
-        Ok((chord, alphabet))
+        let preferences = crate::settings::JumpPreferences::parse(
+            self.experimental_jump_mode_enabled,
+            &self.jump_mode_activation_chord,
+            &self.jump_mode_hint_alphabet,
+        )?;
+        let paste = self.baseline_settings.enabled_plugins.as_ref()
+            .is_none_or(|plugins| plugins.contains("paste_sequence"))
+            .then(|| self.paste_sequence_preferences());
+        preferences.validate_routes(
+            parse_hotkey(&self.hotkey),
+            self.quit_hotkey_enabled.then(|| parse_hotkey(&self.quit_hotkey)).flatten(),
+            self.help_hotkey_enabled.then(|| parse_hotkey(&self.help_hotkey)).flatten(),
+            self.recording_stop_hotkey_enabled.then(|| parse_hotkey(&self.recording_stop_hotkey)).flatten(),
+            paste.as_ref(),
+        )?;
+        Ok((preferences.chord, preferences.alphabet))
     }
 
     pub(crate) fn reset_jump_preferences(&mut self) {

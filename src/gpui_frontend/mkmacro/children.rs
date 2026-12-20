@@ -226,6 +226,7 @@ pub(in crate::gpui_frontend) struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
+    key_capture: Option<EntityId>,
     mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
@@ -361,6 +362,7 @@ impl Pane {
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
             key_picker_focus: cx.focus_handle(),
+            key_capture: None,
             mouse_button_menu_epoch: Default::default(),
             repeat_form_menu_epoch: Default::default(),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
@@ -967,6 +969,7 @@ impl Pane {
     }
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
+        self.key_capture = None;
         let popup = self.popout.then_some(self.host);
         self.region_pick = None;
         self.region_capture_error = None;
@@ -1521,6 +1524,26 @@ impl Pane {
             .gap_2()
             .child(Label::new(kind_name).id("mkmacro-current-key-action"))
             .child(Label::new(chord_label).id("mkmacro-current-key"))
+            .child(
+                Button::new("mkmacro-capture-key")
+                    .label(if self.key_capture.is_some() { "Cancel capture" } else { "Capture key" })
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        if !pane.interactive(cx) {
+                            return;
+                        }
+                        pane.key_capture = if pane.key_capture.is_some() {
+                            None
+                        } else {
+                            pane.editor.as_ref().map(|editor| editor.comment.entity_id())
+                        };
+                        cx.notify();
+                    })),
+            )
+            .children(self.key_capture.map(|_| {
+                Label::new("Key capture · Press the next real key or chord. Escape cancels capture.").id("mkmacro-capture-status")
+            }))
             .child(
                 Button::new("mkmacro-key-picker")
                     .label("Key Picker")
@@ -3319,7 +3342,16 @@ impl Pane {
 impl Render for Pane {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.key_capture.is_some_and(|draft| {
+            !self.interactive(cx) || !self.in_host(window)
+                || !window.is_window_active() || window.has_active_dialog(cx)
+                || !self.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft)
+        })
+        {
+            self.key_capture = None;
+        }
         if self.rehosting {
+            self.key_capture = None;
             self.region_pick = None;
             self.region_capture_error = None;
             self.position_picker = None;
@@ -3375,6 +3407,12 @@ impl Render for Pane {
             }))
             .when(self.review.is_some(), |body| body.capture_action(
                 cx.listener(|pane, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if pane.key_capture.take().is_some() {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if pane.interactive(cx) && !pane.composing_review_text(cx)
                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     {
@@ -3385,6 +3423,41 @@ impl Render for Pane {
                 }),
             ))
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                if let Some(draft) = pane.key_capture {
+                    let current = pane.interactive(cx)
+                        && pane.in_host(window)
+                        && window.is_window_active()
+                        && !window.has_active_dialog(cx)
+                        && pane.native_host.is_none_or(|host| current_foreground_identity() == Some(host.identity))
+                        && pane.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft);
+                    if !current {
+                        pane.key_capture = None;
+                        cx.notify();
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if event.is_held {
+                            return;
+                        }
+                        if event.keystroke.key == "escape" {
+                            pane.key_capture = None;
+                        } else if let Some(chord) = action_draft::captured_key(
+                            event.keystroke.key.as_str(), event.keystroke.modifiers,
+                        ) {
+                            if let Some(editor) = pane.editor.as_mut() {
+                                match editor.payload.apply_captured_keys(chord) {
+                                    Ok(()) => {
+                                        editor.error = None;
+                                        pane.key_capture = None;
+                                    }
+                                    Err(error) => editor.error = Some(error.to_owned()),
+                                }
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
                 if pane.region_escape(event, window, cx) || pane.position_picker_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();

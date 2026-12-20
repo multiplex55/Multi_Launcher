@@ -3,7 +3,7 @@ use gpui_kit::{component::label::Label, *};
 use multi_launcher::launcher::jump_mode::{
     Hint, HintMap, HintSession, MatchOutcome, TargetId, TargetMetadata,
 };
-use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+use multi_launcher::settings::{HintAlphabet, JumpModeChord, JumpPreferences};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -145,11 +145,16 @@ impl JumpGeometryDraft {
     }
 }
 
+struct LiveJump {
+    values: JumpPreferences,
+    revision: u64,
+}
+
 pub(super) struct JumpModeController {
-    pub(super) enabled: bool,
-    chord_vk: Option<u16>,
-    chord_modifiers: Modifiers,
-    pub(super) alphabet: HintAlphabet,
+    // All retained mounts share only configuration. Each mount owns its own
+    // geometry, typed prefix, and held-key suppression.
+    config: Rc<RefCell<LiveJump>>,
+    session_revision: u64,
     pub(super) session: Option<HintSession>,
     pub(super) generation: Option<u64>,
     pub(super) target_ids: Vec<TargetId>,
@@ -178,19 +183,17 @@ pub(super) struct JumpKeyResult {
 
 impl JumpModeController {
     pub(super) fn new(enabled: bool, chord: JumpModeChord, alphabet: HintAlphabet) -> Self {
-        let chord_vk = multi_launcher::hotkey::launcher_invocation::vk_from_key(chord.hotkey_key())
-            .and_then(|virtual_key| u16::try_from(virtual_key).ok());
+        Self::with_config(Rc::new(RefCell::new(LiveJump {
+            values: JumpPreferences { enabled, chord, alphabet },
+            revision: 0,
+        })))
+    }
+
+    fn with_config(config: Rc<RefCell<LiveJump>>) -> Self {
+        let session_revision = config.borrow().revision;
         Self {
-            enabled,
-            chord_vk,
-            chord_modifiers: Modifiers {
-                control: chord.ctrl(),
-                alt: chord.alt(),
-                shift: chord.shift(),
-                platform: false,
-                function: false,
-            },
-            alphabet,
+            config,
+            session_revision,
             session: None,
             generation: None,
             target_ids: Vec::new(),
@@ -200,17 +203,38 @@ impl JumpModeController {
     }
 
     pub(super) fn fresh(&self) -> Self {
-        Self {
-            enabled: self.enabled,
-            chord_vk: self.chord_vk,
-            chord_modifiers: self.chord_modifiers,
-            alphabet: self.alphabet.clone(),
-            session: None,
-            generation: None,
-            target_ids: Vec::new(),
-            held_owned_vkeys: HashSet::new(),
-            revision: 0,
+        Self::with_config(self.config.clone())
+    }
+
+    pub(super) fn preferences(&self) -> JumpPreferences {
+        self.config.borrow().values.clone()
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.config.borrow().values.enabled
+    }
+
+    pub(super) fn alphabet(&self) -> HintAlphabet {
+        self.config.borrow().values.alphabet.clone()
+    }
+
+    pub(super) fn reconfigure(&mut self, values: JumpPreferences) {
+        let mut config = self.config.borrow_mut();
+        if config.values == values { return; }
+        config.values = values;
+        config.revision = config.revision.wrapping_add(1);
+        drop(config);
+        self.sync_configuration();
+    }
+
+    pub(super) fn sync_configuration(&mut self) -> bool {
+        let current = self.config.borrow().revision;
+        if self.session_revision != current {
+            self.retire();
+            self.session_revision = current;
+            return true;
         }
+        false
     }
 
     pub(super) fn release_fresh_key(&mut self, receipt: PhysicalKeydown) {
@@ -224,22 +248,23 @@ impl JumpModeController {
     }
 
     pub(super) fn revision(&self) -> u64 {
-        self.revision
+        self.revision.wrapping_add(self.config.borrow().revision)
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() && self.session_revision == self.config.borrow().revision
     }
 
     pub(super) fn target_ids(&self) -> &[TargetId] {
-        &self.target_ids
+        if self.is_active() { &self.target_ids } else { &[] }
     }
 
     pub(super) fn session_generation(&self) -> Option<u64> {
-        self.generation
+        self.generation.filter(|_| self.is_active())
     }
 
     pub(super) fn hint_for(&self, target: &TargetId) -> Option<&Hint> {
+        if !self.is_active() { return None; }
         self.session
             .as_ref()?
             .matching_assignments()
@@ -249,22 +274,28 @@ impl JumpModeController {
     }
 
     fn matches_leader(&self, receipt: PhysicalKeydown) -> bool {
-        self.enabled
-            && self.chord_vk == Some(receipt.virtual_key)
-            && self.chord_modifiers == receipt.modifiers
+        let config = self.config.borrow();
+        let chord = config.values.chord;
+        config.values.enabled
+            && multi_launcher::hotkey::launcher_invocation::vk_from_key(chord.hotkey_key())
+                .and_then(|key| u16::try_from(key).ok()) == Some(receipt.virtual_key)
+            && receipt.modifiers == (Modifiers {
+                control: chord.ctrl(), alt: chord.alt(), shift: chord.shift(),
+                platform: false, function: false,
+            })
     }
 
     pub(super) fn should_process_key_down(&self, receipt: PhysicalKeydown) -> bool {
-        if !self.enabled {
-            return false;
-        }
         if Self::is_native_alt_space(receipt) {
-            return !receipt.held && self.matches_leader(receipt);
+            return false;
         }
         if self.held_owned_vkeys.contains(&receipt.virtual_key) {
             return true;
         }
-        if self.session.is_some() {
+        if !self.enabled() {
+            return false;
+        }
+        if self.is_active() {
             return self.matches_leader(receipt)
                 || matches!(receipt.virtual_key, 0x0D | 0x20)
                 || !(receipt.modifiers.control
@@ -285,12 +316,14 @@ impl JumpModeController {
     }
 
     pub(super) fn start(&mut self, frame: &JumpGeometryFrame) -> bool {
+        self.sync_configuration();
+        if !self.enabled() { return false; }
         let targets = frame
             .targets
             .iter()
             .map(|target| target.metadata.clone())
             .collect::<Vec<_>>();
-        let Ok(map) = HintMap::assign_with_alphabet(targets, &self.alphabet) else {
+        let Ok(map) = HintMap::assign_with_alphabet(targets, &self.alphabet()) else {
             return false;
         };
         if map.is_empty() {
@@ -314,8 +347,8 @@ impl JumpModeController {
     }
 
     pub(super) fn reconcile_frame(&mut self, frame: Option<&JumpGeometryFrame>) -> bool {
-        if self.session.is_none() {
-            return false;
+        if !self.is_active() {
+            return self.retire();
         }
         let matches = frame.is_some_and(|frame| {
             self.generation == Some(frame.generation)
@@ -330,9 +363,12 @@ impl JumpModeController {
         frame: Option<&JumpGeometryFrame>,
         target_generation: u64,
     ) -> JumpKeyResult {
+        self.sync_configuration();
         let mut outcome = JumpKeyResult::default();
-        let native_alt_space = Self::is_native_alt_space(receipt);
-        if !native_alt_space && self.held_owned_vkeys.contains(&receipt.virtual_key) {
+        if Self::is_native_alt_space(receipt) {
+            return outcome;
+        }
+        if self.held_owned_vkeys.contains(&receipt.virtual_key) {
             if receipt.held {
                 outcome.consumed = true;
                 return outcome;
@@ -342,25 +378,12 @@ impl JumpModeController {
 
         if self.session.is_some() {
             if self.matches_leader(receipt) {
-                if native_alt_space {
-                    if !receipt.held {
-                        outcome.session_transition = self.retire();
-                        outcome.repaint = outcome.session_transition;
-                    }
-                    return outcome;
-                }
                 self.held_owned_vkeys.insert(receipt.virtual_key);
                 outcome.consumed = true;
                 if !receipt.held {
                     outcome.session_transition = self.retire();
                     outcome.repaint = outcome.session_transition;
                 }
-                return outcome;
-            }
-
-            // Windows reserves Alt+Space for the system menu. It remains
-            // native even when it is the configured leader or a hint is live.
-            if native_alt_space {
                 return outcome;
             }
 
@@ -435,10 +458,8 @@ impl JumpModeController {
         if !self.matches_leader(receipt) {
             return outcome;
         }
-        if !native_alt_space {
-            outcome.consumed = true;
-            self.held_owned_vkeys.insert(receipt.virtual_key);
-        }
+        outcome.consumed = true;
+        self.held_owned_vkeys.insert(receipt.virtual_key);
         if receipt.held {
             return outcome;
         }

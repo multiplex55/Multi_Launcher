@@ -815,46 +815,50 @@ fn next_utility_size_revision(
 pub struct SettingsSaveWorkerRegistry(Arc<Mutex<WorkerRegistryState>>, Arc<Mutex<()>>);
 
 #[derive(Clone, Debug)]
-pub struct LauncherHotkeySaveAcknowledgement {
-    pub snapshot: crate::settings::LauncherHotkeySnapshot,
+pub struct LauncherHotkeySaveAcknowledgement<S = crate::settings::LauncherHotkeySnapshot> {
+    pub snapshot: S,
     pub applied: AppliedHotkeyReconfiguration,
 }
 
 #[derive(Clone, Debug)]
-pub enum LauncherHotkeySaveEvent {
+pub enum LauncherHotkeySaveEvent<S = crate::settings::LauncherHotkeySnapshot> {
     ReconciliationRequired(String),
-    Completed { result: Result<LauncherHotkeySaveAcknowledgement, String>, reconciliation_required: bool },
+    Completed { result: Result<LauncherHotkeySaveAcknowledgement<S>, String>, reconciliation_required: bool },
 }
 
-pub struct LauncherHotkeySaveTicket {
-    receiver: Receiver<LauncherHotkeySaveEvent>,
+pub struct LauncherHotkeySaveTicket<S = crate::settings::LauncherHotkeySnapshot> {
+    receiver: Receiver<LauncherHotkeySaveEvent<S>>,
     token: SettingsBooleanSaveToken,
 }
 
-struct LauncherHotkeyEventProducer {
-    sender: Option<mpsc::Sender<LauncherHotkeySaveEvent>>,
+struct LauncherHotkeyEventProducer<S> {
+    sender: Option<mpsc::Sender<LauncherHotkeySaveEvent<S>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl LauncherHotkeyEventProducer {
-    fn send(&self, event: LauncherHotkeySaveEvent) {
+impl<S> LauncherHotkeyEventProducer<S> {
+    fn send(&self, event: LauncherHotkeySaveEvent<S>) {
         if let Some(sender) = &self.sender { let _ = sender.send(event); }
     }
     fn notify(&self) { (self.wake)(); }
 }
 
-impl Drop for LauncherHotkeyEventProducer {
+impl<S> Drop for LauncherHotkeyEventProducer<S> {
     fn drop(&mut self) {
         drop(self.sender.take());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.wake)()));
     }
 }
 
-impl LauncherHotkeySaveTicket {
+impl<S> LauncherHotkeySaveTicket<S> {
     pub fn id(&self) -> u64 { self.token.id() }
     pub fn request_cancel(&self) -> bool { self.token.request_cancel() }
-    pub fn try_recv(&self) -> Result<LauncherHotkeySaveEvent, TryRecvError> { self.receiver.try_recv() }
+    pub fn try_recv(&self) -> Result<LauncherHotkeySaveEvent<S>, TryRecvError> { self.receiver.try_recv() }
 }
+
+pub type JumpSaveTicket = LauncherHotkeySaveTicket<crate::settings::JumpPreferencesSnapshot>;
+pub type JumpSaveEvent = LauncherHotkeySaveEvent<crate::settings::JumpPreferencesSnapshot>;
+pub type JumpSaveAcknowledgement = LauncherHotkeySaveAcknowledgement<crate::settings::JumpPreferencesSnapshot>;
 
 impl Default for SettingsSaveWorkerRegistry {
     fn default() -> Self {
@@ -954,6 +958,39 @@ impl SettingsSaveWorkerRegistry {
         &self, path: String, baseline: crate::settings::LauncherHotkeySnapshot,
         desired: Option<String>, wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<LauncherHotkeySaveTicket, String> {
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            run_launcher_hotkey_save(&path, &baseline, desired, token, reconciliation, events, notify,
+                crate::paste_sequence::admission::physical_paste_bridge(),
+                crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration)
+        })
+    }
+
+    pub fn begin_jump_preferences_read(&self, path: String)
+        -> Result<Receiver<Result<crate::settings::JumpPreferencesSnapshot, String>>, String>
+    {
+        let (sender, receiver) = mpsc::channel();
+        self.spawn(move || {
+            let _ = sender.send(Settings::jump_preferences_snapshot(&path).map_err(|error| error.to_string()));
+        }).map_err(|error| format!("could not read Jump preferences: {error}"))?;
+        Ok(receiver)
+    }
+
+    pub fn begin_jump_preferences_save(
+        &self, path: String, baseline: crate::settings::JumpPreferencesSnapshot,
+        desired: crate::settings::JumpPreferences, wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<JumpSaveTicket, String> {
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            run_jump_save(&path, &baseline, desired, token, reconciliation, events, notify,
+                crate::paste_sequence::admission::physical_paste_bridge(),
+                |settings| crate::hotkey::reconfiguration::prepare_jump_reconfiguration(settings, baseline.values.clone()))
+        })
+    }
+
+    fn begin_invocation_save<S: Send + 'static>(
+        &self, wake: Arc<dyn Fn() + Send + Sync>,
+        run: impl FnOnce(&SettingsBooleanSaveToken, &AtomicBool, &mpsc::Sender<SettingsSaveWorkerMessage>, &dyn Fn())
+            -> Result<LauncherHotkeySaveAcknowledgement<S>, String> + Send + 'static,
+    ) -> Result<LauncherHotkeySaveTicket<S>, String> {
         let token = self.reserve_preference_token()?;
         let worker_token = token.clone();
         let (sender, receiver) = mpsc::channel();
@@ -971,13 +1008,13 @@ impl SettingsSaveWorkerRegistry {
                 }
                 producer.notify();
             };
-            let result = run_launcher_hotkey_save(&path, &baseline, desired, &worker_token, &reconciliation, &internal_tx, &notify, crate::paste_sequence::admission::physical_paste_bridge(), crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration);
+            let result = run(&worker_token, &reconciliation, &internal_tx, &notify);
             let requires_reconciliation = reconciliation.load(std::sync::atomic::Ordering::Acquire);
             workers.complete_preference_token(worker_token.id(), result.as_ref().err().cloned());
             producer.send(LauncherHotkeySaveEvent::Completed { result, reconciliation_required: requires_reconciliation });
         }) {
             self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).boolean_preference_pending.remove(&token.id());
-            return Err(format!("could not start launcher hotkey save: {error}"));
+            return Err(format!("could not start shortcut save: {error}"));
         }
         Ok(LauncherHotkeySaveTicket { receiver, token })
     }
@@ -2921,13 +2958,42 @@ fn run_launcher_hotkey_save<P>(
     paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
 ) -> Result<LauncherHotkeySaveAcknowledgement, String>
 where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
-    use crate::hotkey::reconfiguration::HotkeyTerminalDisposition as Disposition;
     let observed = Settings::launcher_hotkey_snapshot(path).map_err(|error| error.to_string())?;
     if observed != *baseline { return Err("Launcher hotkey changed since this editor was opened.".into()); }
     let replacement = baseline.replacement(desired.clone()).map_err(|error| error.to_string())?;
     let mut candidate = Settings::read_current(path).map_err(|error| error.to_string())?;
     candidate.hotkey = desired;
-    if token.is_canceled() { return Err("Launcher hotkey save was cancelled before preparation.".into()); }
+    run_invocation_save(path, baseline, replacement, candidate, token, reconciliation, sender, notify, paste_admission,
+        prepare, |path, expected, replacement, current| Settings::compare_exchange_launcher_hotkey(path, expected, replacement, current))
+}
+
+fn run_jump_save<P>(
+    path: &str, baseline: &crate::settings::JumpPreferencesSnapshot, desired: crate::settings::JumpPreferences,
+    token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
+) -> Result<JumpSaveAcknowledgement, String>
+where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    let observed = Settings::jump_preferences_snapshot(path).map_err(|error| error.to_string())?;
+    if observed != *baseline { return Err("Jump preferences changed since this editor was opened.".into()); }
+    let replacement = baseline.replacement(desired.clone()).map_err(|error| error.to_string())?;
+    let mut candidate = Settings::read_current(path).map_err(|error| error.to_string())?;
+    desired.apply_to(&mut candidate);
+    desired.validate_for(&candidate)?;
+    run_invocation_save(path, baseline, replacement, candidate, token, reconciliation, sender, notify, paste_admission,
+        prepare, |path, expected, replacement, current| Settings::compare_exchange_jump_preferences(path, expected, replacement, current))
+}
+
+fn run_invocation_save<S, P>(
+    path: &str, baseline: &S, replacement: S, candidate: Settings,
+    token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
+    exchange: impl Fn(&str, &S, &S, &dyn Fn() -> bool) -> anyhow::Result<(S, Settings)>,
+) -> Result<LauncherHotkeySaveAcknowledgement<S>, String>
+where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    use crate::hotkey::reconfiguration::HotkeyTerminalDisposition as Disposition;
+    if token.is_canceled() { return Err("Shortcut save was cancelled before preparation.".into()); }
     let mut ticket = prepare(candidate).map_err(|error| error.to_string())?;
     let cancel = |ticket: &mut crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, message: &str| {
         cancel_and_resolve(ticket, SettingsSaveSource::General, reconciliation, sender, notify, CANCELLATION_TIMEOUT, message)
@@ -2954,7 +3020,7 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         return Err(format!("settings save cancelled before persistence; {}", resolution_description(&terminal)));
     }
     let committed = std::cell::Cell::new(false);
-    let persisted = Settings::compare_exchange_launcher_hotkey(path, baseline, &replacement, || {
+    let persisted = exchange(path, baseline, &replacement, &|| {
         if committed.get() { return true; }
         if !token.begin_irrevocable_commit() { return false; }
         paste_admission.invalidate_route_policy();
@@ -2980,8 +3046,8 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         },
         Err(HotkeyApplySubmissionError::NotEnqueued(error)) => {
             let _ = ticket.cancel();
-            return match Settings::compare_exchange_launcher_hotkey(path, &written, baseline, || true) {
-                Ok(_) => Err(format!("hotkey apply was not enqueued; prior launcher hotkey restored: {error}")),
+            return match exchange(path, &written, baseline, &|| true) {
+                Ok(_) => Err(format!("hotkey apply was not enqueued; prior shortcut settings restored: {error}")),
                 Err(rollback) => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("hotkey apply was not enqueued ({error}); rollback failed: {rollback}")) }
             };
         }
@@ -2992,11 +3058,11 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
             reconciliation.store(false, std::sync::atomic::Ordering::Release);
             Ok(LauncherHotkeySaveAcknowledgement { snapshot: written, applied })
         }
-        Ok(Disposition::ConfirmedNotAppliedOrRestored(error)) => match Settings::compare_exchange_launcher_hotkey(path, &written, baseline, || true) {
-            Ok(_) => { reconciliation.store(false, std::sync::atomic::Ordering::Release); Err(format!("hotkey application failed; prior launcher hotkey restored: {error}")) }
+        Ok(Disposition::ConfirmedNotAppliedOrRestored(error)) => match exchange(path, &written, baseline, &|| true) {
+            Ok(_) => { reconciliation.store(false, std::sync::atomic::Ordering::Release); Err(format!("hotkey application failed; prior shortcut settings restored: {error}")) }
             Err(rollback) => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("hotkey application failed ({error}); rollback failed: {rollback}")) }
         },
-        other => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("Hotkey runtime could not be reconciled; persisted launcher hotkey was retained: {other:?}")) }
+        other => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("Hotkey runtime could not be reconciled; persisted shortcut settings were retained: {other:?}")) }
     }
 }
 
@@ -3475,7 +3541,7 @@ mod tests {
         let check = receiver.clone();
         let observed = awakened.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _producer = LauncherHotkeyEventProducer {
+            let _producer = LauncherHotkeyEventProducer::<crate::settings::LauncherHotkeySnapshot> {
                 sender: Some(sender),
                 wake: Arc::new(move || {
                     observed.store(matches!(check.lock().unwrap().try_recv(), Err(TryRecvError::Disconnected)), std::sync::atomic::Ordering::Release);
@@ -3578,6 +3644,95 @@ mod tests {
 
     fn save_path(root: &Path) -> String {
         root.join("settings.json").to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn jump_preferences_validate_stock_routes_and_custom_paste_controls_before_prepare() {
+        use crate::settings::JumpPreferences;
+        let desired = JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap();
+        assert!(JumpPreferences::parse(false, "Ctrl+Shift+F8", "Aa").is_err());
+        assert!(JumpPreferences::parse(true, "Win+F8", "ASDF").is_err());
+        for (field, label) in [
+            ("hotkey", "launcher"),
+            ("quit_hotkey", "quit"),
+            ("help_hotkey", "help"),
+            ("recording_stop_hotkey", "recording Stop"),
+            ("next_hotkey", "Paste Sequence Next"),
+            ("cancel_hotkey", "Paste Sequence Cancel"),
+        ] {
+            let mut settings = Settings::default();
+            settings.paste_sequence.next_hotkey = None;
+            settings.paste_sequence.cancel_hotkey = None;
+            let route = Some("Ctrl+F8".to_owned());
+            match field {
+                "hotkey" => settings.hotkey = route,
+                "quit_hotkey" => settings.quit_hotkey = route,
+                "help_hotkey" => settings.help_hotkey = route,
+                "recording_stop_hotkey" => settings.recording_stop_hotkey = route,
+                "next_hotkey" => settings.paste_sequence.next_hotkey = route,
+                _ => settings.paste_sequence.cancel_hotkey = route,
+            }
+            assert!(desired.validate_for(&settings).unwrap_err().contains(label));
+            let mut disabled = desired.clone();
+            disabled.enabled = false;
+            assert!(disabled.validate_for(&settings).is_ok());
+        }
+    }
+
+    #[test]
+    fn jump_preferences_worker_binds_revision_and_guards_rollback() {
+        use crate::hotkey::reconfiguration::{test_reconfiguration_runtime, HotkeyReconfigurationError};
+        use crate::paste_sequence::admission::PasteAdmissionBridge;
+        use crate::settings::JumpPreferences;
+        for (apply, concurrent) in [(true, false), (false, false), (false, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = save_path(directory.path());
+            std::fs::write(&path, br#"{"hotkey":"F2","other":123456789012345678901,"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+            let baseline = Settings::jump_preferences_snapshot(&path).unwrap();
+            let desired = JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap();
+            let (client, runtime, _wake) = test_reconfiguration_runtime();
+            let worker_path = path.clone();
+            let worker_baseline = baseline.clone();
+            let worker_desired = desired.clone();
+            let worker = thread::spawn(move || {
+                let token = SettingsBooleanSaveToken::new(1);
+                let reconciliation = AtomicBool::new(false);
+                let (events, _receiver) = mpsc::channel();
+                let result = run_jump_save(&worker_path, &worker_baseline, worker_desired, &token,
+                    &reconciliation, &events, &|| {}, &PasteAdmissionBridge::default(),
+                    |settings| client.prepare_scoped(settings, None, Some(worker_baseline.values.clone())));
+                (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
+            });
+            let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+            assert_eq!(request.jump_baseline(), Some(&baseline.values));
+            assert_eq!(JumpPreferences::from_settings(request.settings()), desired);
+            assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap(), baseline);
+            complete_prepare(request, 4);
+            let HotkeyRuntimeMessage::Apply(request) = next_runtime_message(&runtime) else { panic!("expected Apply") };
+            assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap().values, desired);
+            if concurrent {
+                let bytes = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, bytes.replace("ASDF", "QWER")).unwrap();
+            }
+            if apply {
+                let receipt = AppliedHotkeyReconfiguration { request_id: request.request_id(), generation: request.generation() };
+                request.complete_applied(receipt).unwrap();
+            } else {
+                request.complete_restored(HotkeyReconfigurationError::StaleGeneration).unwrap();
+            }
+            let (result, reconciliation) = worker.join().unwrap();
+            assert_eq!(result.is_ok(), apply);
+            assert_eq!(reconciliation, concurrent);
+            let final_snapshot = Settings::jump_preferences_snapshot(&path).unwrap();
+            if apply {
+                assert_eq!(result.unwrap().snapshot, final_snapshot);
+            } else if concurrent {
+                assert_eq!(final_snapshot.values.alphabet.canonical_text(), "QWER");
+            } else {
+                assert_eq!(final_snapshot, baseline);
+            }
+            assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        }
     }
 
     #[test]

@@ -909,7 +909,7 @@ mod tests {
         draft.finish(
             None,
             &[],
-            &core.controller.alphabet,
+            &core.controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
     }
@@ -943,7 +943,7 @@ mod tests {
             }
         }
         let frame = draft.finish(
-            None, &[], &core.controller.alphabet,
+            None, &[], &core.controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         );
         assert!(core.controller.start(&frame));

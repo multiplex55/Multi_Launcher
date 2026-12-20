@@ -1,13 +1,13 @@
 #[path = "scoped_preferences.rs"]
 mod scoped_preferences;
 pub use scoped_preferences::{
-    FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
+    JumpPreferences, FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
     ScopedSettingsError, ScreenshotPreference, ScreenshotPreferencesAcknowledgement,
     ScreenshotPreferencesError, ScreenshotPreferencesSnapshot,
 };
 #[path = "launcher_hotkey.rs"]
 mod launcher_hotkey;
-pub use launcher_hotkey::{LauncherHotkeySnapshot, PlaybackChordSnapshot};
+pub use launcher_hotkey::{JumpPreferencesSnapshot, LauncherHotkeySnapshot, PlaybackChordSnapshot};
 #[path = "omni_preferences.rs"]
 mod omni_preferences;
 pub use omni_preferences::{OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified};

@@ -747,7 +747,7 @@ mod tests {
         let frame = draft.finish(
             None,
             &[],
-            &controller.alphabet,
+            &controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         );
         assert!(!frame.has_target(other.id()));

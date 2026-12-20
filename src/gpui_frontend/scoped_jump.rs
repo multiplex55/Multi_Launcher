@@ -59,7 +59,7 @@ impl ScopedJump {
     }
     pub fn begin(&self) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
         self.controller
-            .enabled
+            .enabled()
             .then(|| Rc::new(RefCell::new(JumpGeometryDraft::new(self.generation))))
     }
     pub fn wrap<E: IntoElement>(
@@ -173,7 +173,7 @@ impl ScopedJump {
             cx.entity().downgrade(),
             self.controller.session_generation(),
             Rc::new(self.controller.target_ids().to_vec()),
-            self.controller.alphabet.clone(),
+            self.controller.alphabet(),
             resolved.metrics,
             callback,
         )

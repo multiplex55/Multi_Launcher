@@ -576,7 +576,7 @@ impl RootWindow {
     pub(super) fn begin_dashboard_pinned_jump(
         &mut self, generation: u64, epoch: u64, revision: u64, window: &Window,
     ) -> Option<Draft> {
-        if !self.search_jump_mode.enabled { return None; }
+        if !self.search_jump_mode.enabled() { return None; }
         let scope = JumpScope {
             generation, epoch, revision, catalog: self.search_catalog.canonical_revision,
             window: window.window_handle().window_id(),

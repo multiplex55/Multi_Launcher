@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Current continuation
+
+On `feat/gpui-ui-parity`, HEAD `7065c4e430df30c5ef16d2d443d348aa0ef6f138` matched live GitLab; main was `195902cef68f3bce54eff357517fe634a47cb365`. The prior pause is lifted. Retained Jump edits now address held-key ownership, native Alt+Space, dashboard guards, Help admission and checked Paste route reconciliation. The foreground publication precedes background settlement. Independent review cleared the corrected paths. G19 MkMacro local key capture now preserves stock chord transitions and rejection rules; independent review cleared the correction.
+
+The stable fast-dev build passed with SHA256 `F97FA0E5DAC79B2127D06F2CF39F21B3BBA68B9EFCE452119E1522B93830CDF2`. Paired native preflight completed with partial evidence. See the [native receipt](VALIDATION_LOG.md#paired-activation-and-fileops-preflight). Preserve the ordered P0 activation and G07/G11 FileOps queue below. Native and visual acceptance remain pending. See the [focused verification receipt](VALIDATION_LOG.md#jump-and-mkmacro-correction-verification). The existing egui File Search fixture still fails to expose Include extensions; its cause remains unproven. Preserve the untracked workspace JSON and all retained source changes until scoped integration. No weekly allowance telemetry was available.
+
 ## Snapshot and resume
 
 - This handoff is based on repository snapshot `fefff528430e579f39f871710dc5852c0500b270`. Continue on `feat/gpui-ui-parity` tracking `origin/feat/gpui-ui-parity`, but first reconcile the actual branch, HEAD, index, working tree, remotes, and worker/native/build ownership as required by [EXECUTION.md](EXECUTION.md#mandatory-startup-and-resumption). The snapshot SHA is a reference, not a claim about the checkout's current HEAD.
@@ -17,7 +23,7 @@ Phase A3 [paired Run Program authoring replay](VALIDATION_LOG.md#paired-run-prog
 
 Phase A3 [paired Note Editor Find and Quick Notes Todo replay](VALIDATION_LOG.md#paired-note-editor-find-and-quick-notes-todo-replay-2026-12-19) verified Find/Next/Escape and menu dismissal with row retention. Keyboard focus return and full visual acceptance remain open.
 
-**Paused at user request for agent-file updates.** G11 FileOps draft authoring passed 42/42 elevated focused tests and independent re-review. Native draft, queue and recovery remain pending. See the [checkpoint receipt](VALIDATION_LOG.md#g11-file-operations-draft-authoring-checkpoint). Jump remains uncommitted and requires corrections for held-key ownership on disable, native Alt+Space exclusion, early dashboard toolbar guard, retained Help admission restoration and checked Paste playback reservation/swap/rollback/re-adoption. Custom conflicts remain rejected. Local Jump Save/Cancel differs visually from stock global save. Preserve the worktree and untracked workspace JSON. See the [pause report](../execution/standalone/gpui-daily-driver-stabilization/stalls/20261219T232125Z.md).
+G11 FileOps draft authoring passed 42/42 elevated focused tests and independent re-review. Native queue and recovery remain pending. See the [checkpoint receipt](VALIDATION_LOG.md#g11-file-operations-draft-authoring-checkpoint). The historical pause is recorded in the [pause report](../execution/standalone/gpui-daily-driver-stabilization/stalls/20261219T232125Z.md).
 
 ## Native queue and next source slice
 

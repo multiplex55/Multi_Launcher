@@ -247,7 +247,7 @@ impl ToolbarJump {
     }
 
     pub(super) fn enabled(&self) -> bool {
-        self.core.controller.enabled
+        self.core.controller.enabled()
     }
 
     pub(super) fn fresh_controller(&self) -> JumpModeController {
@@ -352,6 +352,15 @@ impl Editor {
         if !self.jump.mount.matches(&self.mount) {
             self.jump = ToolbarJump::new(self.jump.core.controller.fresh(), self.mount.clone(), cx);
         }
+        if self.jump.core.controller.sync_configuration() {
+            self.jump.retire();
+            self.jump.scope = None;
+            self.jump.draft = None;
+            let enabled = self.jump.enabled();
+            for field in self.slot_labels.values_mut() {
+                field.sync_jump_focus(enabled, cx);
+            }
+        }
         if !self.jump.enabled() {
             return;
         }
@@ -416,14 +425,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.jump.enabled()
-            || self.slot_chooser.is_some()
+        if self.slot_chooser.is_some()
             || self.pinned_chooser.is_some()
             || self.todo_chooser.is_some()
             || self.mode_chooser.is_some()
             || self.results_chooser.is_some()
         {
             return false;
+        }
+        if !self.jump.enabled() {
+            return self.toolbar_jump_owner(window, cx)
+                && !window.has_active_dialog(cx)
+                && scoped_jump::consume_owned_held(&mut self.jump.core.controller, receipt);
         }
         let held_activation = receipt.held
             && receipt.modifiers == Modifiers::default()
@@ -599,7 +612,7 @@ mod tests {
         draft.finish(
             None,
             &[],
-            &core.controller.alphabet,
+            &core.controller.alphabet(),
             resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
         )
     }

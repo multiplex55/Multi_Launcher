@@ -2,6 +2,8 @@
 use super::*;
 use gpui_kit::component::{Sizable as _, Size};
 use settings_navigation::Target;
+use multi_launcher::settings::{JumpPreferences, JumpPreferencesSnapshot};
+use multi_launcher::{JumpSaveEvent, JumpSaveTicket};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
@@ -11,6 +13,8 @@ pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish."
 
 #[derive(Clone, Copy)]
 enum SettingRow {
+    JumpToggle,
+    JumpReset,
     Text(Target, usize, &'static str),
     Checkbox(Target, Field, &'static str),
     CheckboxGroup(&'static [(Target, Field, &'static str)]),
@@ -21,6 +25,8 @@ enum SettingRow {
 impl SettingRow {
     fn contains(self, target: Target) -> bool {
         match self {
+            Self::JumpToggle => target == Target::JumpMode,
+            Self::JumpReset => target == Target::JumpReset,
             Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) | Self::Text(row_target, ..) => row_target == target,
             Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
             Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
@@ -87,6 +93,10 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
         NumberGroup(STATIC_GEOMETRY_FIELDS),
+        SettingRow::JumpToggle,
+        Text(Target::JumpChord, 10, "Jump activation chord"),
+        Text(Target::JumpAlphabet, 11, "Jump hint alphabet"),
+        SettingRow::JumpReset,
         ],
     };
     rows.iter().copied().filter(move |row| match row {
@@ -298,6 +308,7 @@ fn static_geometry_snapshot(metrics: NativeWindowMetrics) -> Option<[i32; 4]> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RestartDraft {
+    jump_dirty: bool,
     baseline: Option<Values>,
     draft: Option<Values>,
     texts: [String; 10],
@@ -306,7 +317,7 @@ pub(super) struct RestartDraft {
 }
 impl RestartDraft {
     pub(super) fn dirty(&self) -> bool {
-        self.baseline != self.draft
+        self.jump_dirty || self.baseline != self.draft
             || self
                 .baseline
                 .as_ref()
@@ -327,11 +338,19 @@ pub(super) struct SearchSettings {
     launcher_scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
-    inputs: [Entity<InputState>; 10],
+    inputs: [Entity<InputState>; 12],
     placement_text_baseline: [String; 4],
     _subscriptions: Vec<Subscription>,
     reading: bool,
     pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
+    jump_baseline: Option<JumpPreferencesSnapshot>,
+    jump_enabled: bool,
+    jump_focus: FocusHandle,
+    jump_reset_focus: FocusHandle,
+    jump_ticket: Option<JumpSaveTicket>,
+    jump_wake: Arc<HashWakeSignal>,
+    jump_status: Option<String>,
+    pending_jump_text: Option<(String, String)>,
     status: Option<String>,
 }
 
@@ -346,7 +365,147 @@ struct PendingControlSync {
     values: Values,
     kind: ControlSyncKind,
 }
+fn jump_sample(alphabet: &multi_launcher::settings::HintAlphabet) -> String {
+    use multi_launcher::launcher::jump_mode::{HintMap, TargetGeneration, TargetId, TargetKind, TargetMetadata};
+    let targets = (0..5).map(|index| TargetMetadata::new(
+        TargetId::root_result(TargetGeneration(0), index),
+        format!("Sample {}", index + 1),
+        TargetKind::Button,
+        index as u64,
+    ));
+    HintMap::assign_with_alphabet(targets, alphabet)
+        .map(|map| map.assignments().iter().map(|assignment| assignment.hint().to_string()).collect::<Vec<_>>().join("  "))
+        .unwrap_or_else(|_| "Unavailable".into())
+}
+
 impl SearchSettings {
+    fn jump_values(&self, cx: &App) -> Result<JumpPreferences, String> {
+        JumpPreferences::parse(
+            self.jump_enabled,
+            self.inputs[10].read(cx).value().as_ref(),
+            self.inputs[11].read(cx).value().as_ref(),
+        )
+    }
+
+    fn jump_dirty(&self, cx: &App) -> bool {
+        self.jump_baseline.as_ref().is_some_and(|baseline| {
+            self.jump_values(cx).as_ref() != Ok(&baseline.values)
+        })
+    }
+
+    pub(super) fn jump_pending(&self) -> bool {
+        self.jump_ticket.is_some()
+    }
+
+    pub(super) fn request_jump_cancel(&self) -> bool {
+        self.jump_ticket.as_ref().is_none_or(|ticket| ticket.request_cancel())
+    }
+
+    fn save_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !self.mount.is_current() || window.has_active_dialog(cx) || !window.is_window_active() {
+            return;
+        }
+        let Some(baseline) = self.jump_baseline.clone() else { return; };
+        let desired = match self.jump_values(cx) {
+            Ok(values) => values,
+            Err(error) => { self.jump_status = Some(error); cx.notify(); return; }
+        };
+        if desired == baseline.values {
+            self.jump_status = Some("No Jump changes to save.".into());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        let root_state = root.read(cx);
+        if !self.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
+            || !root_state.settings_interaction_current(window, cx)
+        {
+            return;
+        }
+        let Some(permit) = root_state.restart_admission.admit() else { return; };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = root_state.capture_settings_operation(
+            cx.entity_id(), self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ) else { return; };
+        let workers = root_state.settings_save_workers.clone();
+        let wake = self.jump_wake.clone();
+        let ticket = match workers.begin_jump_preferences_save(
+            root_state.settings_path.clone(), baseline, desired,
+            Arc::new(move || wake.notify()),
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) => { self.jump_status = Some(error); cx.notify(); return; }
+        };
+        let id = ticket.id();
+        self.attempt = attempt;
+        self.jump_ticket = Some(ticket);
+        self.jump_status = Some("Saving Jump preferences…".into());
+        self.inputs[10].update(cx, |input, cx| input.set_readonly(true, cx));
+        self.inputs[11].update(cx, |input, cx| input.set_readonly(true, cx));
+        let signal = self.jump_wake.clone();
+        let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            while signal.wait().await {
+                let Some(entity) = weak.upgrade() else { break; };
+                let mut terminal = None;
+                let _ = entity.update(cx, |view, cx| {
+                    let Some(ticket) = view.jump_ticket.as_ref().filter(|ticket| ticket.id() == id) else { return; };
+                    let current = receipt.session_current(cx.entity_id(), &view.mount, view.attempt);
+                    loop {
+                        match ticket.try_recv() {
+                            Ok(JumpSaveEvent::ReconciliationRequired(message)) => {
+                                if current { view.jump_status = Some(message); cx.notify(); }
+                            }
+                            Ok(JumpSaveEvent::Completed { result, reconciliation_required }) => {
+                                terminal = Some((result, reconciliation_required));
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                terminal = Some((Err("Jump save ended without a receipt. Restart Multi Launcher to reconcile settings.".into()), true));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((result, reconciliation_required)) = &terminal {
+                        view.jump_ticket = None;
+                        if result.is_ok() || !reconciliation_required {
+                            workers.acknowledge_boolean_preference_save(id);
+                        }
+                        if current {
+                            match result {
+                                Ok(ack) => {
+                                    view.jump_enabled = ack.snapshot.values.enabled;
+                                    view.pending_jump_text = Some((ack.snapshot.values.chord.canonical_text(), ack.snapshot.values.alphabet.canonical_text()));
+                                    view.jump_baseline = Some(ack.snapshot.clone());
+                                    view.jump_status = Some("Jump preferences saved and active.".into());
+                                }
+                                Err(error) => {
+                                    view.jump_status = Some(error.clone());
+                                    if *reconciliation_required { view.jump_baseline = None; }
+                                }
+                            }
+                        }
+                        view.inputs[10].update(cx, |input, cx| input.set_readonly(false, cx));
+                        view.inputs[11].update(cx, |input, cx| input.set_readonly(false, cx));
+                        cx.notify();
+                    }
+                });
+                if let Some((result, _)) = terminal {
+                    let _ = root_owner.update(cx, |root, cx| {
+                        if root.settings_operation_session_current(&receipt, section, &mount, attempt) {
+                            root.finish_deferred_preference_close(result.is_err(), cx);
+                        }
+                    });
+                    break;
+                }
+            }
+        }).detach();
+        cx.notify();
+    }
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
         host: settings_editor::SettingsHostOwner,
@@ -407,6 +566,14 @@ impl SearchSettings {
             _subscriptions: subscriptions,
             reading: false,
             pending: None,
+            jump_baseline: None,
+            jump_enabled: false,
+            jump_focus: cx.focus_handle(),
+            jump_reset_focus: cx.focus_handle(),
+            jump_ticket: None,
+            jump_wake: Arc::new(HashWakeSignal::default()),
+            jump_status: None,
+            pending_jump_text: None,
             status: None,
         }
     }
@@ -450,7 +617,7 @@ impl SearchSettings {
 
     pub(super) fn install_native_transfer_controls(
         &mut self,
-        inputs: [Entity<InputState>; 10],
+        inputs: [Entity<InputState>; 12],
         cx: &mut Context<Self>,
     ) {
         self.inputs = inputs;
@@ -479,6 +646,7 @@ impl SearchSettings {
             Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
             Rows | Columns | Respect | PluginOptOut => draft.grid,
             LauncherIcon | LauncherTitle | FollowMouse => true,
+            JumpMode | JumpChord | JumpAlphabet | JumpReset => self.jump_baseline.is_some(),
             StaticPosition => !draft.follow_mouse,
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
             _ => false,
@@ -486,6 +654,7 @@ impl SearchSettings {
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
+            || self.jump_focus.is_focused(window) || self.jump_reset_focus.is_focused(window)
             || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
     }
@@ -511,6 +680,8 @@ impl SearchSettings {
             return false;
         };
         let focus = match row {
+            SettingRow::JumpToggle => Some(self.jump_focus.clone()),
+            SettingRow::JumpReset => Some(self.jump_reset_focus.clone()),
             SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
                 .and_then(|field| self.checkbox_focus.get(&field).cloned()),
             SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::Text(..) => row
@@ -527,7 +698,7 @@ impl SearchSettings {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.reading || self.pending.is_some()
+        self.reading || self.pending.is_some() || self.jump_ticket.is_some()
     }
     pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
         self.attempt == attempt
@@ -537,6 +708,8 @@ impl SearchSettings {
     }
 
     pub(super) fn retire(&mut self) {
+        self.request_jump_cancel();
+        self.jump_wake.close();
         self.owner.retire();
     }
     fn texts(&self, cx: &App) -> [String; 10] {
@@ -564,6 +737,7 @@ impl SearchSettings {
             placement_text_baseline.clone_from_slice(&texts[4..8]);
         }
         RestartDraft {
+            jump_dirty: self.jump_dirty(cx),
             baseline: self.baseline.clone(),
             draft: self.draft.clone(),
             texts,
@@ -577,6 +751,18 @@ impl SearchSettings {
         }
     }
     fn sync_pending_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_jump_text.is_some() {
+            let current = self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.settings_editor.shell_receipt().is_some_and(|shell| {
+                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                })
+            });
+            if current && let Some((chord, alphabet)) = self.pending_jump_text.take() {
+                self.inputs[10].update(cx, |input, cx| input.set_value(chord, window, cx));
+                self.inputs[11].update(cx, |input, cx| input.set_value(alphabet, window, cx));
+            }
+        }
         let Some(sync) = self.pending_control_sync.take() else {
             return;
         };
@@ -676,6 +862,15 @@ impl SearchSettings {
         };
         self.attempt = attempt;
         self.reading = true;
+        let jump_receiver = match workers.begin_jump_preferences_read(path.clone()) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.reading = false;
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let receiver = match workers.begin_scoped_preferences_read(path) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -687,6 +882,13 @@ impl SearchSettings {
         };
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
+            let jump = loop {
+                match jump_receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => break Err("Jump settings reader ended without a receipt.".into()),
+                    Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                }
+            };
             let result = loop {
                 match receiver.try_recv() {
                     Ok(result) => break result,
@@ -732,6 +934,17 @@ impl SearchSettings {
                 view.reading = false;
                 match result {
                     Ok(settings) => {
+                        match jump {
+                            Ok(snapshot) => {
+                                view.jump_enabled = snapshot.values.enabled;
+                                view.pending_jump_text = Some((
+                                    snapshot.values.chord.canonical_text(),
+                                    snapshot.values.alphabet.canonical_text(),
+                                ));
+                                view.jump_baseline = Some(snapshot);
+                            }
+                            Err(error) => view.jump_status = Some(error),
+                        }
                         let values = Values::from_settings(&settings);
                         view.pending_control_sync = Some(PendingControlSync {
                             receipt: receipt.clone(),
@@ -1217,11 +1430,79 @@ impl SearchSettings {
         if let Some(draft) = &self.draft {
             for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
                 panel = match row {
+                    SettingRow::JumpToggle => {
+                        let checked = self.jump_enabled;
+                        let palette = appearance::current(cx).palette;
+                        let weak = cx.weak_entity();
+                        let mount = self.mount.clone();
+                        panel.child(Checkbox::new("jump-mode-toggle")
+                            .checked(checked).track_focus(&self.jump_focus)
+                            .disabled(busy || self.jump_baseline.is_none())
+                            .accessibility_label("Jump Mode")
+                            .on_change(move |state, _, _, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    if view.busy() || !mount.is_current() || !mount.matches(&view.mount) { return; }
+                                    view.jump_enabled = state == CheckboxState::Checked;
+                                    view.jump_status = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(div().flex().items_center().gap_2()
+                                .child(CheckboxIndicator::new().checked(checked).size(px(16.0)).rounded(px(3.0))
+                                    .border_1().border_color(appearance::to_hsla(palette.control_border))
+                                    .bg(appearance::to_hsla(palette.control_fill))
+                                    .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                                        .text_color(appearance::to_hsla(palette.primary_text)))
+                                    .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                                .child(Label::new("Jump Mode"))))
+                    }
+                    SettingRow::JumpReset => {
+                        let mut controls = div().flex().flex_col().gap_1();
+                        match self.jump_values(cx) {
+                            Ok(values) => {
+                                controls = controls.child(Label::new(format!(
+                                    "{} displays hints; typing a full hint focuses a control. A fresh Enter activates it. Available in supported screens only.",
+                                    values.chord.canonical_text()
+                                )));
+                                controls = controls.child(Label::new(format!("Sample hints: {}", jump_sample(&values.alphabet))));
+                            }
+                            Err(error) => controls = controls.child(Label::new(error)),
+                        }
+                        if let Some(status) = &self.jump_status {
+                            controls = controls.child(Label::new(status.clone()));
+                        }
+                        controls = controls.child(Button::new("jump-reset").label("Reset Jump preferences")
+                            .track_focus(&self.jump_reset_focus).disabled(busy || self.jump_baseline.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.jump_enabled = false;
+                                view.inputs[10].update(cx, |input, cx| input.set_value(multi_launcher::settings::JumpModeChord::default().canonical_text(), window, cx));
+                                view.inputs[11].update(cx, |input, cx| input.set_value(multi_launcher::settings::HintAlphabet::default().canonical_text(), window, cx));
+                                view.jump_status = None;
+                                cx.notify();
+                            })));
+                        controls = controls.child(Button::new("jump-save").label("Save Jump preferences")
+                            .disabled(busy || self.jump_baseline.is_none() || self.jump_values(cx).is_err())
+                            .on_click(cx.listener(|view, _, window, cx| view.save_jump(window, cx))));
+                        controls = controls.child(Button::new("jump-cancel").label("Cancel Jump changes")
+                            .disabled(busy || self.jump_baseline.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(base) = &view.jump_baseline {
+                                    view.jump_enabled = base.values.enabled;
+                                    let chord = base.values.chord.canonical_text();
+                                    let alphabet = base.values.alphabet.canonical_text();
+                                    view.inputs[10].update(cx, |input, cx| input.set_value(chord, window, cx));
+                                    view.inputs[11].update(cx, |input, cx| input.set_value(alphabet, window, cx));
+                                    view.jump_status = None;
+                                    cx.notify();
+                                }
+                            })));
+                        panel.child(controls)
+                    }
                     SettingRow::Text(_, index, label) => panel.child(
                         div().id(("settings-text-row", index))
                             .flex().flex_col().gap_1().w_full()
                             .child(Label::new(label))
-                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label)),
+                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy || (index >= 10 && self.jump_baseline.is_none())).aria_label(label)),
                     ),
                     SettingRow::Number(_, index, label) => panel.child(
                         div().id(("settings-number-row", index))
@@ -1538,9 +1819,12 @@ mod tests {
                 if static_geometry {
                     expected_window.extend(static_rows);
                 }
+                expected_window.extend([JumpMode, JumpChord, JumpAlphabet, JumpReset]);
                 for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
                         .flat_map(|row| match row {
+                            SettingRow::JumpToggle => vec![JumpMode],
+                            SettingRow::JumpReset => vec![JumpReset],
                             SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) | SettingRow::Text(target, ..) => vec![target],
                             SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
@@ -1550,6 +1834,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn jump_targets_and_sample_use_distinct_controls() {
+        use super::{Projection, SettingRow, Target, jump_sample, rendered_settings_rows};
+        use multi_launcher::settings::HintAlphabet;
+        let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, false).collect();
+        assert!(rows.iter().any(|row| matches!(row, SettingRow::JumpToggle)));
+        assert!(rows.iter().any(|row| matches!(row, SettingRow::JumpReset)));
+        for (target, input) in [(Target::JumpChord, 10), (Target::JumpAlphabet, 11)] {
+            assert_eq!(rows.iter().find_map(|row| row.number_input(target)), Some(input));
+        }
+        let sample = jump_sample(&HintAlphabet::parse("AB").unwrap());
+        let hints: std::collections::HashSet<_> = sample.split_whitespace().collect();
+        assert_eq!(hints.len(), 5);
+        assert!(hints.iter().all(|hint| hint.bytes().all(|b| b == b'A' || b == b'B')));
     }
 
     #[test]
@@ -1926,6 +2226,7 @@ mod tests {
         let mut texts = values.texts();
         texts[4] = "-321".into();
         let mut draft = super::RestartDraft {
+            jump_dirty: false,
             baseline: Some(values.clone()), draft: Some(values), texts,
             placement_text_baseline: ["0".into(), "0".into(), "400".into(), "220".into()], busy: false,
         };

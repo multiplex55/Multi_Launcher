@@ -111,7 +111,7 @@ impl JsonJump {
                 .retain(|(generation, _), _| Some(*generation) == source_generation);
         }
         self.controller
-            .enabled
+            .enabled()
             .then(|| Rc::new(RefCell::new(JumpGeometryDraft::new(self.generation))))
     }
     pub fn wrap<E: IntoElement>(

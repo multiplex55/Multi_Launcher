@@ -137,6 +137,7 @@ impl std::error::Error for HotkeyReconfigurationError {}
 
 enum RuntimeCommand {
     Prepare {
+        jump_baseline: Option<crate::settings::JumpPreferences>,
         request_id: HotkeyReconfigurationId,
         settings: Box<Settings>,
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -396,12 +397,22 @@ impl HotkeyReconfigurationClient {
         settings: Settings,
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
     ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+        self.prepare_scoped(settings, sequence_hotkey_bindings, None)
+    }
+
+    pub(crate) fn prepare_scoped(
+        &self,
+        settings: Settings,
+        sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
+        jump_baseline: Option<crate::settings::JumpPreferences>,
+    ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
         let request_id = self.next_request_id()?;
         let (completion_tx, completion_rx) = mpsc::channel();
         let (terminal_tx, terminal_rx) = mpsc::channel();
         self.inner
             .commands
             .send(RuntimeCommand::Prepare {
+                jump_baseline,
                 request_id,
                 settings: Box::new(settings),
                 sequence_hotkey_bindings: sequence_hotkey_bindings.clone(),
@@ -498,6 +509,7 @@ pub enum HotkeyRuntimeMessage {
 }
 
 pub struct HotkeyPreparationRequest {
+    jump_baseline: Option<crate::settings::JumpPreferences>,
     request_id: HotkeyReconfigurationId,
     settings: Box<Settings>,
     sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -634,6 +646,10 @@ impl Drop for HotkeyCancellationRequest {
 }
 
 impl HotkeyPreparationRequest {
+    pub fn jump_baseline(&self) -> Option<&crate::settings::JumpPreferences> {
+        self.jump_baseline.as_ref()
+    }
+
     pub fn request_id(&self) -> HotkeyReconfigurationId {
         self.request_id
     }
@@ -696,12 +712,14 @@ impl HotkeyReconfigurationReceiver {
     fn convert(command: RuntimeCommand) -> HotkeyRuntimeMessage {
         match command {
             RuntimeCommand::Prepare {
+                jump_baseline,
                 request_id,
                 settings,
                 sequence_hotkey_bindings,
                 completion,
             } => HotkeyRuntimeMessage::Prepare(
                 HotkeyPreparationRequest {
+                    jump_baseline,
                     request_id,
                     settings,
                     sequence_hotkey_bindings,
@@ -799,6 +817,18 @@ pub fn prepare_hotkey_reconfiguration(
         .clone()
         .ok_or(HotkeyReconfigurationError::RuntimeUnavailable)?;
     client.prepare(settings)
+}
+
+pub(crate) fn prepare_jump_reconfiguration(
+    settings: Settings,
+    baseline: crate::settings::JumpPreferences,
+) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    let client = client_slot()
+        .read()
+        .map_err(|_| HotkeyReconfigurationError::RuntimeUnavailable)?
+        .clone()
+        .ok_or(HotkeyReconfigurationError::RuntimeUnavailable)?;
+    client.prepare_scoped(settings, None, Some(baseline))
 }
 
 /// Requests preparation using a prospective, payload-free set of saved

@@ -2816,13 +2816,13 @@ fn admit_quick_help_shortcut(
             jump_chord.canonical_text()
         ));
     }
-    if let Some(binding) = GPUI_BOUND_KEYS.iter().find(|binding| {
+    let conflicting_bindings = GPUI_BOUND_KEYS.iter().filter(|binding| {
         parse_gpui_bound_chord(binding.chord)
             .is_some_and(|local| polling_hotkey_can_cofire_with_exact_binding(hotkey, local))
-    }) {
+    }).map(|binding| format!("{} ({})", binding.label, binding.chord)).collect::<Vec<_>>();
+    if !conflicting_bindings.is_empty() {
         return unavailable(&format!(
-            "can co-fire with GPUI {} ({})",
-            binding.label, binding.chord
+            "can co-fire with GPUI {}", conflicting_bindings.join(", ")
         ));
     }
     QuickHelpShortcutAdmission {
@@ -5720,12 +5720,12 @@ fn create_hash_generator_view(
     let source_popup = hash_jump_select::PopupCollector::new(
         hash_jump_select::HashPopupKind::Source,
         mount_generation,
-        jump_controller.enabled,
+        jump_controller.fresh(),
     );
     let algorithm_popup = hash_jump_select::PopupCollector::new(
         hash_jump_select::HashPopupKind::Algorithm,
         mount_generation,
-        jump_controller.enabled,
+        jump_controller.fresh(),
     );
     let source_index = HashSourceChoice::from_mode(initial_draft.mode).map(|source| match source {
         HashSourceChoice::Text => 0,
@@ -12017,7 +12017,7 @@ impl RootWindow {
             return;
         }
         self.preference_close_failed |= failed;
-        let another_pending = self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some()) || self.command_help.pending.is_some();
+        let another_pending = self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some() || view.read(cx).jump_pending()) || self.command_help.pending.is_some();
         if another_pending {
             return;
         }
@@ -12038,6 +12038,10 @@ impl RootWindow {
         if let Some(token) = self.settings_search.as_ref().and_then(|view| view.read(cx).pending_token()) {
             pending = true;
             cancellation_accepted &= token.request_cancel();
+        }
+        if let Some(view) = &self.settings_search && view.read(cx).jump_pending() {
+            pending = true;
+            cancellation_accepted &= view.read(cx).request_jump_cancel();
         }
         if self.command_help.pending.is_some() {
             pending = true;
@@ -18660,7 +18664,7 @@ impl RootWindow {
                     clipboard_message,
                     file_picker_pending,
                     self.toast_log_external_open_pending,
-                    self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some()),
+                    self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some() || view.read(cx).jump_pending()),
                     self.command_help.pending.is_some(),
                 )
             })
@@ -18893,7 +18897,7 @@ impl Render for RootWindow {
         let result_generation = self.launcher_results.generation;
         let (dashboard_body, dashboard_jump) = self.render_dashboard(search_width, metrics.item_spacing_x, window, cx);
         let result_count = if dashboard_body.is_some() { 0 } else { self.launcher_results.actions.len() };
-        let jump_mode_enabled = self.search_jump_mode.enabled && dashboard_body.is_none();
+        let jump_mode_enabled = self.search_jump_mode.enabled() && dashboard_body.is_none();
         if dashboard_body.is_some() { self.retire_search_jump_mode(); }
         let jump_geometry_draft = jump_mode_enabled.then(|| {
             Rc::new(RefCell::new(JumpGeometryDraft::new(result_generation)))
@@ -19947,7 +19951,7 @@ impl Render for RootWindow {
                 cx.entity().downgrade(),
                 jump_session_generation,
                 target_ids,
-                self.search_jump_mode.alphabet.clone(),
+                self.search_jump_mode.alphabet(),
                 metrics,
                 |root, frame, window, cx, geometry_changed| {
                     let retired = root.reconcile_search_jump_geometry_frame(frame, window, cx);
@@ -22587,7 +22591,7 @@ pub(crate) fn run_foundation_window(
         search_startup.jump_mode_enabled,
         search_startup.jump_mode_activation_chord,
     );
-    let quick_help_hotkey_lines = quick_help_hotkey_lines(
+    let initial_quick_help_hotkey_lines = quick_help_hotkey_lines(
         &launcher_hotkey_display,
         quick_help_shortcut_admission.shortcut.as_ref(),
     );
@@ -22598,6 +22602,7 @@ pub(crate) fn run_foundation_window(
         search_startup.jump_mode_activation_chord,
         search_startup.jump_mode_hint_alphabet.clone(),
     );
+    let jump_for_runtime = search_jump_mode_for_root.preferences();
     let external_launch_preferences_for_root = external_launch_preferences;
     let todo_slot = Arc::new(Mutex::new(None));
     let calendar_slot = Arc::new(Mutex::new(None));
@@ -22905,6 +22910,7 @@ pub(crate) fn run_foundation_window(
                     if let Some(owner) = &gesture { owner.fence(); }
                     root.snippets_search.wake.close();
                     if let Some(token) = root.settings_search.as_ref().and_then(|view| view.read(cx).pending_token()) { token.request_cancel(); }
+                    if let Some(view) = &root.settings_search { view.read(cx).request_jump_cancel(); }
                     if let Some(view) = &root.settings_hotkey { view.read(cx).cancel_pending(); }
                     root.retire_search_jump_mode();
                     root.drain_paste_sequences_geometry(cx, true);
@@ -23022,7 +23028,7 @@ pub(crate) fn run_foundation_window(
         let restart_context_for_root = restart_context.clone();
         let theme_settings_for_root = theme_settings.clone();
         let appearance_subscription_sink = Rc::clone(&subscription_sink);
-        let quick_help_hotkeys_for_root = quick_help_hotkey_lines.clone();
+        let quick_help_hotkeys_for_root = initial_quick_help_hotkey_lines.clone();
         let quick_help_diagnostic_for_root = quick_help_shortcut_diagnostic.clone();
         let screen_draw_host_for_root = screen_draw_host::ScreenDrawHost::new(
             settings_path_for_root.clone(),
@@ -24243,7 +24249,7 @@ pub(crate) fn run_foundation_window(
                 Ok(receiver) => receiver,
                 Err(error) => { *startup_error_sink.borrow_mut() = Some(format!("Could not install GPUI hotkey reconfiguration: {error}")); cx.quit(); return; }
             };
-            let hotkey_runtime = invocation_reconfigure::Runtime::new(invocation_for_run.clone(), app_data_root_for_hotkey.clone(), settings_path_for_hotkey.clone(), visibility.clone(), native_window, restart_admission_for_hotkey.clone(), hotkey_wake.clone());
+            let hotkey_runtime = invocation_reconfigure::Runtime::new(invocation_for_run.clone(), app_data_root_for_hotkey.clone(), settings_path_for_hotkey.clone(), visibility.clone(), native_window, restart_admission_for_hotkey.clone(), hotkey_wake.clone(), jump_for_runtime);
             if let Ok(mut slot) = hotkey_coordinator_for_run.lock() {
                 *slot = Some(invocation_reconfigure::Coordinator::new(hotkey_receiver, hotkey_runtime));
             } else { *startup_error_sink.borrow_mut() = Some("Could not initialize GPUI hotkey settlement owner.".into()); cx.quit(); return; }
@@ -24369,9 +24375,24 @@ pub(crate) fn run_foundation_window(
                             let _ = hotkey_wake.send(());
                         } else {
                             let coordinator = hotkey_coordinator_for_run.clone();
-                            cx.background_executor().spawn(async move {
-                                if let Ok(mut slot) = coordinator.lock() && let Some(owner) = slot.as_mut() { owner.handle_claimed(); }
+                            let publication = cx.background_executor().spawn(async move {
+                                coordinator.lock().ok()?.as_mut()?.handle_claimed()
                             }).await;
+                            if let Some(publication) = publication {
+                                root_view.update(&mut *cx, |root, cx| {
+                                    root.search_jump_mode.reconfigure(publication.values.clone());
+                                    root.quick_help_shortcut_diagnostic = publication.help.diagnostic.clone();
+                                    root.quick_help_hotkeys = quick_help_hotkey_lines(
+                                        publication.launcher_display.as_deref().unwrap_or("F2"),
+                                        publication.help.shortcut.as_ref(),
+                                    );
+                                    cx.refresh_windows();
+                                    cx.notify();
+                                });
+                                cx.background_executor().spawn(async move {
+                                    publication.complete();
+                                }).await;
+                            }
                             let _ = hotkey_wake.send(());
                             continue;
                         }
@@ -26910,8 +26931,9 @@ mod tests {
     #[test]
     fn hash_select_popup_targets_are_scoped_by_opening_and_selector() {
         use super::hash_jump_select::{HashPopupKind, PopupCollector};
-        let source = PopupCollector::new(HashPopupKind::Source, 4, true);
-        let algorithm = PopupCollector::new(HashPopupKind::Algorithm, 4, true);
+        let jump = JumpModeController::new(true, JumpModeChord::default(), HintAlphabet::default());
+        let source = PopupCollector::new(HashPopupKind::Source, 4, jump.fresh());
+        let algorithm = PopupCollector::new(HashPopupKind::Algorithm, 4, jump);
         let first = source.borrow().target(0);
         assert_ne!(first, algorithm.borrow().target(0));
         source.borrow_mut().dismiss();
@@ -26931,6 +26953,49 @@ mod tests {
         };
         assert_eq!(HashControl::from_name(name), Some(HashControl::Calculate));
         assert_eq!(HashControl::from_name("uninstalled"), None);
+    }
+
+    #[test]
+    fn jump_preferences_disable_drains_owned_held_key() {
+        use multi_launcher::settings::JumpPreferences;
+        let chord = JumpModeChord::default();
+        let mut jump = JumpModeController::new(true, chord, HintAlphabet::default());
+        let frame = jump_test_frame(51, &[0], ResolvedQueryResultsLayout::default());
+        let leader = jump_leader(chord);
+        assert!(jump.process_key_down(leader, Some(&frame), 51).consumed);
+        jump.reconfigure(JumpPreferences { enabled: false, ..jump.preferences() });
+        let held = PhysicalKeydown { held: true, ..leader };
+        assert!(jump.should_process_key_down(held));
+        assert!(jump.process_key_down(held, None, 51).consumed);
+        assert!(!jump.process_key_down(leader, None, 51).consumed);
+        assert!(!jump.should_process_key_down(held));
+    }
+
+    #[test]
+    fn jump_preferences_refresh_retained_mounts_and_retire_stale_sessions() {
+        use multi_launcher::settings::JumpPreferences;
+        let mut root = JumpModeController::new(true, JumpModeChord::default(), HintAlphabet::default());
+        let mut retained = root.fresh();
+        let frame = jump_test_frame(51, &[0], ResolvedQueryResultsLayout::default());
+        assert!(retained.start(&frame));
+        let target = &frame.target_ids()[0];
+        assert!(retained.hint_for(target).is_some());
+        let revision = retained.revision();
+        let next = JumpPreferences::parse(true, "Ctrl+Shift+F8", "QWER").unwrap();
+        root.reconfigure(next.clone());
+        assert_ne!(revision, retained.revision());
+        assert!(!retained.is_active());
+        assert!(retained.hint_for(target).is_none());
+        assert_eq!(retained.session_generation(), None);
+        assert_eq!(retained.alphabet(), next.alphabet);
+        assert!(!retained.should_process_key_down(jump_leader(JumpModeChord::default())));
+        assert!(retained.process_key_down(jump_leader(next.chord), Some(&frame), 51).session_transition);
+        assert!(retained.is_active());
+        assert!(!root.is_active());
+        root.reconfigure(JumpPreferences { enabled: false, ..next });
+        assert!(!retained.is_active());
+        assert!(!retained.start(&frame));
+        assert!(!retained.fresh().enabled());
     }
 
     #[test]
@@ -27262,21 +27327,21 @@ mod tests {
         let alt_space_chord = JumpModeChord::parse("Alt+Space").unwrap();
         let mut native_leader_jump =
             JumpModeController::new(true, alt_space_chord, HintAlphabet::default());
-        assert!(native_leader_jump.should_process_key_down(jump_leader(alt_space_chord)));
+        assert!(!native_leader_jump.should_process_key_down(jump_leader(alt_space_chord)));
         let native_start = native_leader_jump.process_key_down(
             jump_leader(alt_space_chord),
             Some(&frame),
             31,
         );
         assert!(!native_start.consumed);
-        assert!(native_start.session_transition && native_leader_jump.is_active());
+        assert!(!native_start.session_transition && !native_leader_jump.is_active());
         let native_toggle = native_leader_jump.process_key_down(
             jump_leader(alt_space_chord),
             Some(&frame),
             31,
         );
         assert!(!native_toggle.consumed);
-        assert!(native_toggle.session_transition && !native_leader_jump.is_active());
+        assert!(!native_toggle.session_transition && !native_leader_jump.is_active());
 
         assert!(jump
             .process_key_down(physical_keydown(0, 0x08), Some(&frame), 31)

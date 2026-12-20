@@ -44,7 +44,7 @@ pub(super) fn cursor_move(current: Option<usize>, target: usize) -> Option<Curso
 }
 
 pub(super) struct PopupCollector {
-    enabled: bool,
+    controller: super::JumpModeController,
     kind: HashPopupKind,
     mount: u64,
     pub(super) epoch: u64,
@@ -55,9 +55,9 @@ pub(super) struct PopupCollector {
 }
 
 impl PopupCollector {
-    pub fn new(kind: HashPopupKind, mount: u64, enabled: bool) -> Rc<RefCell<Self>> {
+    pub fn new(kind: HashPopupKind, mount: u64, controller: super::JumpModeController) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
-            enabled,
+            controller,
             kind,
             mount,
             epoch: 1,
@@ -117,7 +117,7 @@ impl PopupCollector {
         draft.finish(
             active.then_some(self.epoch),
             expected,
-            &jump.controller.alphabet,
+            &jump.controller.alphabet(),
             metrics,
         )
     }
@@ -143,7 +143,7 @@ where
     }
     fn render(&self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let inner = self.value.render(window, cx).into_any_element();
-        if !self.collector.borrow().enabled {
+        if !self.collector.borrow().controller.enabled() {
             return inner;
         }
         let (target, owner, frame, scope) = {
