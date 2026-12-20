@@ -52,3 +52,7 @@ Existing Break and Continue steps retain checked editing. Direct catalog inserti
 Go To uses a typed desktop number, defaulting to 1. Legacy zero displays as 1 in the draft while the source remains unchanged until Apply. The four other virtual desktop actions insert directly through checked catalog offers. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)
 
 CaptureScreenshot and WaitForVisualChange initialize monitor descriptors for existing drafts. Refresh retires prior selections. Preview uses the stock desktop, monitor, window and client overlay modes. Native visual verification remains pending.
+
+## Test OCR
+
+Test OCR runs one read-only recognition or search against the exact current draft. The annotated image, geometry, selected match and selectable text are retained. Every capture mode requires an explicit desktop overlay gesture. Owned tokens and retirement prevent stale capture or test receipts from replacing current results. Native and visual verification remain pending. [Validation](../VALIDATION_LOG.md#radial-settings-and-mkmacro-test-ocr)

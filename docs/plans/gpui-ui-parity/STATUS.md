@@ -1,12 +1,12 @@
 # GPUI parity continuation status
 
-## Radial preferences and MkMacro OCR drafts
+## Radial settings and MkMacro Test OCR
 
-G06 adds Radial tooltip scope, delay and diagnostics to Settings. Sparse checked leaves preserve disabled legacy delay values, validate delay when enabled and use the existing restart classifier. Semantic dirty tracking and the failure acknowledgement guard remain in place. Other Radial settings remain pending.
+G06 implements ordinary Radial enablement, shared tap/hold threshold, default menu, interaction, submenu presentation, safety and global inputs and scope. Current document choices and shared hotkey diagnostics/reservations are checked before Save. Sparse raw values and defaults are preserved with restart classification. Global scope normalization occurs only on explicit disabling. Menu editing, skin and restore actions remain pending. Concurrent document publication can race the pre-save check.
 
-G19 adds typed Find OCR, Click OCR and Read OCR drafts with stock modes and bounds, checked region/window selection and shared validation. Installed language discovery and refresh are asynchronous with error and stale-generation handling. OCR recognition effects remain pending.
+G19 Test OCR performs one read-only recognition or search against the exact draft. The retained annotated image, geometry, selected match and selectable text remain available. Desktop capture requires an explicit overlay gesture in every mode, with owned tokens, retirement and stale receipt checks. Review corrections are incorporated.
 
-Focused verification had a fixture naming failure, corrected and verified by a single targeted test. The broader run remains recorded as failed. Native, visual, effects and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+Focused Nextest passed 927/927. Native, visual and formal acceptance remain pending. No real effects or stable build ran. [Receipts](VALIDATION_LOG.md#radial-settings-and-mkmacro-test-ocr)
 
 ## Notes preferences and MkMacro image search testing
 

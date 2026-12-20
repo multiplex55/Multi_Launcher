@@ -228,6 +228,15 @@ pub enum ScopedSetting {
     RadialTooltipScope,
     RadialTooltipDelay,
     RadialExpectedLayoutDiagnostics,
+    RadialEnabled,
+    RadialSharedTapHold,
+    RadialHoldThreshold,
+    RadialDefaultMenu,
+    RadialDefaultInteraction,
+    RadialSubmenuPresentation,
+    RadialSafetyPolicy,
+    RadialGlobalItemInputs,
+    RadialDefaultItemInputScope,
 }
 
 /// Path equality normalizes components. Settings edits, conflicts and
@@ -269,6 +278,11 @@ pub enum ScopedSettingValue {
     NoteViewMode(NoteViewMode),
     NoteExternalOpen(NoteExternalOpen),
     TooltipScope(crate::radial::model::TooltipScope),
+    RadialMenu(Option<crate::radial::model::MenuId>),
+    RadialInteraction(crate::radial::model::InteractionMode),
+    RadialSubmenu(crate::radial::model::SubmenuPresentation),
+    RadialSafety(crate::radial::model::RadialSafetyPolicy),
+    RadialInputScope(crate::radial::model::TriggerScope),
 }
 
 // Keep the durable and live setting field lists in sync.
@@ -409,6 +423,15 @@ impl ScopedSetting {
             Self::RadialTooltipScope => ("radial", Some("tooltip_scope")),
             Self::RadialTooltipDelay => ("radial", Some("tooltip_delay_ms")),
             Self::RadialExpectedLayoutDiagnostics => ("radial", Some("show_expected_layout_diagnostics")),
+            Self::RadialEnabled => ("radial", Some("enabled")),
+            Self::RadialSharedTapHold => ("radial", Some("shared_tap_hold")),
+            Self::RadialHoldThreshold => ("radial", Some("hold_threshold_ms")),
+            Self::RadialDefaultMenu => ("radial", Some("default_menu_id")),
+            Self::RadialDefaultInteraction => ("radial", Some("default_interaction")),
+            Self::RadialSubmenuPresentation => ("radial", Some("default_submenu_presentation")),
+            Self::RadialSafetyPolicy => ("radial", Some("safety_policy")),
+            Self::RadialGlobalItemInputs => ("radial", Some("global_item_inputs")),
+            Self::RadialDefaultItemInputScope => ("radial", Some("default_item_input_scope")),
             mouse => ("plugin_settings", mouse.mouse_key()),
         }
     }
@@ -479,6 +502,15 @@ impl ScopedSetting {
             Self::RadialTooltipScope => TooltipScope(settings.radial.tooltip_scope),
             Self::RadialTooltipDelay => Milliseconds(settings.radial.tooltip_delay_ms),
             Self::RadialExpectedLayoutDiagnostics => Bool(settings.radial.show_expected_layout_diagnostics),
+            Self::RadialEnabled => Bool(settings.radial.enabled),
+            Self::RadialSharedTapHold => Bool(settings.radial.shared_tap_hold),
+            Self::RadialHoldThreshold => Milliseconds(settings.radial.hold_threshold_ms),
+            Self::RadialDefaultMenu => RadialMenu(settings.radial.default_menu_id.clone()),
+            Self::RadialDefaultInteraction => RadialInteraction(settings.radial.default_interaction),
+            Self::RadialSubmenuPresentation => RadialSubmenu(settings.radial.default_submenu_presentation),
+            Self::RadialSafetyPolicy => RadialSafety(settings.radial.safety_policy),
+            Self::RadialGlobalItemInputs => Bool(settings.radial.global_item_inputs),
+            Self::RadialDefaultItemInputScope => RadialInputScope(settings.radial.default_item_input_scope),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
         }
     }
@@ -539,6 +571,11 @@ impl ScopedSetting {
             }
             (Self::RadialTooltipScope, TooltipScope(_)) | (Self::RadialExpectedLayoutDiagnostics, Bool(_)) => true,
             (Self::RadialTooltipDelay, Milliseconds(_)) => true,
+            (Self::RadialEnabled | Self::RadialSharedTapHold | Self::RadialGlobalItemInputs, Bool(_)) => true,
+            (Self::RadialHoldThreshold, Milliseconds(_)) => true,
+            (Self::RadialDefaultMenu, RadialMenu(_)) | (Self::RadialDefaultInteraction, RadialInteraction(_))
+            | (Self::RadialSubmenuPresentation, RadialSubmenu(_)) | (Self::RadialSafetyPolicy, RadialSafety(_))
+            | (Self::RadialDefaultItemInputScope, RadialInputScope(_)) => true,
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
             (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
             (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
@@ -583,6 +620,11 @@ impl ScopedSettingValue {
             Self::NoteViewMode(value) => serde_json::to_string(value),
             Self::NoteExternalOpen(value) => serde_json::to_string(value),
             Self::TooltipScope(value) => serde_json::to_string(value),
+            Self::RadialMenu(value) => serde_json::to_string(value),
+            Self::RadialInteraction(value) => serde_json::to_string(value),
+            Self::RadialSubmenu(value) => serde_json::to_string(value),
+            Self::RadialSafety(value) => serde_json::to_string(value),
+            Self::RadialInputScope(value) => serde_json::to_string(value),
         }
         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         serde_json::value::RawValue::from_string(text)
@@ -1388,7 +1430,10 @@ impl Settings {
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let radial_field = [ScopedSetting::RadialTooltipScope, ScopedSetting::RadialTooltipDelay, ScopedSetting::RadialExpectedLayoutDiagnostics]
+        let radial_field = [ScopedSetting::RadialTooltipScope, ScopedSetting::RadialTooltipDelay, ScopedSetting::RadialExpectedLayoutDiagnostics,
+            ScopedSetting::RadialEnabled, ScopedSetting::RadialSharedTapHold, ScopedSetting::RadialHoldThreshold,
+            ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
+            ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
         let strict_group = radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
@@ -1610,6 +1655,16 @@ impl Settings {
                         )
                         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
                     },
+                    None if key == "radial" => {
+                        // An absent radial object uses the Rust default, while an
+                        // existing object without this field uses the legacy Cascade default.
+                        let mut nested = RawSettingsObject::new();
+                        if settings.radial.default_submenu_presentation != crate::radial::model::SubmenuPresentation::Cascade {
+                            nested.insert("default_submenu_presentation".into(), raw_value(&settings.radial.default_submenu_presentation)
+                                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                        }
+                        nested
+                    }
                     None => RawSettingsObject::new(),
                 };
                 nested.insert(member.to_owned(), change.desired.raw()?);
@@ -1636,11 +1691,40 @@ impl Settings {
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         let candidate_settings = parse_effective_settings(path, &candidate)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        if radial_field.is_some() && changes.iter().any(|change| change.baseline != change.desired
+            && (change.field == ScopedSetting::RadialDefaultMenu
+                || (change.field == ScopedSetting::RadialEnabled && candidate_settings.radial.enabled)))
+        {
+            if let Some(menu) = &candidate_settings.radial.default_menu_id {
+                use crate::radial::store::{CandidateState, RadialStore, StoreError};
+                let root = crate::platform::app_data::AppDataRoot::from_settings_path(path)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                let store = RadialStore::new(&root).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                let document = match store.reload() {
+                    Ok(document) => document,
+                    Err(StoreError::Candidate(CandidateState::Missing | CandidateState::Empty)) => store.snapshot()
+                        .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
+                    Err(error) => return Err(ScopedSettingsError::Store(format!("Could not verify radial menus: {error}"))),
+                };
+                if !document.menus.iter().any(|entry| &entry.id == menu) {
+                    return Err(ScopedSettingsError::Invalid(ScopedSetting::RadialDefaultMenu));
+                }
+            }
+        }
         if radial_field.is_some() && candidate_settings.radial.enabled
             && !(crate::radial::settings::MIN_TOOLTIP_DELAY_MS..=crate::radial::settings::MAX_TOOLTIP_DELAY_MS)
                 .contains(&candidate_settings.radial.tooltip_delay_ms)
         {
             return Err(ScopedSettingsError::Invalid(ScopedSetting::RadialTooltipDelay));
+        }
+        if radial_field.is_some() && candidate_settings.radial.enabled {
+            use crate::radial::{model::TriggerScope, settings::{MIN_HOLD_THRESHOLD_MS, MAX_HOLD_THRESHOLD_MS}};
+            if !(MIN_HOLD_THRESHOLD_MS..=MAX_HOLD_THRESHOLD_MS).contains(&candidate_settings.radial.hold_threshold_ms) {
+                return Err(ScopedSettingsError::Invalid(ScopedSetting::RadialHoldThreshold));
+            }
+            if !candidate_settings.radial.global_item_inputs && candidate_settings.radial.default_item_input_scope == TriggerScope::Global {
+                return Err(ScopedSettingsError::Invalid(ScopedSetting::RadialDefaultItemInputScope));
+            }
         }
         if changes
             .iter()
@@ -2584,6 +2668,80 @@ mod note_detail_preferences_tests {
             assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]), Err(ScopedSettingsError::Invalid(field)));
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
+    }
+}
+
+#[cfg(test)]
+mod radial_general_preferences_tests {
+    use super::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, ScopedSettingsError, Settings};
+    use crate::radial::model::{MenuId, RadialSafetyPolicy, TriggerScope};
+
+    #[test]
+    fn general_preferences_preserve_sparse_siblings_and_reject_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = br#"{"radial":{"enabled":true,"hold_threshold_ms":350,"future":123456789012345678901},"other":7}"#;
+        std::fs::write(&path, original).unwrap();
+        let changes = [
+            Change { field: Field::RadialHoldThreshold, baseline: Value::Milliseconds(350), desired: Value::Milliseconds(2000) },
+            Change { field: Field::RadialSafetyPolicy, baseline: Value::RadialSafety(RadialSafetyPolicy::InheritLauncher), desired: Value::RadialSafety(RadialSafetyPolicy::AlwaysConfirmDestructive) },
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let raw: super::RawSettingsObject = serde_json::from_str(&saved).unwrap();
+        assert_eq!(raw["other"].get(), "7");
+        assert!(!super::raw_object(&raw["radial"]).unwrap().contains_key("shared_tap_hold"));
+        std::fs::write(&path, br#"{"radial":{"hold_threshold_ms":500},"other":8}"#).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &changes), Err(ScopedSettingsError::Conflict(Field::RadialHoldThreshold)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn general_preferences_validate_enabled_bounds_scope_and_current_menu() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = br#"{"radial":{"enabled":true,"hold_threshold_ms":350,"global_item_inputs":false}}"#;
+        std::fs::write(&path, original).unwrap();
+        for (change, field) in [
+            (Change { field: Field::RadialHoldThreshold, baseline: Value::Milliseconds(350), desired: Value::Milliseconds(99) }, Field::RadialHoldThreshold),
+            (Change { field: Field::RadialHoldThreshold, baseline: Value::Milliseconds(350), desired: Value::Milliseconds(2001) }, Field::RadialHoldThreshold),
+            (Change { field: Field::RadialDefaultItemInputScope, baseline: Value::RadialInputScope(TriggerScope::MenuLocal), desired: Value::RadialInputScope(TriggerScope::Global) }, Field::RadialDefaultItemInputScope),
+            (Change { field: Field::RadialDefaultMenu, baseline: Value::RadialMenu(None), desired: Value::RadialMenu(Some(MenuId::new("removed-menu"))) }, Field::RadialDefaultMenu),
+        ] {
+            assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]), Err(ScopedSettingsError::Invalid(field)));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let changes = [
+            Change { field: Field::RadialGlobalItemInputs, baseline: Value::Bool(false), desired: Value::Bool(true) },
+            Change { field: Field::RadialDefaultItemInputScope, baseline: Value::RadialInputScope(TriggerScope::MenuLocal), desired: Value::RadialInputScope(TriggerScope::Global) },
+        ];
+        assert!(Settings::save_scoped_preferences_checked(&path, &changes).unwrap().persisted);
+    }
+
+    #[test]
+    fn first_radial_leaf_preserves_effective_new_settings_submenu_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"other":7}"#).unwrap();
+        let before = Settings::read_current(&path).unwrap().radial.default_submenu_presentation;
+        let change = Change { field: Field::RadialExpectedLayoutDiagnostics, baseline: Value::Bool(false), desired: Value::Bool(true) };
+        Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        assert_eq!(Settings::read_current(&path).unwrap().radial.default_submenu_presentation, before);
+    }
+
+    #[test]
+    fn unrelated_radial_save_preserves_disabled_legacy_global_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"radial":{"enabled":false,"global_item_inputs":false,"default_item_input_scope":"global","future":7}}"#).unwrap();
+        let change = Change { field: Field::RadialExpectedLayoutDiagnostics, baseline: Value::Bool(false), desired: Value::Bool(true) };
+        Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.radial.default_item_input_scope, TriggerScope::Global);
+        assert!(!saved.radial.global_item_inputs);
     }
 }
 

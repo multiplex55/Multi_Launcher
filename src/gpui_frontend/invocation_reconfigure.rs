@@ -90,6 +90,19 @@ fn read_route_reservations(
     read_route_reservations_with_bindings(root, settings, &bindings)
 }
 
+pub(super) fn radial_settings_reserved_hotkeys(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings: &Settings,
+) -> Result<Vec<(String, String)>, String> {
+    // Resolve other owners without admitting radial routes against themselves.
+    // The radial validator reports their conflicts against these reservations.
+    let mut other_routes = settings.clone();
+    other_routes.radial.enabled = false;
+    let (_, sequences, _) = read_route_reservations(root, &other_routes)
+        .map_err(|error| error.to_string())?;
+    Ok(crate::reserved_launcher_hotkeys_with_sequences(settings, &sequences))
+}
+
 fn read_route_reservations_with_bindings(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings, bindings: &[SequenceHotkeyBinding],
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {

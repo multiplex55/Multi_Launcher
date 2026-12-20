@@ -1,5 +1,13 @@
 # Validation log
 
+## Radial settings and MkMacro Test OCR
+
+The initial focused build failed with E0599/E0282, exit 101. Corrections preceded the final run. Nextest exited 0 with 927/927 passed across 3 binaries and 10575 skipped. Build took 6m57s and tests 71.265s. Run `dd7ef443-09c0-453e-a4bc-51db053e09d1`, log `gpui-radial-ocr-test-verification-final.log`.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(settings_radial) | test(radial) | test(scoped_preferences) | test(settings_navigation) | test(invocation_reconfigure) | test(ocr_test) | test(ocr_draft) | test(ocr_actions) | test(visual_capture_workflow)'`
+
+No real effects or stable build ran. Native, visual and formal acceptance remain pending.
+
 ## Radial preferences and MkMacro OCR drafts
 
 The focused union initially encountered two compilation failures from the standard test macro being shadowed. After correction, run `8d5d125c-2bcc-4bd8-84e2-f1325861748d` exited 100 with 212/213 passed and 11278 skipped. Build took 7m34s and tests 12.059s. The failing fixture reused a new sequence name. Its distinct-name correction passed the targeted rerun.

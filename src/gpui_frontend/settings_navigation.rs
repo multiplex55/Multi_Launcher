@@ -57,6 +57,15 @@ pub(super) enum Target {
     RadialScope,
     RadialDelay,
     RadialDiagnostics,
+    RadialEnabled,
+    RadialShared,
+    RadialThreshold,
+    RadialMenu,
+    RadialInteraction,
+    RadialSubmenu,
+    RadialSafety,
+    RadialGlobalInputs,
+    RadialInputScope,
     FileSearch(settings_file_search::Control),
     NoteSaveOnClose,
     NoteShowDetails,
@@ -141,6 +150,15 @@ impl Target {
             "radial.tooltip_scope" => Self::RadialScope,
             "radial.tooltip_delay" => Self::RadialDelay,
             "radial.expected_layout_diagnostics" => Self::RadialDiagnostics,
+            "radial.enabled" => Self::RadialEnabled,
+            "radial.shared_tap_hold" => Self::RadialShared,
+            "radial.hold_threshold" => Self::RadialThreshold,
+            "radial.default_menu" => Self::RadialMenu,
+            "radial.default_interaction" => Self::RadialInteraction,
+            "radial.default_submenu_presentation" => Self::RadialSubmenu,
+            "radial.safety_policy" => Self::RadialSafety,
+            "radial.global_item_inputs" => Self::RadialGlobalInputs,
+            "radial.default_item_input_scope" => Self::RadialInputScope,
             id if id.starts_with("plugin.file_search.") => Self::FileSearch(settings_file_search::Control::from_id(id)?),
             "notes.save_on_close" => Self::NoteSaveOnClose,
             "notes.show_details" => Self::NoteShowDetails,
@@ -187,7 +205,9 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
-            Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics => Some(MainSection::Radial),
+            Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics | Self::RadialEnabled
+            | Self::RadialShared | Self::RadialThreshold | Self::RadialMenu | Self::RadialInteraction
+            | Self::RadialSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
             Self::FileSearch(_) => Some(MainSection::FileSearch),
             Self::NoteSaveOnClose | Self::NoteShowDetails | Self::NoteMoreLimit | Self::NotePanelWidth
             | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
@@ -1385,6 +1405,26 @@ mod tests {
         ] {
             let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id).unwrap();
             assert_eq!(Target::from_id(entry.id.as_str()), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Radial));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_general_controls_route_to_the_radial_section() {
+        let catalog = SettingsCatalog::default();
+        for (id, target) in [
+            ("radial.enabled", Target::RadialEnabled),
+            ("radial.shared_tap_hold", Target::RadialShared),
+            ("radial.hold_threshold", Target::RadialThreshold),
+            ("radial.default_menu", Target::RadialMenu),
+            ("radial.default_interaction", Target::RadialInteraction),
+            ("radial.default_submenu_presentation", Target::RadialSubmenu),
+            ("radial.safety_policy", Target::RadialSafety),
+            ("radial.global_item_inputs", Target::RadialGlobalInputs),
+            ("radial.default_item_input_scope", Target::RadialInputScope),
+        ] {
+            assert!(catalog.entry(id).is_some());
+            assert_eq!(Target::from_id(id), Some(target));
             assert_eq!(target.main_section(), Some(MainSection::Radial));
         }
     }

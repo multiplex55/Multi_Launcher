@@ -142,6 +142,14 @@ impl RegionAuthoringOverlay {
         RegionOverlayOperation { overlay: self.0.clone(), id }
     }
 
+    pub fn preview_ocr_debug(
+        &self,
+        plan: super::visual_overlay::OcrDebugOverlayPlan,
+    ) -> RegionOverlayOperation {
+        let id = self.0.preview_ocr_debug(plan);
+        RegionOverlayOperation { overlay: self.0.clone(), id }
+    }
+
     pub fn preview_desktop(&self, monitors: Vec<crate::mkmacro::MonitorDescriptor>) -> RegionOverlayOperation {
         let id = self.0.preview_desktop(monitors);
         RegionOverlayOperation { overlay: self.0.clone(), id }
@@ -280,9 +288,8 @@ pub struct RegionOverlayOperation {
 
 impl RegionOverlayOperation {
     pub fn poll_selection(&self) -> Option<Result<Option<ScreenRect>, String>> {
-        // This launcher owner has only one rectangle operation at a time. Drain
-        // terminal events from earlier, retired operations without delivering them.
-        let event = self.overlay.poll().into_iter().find(|event| event_operation_id(event) == self.id)?;
+        // Leave other owners' terminal events queued for their own operations.
+        let event = self.overlay.poll_rectangle(self.id)?;
         match event {
             VisualOverlayEvent::RectangleConfirmed { purpose: RectanglePurpose::SearchRegion | RectanglePurpose::ReferenceImageCapture, rect, .. } => Some(Ok(Some(rect))),
             VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Some(Ok(None)),

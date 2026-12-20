@@ -15,6 +15,7 @@ mod direct_open;
 mod image_assets;
 mod image_test;
 mod ocr_actions;
+mod ocr_test;
 mod binding_form;
 mod clipboard_write;
 pub(super) use binding_form::BindingContext;
@@ -266,6 +267,7 @@ pub(in crate::gpui_frontend) struct Pane {
     ocr_languages: Option<Result<Vec<multi_launcher::mkmacro::OcrLanguageInfo>, String>>,
     ocr_language_request: Option<Rc<()>>,
     ocr_language_generation: Rc<()>,
+    ocr_test_preview: Option<ocr_test::OcrTestPreview>,
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     folder_picker: Option<Arc<()>>,
@@ -413,6 +415,7 @@ impl Pane {
             ocr_languages: None,
             ocr_language_request: None,
             ocr_language_generation: Rc::new(()),
+            ocr_test_preview: None,
             position_capture_error: None,
             window_picker: None,
             folder_picker: None,
@@ -2731,6 +2734,7 @@ impl Pane {
                     form = form.child(field(12, "Language tag"));
                 }
                 form = form.child(self.ocr_language_controls(cx));
+                form = form.child(self.ocr_test_control(cx));
                 if *kind == action_draft::Kind::OcrRead {
                     form = form.child(field(20, "Output variable"));
                 } else {

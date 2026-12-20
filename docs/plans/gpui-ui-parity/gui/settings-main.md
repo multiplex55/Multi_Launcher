@@ -126,3 +126,7 @@ Cancel stays in a fixed lower-left footer for attached and native Settings. Wind
 The existing File restart includes the admitted native Settings window in checked retirement. Windows verified dirty refusal, cancel with the same live Settings window, and a confirmed restart into stock on the same profile. [Native Settings retirement replay](../evidence/visual/settings-main/README.md#existing-file-restart-with-native-settings-open)
 
 Restart in egui is available from the fixed Settings footer. The existing checked restart owner presents the decision in the exact invoking attached or native Settings host. Native Windows replay covered dirty refusal with local feedback, Escape, native Close, Cancel, hidden-launcher confirmation and same-profile egui readback. [Settings footer restart replay](../evidence/visual/settings-main/README.md#restart-from-the-settings-footer)
+
+## Radial preferences
+
+Ordinary Radial enablement, shared tap/hold threshold, default menu, interaction, submenu presentation, safety, global inputs and scope use the retained Settings draft. Current document choices and shared hotkey diagnostics/reservations participate in pre-save validation. Sparse saves preserve raw values and defaults and use restart classification. Global scope normalization occurs only on explicit disabling. Concurrent document publication can race the pre-save check. Menu editing, skin and restore actions remain pending. Native and visual verification remain pending. [Validation](../VALIDATION_LOG.md#radial-settings-and-mkmacro-test-ocr)
