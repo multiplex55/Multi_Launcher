@@ -184,3 +184,7 @@ Checked radial projection binds stock rows to invocation and provider authority.
 ## Designer Test utility actions
 
 Explicit Test supports target-free Query Set with the launcher visible, HashOpen and Help. Single-use rendered receipts bind session, generation, selection, candidate and picker. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher routes remain open. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)
+
+## Designer query and Stopwatch checkpoint
+
+Designer query reveal checks source, configuration and epoch before native presentation and activation. Stale delivery restores prior visibility. Immediate Saved, CachedCommand, Help and Hash Generator first results use checked utility dispatch. Async pending providers, empty fallback, contextual and destructive tests remain open.

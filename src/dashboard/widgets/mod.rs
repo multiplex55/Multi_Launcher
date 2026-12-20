@@ -88,7 +88,7 @@ pub use registry::{WidgetDescriptor, WidgetFactory, WidgetMetadata, WidgetRegist
 pub use render::{RefreshMode, TimedCache};
 pub use scratchpad::ScratchpadWidget;
 pub use snippets_favorites::SnippetsFavoritesWidget;
-pub use stopwatch::StopwatchWidget;
+pub use stopwatch::{StopwatchConfig, StopwatchWidget};
 pub use system_actions::SystemWidget;
 pub use system_controls::SystemControlsWidget;
 pub use system_status::SystemStatusWidget;

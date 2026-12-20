@@ -140,7 +140,7 @@ pub(super) struct QueryReceipt {
 }
 
 #[derive(Clone)]
-pub(super) struct QueryConfigurationWitness {
+pub(in crate::gpui_frontend) struct QueryConfigurationWitness {
     configuration: Arc<AtomicU64>,
     expected_configuration: u64,
     canonical: Arc<AtomicU64>,
@@ -149,14 +149,14 @@ pub(super) struct QueryConfigurationWitness {
 }
 
 impl QueryConfigurationWitness {
-    pub(super) fn capture(root: &RootWindow) -> Self {
+    pub(in crate::gpui_frontend) fn capture(root: &RootWindow) -> Self {
         let configuration = root.radial_runtime.query_configuration_epoch.clone();
         let expected_configuration = configuration.load(Ordering::Acquire);
         Self { configuration, expected_configuration, canonical: root.search_catalog.canonical_epoch.clone(),
             expected_canonical: root.search_catalog.canonical_revision, versions: MutableResultCatalogVersions::current() }
     }
 
-    pub(super) fn current(&self) -> bool {
+    pub(in crate::gpui_frontend) fn current(&self) -> bool {
         self.configuration.load(Ordering::Acquire) == self.expected_configuration
             && self.canonical.load(Ordering::Acquire) == self.expected_canonical
             && self.versions == MutableResultCatalogVersions::current()
@@ -325,7 +325,7 @@ impl RootWindow {
         first.ok_or_else(|| "No executable first launcher result is available".to_owned())
     }
 
-    pub(super) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+    pub(in crate::gpui_frontend) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         self.freeze_radial_projected_first(query, None, None, None, None, None, None, None, None)
     }
 

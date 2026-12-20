@@ -372,3 +372,7 @@ G20 adds checked radial Temporary Files projection and execution, including the 
 G20 supports explicit testing of target-free Query Set with the launcher visible, HashOpen and Help. Rendered receipts bind session, generation, selection, candidate and picker for single-use dispatch. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher tests remain open.
 
 G21 adds checked adjacent binding moves with full entry and selected-slot preservation. Up and Down controls respect current mount, dirty and busy guards. Native interaction and failed persistence remain unverified. Focused Nextest passed 204/204. [Verification](VALIDATION_LOG.md#designer-test-and-gesture-ordering)
+
+## Designer query and Stopwatch checkpoint
+
+G20 adds guarded Designer query reveal and immediate utility first-result testing. G23-B adds Stopwatch dashboard rows, checked controls and properties. Combined focused verification passed 367/367. Async query providers, contextual/destructive tests, native controls, visual and formal acceptance remain pending. See [receipt](VALIDATION_LOG.md#designer-query-and-dashboard-stopwatch).

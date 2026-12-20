@@ -23,6 +23,7 @@ mod presentation;
 mod reset_confirmation;
 mod slot_fields;
 mod timers_properties;
+mod stopwatch_properties;
 mod clipboard_snippets_properties;
 mod todo_properties;
 mod weather_properties;
@@ -2010,6 +2011,7 @@ impl Editor {
             "recent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "frequent_commands" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "timers" => timers_properties::Properties { editor, disabled }.into_any_element(),
+            "stopwatch" => stopwatch_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_recent" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),

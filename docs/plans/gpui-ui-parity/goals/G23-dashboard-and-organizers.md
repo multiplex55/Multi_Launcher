@@ -85,3 +85,7 @@ Inbox includes search/filter/read/pin/clear, source indicators, related actions/
 Existing targets include `dashboard_config`, `todo_plugin`, `timer_plugin`, `timer_refresh`, and `toast_log`. Actual unit tests include `preview_and_slot_list_share_token_hover_without_editing_config`, `failed_coalesced_save_and_close_keeps_editor_open_and_draft_retryable`, `editor_commit_uses_latest_valid_event_and_rejects_corruption`, `clear_completed_requires_confirmation`, `alarm_preview_and_start_use_the_current_local_clock`, and `visible_refresh_is_throttled_and_closed_refresh_is_inert`. Discover current target filters and run only affected coverage.
 
 Complete this goal only after the registry, child windows, settings, and required native evidence are reconciled. Commit accepted checkpoints, update the ledger, and continue; missing dependent owner-tool functionality remains a tracked blocker. Use the shared validation budget rather than full nextest after each widget.
+
+## Designer query and Stopwatch checkpoint
+
+Stopwatch rows are sorted and display live elapsed time. Pause, Resume and Stop check the exact occurrence and state. Properties support refresh modes and throttling. Native controls, visual and formal acceptance remain pending.

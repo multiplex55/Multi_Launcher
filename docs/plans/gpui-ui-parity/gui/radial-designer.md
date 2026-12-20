@@ -63,3 +63,7 @@ Geometry capture suppresses restoration events and debounces settings-only write
 ## Explicit Test actions
 
 Target-free Query Set with the launcher visible, HashOpen and Help use existing utility dispatch. Rendered single-use receipts bind the session, generation, selection, candidate and picker. Draft state remains unchanged. ExecuteFirst, contextual, destructive and hidden-launcher testing remain pending. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)
+
+## Designer query and Stopwatch checkpoint
+
+Designer query reveal retains source authority through presentation and activation. Stale delivery restores prior visibility; dispatched utility errors remain visible. Immediate utility first results are supported. Async providers, empty fallback and contextual actions remain pending.

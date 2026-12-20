@@ -1,5 +1,6 @@
 //! Catalog and typed action assignment for the selected radial target.
 use super::*;
+use crate::gpui_frontend::radial_runtime::query::QueryConfigurationWitness;
 use multi_launcher::radial::model::{ClickGesture, TargetSelector};
 use multi_launcher::radial::authoring::menu::{ActionInsertDestination, MenuActionSlot};
 use multi_launcher::universal_actions::{
@@ -430,8 +431,12 @@ impl Designer {
             let host = root.read(cx).root_window.ok_or("Launcher host is unavailable.")?;
             let designer_host = window.window_handle().window_id();
             let designer_id = cx.entity_id();
+            let native = checked_native_window(window)?.ok_or("Designer window is unavailable.")?;
+            if current_foreground_identity() != Some(native.identity) {
+                return Err("Keep the Designer active while testing.".into());
+            }
             let result = update_kit_window_content(host, &root, cx, |root, window, cx| {
-                root.test_designer_binding(designer_id, designer_host, self.session.generation.0, binding, window, cx)
+                root.test_designer_binding(designer_id, designer_host, native, receipt, binding, window, cx)
             }).map_err(|error| error.to_string())?;
             result
         });
@@ -478,17 +483,122 @@ impl Designer {
     }
 }
 
-/// First authoring-test transport: use the existing acknowledged utility route
-/// for commands which require no runtime target or provider receipt.
+pub(in crate::gpui_frontend) enum QueryDeliveryError {
+    Stale(String),
+    Dispatched(String),
+}
+
+impl QueryDeliveryError {
+    pub(in crate::gpui_frontend) fn settlement(self) -> (String, bool) {
+        match self {
+            Self::Stale(message) => (message, false),
+            Self::Dispatched(message) => (message, true),
+        }
+    }
+}
+
+pub(in crate::gpui_frontend) struct QueryReveal {
+    pub(in crate::gpui_frontend) foreground: ForegroundIdentity,
+    revision: u64,
+    designer: gpui::EntityId,
+    host: WindowId,
+    receipt: TestReceipt,
+    configuration: QueryConfigurationWitness,
+    epoch: u64,
+    previous_query: String,
+    action: Action,
+    command: Command,
+    permit: EffectPermit,
+}
+
+impl QueryReveal {
+    pub(in crate::gpui_frontend) fn configuration_current(&self) -> bool {
+        self.configuration.current()
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, revision: u64) -> bool {
+        self.revision == revision && self.configuration.current()
+            && current_foreground_identity() == Some(self.foreground)
+            && native_window_is_valid(NativeWindow { identity: self.foreground })
+    }
+}
+
+fn presentation_authorized(source_current: bool, configuration_current: bool,
+    issued_epoch: u64, current_epoch: u64, previous_query: &str, current_query: &str) -> bool {
+    source_current && configuration_current && issued_epoch == current_epoch
+        && previous_query == current_query
+}
+
+fn terminal_test_origin(origin: &LauncherResultOrigin) -> bool {
+    matches!(origin, LauncherResultOrigin::Saved | LauncherResultOrigin::CachedCommand)
+        || matches!(origin, LauncherResultOrigin::Provider(name) if name == "help" || name == "hash_generator")
+}
+
 fn test_utility_route(route: &InstalledSearchRoute) -> bool {
     matches!(route, InstalledSearchRoute::QuerySet(_) |
         InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help)
 }
 
 impl RootWindow {
+    fn designer_terminal_action(&self, query: &str) -> Result<Action, String> {
+        let (_, row) = self.freeze_radial_first(query)?;
+        if !terminal_test_origin(&row.origin) {
+            return Err("The first result requires its own checked test destination.".into());
+        }
+        Ok(row.action)
+    }
+
+    pub(in crate::gpui_frontend) fn designer_query_current(
+        &self, reveal: &QueryReveal, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((host, view)) = &self.radial_designer else { return false; };
+        if host.window_id() != reveal.host || view.entity_id() != reveal.designer
+            || self.restart_admission.is_fenced() || self.root_window != Some(window.window_handle())
+            || !self.gesture_query_destination_available(window, cx) || window.has_active_prompt()
+            || self.dashboard_body_owned(cx) {
+            return false;
+        }
+        let view = view.read(cx);
+        let receipt = &reveal.receipt;
+        let candidate = match &view.action_picker {
+            Some(picker) if picker.slot == receipt.slot => candidate_as_rendered(picker, cx),
+            Some(_) => return false,
+            None => current_binding(&view.session, &receipt.selection, receipt.slot),
+        };
+        let current = view.action_picker_admitted() && receipt.matches(&view.session,
+            view.action_picker.as_ref().map(|picker| picker.value.entity_id()), candidate.as_ref());
+        presentation_authorized(current, reveal.configuration_current(), reveal.epoch,
+            self.search_command_epoch, &reveal.previous_query, self.query.read(cx).value().as_str())
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_designer_query(
+        &mut self, reveal: QueryReveal, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<(), QueryDeliveryError> {
+        use QueryDeliveryError::Stale;
+        if !self.designer_query_current(&reveal, window, cx) || !window.is_window_active()
+            || checked_native_window(window).map_err(Stale)? != self.native_window {
+            return Err(Stale("The Designer test destination changed.".into()));
+        }
+        if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
+            if self.designer_terminal_action(query).map_err(Stale)? != reveal.action || !reveal.configuration.current() {
+                return Err(Stale("The first query result changed.".into()));
+            }
+        }
+        let source = ActivationSource::RadialRelease;
+        let route = classify_installed_search_command(&reveal.command, source)
+            .map_err(|_| Stale("The test command changed.".into()))?;
+        if !test_utility_route(&route) { return Err(Stale("The test destination changed.".into())); }
+        self.claim_search_command_epoch();
+        self.dispatch_search_utility(InstalledSearchInvocation {
+            invocation: multi_launcher::commands::CommandInvocation {
+                command: reveal.command, original_action: reveal.action, source, query_override: None,
+            }, route,
+        }, reveal.permit, window, cx).map_err(QueryDeliveryError::Dispatched)
+    }
+
     fn test_designer_binding(
         &mut self, designer: gpui::EntityId, designer_host: WindowId,
-        generation: u64, binding: ActionBinding, window: &mut Window, cx: &mut Context<Self>,
+        native: NativeWindow, receipt: &TestReceipt, binding: ActionBinding, window: &mut Window, cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.restart_admission.is_fenced()
             || !self.radial_designer.as_ref().is_some_and(|(host, view)|
@@ -499,14 +609,19 @@ impl RootWindow {
             return Err("The Designer or launcher host is no longer available for testing.".into());
         }
 
+        let configuration = QueryConfigurationWitness::capture(self);
         let (action, command) = match binding {
             ActionBinding::LauncherQuery { query, mode: QueryRunMode::OpenLauncher } => {
                 let action = Action { label: query.clone(), desc: String::new(),
                     action: format!("query:{query}"), args: None };
                 (action, Command::Query(QueryCommand::Set { query, argument: None }))
             }
-            ActionBinding::LauncherQuery { mode: QueryRunMode::ExecuteFirst, .. } =>
-                return Err("Testing Execute first requires the checked authoring provider resolver.".into()),
+            ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } => {
+                let action = self.designer_terminal_action(&query)?;
+                let command = multi_launcher::commands::parse_action(&action)
+                    .map_err(|error| error.to_string())?;
+                (action, command)
+            }
             ActionBinding::ExactCommand { command, args } => {
                 let action = Action { label: command.clone(), desc: String::new(), action: command, args };
                 let command = multi_launcher::commands::parse_action(&action)
@@ -515,7 +630,7 @@ impl RootWindow {
             }
             ActionBinding::Persisted { action } => {
                 use multi_launcher::universal_actions::UniversalActionOperation;
-                let catalog = self.radial_catalog("", generation).0;
+                let catalog = self.radial_catalog("", receipt.generation.0).0;
                 let context = ActionResolutionContext::new(ActionSurface::RadialMenu, "");
                 let resolved = catalog.resolve(&action, &UniversalActionRegistry, &context)
                     .map_err(|error| error.to_string())?;
@@ -542,20 +657,28 @@ impl RootWindow {
         if !test_utility_route(&route) {
             return Err("This command requires a checked authoring dispatch owner.".into());
         }
-        if matches!(route, InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help)
-            && !self.root_visibility.visible.load(Ordering::Acquire) {
-            return Err("The launcher must be visible for this test.".into());
-        }
         let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+        if !configuration.current() { return Err("The launcher configuration changed.".into()); }
+        if matches!(route, InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help) {
+            if self.dashboard_body_owned(cx) || window.has_active_prompt() {
+                return Err("The launcher is busy.".into());
+            }
+            let reveal = QueryReveal {
+                foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+                designer, host: designer_host, receipt: receipt.clone(), configuration,
+                epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
+                action, command, permit,
+            };
+            return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
+                .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
+        }
         self.claim_search_command_epoch();
-        let focus_root = matches!(route, InstalledSearchRoute::QuerySet(_) | InstalledSearchRoute::Help);
         let result = self.dispatch_search_utility(InstalledSearchInvocation {
             invocation: multi_launcher::commands::CommandInvocation {
                 command, original_action: action, source, query_override: None,
             },
             route,
         }, permit, window, cx);
-        if result.is_ok() && focus_root { window.activate_window(); }
         result
     }
 }
@@ -585,6 +708,34 @@ mod tests {
                 Some(ActionBinding::Contextual { selector: found, action_id }) if found == &selector && action_id == &action_ids::WINDOW_ACTIVATE
             )));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn query_delivery_keeps_dispatched_errors_visible_and_rolls_back_stale_admission() {
+        assert_eq!(QueryDeliveryError::Stale("changed".into()).settlement(), ("changed".into(), false));
+        assert_eq!(QueryDeliveryError::Dispatched("failed".into()).settlement(), ("failed".into(), true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_query_reveal_rejects_retired_source_or_changed_destination() {
+        assert!(presentation_authorized(true, true, 7, 7, "old", "old"));
+        assert!(!presentation_authorized(false, true, 7, 7, "old", "old"));
+        assert!(!presentation_authorized(true, false, 7, 7, "old", "old"));
+        assert!(!presentation_authorized(true, true, 7, 8, "old", "old"));
+        assert!(!presentation_authorized(true, true, 7, 7, "old", "new"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_test_uses_only_immediate_utility_sources() {
+        assert!(terminal_test_origin(&LauncherResultOrigin::Saved));
+        assert!(terminal_test_origin(&LauncherResultOrigin::CachedCommand));
+        for name in ["help", "hash_generator"] {
+            assert!(terminal_test_origin(&LauncherResultOrigin::Provider(name.into())));
+        }
+        for name in ["windows", "missing", "tempfile", "calculator", "timer", "todo"] {
+            assert!(!terminal_test_origin(&LauncherResultOrigin::Provider(name.into())));
+        }
+        assert!(!terminal_test_origin(&LauncherResultOrigin::Indexed { generation: 2, index: 0 }));
     }
 
     #[::core::prelude::v1::test]

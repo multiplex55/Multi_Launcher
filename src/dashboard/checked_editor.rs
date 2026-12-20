@@ -469,6 +469,17 @@ pub enum TimersProperty {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StopwatchProperty {
+    Edit {
+        interval: f32,
+        mode: crate::dashboard::widgets::RefreshMode,
+        throttle: f32,
+        manual: bool,
+    },
+    Reset,
+}
+
 pub enum PinnedCommandsProperty {
     Replace { index: usize, expected: String, key: String },
     Remove { index: usize, expected: String },
@@ -1396,6 +1407,41 @@ impl DashboardDraft {
             && slot.raw.get("settings", 6)
                 .is_some_and(|value| unique_object(value.get().as_bytes()).is_err());
         if slot.slot.settings == settings && !duplicate_settings {
+            return Ok(false);
+        }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_stopwatch_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: StopwatchProperty,
+    ) -> anyhow::Result<bool> {
+        use crate::dashboard::widgets::StopwatchConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "stopwatch", "Stopwatch slot changed");
+        let updated = match property {
+            StopwatchProperty::Reset => to_raw_value(&StopwatchConfig::default())?,
+            StopwatchProperty::Edit { interval, mode, throttle, manual } => {
+                anyhow::ensure!(interval.is_finite() && throttle.is_finite()
+                    && (1.0..=300.0).contains(&interval) && (1.0..=300.0).contains(&throttle),
+                    "Refresh intervals must be between 1 and 300 seconds.");
+                let mut raw = match slot.raw.get("settings", 6) {
+                    None => RawObject::new(),
+                    Some(value) if value.get().trim() == "null" => RawObject::new(),
+                    Some(value) => unique_object(value.get().as_bytes())?,
+                };
+                raw.insert("refresh_interval_secs".into(), to_raw_value(&interval)?);
+                raw.insert("refresh_mode".into(), to_raw_value(&mode)?);
+                raw.insert("refresh_throttle_secs".into(), to_raw_value(&throttle)?);
+                raw.insert("manual_refresh_only".into(), to_raw_value(&manual)?);
+                to_raw_value(&raw)?
+            }
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings {
             return Ok(false);
         }
         slot.slot.settings = settings;

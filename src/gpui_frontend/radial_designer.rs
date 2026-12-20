@@ -8,7 +8,7 @@ use multi_launcher::radial::model::{ActionBinding, CellContent, Control, Dynamic
 
 mod appearance;
 mod gallery;
-mod actions;
+pub(super) mod actions;
 mod bulk;
 mod item_inputs;
 mod packages;

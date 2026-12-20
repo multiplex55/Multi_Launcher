@@ -51,7 +51,7 @@ use std::{
 };
 
 mod sources;
-mod query;
+pub(super) mod query;
 pub(super) mod todo_query;
 
 const FIRST_COMMAND: u64 = 1 << 63;

@@ -76,3 +76,7 @@ Missing queries use an independent asynchronous projection. Only unique custom s
 ## Temporary Files
 
 Stock query projections retain checked file identity and invocation authority. Stale or unexpected commands reject before dispatch. Clear retains the existing review and propagates admission failure. Focused verification passed 238/238 with expanded access. Native modal and effect/history evidence remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)
+
+## Designer query and Stopwatch checkpoint
+
+Designer first-result testing shares immediate projection and checked utility dispatch for Saved, CachedCommand, Help and Hash Generator. Async and contextual routes remain pending.

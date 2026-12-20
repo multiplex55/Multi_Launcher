@@ -35,6 +35,48 @@ pub enum StopwatchMutation {
     AlreadyRunning,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardStopwatchAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+/// Apply a dashboard action only to the occurrence and state that was displayed.
+pub fn checked_dashboard_stopwatch_action(
+    id: u64,
+    generation: u64,
+    paused: bool,
+    action: DashboardStopwatchAction,
+) -> StopwatchMutation {
+    let Ok(mut watches) = STOPWATCHES.lock() else {
+        return StopwatchMutation::Missing;
+    };
+    let Some(watch) = watches.get_mut(&id) else {
+        return StopwatchMutation::Missing;
+    };
+    if watch.generation != generation || watch.paused != paused {
+        return StopwatchMutation::Missing;
+    }
+    match action {
+        DashboardStopwatchAction::Pause if !paused => {
+            watch.elapsed += Instant::now().saturating_duration_since(watch.start);
+            watch.paused = true;
+            watch.generation += 1;
+        }
+        DashboardStopwatchAction::Resume if paused => {
+            watch.start = Instant::now();
+            watch.paused = false;
+            watch.generation += 1;
+        }
+        DashboardStopwatchAction::Stop => {
+            watches.remove(&id);
+        }
+        _ => return StopwatchMutation::Missing,
+    }
+    StopwatchMutation::Updated
+}
+
 fn precision() -> u32 {
     PRECISION.load(Ordering::Relaxed)
 }
@@ -484,6 +526,35 @@ impl Plugin for StopwatchPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_actions_reject_stale_occurrences_and_states() {
+        let id = start_stopwatch_named(Some("dashboard test".into()));
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 0, false, DashboardStopwatchAction::Pause),
+            StopwatchMutation::Updated
+        );
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 0, false, DashboardStopwatchAction::Stop),
+            StopwatchMutation::Missing
+        );
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 1, false, DashboardStopwatchAction::Resume),
+            StopwatchMutation::Missing
+        );
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 1, true, DashboardStopwatchAction::Resume),
+            StopwatchMutation::Updated
+        );
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 2, false, DashboardStopwatchAction::Stop),
+            StopwatchMutation::Updated
+        );
+        assert_eq!(
+            checked_dashboard_stopwatch_action(id, 2, false, DashboardStopwatchAction::Stop),
+            StopwatchMutation::Missing
+        );
+    }
 
     #[test]
     fn stopwatch_paused_tracks_live_pause_state_and_missing_entries() {

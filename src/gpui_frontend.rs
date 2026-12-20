@@ -21571,6 +21571,7 @@ struct MacroKeyboardReveal {
 }
 
 enum RootVisibilityRequest {
+    DesignerQuery(radial_designer::actions::QueryReveal),
     RadialSaved(radial_saved_actions::Reveal),
     GestureQuery(gesture_query::Request),
     GestureToggle(gesture_query::Request),
@@ -22125,6 +22126,7 @@ impl RootVisibilityRequest {
     fn is_current(&self, revision: u64, visible: bool, newer_pending: bool) -> bool {
         match self {
             Self::RadialSaved(reveal) => reveal.current(revision) && !newer_pending,
+            Self::DesignerQuery(reveal) => reveal.current(revision) && !newer_pending,
             Self::GestureQuery(request) | Self::GestureToggle(request) => request.revision == revision && request.owner.is_current(&request.release) && !newer_pending,
             Self::DockHash(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::DockUtility(_, reveal) => reveal.gesture.visibility_revision == revision && reveal.mount.is_current() && !newer_pending,
@@ -22147,7 +22149,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -22423,6 +22425,10 @@ impl RootVisibility {
             return None;
         }
         let visible = match request {
+            RootVisibilityRequest::DesignerQuery(reveal) => {
+                if !reveal.current(self.request_revision.load(Ordering::Acquire)) { return None; }
+                true
+            }
             RootVisibilityRequest::RadialSaved(reveal) => {
                 if !reveal.current(self.request_revision.load(Ordering::Acquire)) { return None; }
                 true
@@ -24763,9 +24769,16 @@ pub(crate) fn run_foundation_window(
                     let hotkey_for_conditional = requested_visible.as_ref()
                         .is_some_and(|request| request.superseded_by_hotkey(|| turn.take()));
                     // Separate the owned radial request before borrowing any dock requests.
-                    let radial_saved_candidate = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::RadialSaved(_))) {
+                    let radial_saved_candidate = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::RadialSaved(_) | RootVisibilityRequest::DesignerQuery(_))) {
                         requested_visible.take()
                     } else { None };
+                    let designer_current = match &radial_saved_candidate {
+                        Some(RootVisibilityRequest::DesignerQuery(reveal)) => update_kit_window_content(
+                            root_window, &root_view, &mut *cx,
+                            |root, window, cx| root.designer_query_current(reveal, window, cx),
+                        ).unwrap_or(false),
+                        _ => true,
+                    };
                     let quick_notes_template_candidate = requested_visible.as_ref().and_then(|request| match request {
                         RootVisibilityRequest::QuickNotesTemplateQuery(reveal) => Some(reveal.clone()),
                         _ => None,
@@ -24902,19 +24915,18 @@ pub(crate) fn run_foundation_window(
                                 && root.utility_dock_focus_available(window, app)
                         }).unwrap_or(false)
                     });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current || !quick_notes_template_source_current {
+                    let accepted_visible = if !designer_current || !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current || !quick_notes_template_source_current {
                         None
                     } else {
                         requested_visible.as_ref().or(radial_saved_candidate.as_ref())
                             .and_then(|request| visibility.accept_requested_visible(request))
                     };
                     // Keep the admitted action and its restart permit through native activation.
-                    let radial_saved_reveal = if accepted_visible.is_some() {
-                        match radial_saved_candidate {
-                            Some(RootVisibilityRequest::RadialSaved(reveal)) => Some(reveal),
-                            _ => None,
-                        }
-                    } else { None };
+                    let (radial_saved_reveal, designer_reveal) = match (accepted_visible, radial_saved_candidate) {
+                        (Some(_), Some(RootVisibilityRequest::RadialSaved(reveal))) => (Some(reveal), None),
+                        (Some(_), Some(RootVisibilityRequest::DesignerQuery(reveal))) => (None, Some(reveal)),
+                        _ => (None, None),
+                    };
                     let dock_reveal = accepted_visible.is_some().then_some(dock_reveal).flatten();
                     dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
                     dock_calculation_pad_reveal = accepted_visible.is_some().then_some(dock_calculation_pad_reveal).flatten();
@@ -24952,6 +24964,20 @@ pub(crate) fn run_foundation_window(
                             continue;
                         };
                     let was_visible = if hotkey_toggle { !desired_visible } else { was_visible };
+                    let designer_prior_state = designer_reveal.as_ref()
+                        .and_then(|_| gesture_query::prior_window_state(native_window));
+                    // Re-read the mounted editor after each asynchronous boundary. A
+                    // visibility revision alone cannot witness selection or input edits.
+                    let designer_source_current = |cx: &mut AsyncApp| {
+                        designer_reveal.as_ref().is_none_or(|reveal| {
+                            turn.current() && !turn.pending() && visibility.is_current(revision, true)
+                                && !visibility.has_current_established_request()
+                                && update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                                    root.native_window == Some(native_window)
+                                        && root.designer_query_current(reveal, window, cx)
+                                }).unwrap_or(false)
+                        })
+                    };
                     // An accepted visibility revision supersedes the temporary
                     // capture parking, even if the native canvas is idle.
                     root_view.update(&mut *cx, |root, _| {
@@ -24962,6 +24988,8 @@ pub(crate) fn run_foundation_window(
                         .as_ref()
                         .and_then(|_| gesture_query::prior_window_state(native_window));
                     let (foreground, snippet_origin) = if let Some(reveal) = &radial_saved_reveal {
+                        (Some(reveal.foreground), None)
+                    } else if let Some(reveal) = &designer_reveal {
                         (Some(reveal.foreground), None)
                     } else if let Some(request) = &gesture_request {
                         let source = Some(request.source());
@@ -25076,7 +25104,7 @@ pub(crate) fn run_foundation_window(
                             if let Err(error) = result {
                                 // Keep the pending-edge observation and rollback ordered against
                                 // listener publication. A second press remains queued for its own toggle.
-                                let reverted = if checked_gesture_reveal {
+                                let reverted = if checked_gesture_reveal || designer_reveal.is_some() {
                                     reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible)
                                 } else if checked_quick_notes_template_reveal {
                                     reconcile_aborted_gesture_show(
@@ -25126,6 +25154,10 @@ pub(crate) fn run_foundation_window(
                     if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
+                    if !designer_source_current(&mut *cx) {
+                        reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        continue;
+                    }
                     if root_placement::should_place_reveal(was_visible, desired_visible, visibility.is_current(revision, desired_visible)) {
                         let current_placement = *placement_preferences.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Err(error) = root_placement::apply_placement(current_placement, native_window, root_placement::PlacementEdge::Reveal, || {
@@ -25144,6 +25176,11 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     let reveal_current = || turn.current() && gesture_still_current()
+                        && designer_reveal.as_ref().is_none_or(|reveal| !turn.pending()
+                            && reveal.configuration_current() && visibility.is_current(revision, true)
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && current_foreground_identity() == Some(reveal.foreground)
+                            && native_window_is_valid(NativeWindow { identity: reveal.foreground }))
                         && radial_saved_reveal.as_ref().is_none_or(|reveal| (reveal.current)()
                             && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
                             && current_foreground_identity() == Some(reveal.foreground)
@@ -25160,7 +25197,9 @@ pub(crate) fn run_foundation_window(
                             && quick_notes_template_foreground_current()
                     ));
                     if !reveal_current() {
-                        if gesture_request.is_some() {
+                        if designer_reveal.is_some() {
+                            reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        } else if gesture_request.is_some() {
                             rollback_gesture();
                         } else if checked_quick_notes_template_reveal {
                             rollback_quick_notes_template();
@@ -25198,7 +25237,10 @@ pub(crate) fn run_foundation_window(
                         &root_view,
                         &mut *cx,
                         |root, window, cx| {
-                            if !reveal_current() { return (root.native_window, false, false); }
+                            if !reveal_current() || designer_reveal.as_ref().is_some_and(|reveal|
+                                !root.designer_query_current(reveal, window, cx)) {
+                                return (root.native_window, false, false);
+                            }
                             if !guarded_hide {
                                 root.revoke_search_completion_focus();
                                 if !desired_visible {
@@ -25672,7 +25714,9 @@ pub(crate) fn run_foundation_window(
                         }
                     };
                     if !reveal_current() {
-                        if gesture_request.is_some() { rollback_gesture(); } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) { turn.rollback(&visibility, revision); }
+                        if designer_reveal.is_some() {
+                            reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        } else if gesture_request.is_some() { rollback_gesture(); } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) { turn.rollback(&visibility, revision); }
                         continue;
                     }
                     if !visibility.is_current(revision, desired_visible) {
@@ -25742,7 +25786,9 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if !reveal_current() {
-                        if gesture_request.is_some() {
+                        if designer_reveal.is_some() {
+                            reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        } else if gesture_request.is_some() {
                             rollback_gesture();
                         } else if checked_quick_notes_template_reveal {
                             rollback_quick_notes_template();
@@ -25778,13 +25824,19 @@ pub(crate) fn run_foundation_window(
                         rollback_quick_notes_template();
                         continue;
                     }
+                    if !designer_source_current(&mut *cx) {
+                        reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        continue;
+                    }
                     let presentation = set_native_window_visible(native_window, desired_visible).and_then(|()| {
                         if checked_hotkey_reveal && !visibility.is_current_visible_revision(revision, native_window) {
                             Err("Windows did not restore the GPUI root".to_owned())
                         } else { Ok(()) }
                     });
                     if let Err(error) = presentation {
-                        if checked_gesture_reveal {
+                        if designer_reveal.is_some() {
+                            settle_failed_gesture_show(&visibility, revision, native_window, designer_prior_state, was_visible);
+                        } else if checked_gesture_reveal {
                             settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible);
                         } else if checked_quick_notes_template_reveal {
                             settle_failed_quick_notes_template();
@@ -25820,6 +25872,7 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if !turn.current() {
+                        if designer_reveal.is_some() { settle_failed_gesture_show(&visibility, revision, native_window, designer_prior_state, was_visible); }
                         if checked_gesture_reveal { settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible); }
                         if checked_quick_notes_template_reveal {
                             settle_failed_quick_notes_template();
@@ -26172,8 +26225,13 @@ pub(crate) fn run_foundation_window(
                             drop(request.acknowledgement);
                         }
                     } else if desired_visible && target.is_some() {
+                        if !designer_source_current(&mut *cx) {
+                            settle_failed_gesture_show(&visibility, revision, native_window, designer_prior_state, was_visible);
+                            continue;
+                        }
                         let request = activate_displayed_root(native_window, foreground_after_transition, || {
                             turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                                && designer_reveal.as_ref().is_none_or(|reveal| reveal.configuration_current())
                                 && visibility.is_current_visible_revision(revision, native_window)
                                 && !visibility.has_current_visibility_request()
                                 && quick_notes_template_reveal.as_ref().is_none_or(|reveal| reveal.source_is_current())
@@ -26215,6 +26273,30 @@ pub(crate) fn run_foundation_window(
                                 )
                             })
                             .await;
+                    }
+                    if let Some(reveal) = designer_reveal {
+                        if desired_visible && root_activation_accepted
+                            && foreground_before_transition == Some(reveal.foreground)
+                            && current_foreground_identity() == Some(native_window.identity)
+                            && visibility.is_current_visible_revision(revision, native_window)
+                            && !visibility.has_current_established_request()
+                            && turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
+                        {
+                            let dispatched = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                                if let Err(error) = root.deliver_designer_query(reveal, window, cx) {
+                                    let (message, dispatched) = error.settlement();
+                                    root.launcher_search_error = Some(message);
+                                    cx.notify();
+                                    return dispatched;
+                                }
+                                true
+                            }).unwrap_or(false);
+                            if !dispatched {
+                                settle_failed_gesture_show(&visibility, revision, native_window, designer_prior_state, was_visible);
+                            }
+                        } else {
+                            settle_failed_gesture_show(&visibility, revision, native_window, designer_prior_state, was_visible);
+                        }
                     }
                     if let Some(reveal) = radial_saved_reveal.as_ref() {
                         if desired_visible && root_activation_accepted

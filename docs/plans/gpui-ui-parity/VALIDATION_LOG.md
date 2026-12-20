@@ -5708,3 +5708,11 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 ```
 
 Independent source reviews cleared corrections. Native focus, interaction, visual and formal acceptance remain pending.
+
+## Designer query and dashboard Stopwatch
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(dashboard::stopwatch) | test(dashboard_editor) | test(dashboard::checked_editor) | test(stopwatch) | test(gesture_show)'
+```
+
+Run afea034d-de85-4913-b4d7-5a132bcb2322 passed 367/367 across three binaries, with 11,276 skipped. Build 15m00s, tests 25.541s, VERIFY_EXIT=0. Log gpui-radial-stopwatch-dashboard-verification.log. Independent reviews cleared corrections. Native interaction, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
