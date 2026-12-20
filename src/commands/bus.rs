@@ -92,7 +92,8 @@ impl CommandBus {
         result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
         if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_))
-            || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || !matches!(source, ActivationSource::Click | ActivationSource::Enter
+                | ActivationSource::RadialRelease | ActivationSource::RadialShortcut | ActivationSource::RadialHotstring)
             || action.desc != "Timer" || action.args.is_some()
             || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))
         {
@@ -840,7 +841,9 @@ mod tests {
 
     #[test]
     fn checked_stopwatch_search_action_rejects_mismatch_and_propagates_failure() {
-        use crate::commands::TimerCommand;
+        use super::CommandBus;
+        use crate::actions::Action;
+        use crate::commands::{ActivationSource, HistoryPolicy, LauncherRunPreferences, TimerCommand};
         let preferences = LauncherRunPreferences {
             clear_query_after_run: false,
             hide_after_run: false,
@@ -876,6 +879,15 @@ mod tests {
         assert!(CommandBus.complete_checked_timer_search_mutation(
             timer.clone(), &action, ActivationSource::Enter, preferences, Ok(()),
         ).is_ok());
+        for source in [ActivationSource::RadialRelease, ActivationSource::RadialShortcut, ActivationSource::RadialHotstring] {
+            let outcome = CommandBus.complete_checked_timer_search_mutation(
+                timer.clone(), &action, source, preferences, Ok(()),
+            ).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert!(CommandBus.complete_checked_timer_search_mutation(
+                timer.clone(), &action, source, preferences, Err(anyhow::anyhow!("revoked")),
+            ).is_err());
+        }
         action.desc = "Stopwatch".into();
         assert!(complete(timer, &action, ActivationSource::Enter, Ok(())).is_err());
     }

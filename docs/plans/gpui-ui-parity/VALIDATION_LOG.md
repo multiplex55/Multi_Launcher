@@ -5673,3 +5673,11 @@ Independent reviews cleared corrections. Native, visual and formal acceptance an
 The initial build exited 101 with two E0308 errors involving an owned query and mutable App context. Log gpui-radial-todo-style-verification.log. The second build exited 101 with E0596 for a mutable Window. Log gpui-radial-todo-style-verification-fixed.log.
 
 Corrected run 8360f603-69c6-4690-a317-b6b79a2c219e passed 233/233, skipped 11,379, build 1m40s, tests 17.250s, exit 0 with VERIFY_EXIT. Log gpui-radial-todo-style-verification-final.log. Coverage includes all 72 style kinds, stale controller authority, bounds and undo, and Todo capture ownership. Reviews cleared corrections. Native, visual and formal acceptance remain pending.
+
+## Radial Timer and Designer work area
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::authoring) | test(timer_search) | test(checked_stopwatch_search_action_rejects_mismatch_and_propagates_failure) | test(countdown_pause_resume_rejects_stale_receipts_and_preserves_alarm_bytes) | test(dashboard_alarm_pause_keeps_wall_preimage_and_rejects_due_or_stale_occurrences) | test(session_start_cancel_is_generation_checked_and_retired) | test(radial_designer_preferences) | test(utility_geometry_binding) | test(preview_zoom_and_presets_never_dirty_the_authoring_session)'
+
+The initial build exited 101 with E0277 for an unsupported tuple button ID. A stable formatted ID corrected the build. Corrected run 94c79ab5-3280-4140-9f9e-e1ad23cde227 passed 186/186 across three binaries, skipped 11,437, build 5m28s, tests 13.462s, exit 0 with VERIFY_EXIT. Log gpui-radial-timer-workarea-verification-fixed.log.
+
+Independent reviews cleared corrections. Owner gate and gallery tests exercise partial pure behavior. Native executable access previously failed with Access Denied while the stable executable was running as PID 28184. Native, visual and formal acceptance remain pending.

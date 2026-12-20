@@ -165,3 +165,9 @@ Todo direct/edit and Links use read-only terminal projections with stock provide
 Designer retains color and opacity and uses typed scalar, offset, alpha and index controls with stock bounds. Discovered fonts use system fallback. Resource modes and enums are validated while unchanged managed resources are preserved. Gallery and fields share exact scope, close, modal and restart admission. The picker rechecks its own token and commits once atomically per gesture.
 
 Reviews cleared corrections and focused verification passed 233/233. Native, visual and formal acceptance remain pending, as do Timer, Missing and Temporary files, work area and other remaining providers. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)
+
+## Timer and Designer work area
+
+Timer pause/resume queries use stock projection and bind activation to the exact live session occurrence and operation. Checked mutation and completion preserve existing ownership and history. Designer restores logical client size and native outer position with DPI-aware geometry, and persists presentation preferences separately from the draft. Pane, section, mode and preview transforms retain ownership gates. Hidden gallery demand is suspended and failed preference writes retain dirty state with bounded retries.
+
+Independent review cleared corrections. Focused verification passed 186/186. Native geometry and interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)

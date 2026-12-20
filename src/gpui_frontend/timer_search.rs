@@ -2,7 +2,9 @@
 use super::*;
 use multi_launcher::commands::TimerCommand;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
+use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
+use multi_launcher::radial::dynamic::FrozenBinding;
+use multi_launcher::universal_actions::{ActionTarget, action_ids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -162,6 +164,68 @@ fn selection_is_current(
     selected.action == entry.action
         && selected.origin == LauncherResultOrigin::TimerMutation(entry.clone())
         && live.contains(entry)
+}
+
+/// A terminal, read-only projection of the exact retained Timer session.
+/// Remaining time is intentionally absent from occurrence identity because it
+/// changes continuously while a timer runs.
+pub(super) struct RadialProjection {
+    session: Arc<TimerSession>,
+    query: String,
+    plugins: Option<HashSet<String>>,
+    caps: Option<HashMap<String, Vec<String>>>,
+    rows: Vec<SearchRow>,
+}
+
+impl RadialProjection {
+    pub(super) fn capture(root: &RootWindow, query: &str) -> Option<(Arc<TimerSession>, String,
+        Option<HashSet<String>>, Option<HashMap<String, Vec<String>>>)> {
+        if !requires_owner(query) || !enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            || root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer") {
+            return None;
+        }
+        Some((root.timer_session.clone()?, query.into(), root.enabled_plugins.clone(), root.enabled_capabilities.clone()))
+    }
+
+    pub(super) fn project(session: Arc<TimerSession>, query: String, plugins: Option<HashSet<String>>,
+        caps: Option<HashMap<String, Vec<String>>>) -> Result<Self, String> {
+        let live = session.try_rows().ok_or("Timer source is busy")?;
+        let rows = routed_rows(&query, &live, plugins.as_ref(), caps.as_ref());
+        Ok(Self { session, query, plugins, caps, rows })
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.session.try_rows().is_some_and(|live|
+            routed_rows(&self.query, &live, self.plugins.as_ref(), self.caps.as_ref()) == self.rows)
+    }
+
+    pub(super) fn root_current(&self, root: &RootWindow) -> bool {
+        root.timer_session.as_ref().is_some_and(|session| Arc::ptr_eq(session, &self.session)) && self.current()
+    }
+
+    pub(super) fn rows(&self) -> Vec<(String, Action)> {
+        self.rows.iter().map(|row| ("timer".into(), row.action.clone())).collect()
+    }
+
+    pub(super) fn select(&self, row: &LauncherSearchResult) -> Option<SearchRow> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer") { return None; }
+        let mut matches = self.rows.iter().filter(|entry| entry.action == row.action);
+        let entry = matches.next()?;
+        matches.next().is_none().then(|| entry.clone())
+    }
+
+    pub(super) fn session(&self) -> Arc<TimerSession> { self.session.clone() }
+}
+
+impl SearchRow {
+    pub(super) fn matches_binding(&self, binding: &FrozenBinding) -> bool {
+        let FrozenBinding::Runtime { target: ActionTarget::Generic { action }, selected_action,
+            action_id, identity: None } = binding else { return false; };
+        self.occurrence.is_some_and(|exact| exact.id == self.id && exact.paused == self.operation.expected_paused())
+            && action == &self.action && selected_action == &self.action && *action_id == action_ids::RESULT_EXECUTE
+            && self.action.args.is_none() && self.action.desc == "Timer"
+            && multi_launcher::commands::parse_action(action).ok() == Some(Command::Timer(self.command()))
+    }
 }
 
 enum Projection {
@@ -378,5 +442,36 @@ mod tests {
         ));
         selected.action.label = "forged".into();
         assert!(!selection_is_current(&resume[0], &selected, &resume));
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_timer_binding_requires_exact_live_occurrence_and_operation() {
+        use super::{ActionTarget, FrozenBinding, action_ids};
+        let timers = [row(5, 3, TimerKind::Alarm, true)];
+        let selected = project("timer resume 5", &timers).remove(0);
+        let binding = FrozenBinding::Runtime {
+            target: ActionTarget::Generic { action: selected.action.clone() },
+            selected_action: selected.action.clone(),
+            action_id: action_ids::RESULT_EXECUTE,
+            identity: None,
+        };
+        assert!(selected.matches_binding(&binding));
+        let missing = project("timer resume 6", &timers).remove(0);
+        let missing_binding = FrozenBinding::Runtime {
+            target: ActionTarget::Generic { action: missing.action.clone() },
+            selected_action: missing.action.clone(),
+            action_id: action_ids::RESULT_EXECUTE,
+            identity: None,
+        };
+        assert!(!missing.matches_binding(&missing_binding));
+        let mut changed = binding.clone();
+        if let FrozenBinding::Runtime { selected_action, .. } = &mut changed {
+            selected_action.action = "timer:pause:5".into();
+        }
+        assert!(!selected.matches_binding(&changed));
+        let replacement = [row(5, 4, TimerKind::Alarm, true)];
+        assert_ne!(selected, project("timer resume 5", &replacement).remove(0));
+        let resumed = [row(5, 4, TimerKind::Alarm, false)];
+        assert!(project("timer resume", &resumed).is_empty());
     }
 }

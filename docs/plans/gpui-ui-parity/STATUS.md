@@ -351,3 +351,9 @@ Independent review cleared the changes. Focused verification passed 718/718 with
 Calculator projects read-only scalar results and exact stock history. Scalar activation defers one stock append before checked copy in both save-on-enter modes. Saved history is copy-only with exact index and entry revalidation. Settings epoch, invocation, catalog and restart guard authority. Designer cell shortcuts and hotstrings support add, edit and remove with stable IDs and scope, gesture and case validation. Guarded modals retain selection, generation and ownership; edits validate atomically and support undo and explicit Save without live registration.
 
 Reviews cleared corrections. Focused verification passed 212/212. Native clipboard, modal and focus behavior, visual evidence and formal acceptance remain pending, as do relationship, Todo, remaining providers and appearance gallery/source gates. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)
+
+## G20 Timer queries and Designer work area
+
+Timer pause/resume results retain the exact session occurrence and operation through checked mutation and completion. Designer presentation preferences restore checked native geometry and preserve pane, section, mode and preview transforms independently of authored changes. Hidden gallery resources suspend demand. Failed settings writes retain dirty state with bounded retries.
+
+Independent reviews cleared corrections. Focused Nextest passed 186/186. Native geometry, interaction, visual and formal acceptance remain pending. Missing, Temporary files and other remaining providers require source work. [Receipt](VALIDATION_LOG.md#radial-timer-and-designer-work-area)

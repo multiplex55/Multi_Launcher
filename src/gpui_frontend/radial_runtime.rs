@@ -870,7 +870,7 @@ impl Runtime {
 }
 
 #[derive(Clone, Copy)]
-enum RadialQueryOwner { Windows, File, Calculator, Notes, Todos }
+enum RadialQueryOwner { Windows, File, Calculator, Notes, Todos, Timer }
 
 impl RootWindow {
     fn start_radial_owner_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, provider: RadialQueryOwner, turn: &invocation::Turn, cx: &mut Context<Self>) {
@@ -896,6 +896,9 @@ impl RootWindow {
         let todo_request = if matches!(provider, RadialQueryOwner::Todos) {
             todo_query::Request::capture(self, &query)
         } else { None };
+        let timer_request = if matches!(provider, RadialQueryOwner::Timer) {
+            super::timer_search::RadialProjection::capture(self, &query)
+        } else { None };
         let configuration = query::QueryConfigurationWitness::capture(self);
         let worker_configuration = configuration.clone();
         let catalog = self.shared_window_catalog();
@@ -915,21 +918,26 @@ impl RootWindow {
             let result = if !current() { Err("Launcher query request retired".to_owned()) } else { match provider {
                 RadialQueryOwner::File => {
                     let receipt = super::file_search::project_radial_typed_search(&worker_query);
-                    if current() { Ok((None, Some(receipt), None, None, None)) } else { Err("File Search request retired".to_owned()) }
+                    if current() { Ok((None, Some(receipt), None, None, None, None)) } else { Err("File Search request retired".to_owned()) }
                 }
                 RadialQueryOwner::Calculator => super::calculator_search::RadialProjection::project(&worker_query, worker_calculator_settings.as_ref())
-                    .and_then(|projection| if current() { Ok((None, None, Some(projection), None, None)) } else { Err("Calculator request retired".to_owned()) }),
+                    .and_then(|projection| if current() { Ok((None, None, Some(projection), None, None, None)) } else { Err("Calculator request retired".to_owned()) }),
                 RadialQueryOwner::Notes => note_request.and_then(|request| request.project())
                     .filter(|projection| current() && projection.current())
-                    .map(|projection| (None, None, None, Some(Arc::new(projection)), None))
+                    .map(|projection| (None, None, None, Some(Arc::new(projection)), None, None))
                     .ok_or_else(|| "Note relationship request is unavailable or retired".to_owned()),
                 RadialQueryOwner::Todos => todo_request.ok_or_else(|| "Todo source is unavailable".to_owned())
                     .and_then(|request| request.project())
                     .and_then(|projection| if current() && projection.current() {
-                        Ok((None, None, None, None, Some(Arc::new(projection))))
+                        Ok((None, None, None, None, Some(Arc::new(projection)), None))
                     } else { Err("Todo request retired".to_owned()) }),
+                RadialQueryOwner::Timer => timer_request.ok_or_else(|| "Timer source is unavailable".to_owned())
+                    .and_then(|(session, query, plugins, caps)| super::timer_search::RadialProjection::project(session, query, plugins, caps))
+                    .and_then(|projection| if current() && projection.current() {
+                        Ok((None, None, None, None, None, Some(Arc::new(projection))))
+                    } else { Err("Timer request retired".to_owned()) }),
                 RadialQueryOwner::Windows => worker_catalog.resolve_operations_if_current(&filtered, current)
-                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None, None))
+                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None, None, None))
                     .map_err(str::to_owned),
             }};
             (result, permit)
@@ -941,10 +949,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
-                let result = projection.and_then(|(window, file, calculator, notes, todos)| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, todos, calculator_settings };
+                let result = projection.and_then(|(window, file, calculator, notes, todos, timer)| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, todos, timer, calculator_settings };
                     if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref())?;
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -1302,6 +1310,11 @@ impl RootWindow {
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Todos, turn, cx);
                                 continue;
                             }
+                            if query::pending_owner(query, self.enabled_plugins.as_ref(), effective.as_deref(), self.enabled_capabilities.as_ref(), self.mkmacro_search_enabled()) == Some("Timer") {
+                                let query = query.clone();
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Timer, turn, cx);
+                                continue;
+                            }
                             match self.freeze_radial_first(query) {
                                 Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
                                 Err(reason) => {
@@ -1334,6 +1347,7 @@ impl RootWindow {
                     let mut query_configuration = None;
                     let mut query_notes = None;
                     let mut query_todos = None;
+                    let mut query_timer = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
                         let receipt = self.radial_runtime.query_receipt.take();
@@ -1342,11 +1356,12 @@ impl RootWindow {
                                 query_configuration = Some(receipt.configuration.clone());
                                 query_notes = receipt.notes.clone();
                                 query_todos = receipt.todos.clone();
+                                query_timer = receipt.timer.clone();
                                 if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
                                     window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
                                     typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref()).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref(), receipt.todos.as_deref(), receipt.timer.as_deref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1462,6 +1477,53 @@ impl RootWindow {
                         if let Err(error) = self.queue_radial_file_search(request.binding, file, current, permit, self.radial_runtime.foreground, self.radial_runtime.document.revision, window, cx) {
                             self.launcher_search_error = Some(error.to_string()); cx.notify();
                         }
+                        continue;
+                    }
+                    if let Some((projection, selected)) = query_timer.as_ref().and_then(|projection|
+                        query_row.as_ref().and_then(|row| projection.select(row)).map(|selected| (projection.clone(), selected)))
+                    {
+                        if !selected.matches_binding(&request.binding) || !projection.root_current(self)
+                            || request.requirement != InteractionRequirement::None {
+                            self.launcher_search_error = Some("The radial Timer operation changed.".into());
+                            continue;
+                        }
+                        let Some(configuration) = query_configuration else { continue; };
+                        let Some(exact) = selected.occurrence else { continue; };
+                        let turn = turn.clone();
+                        let admission = self.restart_admission.clone();
+                        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                            invocation_current() && turn.current() && !turn.pending() && !turn.help_pending()
+                                && !admission.is_fenced() && configuration.current());
+                        let session = projection.session();
+                        let preferences = self.external_launch_preferences.clone();
+                        let action = selected.action.clone();
+                        let query = request.history_query;
+                        let source = request.source;
+                        let task = cx.background_executor().spawn(async move {
+                            use std::sync::atomic::AtomicBool;
+                            let _permit = permit;
+                            let claimed = AtomicBool::new(false);
+                            // Recheck the complete projection before taking the Timer owner's locks.
+                            // The owner's generation check protects the occurrence inside those locks.
+                            if !current() || !projection.current() { return Err("Timer query changed.".into()); }
+                            let effect = session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused,
+                                || current(), || current() && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok())
+                                .map_err(anyhow::Error::msg).and_then(|changed| {
+                                    anyhow::ensure!(changed, "Timer changed; choose the current result again.");
+                                    Ok(())
+                                });
+                            let outcome = multi_launcher::commands::CommandBus.complete_checked_timer_search_mutation(
+                                selected.command(), &action, source, multi_launcher::commands::LauncherRunPreferences {
+                                    clear_query_after_run: preferences.clear_query_after_run,
+                                    hide_after_run: preferences.hide_after_run, refocus: false,
+                                }, effect);
+                            Self::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+                        });
+                        cx.spawn(async move |root, cx| {
+                            if let Err(error) = task.await {
+                                let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+                            }
+                        }).detach();
                         continue;
                     }
                     match dispatch_command(&request, &resolver) {

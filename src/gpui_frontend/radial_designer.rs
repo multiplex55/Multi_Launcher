@@ -14,6 +14,7 @@ mod item_inputs;
 mod packages;
 mod preview;
 mod tree;
+mod work_area;
 
 pub(super) struct Designer {
     root: WeakEntity<RootWindow>,
@@ -51,6 +52,8 @@ pub(super) struct Designer {
     item_input_focus: FocusHandle,
     designer_focus: FocusHandle,
     admission: Arc<crate::gpui_restart::RestartAdmission>,
+    work_area: work_area::WorkArea,
+    bounds_subscription: Option<Subscription>,
 }
 
 impl Designer {
@@ -58,7 +61,11 @@ impl Designer {
         !self.retired
     }
 
-    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, admission: Arc<crate::gpui_restart::RestartAdmission>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, admission: Arc<crate::gpui_restart::RestartAdmission>, mut work_area: work_area::WorkArea, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        work_area.restore(window);
+        let bounds_subscription = Some(cx.observe_window_bounds(window, |view, window, _| {
+            view.work_area.capture(window);
+        }));
         let mut session = RadialAuthoringSession::new(AuthoringSnapshot::new(
             Arc::new(RadialDocument::default()), "",
         ));
@@ -76,7 +83,8 @@ impl Designer {
         let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
+        let skins = skins || work_area.preferences.show_skins;
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -102,6 +110,7 @@ impl Designer {
 
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         if self.retired { return false; }
+        if let Some(error) = self.work_area.flush_if_due() { self.status = Some(error); cx.notify(); }
         let mut changed = false;
         self.gallery_reply(cx);
         while let Some(reply) = self.client.try_recv() {
@@ -129,6 +138,12 @@ impl Designer {
 
     fn retire(&mut self, cx: &mut Context<Self>) {
         if self.retired { return; }
+        if let Some(error) = self.work_area.flush() {
+            if let Some(root) = self.root.upgrade() {
+                root.update(cx, |root, _| root.launcher_search_error = Some(error));
+            }
+        }
+        self.bounds_subscription = None;
         self.retire_embedded_preview();
         self.gallery.retire();
         self.action_picker = None;
@@ -144,6 +159,7 @@ impl Designer {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.work_area.capture(window);
         if self.item_input.take().is_some() {
             self.designer_focus.focus(window, cx);
             cx.notify();
@@ -171,6 +187,7 @@ impl Designer {
     }
 
     fn discard_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.work_area.capture(window);
         if self.session.pending_request.is_some() || self.style_picker.is_some() || self.native_preview_active() { return; }
         match self.session.request_commit(CommitDisposition::RevertAppliedAndClose) {
             Err(authoring::AuthoringError::NothingToRevert) => {
@@ -365,14 +382,17 @@ impl Render for Designer {
                 .when_some(self.status.clone(), |panel, status| panel.child(Label::new(status)));
         }
         let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && self.item_input.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
+        let show_inspector = self.work_area.preferences.inspector_visible
+            && self.work_area.preferences.active_mode == multi_launcher::settings::RadialDesignerMode::Design;
         let mut panel = div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3().track_focus(&self.designer_focus)
             .child(Label::new("Radial Designer"))
             .child(div().flex().gap_2()
-                .child(Button::new("menus").label("Menus").on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.skins = false; cx.notify(); } })))
-                .child(Button::new("skins").label("Skins").on_click(cx.listener(|view, _, _, cx| { if view.apply_name(cx) { view.skins = true; cx.notify(); } }))));
+                .child(Button::new("menus").label("Menus").disabled(!self.layout_switch_allowed()).on_click(cx.listener(|view, _, _, cx| { if view.layout_switch_allowed() && view.apply_name(cx) { view.skins = false; view.work_area.preferences.show_skins = false; view.work_area.changed(); cx.notify(); } })))
+                .child(Button::new("skins").label("Skins").disabled(!self.layout_switch_allowed()).on_click(cx.listener(|view, _, _, cx| { if view.layout_switch_allowed() && view.apply_name(cx) { view.skins = true; view.work_area.preferences.show_skins = true; view.work_area.changed(); cx.notify(); } }))));
+        panel = panel.child(self.work_area_controls(cx));
         let mut tree = div().id("radial-designer-tree").overflow_y_scroll().flex().flex_col().gap_1();
         if ready && !self.skins {
-            panel = panel.child(Input::new(&self.tree_filter).aria_label("Filter menus and cells"))
+            tree = tree.child(Input::new(&self.tree_filter).aria_label("Filter menus and cells"))
                 .child(Button::new("clear-tree-filter").label("Clear filter").on_click(cx.listener(|view, _, window, cx| {
                     view.tree_filter.update(cx, |input, cx| input.set_value("", window, cx));
                     cx.notify();
@@ -434,9 +454,12 @@ impl Render for Designer {
                     .on_click(cx.listener(move |view, _, window, cx| view.select(StableSelection::Skin(id.clone()), name.clone(), true, window, cx))));
             }
         }
-        panel = panel.child(tree);
-        if ready && self.skins {
-            panel = panel.child(self.appearance_panel(window, cx));
+        let header = panel;
+        let tree = self.work_area.preferences.tree_visible.then(|| tree.w(px(self.work_area.preferences.tree_width)).flex_shrink_0());
+        let mut panel = div().id("designer-properties").overflow_y_scroll().flex().flex_col().gap_2();
+        if ready && self.skins && show_inspector {
+            panel = panel.child(self.section_toggle("Appearance", cx));
+            if self.work_area.section_open("Appearance") { panel = panel.child(self.appearance_panel(window, cx)); }
         }
         if ready && !self.skins {
             let menu_id = match self.session.selection.as_ref() {
@@ -474,9 +497,12 @@ impl Render for Designer {
             if matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
                 panel = panel.child(self.bulk_panel(cx));
             }
-            panel = panel.child(self.appearance_panel(window, cx));
-            panel = panel.child(self.item_input_list(cx));
-            if !matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
+            if show_inspector {
+                panel = panel.child(self.section_toggle("Appearance", cx));
+                if self.work_area.section_open("Appearance") { panel = panel.child(self.appearance_panel(window, cx)); }
+                panel = panel.child(self.item_input_list(cx));
+            }
+            if show_inspector && !matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
                 panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))
                     .child(Button::new("apply-name").label("Update name").on_click(cx.listener(|view, _, _, cx| { view.apply_name(cx); })));
             }
@@ -644,10 +670,23 @@ impl Render for Designer {
                 cx.notify();
             })));
         }
-        if ready { panel = panel.child(self.gallery_panel(cx)).child(self.simple_appearance_panel(cx)); }
-        if ready { panel = panel.child(self.package_panel(cx)); }
+        if ready && show_inspector {
+            panel = panel.child(self.section_toggle("Resources", cx));
+            if self.work_area.section_open("Resources") { panel = panel.child(self.gallery_panel(cx)).child(self.simple_appearance_panel(cx)); }
+        }
+        if ready && show_inspector { panel = panel.child(self.package_panel(cx)); }
         panel = panel.child(self.action_picker_panel(ready, cx));
-        panel = panel.child(self.preview_panel(ready, cx));
+        let panel = if show_inspector {
+            panel.w(px(self.work_area.preferences.inspector_width)).flex_shrink_0()
+        } else { panel };
+        let mut panel = div().flex().flex_col().flex_1().min_h_0().gap_2().child(div().flex().flex_1().min_h_0().gap_2()
+            .when_some(tree, |row, tree| row.child(tree))
+            .when(show_inspector, |row| row.child(panel))
+            .when(!show_inspector && self.work_area.preferences.active_mode == multi_launcher::settings::RadialDesignerMode::Design, |row| row.child(div().child(Label::new("Show Inspector to edit the selected item.")))));
+        panel = panel.child(self.section_toggle("Preview", cx));
+        if self.work_area.section_open("Preview") {
+            panel = panel.child(self.preview_panel(ready, (window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()), cx));
+        }
         if self.package_review_pending() {
             panel = panel.child(Button::new("cancel-package-review").label("Cancel import preview")
                 .on_click(cx.listener(|view, _, _, cx| view.cancel_package_review(cx))));
@@ -679,7 +718,7 @@ impl Render for Designer {
         if let Some(status) = self.session.last_error.as_ref().or(self.status.as_ref()) {
             panel = panel.child(Label::new(status.clone()));
         }
-        panel
+        header.child(panel)
     }
 }
 
@@ -689,7 +728,7 @@ impl RootWindow {
         if let Some((host, view)) = self.radial_designer.clone() {
             if host.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 view.update(cx, |view, cx| {
-                    if view.apply_name(cx) { view.skins = skins; cx.notify(); }
+                    if view.layout_switch_allowed() && view.apply_name(cx) { view.skins = skins; view.work_area.preferences.show_skins = skins; view.work_area.changed(); cx.notify(); }
                 });
                 return;
             }
@@ -702,14 +741,15 @@ impl RootWindow {
         };
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
+        let work_area = work_area::WorkArea::load(self.settings_path.clone());
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(850.), px(680.)), cx)),
-            window_min_size: Some(size(px(500.), px(360.))),
+            window_bounds: Some(WindowBounds::centered(size(px(work_area.preferences.window_size.0), px(work_area.preferences.window_size.1)), cx)),
+            window_min_size: Some(size(px(520.), px(380.))),
             titlebar: Some(TitlebarOptions { title: Some("Radial Designer".into()), ..Default::default() }),
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, app| {
-            let view = app.new(|cx| Designer::new(root, client, skins, admission, window, cx));
+            let view = app.new(|cx| Designer::new(root, client, skins, admission, work_area, window, cx));
             let close_view = view.downgrade();
             window.on_window_should_close(app, move |window, app| {
                 let Some(view) = close_view.upgrade() else { return true; };

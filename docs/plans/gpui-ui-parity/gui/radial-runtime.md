@@ -64,3 +64,7 @@ Note relationships are projected independently using shared scoring and ranking 
 ## Todo direct and Links
 
 Todo direct/edit and Links project terminal results read-only using stock provider ranking and filtering. Owner, snapshot and ID guard checked native host reveal and exact action dispatch. Cross-catalog links require the note and attribution occurs once. Direct edit opens the existing editor without adding mutation routes. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)
+
+## Timer pause and resume
+
+Timer queries project stock pause/resume results without effects. Activation binds the exact session ID, generation, kind and paused state to the requested operation. Configuration, invocation, restart and epoch guard the single-use checked mutation and completion. Native interaction and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)

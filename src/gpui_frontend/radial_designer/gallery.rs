@@ -18,12 +18,13 @@ struct Receipt {
     generation: authoring::DraftGeneration,
     selection: Option<StableSelection>,
     destination: Option<MenuId>,
+    interest: u64,
 }
 
 impl Receipt {
     fn capture(view: &Designer) -> Self {
         Self { session: view.session.editor_session, generation: view.session.generation,
-            selection: view.session.selection.clone(), destination: view.gallery.destination.clone() }
+            selection: view.session.selection.clone(), destination: view.gallery.destination.clone(), interest: view.gallery.interest }
     }
 
     fn current(&self, view: &Designer) -> bool { *self == Self::capture(view) }
@@ -106,6 +107,7 @@ impl Gallery {
     }
 
     pub(super) fn suspend(&mut self, cancel_proposal: bool) {
+        if self.active { self.interest = self.interest.wrapping_add(1); }
         self.live.store(false, Ordering::Release);
         self.pending = None;
         self.active = false;
@@ -261,6 +263,13 @@ impl Gallery {
 }
 
 impl Designer {
+    pub(super) fn suspend_hidden_gallery(&mut self) {
+        if !work_area::gallery_visible(&self.work_area.preferences) {
+            if self.gallery.choice.is_some() { self.retire_proposal_preview(); }
+            self.gallery.suspend(true);
+        }
+    }
+
     fn appearance_blocked(&self, cx: &Context<Self>) -> bool {
         self.appearance_blocked_with_picker(cx, None)
     }
@@ -291,23 +300,23 @@ impl Designer {
     }
 
     fn gallery_permit(&self, receipt: &Receipt, cx: &Context<Self>) -> Option<crate::gpui_restart::EffectPermit> {
-        if !self.appearance_available(cx) || !receipt.current(self) { return None; }
+        if !work_area::gallery_visible(&self.work_area.preferences) || !self.appearance_available(cx) || !receipt.current(self) { return None; }
         self.admission.admit()
     }
 
     pub(super) fn synchronize_gallery(&mut self, dpi: f32, cx: &Context<Self>) {
         self.synchronize_style(cx);
-        if self.appearance_available(cx) {
+        if work_area::gallery_visible(&self.work_area.preferences) && self.appearance_available(cx) {
             self.gallery.synchronize(&self.session, dpi);
         } else {
-            let cancel = self.appearance_blocked(cx);
-            if cancel && self.gallery.choice.is_some() { self.retire_embedded_preview(); }
+            let cancel = !work_area::gallery_visible(&self.work_area.preferences) || self.appearance_blocked(cx);
+            if cancel && self.gallery.choice.is_some() { self.retire_proposal_preview(); }
             self.gallery.suspend(cancel);
         }
     }
 
     fn simple_action(&mut self, receipt: &Receipt, edit: appearance::SimpleEdit, cx: &mut Context<Self>) {
-        if !self.appearance_available(cx) || !receipt.current(self) { return; }
+        if !work_area::gallery_visible(&self.work_area.preferences) || !self.appearance_available(cx) || !receipt.current(self) { return; }
         let Some(_permit) = self.admission.admit() else { return; };
         if !self.apply_name(cx) || !receipt.current(self) || !self.appearance_available(cx) { return; }
         self.status = self.gallery.simple_edit(&mut self.session, edit).err();
@@ -386,10 +395,11 @@ impl Designer {
     }
 
     pub(super) fn gallery_reply(&mut self, cx: &mut Context<Self>) {
-        let available = self.appearance_available(cx);
+        let visible = work_area::gallery_visible(&self.work_area.preferences);
+        let available = visible && self.appearance_available(cx);
         if !available {
-            let cancel = self.appearance_blocked(cx);
-            if cancel && self.gallery.choice.is_some() { self.retire_embedded_preview(); }
+            let cancel = !visible || self.appearance_blocked(cx);
+            if cancel && self.gallery.choice.is_some() { self.retire_proposal_preview(); }
             self.gallery.suspend(cancel);
         }
         while let Some(reply) = self.client.try_recv_gallery() {
@@ -502,6 +512,23 @@ impl Drop for Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn hiding_gallery_retires_demand_and_proposal_identity() {
+        let session = session();
+        let mut gallery = Gallery::default();
+        gallery.synchronize(&session, 1.0);
+        let old_interest = gallery.interest;
+        let live = gallery.live.clone();
+        gallery.suspend(true);
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!gallery.active);
+        assert!(gallery.pending.is_none());
+        assert_ne!(gallery.interest, old_interest);
+        gallery.synchronize(&session, 1.0);
+        assert_ne!(gallery.interest, old_interest);
+        assert!(gallery.active);
+    }
 
     fn session() -> RadialAuthoringSession {
         RadialAuthoringSession::new(authoring::AuthoringSnapshot::new(Arc::new(RadialDocument::starter()), "test"))

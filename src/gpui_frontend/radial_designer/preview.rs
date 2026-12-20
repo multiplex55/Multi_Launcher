@@ -24,6 +24,13 @@ fn image_point(bounds: LogicalRect, x: f32, y: f32) -> Option<LogicalPoint> {
     })
 }
 
+fn preview_transform(width: u32, height: u32, viewport: (f32, f32), zoom: f32, pan: (f32, f32)) -> (f32, f32, f32, f32) {
+    let fit = (viewport.0 / width.max(1) as f32).min(viewport.1 / height.max(1) as f32).min(1.0);
+    let w = width as f32 * fit * zoom;
+    let h = height as f32 * fit * zoom;
+    (w, h, (viewport.0 - w) / 2.0 + pan.0, (viewport.1 - h) / 2.0 + pan.1)
+}
+
 #[derive(Clone)]
 struct Frame {
     menu: MenuId,
@@ -173,6 +180,12 @@ impl Designer {
         self.preview.deadline = None;
         self.preview.started = None;
         self.preview.redraw = false;
+    }
+
+    pub(super) fn retire_proposal_preview(&mut self) {
+        if self.preview.wanted.as_ref().is_some_and(|key| key.proposal.is_some()) {
+            self.retire_embedded_preview();
+        }
     }
 
     fn start_native_preview(&mut self, cx: &mut Context<Self>) {
@@ -562,7 +575,7 @@ impl Designer {
         }).detach();
     }
 
-    pub(super) fn preview_panel(&mut self, ready: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn preview_panel(&mut self, ready: bool, window_size: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.preview.wanted.as_ref().filter(|key| self.preview_key(key.page) == **key);
         let page = current.map_or(0, |key| key.page);
         let busy = self.preview.rasterizing || self.session.pending_request.is_some();
@@ -573,9 +586,24 @@ impl Designer {
                 .on_click(cx.listener(move |view, _, _, cx| view.preview_page(page.saturating_sub(1), cx))))
             .child(Button::new("radial-preview-next").label("Next preview page").disabled(!ready || busy || current.is_none() || page + 1 >= self.preview.pages)
                 .on_click(cx.listener(move |view, _, _, cx| view.preview_page(page + 1, cx)))));
+        body = body.child(div().flex().gap_2()
+            .child(Button::new("designer-zoom-out").label("−").on_click(cx.listener(|view, _, _, cx| {
+                view.work_area.preferences.zoom = (view.work_area.preferences.zoom / 1.25).max(0.25);
+                view.work_area.changed(); cx.notify();
+            })))
+            .child(Label::new(format!("{:.0}%", self.work_area.preferences.zoom * 100.0)))
+            .child(Button::new("designer-zoom-in").label("+").on_click(cx.listener(|view, _, _, cx| {
+                view.work_area.preferences.zoom = (view.work_area.preferences.zoom * 1.25).min(4.0);
+                view.work_area.changed(); cx.notify();
+            })))
+            .child(Button::new("designer-fit").label("Fit").on_click(cx.listener(|view, _, _, cx| {
+                view.work_area.fit(); cx.notify();
+            }))));
         if self.embedded_allowed() && let Some(display) = &self.preview.image {
             if self.preview_key(display.key.page) == display.key {
-                let fit = (400.0 / display.width as f32).min(320.0 / display.height as f32).min(1.0);
+                let viewport = ((window_size.0 - 24.0).max(1.0), (window_size.1 * 0.4).clamp(100.0, 320.0));
+                let (width, height, left, top) = preview_transform(display.width, display.height, viewport,
+                    self.work_area.preferences.zoom, self.work_area.preferences.pan);
                 let bounds = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
                 let painted_bounds = bounds.clone();
                 let canvas = gpui::canvas(|_, _, _| (), move |rect, _, _, _| painted_bounds.set(Some(rect)))
@@ -583,6 +611,7 @@ impl Designer {
                 let token = display.receipt;
                 let down_bounds = bounds.clone();
                 let down = cx.listener(move |view: &mut Self, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     let owner = view.preview_hit(token, down_bounds.get(), event.position);
                     view.preview.pressed = owner;
                     cx.notify();
@@ -593,10 +622,25 @@ impl Designer {
                         view.preview_navigate(owner, cx);
                     }
                 });
-                body = body.child(div().relative().w(px(display.width as f32 * fit)).h(px(display.height as f32 * fit))
+                let image = div().absolute().left(px(left)).top(px(top)).w(px(width)).h(px(height))
                     .child(gpui::img(display.image.clone()).size_full()).child(canvas)
                     .on_mouse_down(gpui::MouseButton::Left, down).on_mouse_up(gpui::MouseButton::Left, up)
-                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|view, _, _, _| { view.preview.pressed = None; })));
+                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|view, _, _, _| { view.preview.pressed = None; }));
+                body = body.child(div().id("designer-preview-viewport").relative().overflow_hidden()
+                    .w(px(viewport.0)).h(px(viewport.1)).child(image)
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event: &gpui::MouseDownEvent, _, _| {
+                        let (x, y) = view.work_area.preferences.pan;
+                        view.work_area.pan_drag = Some((event.position.x.as_f32(), event.position.y.as_f32(), x, y));
+                    }))
+                    .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                        if let Some((sx, sy, x, y)) = view.work_area.pan_drag {
+                            view.work_area.preferences.pan = ((x + event.position.x.as_f32() - sx).clamp(-10000.0, 10000.0),
+                                (y + event.position.y.as_f32() - sy).clamp(-10000.0, 10000.0));
+                            view.work_area.changed(); cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|view, _, _, _| { view.work_area.pan_drag = None; }))
+                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|view, _, _, _| { view.work_area.pan_drag = None; view.preview.pressed = None; })));
             }
         }
         body = body.child(div().flex().gap_2()
@@ -614,6 +658,17 @@ impl Designer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn fit_zoom_and_pan_share_the_hit_test_transform() {
+        assert_eq!(preview_transform(800, 400, (400.0, 300.0), 1.0, (0.0, 0.0)),
+            (400.0, 200.0, 0.0, 50.0));
+        let (width, height, left, top) = preview_transform(800, 400, (400.0, 300.0), 2.0, (25.0, -10.0));
+        assert_eq!((width, height, left, top), (800.0, 400.0, -175.0, -60.0));
+        let bounds = LogicalRect { min: LogicalPoint { x: -100.0, y: -50.0 }, max: LogicalPoint { x: 100.0, y: 50.0 } };
+        assert_eq!(image_point(bounds, (25.0 - left) / width, (40.0 - top) / height),
+            Some(LogicalPoint { x: -50.0, y: -25.0 }));
+    }
 
     fn navigation_fixture() -> SessionReducer {
         SessionReducer::new(

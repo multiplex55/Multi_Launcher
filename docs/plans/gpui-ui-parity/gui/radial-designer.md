@@ -52,3 +52,9 @@ The gallery retains the explicit destination and exact authored ID. The shared p
 ## Typed style fields
 
 The Designer retains color and opacity and provides typed scalar, offset, alpha and index controls with stock bounds. Font discovery uses system fallback. Resource modes and enums are validated, and unchanged managed resources are preserved. Gallery and fields share exact scope, close, modal and restart admission. The picker rechecks its own token and each gesture commits once atomically. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-todo-and-typed-style)
+
+## Work area and geometry
+
+The Designer restores client size and outer position using checked native geometry and destination scale. Presentation preferences retain pane visibility, expanded sections, mode and preview zoom and pan independently of draft edits. Active modal and owner state guards layout and singleton switching. Hidden resources suspend gallery demand and retire proposal previews while preserving ordinary previews.
+
+Geometry capture suppresses restoration events and debounces settings-only writes. Failed writes retain dirty state, with bounded automatic retries and a final close-time attempt. Focused pure tests cover geometry, ownership predicates and gallery suspension. Native integration, interaction and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-timer-and-designer-work-area)
