@@ -108,6 +108,7 @@ struct Displayed {
 struct Key {
     generation: authoring::DraftGeneration,
     selection: Option<StableSelection>,
+    proposal: Option<u64>,
     page: usize,
 }
 
@@ -175,7 +176,7 @@ impl Designer {
     }
 
     fn start_native_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.embedded_allowed() || !self.apply_name(cx) || self.session.pending_request.is_some() { return; }
+        if !self.gallery.native_available(&self.session) || !self.embedded_allowed() || !self.apply_name(cx) || self.session.pending_request.is_some() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         if exclusive_owners() != 0 || !root.read(cx).radial_runtime.idle() {
             self.status = Some("Close the current radial or exclusive tool before previewing.".into());
@@ -243,13 +244,29 @@ impl Designer {
         }
     }
     fn preview_key(&self, page: usize) -> Key {
-        Key { generation: self.session.generation, selection: self.session.selection.clone(), page }
+        Key { generation: self.session.generation, selection: self.session.selection.clone(),
+            proposal: self.gallery.proposal(&self.session).map(|c| c.token), page }
     }
 
-    fn request_preview(&mut self, page: usize, cx: &mut Context<Self>) {
+    fn appearance_target(&self) -> (MenuId, Option<CellId>, Option<SkinId>) {
+        if let Some(choice) = self.gallery.proposal(&self.session) {
+            // The candidate already assigns the skin to this menu. Child menus
+            // retain their own assignments while navigating the candidate.
+            (choice.destination.clone(), None, None)
+        } else { target(&self.session) }
+    }
+
+    pub(super) fn request_preview(&mut self, page: usize, cx: &mut Context<Self>) {
+        let proposal = self.gallery.proposal(&self.session).map(|c| c.token);
         if !self.embedded_allowed() || !self.apply_name(cx) || self.session.pending_request.is_some() { return; }
+        if proposal != self.gallery.proposal(&self.session).map(|c| c.token) {
+            self.retire_embedded_preview();
+            self.status = Some("The appearance proposal changed. Choose it again to preview.".into());
+            cx.notify();
+            return;
+        }
         let key = self.preview_key(page);
-        let (menu, cell, skin) = target(&self.session);
+        let (menu, cell, skin) = self.appearance_target();
         self.preview.navigation = None;
         self.preview.started = Some(Instant::now());
         self.prepare_preview(key, menu, cell, skin, PhysicalPoint { x: 400.0, y: 300.0 }, PreviewPlacement::FlexibleRoot, Destination::Root, cx);
@@ -269,7 +286,7 @@ impl Designer {
         let token = self.preview.token.to_string();
         let page = self.preview.wanted.as_ref().map_or(0, |key| key.page);
         let request = self.session.request_embedded_preview_placed(
-            Arc::clone(&self.session.draft), menu, cell, anchor, work_area(),
+            self.gallery.document(&self.session), menu, cell, anchor, work_area(),
             ScaleFactor::new(1.0).expect("unit scale"), token, page, skin, placement,
         );
         self.send(request);
@@ -279,7 +296,7 @@ impl Designer {
     fn install_preview(&mut self, input: Arc<PreparedFrameInput>, key: &Key) {
         if !self.embedded_allowed() { self.retire_embedded_preview(); return; }
         let Some(destination) = self.preview.destination.take() else { return; };
-        let (root_menu, _, _) = target(&self.session);
+        let (root_menu, _, _) = self.appearance_target();
         let generation = self.preview.token;
         let mut input = (*input).clone();
         match destination {
@@ -293,7 +310,7 @@ impl Designer {
                     frame.page = input.page;
                     frame.page_count = input.page_count;
                 }
-                if let (_, Some(cell), _) = target(&self.session) {
+                if let (_, Some(cell), _) = self.appearance_target() {
                     reducer.reduce(SessionEvent::SelectKeyboard { cell });
                 }
                 self.preview.navigation = Some(Navigation {
@@ -303,7 +320,8 @@ impl Designer {
             }
             Destination::Child { menu, presentation, direction } => {
                 let Some(nav) = self.preview.navigation.as_mut() else { return; };
-                let Some(definition) = self.session.draft.menus.iter().find(|entry| entry.id == menu) else { return; };
+                let document = self.gallery.document(&self.session);
+                let Some(definition) = document.menus.iter().find(|entry| entry.id == menu) else { return; };
                 ensure_preview_center_back(&mut input.layout, definition);
                 let presentation = effective_presentation(presentation, input.placement);
                 if !nav.reducer.reduce(SessionEvent::OpenChild {
@@ -360,27 +378,28 @@ impl Designer {
                 self.preview.redraw = true;
             }
             InputOwner::Actionable(cell) => {
+                let document = self.gallery.document(&self.session);
                 let role = multi_launcher::radial::authoring::native_preview::cell_role(
-                    &self.session.draft, &frame.menu, &cell, &frame.input.provenance, None);
+                    &document, &frame.menu, &cell, &frame.input.provenance, None);
                 let role = if nav.reducer.state.stack.len() > 1 && cell.as_str() == "__center" { CellRole::Back } else { role };
                 nav.reducer.reduce(SessionEvent::SelectKeyboard { cell: cell.clone() });
                 let command = preview_command(role);
                 match command {
                     PreviewCommand::Open => {
-                        let Some(menu) = multi_launcher::radial::authoring::native_preview::submenu_target(&self.session.draft, &frame.menu, &cell) else { return; };
-                        let Some(parent) = self.session.draft.menus.iter().find(|entry| entry.id == frame.menu) else { return; };
-                        let Some(child) = self.session.draft.menus.iter().find(|entry| entry.id == menu) else { return; };
+                        let Some(menu) = multi_launcher::radial::authoring::native_preview::submenu_target(&document, &frame.menu, &cell) else { return; };
+                        let Some(parent) = document.menus.iter().find(|entry| entry.id == frame.menu) else { return; };
+                        let Some(child) = document.menus.iter().find(|entry| entry.id == menu) else { return; };
                         let (anchor, presentation, direction, placement) = match parent.submenu_presentation {
                             SubmenuPresentation::SameCenter => (frame.input.layout.origin, SubmenuPresentation::SameCenter, None, PreviewPlacement::FixedCenter),
                             SubmenuPresentation::Cascade => {
-                                let Ok(choice) = cascade_placement_with_direction(&self.session.draft, &frame.input.layout, child, work_area(), ScaleFactor::new(1.0).unwrap(), 0.55, current.cascade_direction) else { return; };
+                                let Ok(choice) = cascade_placement_with_direction(&document, &frame.input.layout, child, work_area(), ScaleFactor::new(1.0).unwrap(), 0.55, current.cascade_direction) else { return; };
                                 let placement = if choice.presentation == SubmenuPresentation::Cascade {
                                     PreviewPlacement::Cascade { fallback_center: frame.input.layout.origin }
                                 } else { PreviewPlacement::FixedCenter };
                                 (choice.anchor, choice.presentation, choice.direction, placement)
                             }
                         };
-                        let (_, _, skin) = target(&self.session);
+                        let (_, _, skin) = self.appearance_target();
                         self.prepare_preview(self.preview_key(0), menu.clone(), None, skin, anchor, placement, Destination::Child { menu, presentation, direction }, cx);
                         return;
                     }
@@ -424,7 +443,7 @@ impl Designer {
         if page >= current.page_count { return; }
         let menu = frame.menu.clone();
         let anchor = frame.input.layout.origin;
-        let (_, _, skin) = target(&self.session);
+        let (_, _, skin) = self.appearance_target();
         self.prepare_preview(self.preview_key(page), menu, None, skin, anchor, PreviewPlacement::FixedCenter, Destination::Page, cx);
     }
 
@@ -451,6 +470,11 @@ impl Designer {
             return;
         }
         if self.preview_key(key.page) != key {
+            if key.proposal.is_some() {
+                self.retire_embedded_preview();
+                cx.notify();
+                return;
+            }
             self.preview.image = None;
             self.preview.navigation = None;
             self.preview.deadline = None;
@@ -501,6 +525,7 @@ impl Designer {
                 if view.preview.token != token || view.preview.wanted.as_ref() != Some(&key) || view.preview_key(key.page) != key { cx.notify(); return; }
                 match result {
                     Ok((image, width, height, bounds, layout, deadline)) => {
+                        view.gallery.prepared = key.proposal;
                         view.preview.paint_serial = view.preview.paint_serial.wrapping_add(1);
                         let receipt = view.preview.paint_serial;
                         let interaction = view.preview.image.as_ref().filter(|previous| {
@@ -575,7 +600,7 @@ impl Designer {
             }
         }
         body = body.child(div().flex().gap_2()
-            .child(Button::new("radial-preview-native").label("Native preview").disabled(!ready || self.native_preview_active() || busy)
+            .child(Button::new("radial-preview-native").label("Native preview").disabled(!ready || self.native_preview_active() || busy || !self.gallery.native_available(&self.session))
                 .on_click(cx.listener(|view, _, _, cx| view.start_native_preview(cx))))
             .child(Button::new("radial-preview-native-update").label("Update native preview").disabled(!self.native_preview_active() || self.preview.stop_requested || self.session.native_preview_lease.is_none() || self.session.pending_native_preview.is_some() || busy)
                 .on_click(cx.listener(|view, _, _, cx| view.update_native_preview(cx))))
@@ -637,7 +662,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn paint_receipt_rejects_old_rasters_and_changed_drafts() {
-        let key = Key { generation: authoring::DraftGeneration(1), selection: None, page: 0 };
+        let key = Key { generation: authoring::DraftGeneration(1), selection: None, proposal: None, page: 0 };
         let changed = Key { generation: authoring::DraftGeneration(2), ..key.clone() };
         assert!(owns_paint(Some((8, &key)), 8, &key));
         assert!(!owns_paint(Some((9, &key)), 8, &key));

@@ -44,3 +44,7 @@ Tree and search retain stable IDs. Modifier selection on canvas and tree tracks 
 Per-cell shortcuts and hotstrings support add, edit and remove using stable IDs. Whole-candidate validation checks scope, gesture and case and reports path-specific errors. Guarded modals retain ownership, selection and generation and handle focused Escape. Edits are atomic and undoable. Save is explicit and editing does not register live inputs.
 
 Reviews cleared corrections. Native modal and focus behavior and visual acceptance remain unverified. Appearance gallery/source gates remain pending. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)
+
+## Appearance gallery candidates
+
+The gallery retains the explicit destination and exact authored ID. The shared proposal preserves Simple value provenance and reset masks. Candidate preview and navigation leave the draft unchanged until atomic Apply. Cancel retires the candidate. Bounded paged thumbnails retain correlation, cache and interest ownership. Blocked retirement and resource refresh guard stale Apply. Native controls are disabled during candidate preview. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)

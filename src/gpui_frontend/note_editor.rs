@@ -7344,6 +7344,7 @@ impl RootWindow {
     /// Open the exact note observed by a radial frame without creating a search row.
     pub(in crate::gpui_frontend) fn open_radial_saved_note(
         &mut self, slug: String, version: u64, current: Arc<dyn Fn() -> bool + Send + Sync>,
+        history: Option<super::radial_saved_actions::NoteHistory>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if !current() || self.restart_admission.is_fenced() || !window.is_window_active()
@@ -7385,6 +7386,14 @@ impl RootWindow {
                 match result {
                     Ok(Some(note)) if same_source(&note, &expected) => {
                         root.mount_note_destination(Destination::existing(note), native, window, cx, None, None, None);
+                        if let Some(history) = history {
+                            cx.background_executor().spawn(async move {
+                                let bookkeeping = super::record_note_reload_history(&history.action, &history.query, history.source, history.limit);
+                                for error in bookkeeping.history_error.iter().chain(bookkeeping.usage_result.as_ref().err()) {
+                                    tracing::warn!(%error, "Radial note history bookkeeping failed");
+                                }
+                            }).detach();
+                        }
                     }
                     _ => root.launcher_search_error = Some("That note changed or is unavailable. Try again.".into()),
                 }

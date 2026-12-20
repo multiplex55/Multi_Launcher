@@ -149,3 +149,11 @@ Calculator projects read-only scalar results and exact stock history. Scalar act
 Designer cell shortcuts and hotstrings support add, edit and remove using stable IDs. Whole-candidate validation checks scope, gesture and case and reports path-specific errors. Modal ownership, selection, generation and focused Escape are guarded. Atomic edits support undo and explicit Save without live registration.
 
 Independent reviews cleared corrections. Focused verification passed 212/212. Native clipboard, modal and focus behavior, visual and formal acceptance remain pending. Relationship, Todo, remaining providers and appearance gallery/source gates remain open. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)
+
+## Relationships, Todo mentions and appearance gallery
+
+Note relationship projection uses shared scoring and ranking on an independent worker without foreground installation. The exact selected note and source guard native open, with one query history. Todo mentions use the durable projection and checked RadialSaved reveal, retaining native, root, modal, focus, restart and configuration guards. Todo direct/edit and Todo Links remain pending.
+
+The appearance gallery retains the explicit destination and exact authored ID. A shared proposal preserves Simple value provenance and reset masks. Candidate navigation and preview do not modify the draft before atomic Apply. Cancel retires the candidate. Paged thumbnails have bounded correlation, cache and interest ownership. Blocked retirement and resource refresh guard stale Apply. Native controls are disabled during candidate preview.
+
+Independent reviews cleared corrections. Focused Nextest passed 222/222. Native, visual and formal acceptance and remaining providers remain pending. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)

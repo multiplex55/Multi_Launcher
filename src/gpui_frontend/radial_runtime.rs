@@ -869,7 +869,7 @@ impl Runtime {
 }
 
 #[derive(Clone, Copy)]
-enum RadialQueryOwner { Windows, File, Calculator }
+enum RadialQueryOwner { Windows, File, Calculator, Notes }
 
 impl RootWindow {
     fn start_radial_owner_query(&mut self, mut envelope: DeferredResolutionEnvelope, query: String, provider: RadialQueryOwner, turn: &invocation::Turn, cx: &mut Context<Self>) {
@@ -890,6 +890,8 @@ impl RootWindow {
         let require_confirmation = self.require_confirm_destructive;
         let calculator_settings = self.search_catalog.calculator_settings.clone();
         let worker_calculator_settings = calculator_settings.clone();
+        let note_request = self.search_catalog.providers.radial_note_relationship_request(
+            &multi_launcher::common::query::split_action_filters(&query).0, &self.todo_owner);
         let configuration = query::QueryConfigurationWitness::capture(self);
         let worker_configuration = configuration.clone();
         let catalog = self.shared_window_catalog();
@@ -909,12 +911,16 @@ impl RootWindow {
             let result = if !current() { Err("Launcher query request retired".to_owned()) } else { match provider {
                 RadialQueryOwner::File => {
                     let receipt = super::file_search::project_radial_typed_search(&worker_query);
-                    if current() { Ok((None, Some(receipt), None)) } else { Err("File Search request retired".to_owned()) }
+                    if current() { Ok((None, Some(receipt), None, None)) } else { Err("File Search request retired".to_owned()) }
                 }
                 RadialQueryOwner::Calculator => super::calculator_search::RadialProjection::project(&worker_query, worker_calculator_settings.as_ref())
-                    .and_then(|projection| if current() { Ok((None, None, Some(projection))) } else { Err("Calculator request retired".to_owned()) }),
+                    .and_then(|projection| if current() { Ok((None, None, Some(projection), None)) } else { Err("Calculator request retired".to_owned()) }),
+                RadialQueryOwner::Notes => note_request.and_then(|request| request.project())
+                    .filter(|projection| current() && projection.current())
+                    .map(|projection| (None, None, None, Some(Arc::new(projection))))
+                    .ok_or_else(|| "Note relationship request is unavailable or retired".to_owned()),
                 RadialQueryOwner::Windows => worker_catalog.resolve_operations_if_current(&filtered, current)
-                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None))
+                    .map(|(generation, rows)| (Some(query::WindowProjection { generation, rows: rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect() }), None, None, None))
                     .map_err(str::to_owned),
             }};
             (result, permit)
@@ -926,10 +932,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&epoch_owner, &root.radial_runtime.saved_invocation_epoch) { return; }
                 root.radial_runtime.query_active = false;
                 if envelope.cancellation.load(Ordering::Acquire) || !invocation() || !turn.current() || !root.radial_runtime.lease.matches(&envelope.identity) || root.restart_admission.is_fenced() || designer_preview_exclusive() { return; }
-                let result = projection.and_then(|(window, file, calculator)| {
-                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, calculator_settings };
+                let result = projection.and_then(|(window, file, calculator, notes)| {
+                    let receipt = query::QueryReceipt { identity: envelope.identity.clone(), query: query.clone(), revision, versions, enabled, caps, membership_pending, require_confirmation, configuration, window, file, calculator, notes, calculator_settings };
                     if !receipt.current(root, &envelope.identity, &query) || receipt.window.as_ref().is_some_and(|window| catalog.window_catalog().generation() != window.generation) { return Err("Launcher query catalogs changed".into()); }
-                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref())?;
+                    let (selection, _) = root.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref())?;
                     root.radial_runtime.query_receipt = Some(receipt);
                     Ok(selection)
                 });
@@ -952,6 +958,9 @@ impl RootWindow {
         if let Some(close) = &reveal.window_close {
             return self.show_radial_window_close_review(close.clone(), reveal.current.clone(), window, cx);
         }
+        if let Some(mention) = &reveal.mention {
+            return self.dispatch_radial_mention(&reveal.binding, &reveal.command, mention, reveal.current.clone(), window, cx);
+        }
         if let Some(file) = &reveal.file_search {
             anyhow::ensure!(super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search provider changed.");
             return self.open_radial_file_search(file.clone(), window, cx);
@@ -959,7 +968,8 @@ impl RootWindow {
         if let Some(snippet) = &reveal.snippet {
             return self.start_radial_snippet_run(&reveal.binding, &reveal.command, snippet, reveal.current.clone(), window, cx);
         }
-        self.dispatch_radial_saved_action(&reveal.binding, &reveal.command, reveal.keyboard_target, reveal.current.clone(), window, cx)
+        // The reveal is borrowed by the visibility owner. Clone the bookkeeping data for delivery.
+        self.dispatch_radial_saved_action(&reveal.binding, &reveal.command, reveal.keyboard_target, reveal.current.clone(), reveal.note_history.clone(), window, cx)
     }
 
     fn dispatch_radial_catalog_action(
@@ -1267,6 +1277,12 @@ impl RootWindow {
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Calculator, turn, cx);
                                 continue;
                             }
+                            let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                            if query::pending_owner(query, self.enabled_plugins.as_ref(), effective.as_deref(), self.enabled_capabilities.as_ref(), self.mkmacro_search_enabled()) == Some("Note relationships") {
+                                let query = query.clone();
+                                self.start_radial_owner_query(envelope, query, RadialQueryOwner::Notes, turn, cx);
+                                continue;
+                            }
                             match self.freeze_radial_first(query) {
                                 Ok((selection, _)) => DeferredResolutionResult::Ready(selection),
                                 Err(reason) => {
@@ -1297,17 +1313,19 @@ impl RootWindow {
                     let mut window_close_row = None;
                     let mut typed_file = None;
                     let mut query_configuration = None;
+                    let mut query_notes = None;
                     if let Some(origin @ DeferredDispatchOrigin::Query { query, selected_action: Some(_), .. }) = request.deferred_origin.as_ref() {
                         let query = query.clone();
                         let receipt = self.radial_runtime.query_receipt.take();
                         let current = if let Some(receipt) = receipt.as_ref().filter(|receipt| receipt.current(self, &request.identity, &query)) {
                             if receipt.window.as_ref().is_none_or(|window| self.shared_window_catalog().window_catalog().generation() == window.generation) {
                                 query_configuration = Some(receipt.configuration.clone());
+                                query_notes = receipt.notes.clone();
                                 if let FrozenBinding::Runtime { selected_action, .. } = &request.binding {
                                     window_close_row = receipt.window.as_ref().and_then(|window| window.rows.iter().find(|row| super::window_search::row_matches_action(row, selected_action))).cloned();
                                     typed_file = receipt.file.as_ref().and_then(|receipt| receipt.as_ref()).filter(|receipt| receipt.matches(&query, selected_action)).cloned();
                                 }
-                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref()).ok()
+                                self.freeze_radial_projected_first(&query, receipt.window.as_ref(), receipt.file.as_ref(), receipt.calculator.as_ref(), receipt.notes.as_deref()).ok()
                             } else { None }
                         } else { self.freeze_radial_first(&query).ok() }.filter(|(selection, _)| {
                             &selection.origin == origin && selection.binding == request.binding
@@ -1354,6 +1372,36 @@ impl RootWindow {
                         self.launcher_search_error = Some("KeepOpen is incompatible with this radial action.".into());
                         continue;
                     }
+                    if let Some(notes) = query_notes.as_ref().filter(|notes| {
+                        matches!(&request.binding, FrozenBinding::Runtime { selected_action, .. } if notes.mention_destination(selected_action))
+                    }) {
+                        let FrozenBinding::Runtime { selected_action, .. } = &request.binding else { continue; };
+                        let Ok(command @ Command::Query(QueryCommand::Set { .. })) = parse_action(selected_action) else { continue; };
+                        let notes = notes.clone();
+                        let configuration = query_configuration.clone();
+                        let turn = turn.clone();
+                        let admission = self.restart_admission.clone();
+                        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || invocation_current()
+                            && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced()
+                            && configuration.as_ref().is_some_and(query::QueryConfigurationWitness::current));
+                        let worker_current = current.clone();
+                        let worker_notes = notes.clone();
+                        let mention = super::radial_saved_actions::MentionReveal { projection: notes.clone(), action: selected_action.clone(), source: request.source };
+                        let task = cx.background_executor().spawn(async move {
+                            worker_notes.durable_mention_current(|| worker_current())
+                        });
+                        cx.spawn_in(window, async move |root, cx| {
+                            if !task.await || !current() || !notes.current() { return; }
+                            let _ = root.update_in(cx, |root, window, cx| {
+                                if !current() || !notes.current() { return; }
+                                if let Err(error) = root.queue_radial_mention_query(request.binding, command, mention, current, permit,
+                                    root.radial_runtime.foreground, root.radial_runtime.document.revision, window, cx) {
+                                    root.launcher_search_error = Some(error.to_string()); cx.notify();
+                                }
+                            });
+                        }).detach();
+                        continue;
+                    }
                     if let Some(file) = typed_file.filter(|_| query_row.as_ref().is_some_and(|row| matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "file_search"))) {
                         let Some(configuration) = query_configuration else { continue; };
                         let turn = turn.clone();
@@ -1393,11 +1441,16 @@ impl RootWindow {
                             let admission = self.restart_admission.clone();
                             let invocation_current = invocation_current.clone();
                             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
-                                invocation_current() && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced());
+                                invocation_current() && turn.current() && !turn.pending() && !turn.help_pending() && !admission.is_fenced()
+                                    && query_configuration.as_ref().is_none_or(query::QueryConfigurationWitness::current)
+                                    && query_notes.as_ref().is_none_or(|notes| notes.current()));
+                            let note_history = query_row.as_ref().filter(|row| matches!(row.origin, super::LauncherResultOrigin::Note { .. }))
+                                .map(|_| super::radial_saved_actions::NoteHistory { action: action.clone(), query: request.history_query.clone(),
+                                    source: request.source, limit: self.external_launch_preferences.history_limit });
                             if let Err(error) = self.queue_radial_saved_action(
                                 request.binding, command, current, permit, self.radial_runtime.foreground,
                                 self.radial_runtime.keyboard_target, action, request.history_query, request.source,
-                                self.radial_runtime.document.revision, window, cx,
+                                note_history, self.radial_runtime.document.revision, window, cx,
                             ) { self.launcher_search_error = Some(error.to_string()); cx.notify(); }
                         }
                         Some((action, command)) if matches!(&request.binding, FrozenBinding::Runtime {

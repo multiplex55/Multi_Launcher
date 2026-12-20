@@ -7,6 +7,7 @@ use multi_launcher::radial::authoring::{
 use multi_launcher::radial::model::{ActionBinding, CellContent, Control, DynamicSource, InteractionMode, LayoutKind, QueryRunMode, RadialDocument, SubmenuPresentation};
 
 mod appearance;
+mod gallery;
 mod actions;
 mod bulk;
 mod item_inputs;
@@ -30,10 +31,12 @@ pub(super) struct Designer {
     retired: bool,
     status: Option<String>,
     style_input: Entity<InputState>,
+    simple_input: Entity<InputState>,
     style_field: Option<appearance::FieldSelection>,
     style_picker: Option<Arc<()>>,
     packages: packages::PackageControls,
     preview: preview::Preview,
+    gallery: gallery::Gallery,
     action_picker: Option<actions::ActionPicker>,
     tree_filter: Entity<InputState>,
     bulk_input: Entity<InputState>,
@@ -61,6 +64,7 @@ impl Designer {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Launcher query"));
         let radius = cx.new(|cx| InputState::new(window, cx).placeholder("Ring radius"));
         let style_input = cx.new(|cx| InputState::new(window, cx).placeholder("Style value"));
+        let simple_input = cx.new(|cx| InputState::new(window, cx).placeholder("Accent #RRGGBB"));
         let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter menus and cells"));
         cx.subscribe_in(&tree_filter, window, |_, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
@@ -69,7 +73,7 @@ impl Designer {
         let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_picker: None, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -96,6 +100,7 @@ impl Designer {
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         if self.retired { return false; }
         let mut changed = false;
+        self.gallery_reply(cx);
         while let Some(reply) = self.client.try_recv() {
             // Preserve an in-progress local name edit before an external publication
             // reconciles the selection and advances the draft generation.
@@ -115,6 +120,7 @@ impl Designer {
     fn retire(&mut self, cx: &mut Context<Self>) {
         if self.retired { return; }
         self.retire_embedded_preview();
+        self.gallery.retire();
         self.action_picker = None;
         self.retired = true;
         self.stop_package_audition();
@@ -305,11 +311,14 @@ impl Render for Designer {
                 let skin = self.session.draft.skins.first().map(|skin| StableSelection::Skin(skin.id.clone()));
                 self.session.select(skin);
             } else if !self.skins && matches!(self.session.selection, Some(StableSelection::Skin(_))) {
-                let menu = self.session.draft.menus.iter()
-                    .find(|menu| menu.id == self.session.draft.default_menu_id)
-                    .map(|menu| StableSelection::Menu(menu.id.clone()));
+                let menu = self.gallery.destination().and_then(|destination| self.session.draft.menus.iter()
+                    .find(|menu| menu.id == destination)
+                    .map(|menu| StableSelection::Menu(menu.id.clone())));
                 self.session.select(menu);
             }
+        }
+        if !self.session.is_initial_snapshot_pending() {
+            self.synchronize_gallery(window.scale_factor(), cx);
         }
         let receipt = self.session.selection.clone().map(|selection| (selection, self.session.generation));
         if self.name_receipt != receipt {
@@ -623,6 +632,7 @@ impl Render for Designer {
                 cx.notify();
             })));
         }
+        if ready { panel = panel.child(self.gallery_panel(cx)).child(self.simple_appearance_panel(cx)); }
         if ready { panel = panel.child(self.package_panel(cx)); }
         panel = panel.child(self.action_picker_panel(ready, cx));
         panel = panel.child(self.preview_panel(ready, cx));

@@ -5657,3 +5657,11 @@ The same command with expanded access passed 718/718, skipped 10,873. Run 8bd84e
     cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::authoring) | test(radial::dynamic) | test(calculator_search) | test(settings_calculator) | test(actions::calc) | test(calculator) | test(radial::validation) | test(radial::handoff)'
 
 Run 9473911b-30ad-4853-8eaf-375b7ccca2ff passed 212/212, skipped 11,385, build 17m59s, tests 15.240s, exit 0 with explicit VERIFY_EXIT. Log gpui-radial-calculator-item-inputs-verification.log. Independent reviews cleared corrections. Native clipboard, modal and focus behavior, visual evidence and formal acceptance remain pending.
+
+## Radial relationship and appearance gallery
+
+    cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_saved_actions) | test(radial_designer) | test(radial::authoring) | test(radial::appearance) | test(radial::gallery) | test(search_providers) | test(note_backlinks) | test(note_relationship) | test(radial::handoff)'
+
+Initial build exited 101 with E0433 for unresolved plugin_editor at radial_runtime.rs:1280. Log gpui-radial-relationship-gallery-verification.log. After correcting the qualification, run 0eabc2a5-bb96-40fb-ab1f-0dab5c361164 passed 222/222, with 11,383 skipped. Build 2m34s, tests 16.129s, exit 0 with VERIFY_EXIT. Log gpui-radial-relationship-gallery-verification-fixed.log.
+
+Independent reviews cleared corrections. Native, visual and formal acceptance and remaining providers remain pending.

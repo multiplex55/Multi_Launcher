@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Radial relationships, Todo mentions and appearance gallery
+
+G20 adds independent Note relationship projection using shared scoring and ranking without foreground installation. Exact selected note and source projection guard native open, with one query history. Todo mentions use the durable projection and checked RadialSaved reveal through native, root, modal, focus, restart and configuration guards. Todo direct/edit and Todo Links remain pending.
+
+Appearance gallery retains its explicit destination and exact authored ID. Simple values retain provenance and reset masks. Candidate preview and navigation leave the draft unchanged until atomic Apply, and Cancel retires the candidate. Bounded paged thumbnails retain correlation, cache and interest ownership. Blocked retirement and resource refresh guard stale Apply. Native controls are disabled during candidate preview.
+
+Independent reviews cleared corrections. Focused Nextest passed 222/222. Native, visual, formal acceptance and remaining providers are pending. Coordinator acceptance remains open. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)
+
 ## Radial Windows queries and action picker
 
 G20 adds asynchronous Windows terminal discovery and checked switch/close dispatch. Configuration, catalog, membership, invocation and restart witnesses guard results and effects. Window Close uses the destructive action and existing confirmation setting, with a single-use review showing the target title. The Designer adds searchable persisted and contextual actions and typed queries and commands across primary, alternate, center and background slots. Atomic edits preserve close policy and reject stale or conflicting selections. Independent reviews cleared the corrections. The elevated focused suite passed 247/247. File Search, Calculator, relationship and Todo providers, other query owners, bulk editing, tree navigation, native, visual and formal acceptance remain pending. [G20](goals/G20-radial-interfaces.md) · [Verification](VALIDATION_LOG.md#radial-windows-queries-and-action-picker)

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Only rank once every routed provider can supply a terminal projection.
 /// Returning an error leaves the original launcher and its provider receipts intact.
-fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>) -> Result<TerminalRows, String> {
+fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>) -> Result<TerminalRows, String> {
     if query.trim().is_empty() {
         return Ok(TerminalRows { rows: Vec::new(), history: None });
     }
@@ -19,12 +19,15 @@ fn terminal_provider_rows(root: &RootWindow, query: &str, windows: Option<&Windo
         query, root.enabled_plugins.as_ref(), effective.as_deref(),
         root.enabled_capabilities.as_ref(), root.mkmacro_search_enabled(),
     ) {
-        if !(owner == "Windows" && windows.is_some() || owner == "File Search" && file.is_some() || owner == "Calculator" && calculator.is_some()) { return Err(format!("{owner} requires its launcher owner receipt")); }
+        if !(owner == "Windows" && windows.is_some() || owner == "File Search" && file.is_some() || owner == "Calculator" && calculator.is_some() || owner == "Note relationships" && notes.is_some()) { return Err(format!("{owner} requires its launcher owner receipt")); }
     }
     project_terminal_rows(root.search_catalog.providers.plugins(), query,
         effective.as_deref(), root.enabled_capabilities.as_ref(),
         root.plugin_membership_pending.map(|plugin| plugin.id()),
         |plugin, effective| {
+            if plugin.name() == "notes" {
+                if let Some(notes) = notes { return Ok(notes.rows()); }
+            }
             if plugin.name() == "calculator" {
                 if let Some(calculator) = calculator { return Ok(calculator.rows.clone()); }
             }
@@ -116,6 +119,7 @@ pub(super) struct QueryReceipt {
     // Outer None means File Search was not projected; inner None is a terminal empty projection.
     pub file: Option<Option<super::super::file_search::ScopedReceipt>>,
     pub calculator: Option<super::super::calculator_search::RadialProjection>,
+    pub notes: Option<Arc<super::super::search_providers::NoteRelationshipProjection>>,
     pub calculator_settings: Option<serde_json::Value>,
 }
 
@@ -153,6 +157,8 @@ impl QueryReceipt {
             && self.membership_pending == root.plugin_membership_pending
             && self.require_confirmation == root.require_confirm_destructive
             && self.calculator_settings == root.search_catalog.calculator_settings
+            && self.notes.as_ref().is_none_or(|notes| root.search_catalog.providers.radial_note_relationship_current(notes,
+                &multi_launcher::common::query::split_action_filters(query).0))
             && !root.restart_admission.is_fenced()
     }
 }
@@ -280,18 +286,18 @@ fn publication_allowed(
 }
 
 impl RootWindow {
-    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>) -> Result<LauncherSearchResult, String> {
-        let projected = terminal_provider_rows(self, query, windows, file, calculator)?;
+    fn radial_terminal_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>) -> Result<LauncherSearchResult, String> {
+        let projected = terminal_provider_rows(self, query, windows, file, calculator, notes)?;
         let empty = projected.rows.is_empty();
         let mut rows = Vec::new();
         for (provider, action) in projected.rows {
-            if (provider == "windows" && windows.is_some()) || (provider == "file_search" && file.is_some()) || (provider == "calculator" && calculator.is_some()) || publication_allowed(self, query, &provider, &action)? {
+            if (provider == "windows" && windows.is_some()) || (provider == "file_search" && file.is_some()) || (provider == "calculator" && calculator.is_some()) || (provider == "notes" && notes.is_some()) || publication_allowed(self, query, &provider, &action)? {
                 rows.push((provider, action));
             }
         }
-        let first = first_ranked(self.search_catalog.compose_with_history(query, rows, empty, projected.history.as_ref()), |row| {
+        let first = first_ranked(self.search_catalog.compose_with_note_projection(query, rows, empty, projected.history.as_ref(), notes), |row| {
             matches!(&row.origin, LauncherResultOrigin::Saved | LauncherResultOrigin::Indexed { .. }
-                | LauncherResultOrigin::CachedCommand | LauncherResultOrigin::Provider(_)).then_some(row)
+                | LauncherResultOrigin::CachedCommand | LauncherResultOrigin::Provider(_) | LauncherResultOrigin::Note { .. }).then_some(row)
         });
         if projected.history.as_ref().is_some_and(|history| !history.is_current()) {
             return Err("History changed during read-only search".into());
@@ -300,13 +306,21 @@ impl RootWindow {
     }
 
     pub(super) fn freeze_radial_first(&self, query: &str) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
-        self.freeze_radial_projected_first(query, None, None, None)
+        self.freeze_radial_projected_first(query, None, None, None, None)
     }
 
-    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
+    pub(super) fn freeze_radial_projected_first(&self, query: &str, windows: Option<&WindowProjection>, file: Option<&Option<super::super::file_search::ScopedReceipt>>, calculator: Option<&super::super::calculator_search::RadialProjection>, notes: Option<&super::super::search_providers::NoteRelationshipProjection>) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         let revision = self.search_catalog.canonical_revision;
         let versions = MutableResultCatalogVersions::current();
-        let row = self.radial_terminal_first(query, windows, file, calculator)?;
+        if notes.is_some_and(|notes| !self.search_catalog.providers.radial_note_relationship_current(notes, &multi_launcher::common::query::split_action_filters(query).0)) {
+            return Err("Note relationship receipt changed".into());
+        }
+        let row = self.radial_terminal_first(query, windows, file, calculator, notes)?;
+        let selected_note = match &row.origin {
+            LauncherResultOrigin::Note { version, note } if notes.is_some_and(|projection|
+                projection.source(&row.action).is_some_and(|(current, source)| current == *version && Arc::ptr_eq(&source, note))) => Some(*version),
+            _ => None,
+        };
         let selected_calculator = if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "calculator") {
             Some(calculator.and_then(|projection| projection.identity(&row.action)).ok_or_else(|| "Calculator query operation receipt changed".to_owned())?)
         } else { None };
@@ -321,7 +335,7 @@ impl RootWindow {
             return Err("File Search query operation receipt changed".into());
         }
         let executable = selected_file || selected_calculator.is_some() || supported(&command) || association.is_some() || row.saved_url().is_some();
-        if (!executable || catalog_command(&command)) && selected_window.is_none() {
+        if (!executable || catalog_command(&command)) && selected_window.is_none() && selected_note.is_none() {
             return Err("The first launcher result has no checked radial execution route".into());
         }
         let catalog = &self.search_catalog;
@@ -341,7 +355,7 @@ impl RootWindow {
         }
         let selection = ResolvedDeferredSelection {
             binding: FrozenBinding::Runtime { target: resolved.target, selected_action: row.action.clone(),
-                action_id: primary.id, identity: selected_calculator.or_else(|| selected_window.map(|(generation, row)| RuntimeTargetIdentity::WindowNativeSnapshot { target: row.identity.descriptor.clone(), native: row.identity.native, catalog_generation: generation })) },
+                action_id: primary.id, identity: selected_calculator.or_else(|| selected_note.map(|catalog_version| RuntimeTargetIdentity::Note { catalog_version })).or_else(|| selected_window.map(|(generation, row)| RuntimeTargetIdentity::WindowNativeSnapshot { target: row.identity.descriptor.clone(), native: row.identity.native, catalog_generation: generation })) },
             requirement,
             origin: DeferredDispatchOrigin::Query { query: query.to_owned(), mode: QueryRunMode::ExecuteFirst,
                 selected_action: Some(row.action.clone()), provider_revision: Some(query_revision(revision, &row.origin)),

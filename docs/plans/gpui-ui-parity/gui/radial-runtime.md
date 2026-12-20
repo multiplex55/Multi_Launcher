@@ -56,3 +56,7 @@ The isolated File Search projection uses the stock typed classifier and canonica
 Scalar results and exact stock history are projected read-only. Scalar activation defers one stock append before checked copy in both save-on-enter modes. Saved history selection copies only after exact index and entry revalidation. Settings epoch, invocation, catalog and restart guard authority. Queries do not mutate history or clipboard.
 
 Relationship, Todo and remaining providers remain pending. Native clipboard and focus behavior and visual acceptance remain unverified. [Verification](../VALIDATION_LOG.md#radial-calculator-and-cell-input-authoring)
+
+## Note relationships and Todo mentions
+
+Note relationships are projected independently using shared scoring and ranking without installing foreground state. The selected note and source projection guard native open. Query history has one owner. Todo mention queries use the durable projection and checked RadialSaved reveal with native, root, modal, focus, restart and configuration guards. Todo direct/edit and Todo Links remain pending. Native and visual acceptance remain unverified. [Verification](../VALIDATION_LOG.md#radial-relationship-and-appearance-gallery)

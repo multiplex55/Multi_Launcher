@@ -15,8 +15,25 @@ pub(super) struct Reveal {
     pub(super) snippet: Option<SnippetReveal>,
     pub(super) window_close: Option<WindowCloseReveal>,
     pub(super) file_search: Option<super::file_search::ScopedReceipt>,
+    pub(super) note_history: Option<NoteHistory>,
+    pub(super) mention: Option<MentionReveal>,
     pub(super) current: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(super) _permit: EffectPermit,
+}
+
+#[derive(Clone)]
+pub(super) struct NoteHistory {
+    pub(super) action: Action,
+    pub(super) query: String,
+    pub(super) source: multi_launcher::commands::ActivationSource,
+    pub(super) limit: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct MentionReveal {
+    pub(super) projection: Arc<super::search_providers::NoteRelationshipProjection>,
+    pub(super) action: Action,
+    pub(super) source: multi_launcher::commands::ActivationSource,
 }
 
 #[derive(Clone)]
@@ -91,6 +108,11 @@ fn host_admitted(visible: bool, active: bool, native_matches: bool, owner_curren
     visible && active && native_matches && owner_current
 }
 
+fn mention_command_matches(selected: &Action, expected: &Action, command: &Command) -> bool {
+    selected == expected && matches!((multi_launcher::commands::parse_action(selected), command),
+        (Ok(Command::Query(parsed @ multi_launcher::commands::QueryCommand::Set { .. })), Command::Query(actual)) if parsed == *actual)
+}
+
 fn claim_close_review(live: &AtomicBool, admitted: bool) -> bool {
     admitted && live.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
@@ -108,6 +130,43 @@ impl WindowCloseReveal {
 }
 
 impl RootWindow {
+    pub(super) fn queue_radial_mention_query(&mut self, binding: FrozenBinding, command: Command,
+        mention: MentionReveal, current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
+        foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
+        window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(current() && mention.projection.mention_destination(&mention.action), "The radial mention changed.");
+        if self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) && window.is_window_active() {
+            return self.dispatch_radial_mention(&binding, &command, &mention, current, window, cx);
+        }
+        let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
+        let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
+            window_close: None, file_search: None, note_history: None, mention: Some(mention), current, _permit: permit };
+        anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial mention.");
+        Ok(())
+    }
+
+    pub(super) fn dispatch_radial_mention(&mut self, binding: &FrozenBinding, command: &Command,
+        mention: &MentionReveal, current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let native = self.native_window;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let visible = native.is_some_and(|native| json_utility::native_host_current(&self.root_visibility, revision, Some(native), false));
+        let native_matches = native.is_some_and(|native| checked_native_window(window) == Ok(Some(native))
+            && current_foreground_identity() == Some(native.identity));
+        let owner_current = self.root_window == Some(window.window_handle()) && !window.has_active_prompt()
+            && !window.has_active_dialog(cx) && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx);
+        anyhow::ensure!(current() && !self.restart_admission.is_fenced()
+            && host_admitted(visible, window.is_window_active(), native_matches, owner_current), "The launcher is not the current radial destination.");
+        let FrozenBinding::Runtime { selected_action, .. } = binding else { anyhow::bail!("The radial mention changed."); };
+        anyhow::ensure!(mention_command_matches(selected_action, &mention.action, command) && mention.projection.current()
+            && mention.projection.mention_destination(selected_action), "The radial mention changed.");
+        let Command::Query(actual) = command else { anyhow::bail!("The radial mention command changed."); };
+        let permit = self.restart_admission.admit().ok_or_else(|| anyhow::anyhow!("The launcher is restarting."))?;
+        let outcome = multi_launcher::commands::handlers::handle_query(actual, mention.source);
+        self.apply_query_set_outcome(outcome, permit, window, cx).map_err(|error| anyhow::anyhow!(error))
+    }
+
     pub(super) fn queue_radial_file_search(&mut self, binding: FrozenBinding, receipt: super::file_search::ScopedReceipt,
         current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
         foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
@@ -125,7 +184,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
-            window_close: None, file_search: Some(receipt), current, _permit: permit };
+            window_close: None, file_search: Some(receipt), note_history: None, mention: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial File Search request.");
         Ok(())
     }
@@ -142,7 +201,7 @@ impl RootWindow {
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let reveal = Reveal { revision, config, foreground, keyboard_target: None, binding, command, snippet: None,
-            window_close: Some(close), file_search: None, current, _permit: permit };
+            window_close: Some(close), file_search: None, note_history: None, mention: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)), "The launcher could not accept the radial close review.");
         Ok(())
     }
@@ -257,6 +316,7 @@ impl RootWindow {
         permit: EffectPermit, foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
         keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
         action: Action, query: String, source: multi_launcher::commands::ActivationSource,
+        note_history: Option<NoteHistory>,
         config: multi_launcher::radial::model::ConfigRevision,
         window: &mut Window, cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -272,12 +332,12 @@ impl RootWindow {
         } else { None };
         if snippet.is_none() && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
             && window.is_window_active() {
-            return self.dispatch_radial_saved_action(&binding, &command, keyboard_target, current, window, cx);
+            return self.dispatch_radial_saved_action(&binding, &command, keyboard_target, current, note_history, window, cx);
         }
         let source = foreground.ok_or_else(|| anyhow::anyhow!("The radial invocation has no native foreground."))?;
         let foreground = ForegroundIdentity { hwnd: source.hwnd, process_id: source.pid, thread_id: source.tid };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, file_search: None, current, _permit: permit };
+        let reveal = Reveal { revision, config, foreground, keyboard_target, binding, command, snippet, window_close: None, file_search: None, note_history, mention: None, current, _permit: permit };
         anyhow::ensure!(self.root_visibility.queue_visible(RootVisibilityRequest::RadialSaved(reveal)),
             "The launcher could not accept the radial destination.");
         Ok(())
@@ -288,7 +348,7 @@ impl RootWindow {
     pub(in crate::gpui_frontend) fn dispatch_radial_saved_action(
         &mut self, binding: &FrozenBinding, command: &Command,
         keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
-        current: Arc<dyn Fn() -> bool + Send + Sync>, window: &mut Window, cx: &mut Context<Self>,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, note_history: Option<NoteHistory>, window: &mut Window, cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(current() && !self.restart_admission.is_fenced(), "The radial action was superseded.");
         let native = self.native_window;
@@ -307,7 +367,7 @@ impl RootWindow {
                 self.start_radial_saved_macro(document, id, keyboard_target, current, window, cx);
             }
             Some(SavedDestination::Note { slug, version }) => {
-                self.open_radial_saved_note(slug, version, current, window, cx);
+                self.open_radial_saved_note(slug, version, current, note_history, window, cx);
             }
             None => {
                 anyhow::bail!("The radial saved target changed.");
@@ -320,6 +380,23 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mention_requires_exact_action_command_and_current_host() {
+        let action = Action { label: "Todo".into(), desc: "Note".into(), action: "query:todo links id:one".into(), args: None };
+        let command = multi_launcher::commands::parse_action(&action).unwrap();
+        assert!(mention_command_matches(&action, &action, &command));
+        let mut changed = action.clone();
+        changed.label.push('!');
+        assert!(!mention_command_matches(&changed, &action, &command));
+        changed = action.clone();
+        changed.action = "query:todo links id:two".into();
+        let other = multi_launcher::commands::parse_action(&changed).unwrap();
+        assert!(!mention_command_matches(&action, &action, &other));
+        assert!(!host_admitted(false, true, true, true));
+        assert!(!host_admitted(true, true, false, true));
+        assert!(!host_admitted(true, true, true, false));
+    }
 
     #[::core::prelude::v1::test]
     fn close_review_cancellation_and_confirmation_are_single_use() {

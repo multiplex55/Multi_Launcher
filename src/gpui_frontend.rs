@@ -824,6 +824,17 @@ impl LauncherSearchCatalog {
         raw_provider_results_empty: bool,
         history_projection: Option<&history_search::Projection>,
     ) -> Vec<LauncherSearchResult> {
+        self.compose_with_note_projection(raw_query, provider_actions, raw_provider_results_empty, history_projection, None)
+    }
+
+    fn compose_with_note_projection(
+        &self,
+        raw_query: &str,
+        provider_actions: Vec<(String, Action)>,
+        raw_provider_results_empty: bool,
+        history_projection: Option<&history_search::Projection>,
+        relationship: Option<&search_providers::NoteRelationshipProjection>,
+    ) -> Vec<LauncherSearchResult> {
         if raw_query.trim().is_empty() {
             use multi_launcher::actions::search::{EmptyBrowseKind, empty_browse_rows};
             let mut local_index = 0;
@@ -899,9 +910,12 @@ impl LauncherSearchCatalog {
                 } else {
                     None
                 };
-                let note_source = (provider == "notes").then(|| self.providers.note_source(&note_effective, &action)).flatten();
-                let note_remove_source = (provider == "notes").then(|| self.providers.note_remove_source(&note_effective, &action)).flatten();
-                let note_new = (provider == "notes").then(|| self.providers.note_new_source(&note_effective, &action)).flatten();
+                let note_source = (provider == "notes").then(|| match relationship {
+                    Some(projection) => projection.source(&action),
+                    None => self.providers.note_source(&note_effective, &action),
+                }).flatten();
+                let note_remove_source = (provider == "notes" && relationship.is_none()).then(|| self.providers.note_remove_source(&note_effective, &action)).flatten();
+                let note_new = (provider == "notes" && relationship.is_none()).then(|| self.providers.note_new_source(&note_effective, &action)).flatten();
                 let history = (provider == "history").then(|| {
                     history_projection.and_then(|projection| projection.receipt(
                         &action, self.canonical_saved.clone(), self.canonical_revision, &self.verified_folders,
@@ -923,7 +937,8 @@ impl LauncherSearchCatalog {
                 let zip_result = zip_provider_is_current(&provider, raw_query, &action, None, None);
                 let quick_notes_result = provider == "notes" && (quick_notes::current_provider(raw_query, &action, None, None)
                     || unused_note_assets::current_provider(raw_query, &action, None, None)
-                    || self.providers.note_query_row(&note_effective, &action, self.note_settings.templates_enabled));
+                    || relationship.map_or_else(|| self.providers.note_query_row(&note_effective, &action, self.note_settings.templates_enabled),
+                        |projection| projection.query_row(&action)));
                 let calculation_pad_result = provider == "calculator" && calculation_pad::current_provider(raw_query, &action, None, None);
                 let timer_result = provider == "timer" && matches!(parse_action(&action),
                     Ok(Command::Timer(multi_launcher::commands::TimerCommand::Start { .. } | multi_launcher::commands::TimerCommand::AlarmSet { .. })))
