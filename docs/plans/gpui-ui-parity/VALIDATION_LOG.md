@@ -1,5 +1,11 @@
 # Validation log
 
+## Hot Folder editing and Explorer Tabs saved-list operations
+
+At base `d3e5fa53a`, the elevated command `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(explorer_tabs)'` initially encountered E0502 in modal context handling. After correction, run `f26845ce-1230-4870-918c-4e2fdd28a3cb` passed 120/120, exit 0, build 1m38s, execution 10.117s. Reviews cleared.
+
+Disposable Hot Folder driver tests cover enabled edits, full-rule field preservation, quarantine and write blocking, stale and mismatched decisions, deletion and undo, with the witness untouched. Explorer Tabs tests cover stale and dirty drafts, store changes and fixture driver behavior without shell launch. Native visual verification, actual confirmation interaction and real Explorer launch remain pending.
+
 ## Preparation status
 
 No Multi_Launcher build, application test, native launch or performance measurement was run to create this planning package. Source/doc inspection is recorded in SOURCE_BASELINE; it does not constitute implementation acceptance.

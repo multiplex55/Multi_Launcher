@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Hot Folder editing and Explorer Tabs saved-list operations
+
+Base `d3e5fa53a` (GitLab verified). Hot Folder edits clone the full original rule and preserve untouched fields. Edits and undo explicitly disable the rule. Delete confirmation checks snapshot, ID and revision, rejects stale or unknown state, and preserves the manager on Cancel or Escape. Only acknowledged deletion permits undo.
+
+Explorer Tabs checks saved-list reorder and deletion, confirms dirty-draft decisions, and takes a fresh asynchronous launch snapshot. Native foreground, focus and modal ownership are rechecked before launch. Job identity, wake, cancellation, reporting and restart ownership persist through terminal completion.
+
+Reviews cleared. Focused verification passed 120/120 after a modal-context borrow correction. [Receipt](VALIDATION_LOG.md#hot-folder-editing-and-explorer-tabs-saved-list-operations). Native visual checks, actual confirmation interaction and real Explorer launch remain pending. The saved-folder picker and advanced Hot Folder action authoring and external dispatch remain open.
+
 ## Folder Diff operations and Hot Folder commands
 
 Base `29bec0215`. Folder Diff supports checked CopyLeft/Right and DeleteLeft/Right previews with byte totals, conflicts and errors. Confirmation rechecks roots, selection, generation, mount and window ownership after asynchronous root validation. Operation ownership survives cancellation and matching terminal rescan.

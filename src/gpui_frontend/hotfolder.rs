@@ -75,11 +75,42 @@ enum Intent {
 }
 
 struct Editor {
+    mode: EditorMode,
     expected_revision: u64,
     rule: HotFolderRule,
     name: Entity<InputState>,
     prefix: Entity<InputState>,
     suffix: Entity<InputState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorMode {
+    New,
+    Existing,
+}
+
+struct DeleteConfirmation {
+    receipt: Receipt,
+    revision: u64,
+    id: RuleId,
+    name: String,
+}
+
+fn reviewed_delete<'a>(confirmation: &DeleteConfirmation, receipt: Receipt, snapshot: &'a HotFolderRulesSnapshot, confirmed: bool) -> Option<&'a HotFolderRule> {
+    if !confirmed || confirmation.receipt != receipt || snapshot.revision != confirmation.revision || snapshot.is_write_blocked() {
+        return None;
+    }
+    snapshot.rules.iter().find(|rule| rule.id == confirmation.id && rule.name == confirmation.name)
+}
+
+fn edited_rule(mut rule: HotFolderRule, name: String, rename: Option<(String, String)>) -> HotFolderRule {
+    rule.name = name;
+    if let (RuleAction::Rename { prefix, suffix }, Some((new_prefix, new_suffix))) = (&mut rule.action, rename) {
+        *prefix = new_prefix;
+        *suffix = new_suffix;
+    }
+    rule.enabled = false;
+    rule
 }
 
 fn new_rule() -> HotFolderRule {
@@ -95,28 +126,35 @@ fn new_rule() -> HotFolderRule {
 
 impl Editor {
     fn new(expected_revision: u64, window: &mut Window, cx: &mut Context<HotFolderView>) -> Self {
-        let mut field = |limit| {
+        Self::from_rule(EditorMode::New, expected_revision, new_rule(), window, cx)
+    }
+
+    fn from_rule(mode: EditorMode, expected_revision: u64, rule: HotFolderRule, window: &mut Window, cx: &mut Context<HotFolderView>) -> Self {
+        let (prefix, suffix) = match &rule.action {
+            RuleAction::Rename { prefix, suffix } => (prefix.clone(), suffix.clone()),
+            _ => (String::new(), String::new()),
+        };
+        let mut field = |limit, value: String| {
             cx.new(|cx| {
-                InputState::new(window, cx).validate(move |value, _| value.chars().count() <= limit)
+                InputState::new(window, cx).default_value(value).validate(move |value, _| value.chars().count() <= limit)
             })
         };
         Self {
+            mode,
             expected_revision,
-            rule: new_rule(),
-            name: field(128usize),
-            prefix: field(64),
-            suffix: field(64),
+            name: field(128usize, rule.name.clone()),
+            prefix: field(64, prefix),
+            suffix: field(64, suffix),
+            rule,
         }
     }
 
     fn draft(&self, cx: &App) -> HotFolderRule {
-        let mut rule = self.rule.clone();
-        rule.name = self.name.read(cx).value().to_string();
-        rule.action = RuleAction::Rename {
-            prefix: self.prefix.read(cx).value().to_string(),
-            suffix: self.suffix.read(cx).value().to_string(),
-        };
-        rule
+        let rename = matches!(self.rule.action, RuleAction::Rename { .. }).then(|| (
+            self.prefix.read(cx).value().to_string(),
+            self.suffix.read(cx).value().to_string(),
+        ));
+        edited_rule(self.rule.clone(), self.name.read(cx).value().to_string(), rename)
     }
 }
 
@@ -162,6 +200,8 @@ pub(super) struct HotFolderView {
     paused: bool,
     snapshot: Option<HotFolderRulesSnapshot>,
     editor: Option<Editor>,
+    delete_confirmation: Option<DeleteConfirmation>,
+    last_deleted: Option<HotFolderRule>,
     notice: Option<String>,
     generation: u64,
     pending: Option<Pending>,
@@ -174,7 +214,7 @@ enum Pending {
 }
 
 #[derive(Clone)]
-enum ControlKind { Load, Reload, Pause, Resume, Save { expected: u64, issued: HotFolderRule }, Prepare, Confirm, Cancel, Disable }
+enum ControlKind { Load, Reload, Pause, Resume, Save { mode: EditorMode, expected: u64, issued: HotFolderRule }, Delete { rule: HotFolderRule }, Undo { rule: HotFolderRule }, Prepare, Confirm, Cancel, Disable }
 
 impl HotFolderView {
     fn new(
@@ -197,6 +237,8 @@ impl HotFolderView {
             paused: false,
             snapshot: None,
             editor: None,
+            delete_confirmation: None,
+            last_deleted: None,
             generation: 0,
             pending: None,
             notice: None,
@@ -211,6 +253,7 @@ impl HotFolderView {
             Some(Pending::Choose) => Some("Close the Hot Folder directory picker first."),
             _ if self.preview.is_some() => Some("Cancel the Hot Folder enable confirmation first."),
             _ if self.editor.is_some() => Some("Hot Folder has an unsaved rule draft."),
+            _ if self.delete_confirmation.is_some() => Some("Cancel the Hot Folder delete confirmation first."),
             _ => None,
         }
     }
@@ -322,7 +365,11 @@ impl HotFolderView {
                 if !view.finish(receipt, Pending::Control(id), window, cx) { return; }
                 let (snapshot, completed) = match outcome {
                     Ok(value) => value,
-                    Err(error) => { view.snapshot = None; view.notice = Some(error); return; }
+                    Err(error) => {
+                        view.snapshot = None;
+                        view.notice = Some(format!("{error}. Reload and review the stored rules."));
+                        return;
+                    }
                 };
                 if !completed {
                     if matches!(kind, ControlKind::Prepare) {
@@ -343,16 +390,31 @@ impl HotFolderView {
                         view.notice = Some(error); return;
                     }
                     Some(Ok(())) => {}
-                    None => return,
+                    None => {
+                        view.snapshot = None;
+                        view.notice = Some("Hot Folder acknowledgement is unavailable. Reload and review the stored rules.".into());
+                        return;
+                    }
                 }
                 match kind {
-                    ControlKind::Save { expected, issued } => {
-                        if view.editor.as_ref().is_some_and(|e| e.expected_revision == expected && e.draft(cx) == issued) {
+                    ControlKind::Save { mode, expected, issued } => {
+                        if view.editor.as_ref().is_some_and(|e| e.mode == mode && e.expected_revision == expected && e.draft(cx) == issued) {
                             view.editor = None;
                             view.notice = Some("Rule saved disabled. Enable it explicitly after review.".into());
                         } else {
                             view.notice = Some("The submitted rule was saved disabled. The draft changed after submission.".into());
                         }
+                    }
+                    ControlKind::Delete { rule } => {
+                        view.delete_confirmation = None;
+                        view.last_deleted = Some(rule);
+                        view.notice = Some("Rule deleted. Watched files were left untouched.".into());
+                    }
+                    ControlKind::Undo { rule } => {
+                        if view.last_deleted.as_ref().is_some_and(|last| last.id == rule.id) {
+                            view.last_deleted = None;
+                        }
+                        view.notice = Some("Rule restored disabled. Enable it explicitly after review.".into());
                     }
                     ControlKind::Prepare => { view.preview = snapshot.enable_previews.into_iter().find(|p| p.request_id == id); if view.preview.is_none() { view.notice = Some("Rule enabled.".into()); } }
                     ControlKind::Confirm => { view.preview = None; view.notice = Some("Rule enabled.".into()); }
@@ -448,7 +510,11 @@ impl HotFolderView {
             self.notice = Some("Stored rules changed. Cancel the draft and reload.".into());
             return;
         }
-        self.control(ControlKind::Save { expected, issued: issued.clone() }, |driver| driver.save_new(expected, issued, HotFolderCapabilityInputs::empty()), window, cx);
+        let mode = editor.mode;
+        self.control(ControlKind::Save { mode, expected, issued: issued.clone() }, |driver| match mode {
+            EditorMode::New => driver.save_new(expected, issued, HotFolderCapabilityInputs::empty()),
+            EditorMode::Existing => driver.save_edit(expected, issued, HotFolderCapabilityInputs::empty()),
+        }, window, cx);
     }
     fn act(
         &mut self,
@@ -473,7 +539,7 @@ impl HotFolderView {
         self.focus.focus(window, cx);
         self.notice = None;
         match intent {
-            Intent::New if self.editor.is_none() => {
+            Intent::New if self.editor.is_none() && self.delete_confirmation.is_none() && self.preview.is_none() => {
                 if let Some(snapshot) = self.snapshot.as_ref().filter(|s| !s.is_write_blocked()) {
                     self.editor = Some(Editor::new(snapshot.revision, window, cx));
                 }
@@ -481,14 +547,83 @@ impl HotFolderView {
             Intent::Choose => self.choose(window, cx),
             Intent::Save => self.save(window, cx),
             Intent::Cancel => self.editor = None,
-            Intent::Reload if self.editor.is_none() => self.control(ControlKind::Reload, |driver| driver.reload(HotFolderCapabilityInputs::empty()), window, cx),
+            Intent::Reload if self.preview.is_none() => self.control(ControlKind::Reload, |driver| driver.reload(HotFolderCapabilityInputs::empty()), window, cx),
             _ => {}
         }
         cx.notify();
     }
 
+    fn begin_edit_or_delete(&mut self, receipt: Receipt, revision: u64, id: RuleId, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx)
+            || self.pending.is_some() || self.preview.is_some() || self.editor.is_some()
+            || self.delete_confirmation.is_some() || window.has_active_dialog(cx) { return; }
+        let Some(rule) = self.snapshot.as_ref()
+            .filter(|s| s.revision == revision && !s.is_write_blocked())
+            .and_then(|s| s.rules.iter().find(|r| r.id == id)).cloned() else { return; };
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = None;
+        self.focus.focus(window, cx);
+        if edit {
+            self.editor = Some(Editor::from_rule(EditorMode::Existing, revision, rule, window, cx));
+        } else {
+            self.delete_confirmation = Some(DeleteConfirmation {
+                receipt: self.receipt(), revision, id, name: rule.name,
+            });
+        }
+        cx.notify();
+    }
+
+    fn delete_action(&mut self, receipt: Receipt, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || self.pending.is_some() || window.has_active_dialog(cx) { return; }
+        let Some(confirmation) = &self.delete_confirmation else { return; };
+        if !confirm {
+            self.cancel_delete(receipt, cx);
+            return;
+        }
+        if !self.can_publish(window, cx) || confirmation.receipt != receipt { return; }
+        let revision = confirmation.revision;
+        let Some(rule) = self.snapshot.as_ref()
+            .and_then(|s| reviewed_delete(confirmation, receipt, s, true)).cloned() else {
+                self.notice = Some("Stored rules changed. Cancel and reload before deleting.".into());
+                cx.notify();
+                return;
+            };
+        self.generation = self.generation.wrapping_add(1);
+        let id = rule.id.clone();
+        self.control(ControlKind::Delete { rule }, |driver| driver.delete(revision, id, HotFolderCapabilityInputs::empty()), window, cx);
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, receipt: Receipt, cx: &mut Context<Self>) -> bool {
+        if self.receipt() != receipt || self.pending.is_some() || self.delete_confirmation.is_none() {
+            return false;
+        }
+        self.delete_confirmation = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = Some("Delete canceled.".into());
+        cx.notify();
+        true
+    }
+
+    fn undo_delete(&mut self, receipt: Receipt, revision: u64, id: RuleId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx)
+            || self.pending.is_some() || self.preview.is_some() || self.editor.is_some()
+            || self.delete_confirmation.is_some() || window.has_active_dialog(cx) { return; }
+        let Some(rule) = self.last_deleted.as_ref().filter(|r| r.id == id).cloned() else { return; };
+        if !self.snapshot.as_ref().is_some_and(|s| s.revision == revision && !s.is_write_blocked() && !s.rules.iter().any(|r| r.id == id)) {
+            self.notice = Some("Cannot restore this rule. Reload and review the stored rules.".into());
+            cx.notify();
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let mut restored = rule.clone();
+        restored.enabled = false;
+        self.control(ControlKind::Undo { rule }, |driver| driver.save_new(revision, restored, HotFolderCapabilityInputs::empty()), window, cx);
+        cx.notify();
+    }
+
     fn rule_action(&mut self, receipt: Receipt, revision: u64, id: RuleId, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.preview.is_some() || self.editor.is_some() || window.has_active_dialog(cx) { return; }
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.preview.is_some() || self.editor.is_some() || self.delete_confirmation.is_some() || window.has_active_dialog(cx) { return; }
         if !self.snapshot.as_ref().is_some_and(|s| s.revision == revision && !s.is_write_blocked() && s.rules.iter().any(|r| r.id == id && r.enabled == enabled)) { return; }
         self.generation = self.generation.wrapping_add(1);
         self.notice = None;
@@ -515,14 +650,14 @@ impl HotFolderView {
     }
 
     fn resume(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || !self.paused || self.pending.is_some() || self.snapshot.is_none() || window.has_active_dialog(cx) { return; }
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || !self.paused || self.pending.is_some() || self.editor.is_some() || self.preview.is_some() || self.delete_confirmation.is_some() || self.snapshot.is_none() || window.has_active_dialog(cx) { return; }
         self.generation = self.generation.wrapping_add(1);
         self.control(ControlKind::Resume, |driver| driver.resume(HotFolderCapabilityInputs::empty()), window, cx);
         cx.notify();
     }
 
     fn pause(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.paused || self.pending.is_some() || self.snapshot.is_none() || window.has_active_dialog(cx) { return; }
+        if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.paused || self.pending.is_some() || self.editor.is_some() || self.preview.is_some() || self.delete_confirmation.is_some() || self.snapshot.is_none() || window.has_active_dialog(cx) { return; }
         self.generation = self.generation.wrapping_add(1);
         self.control(ControlKind::Pause, |driver| driver.pause(), window, cx);
         cx.notify();
@@ -653,6 +788,20 @@ impl Render for HotFolderView {
                     .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
                     .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
         }
+        if let Some(confirmation) = &self.delete_confirmation {
+            let receipt = self.receipt();
+            let can_confirm = self.snapshot.as_ref().and_then(|s| reviewed_delete(confirmation, receipt, s, true)).is_some();
+            let confirm = Button::new("hotfolder-confirm-delete").small().label("Confirm Delete")
+                .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, true, window, cx)));
+            return body
+                .child(Label::new(format!("Delete rule {:?}?", confirmation.name)))
+                .child(Label::new("Only the rule will be deleted. Watched files are untouched."))
+                .when(!can_confirm, |body| body.child(Label::new("Cancel and reload to review the current rules.")))
+                .child(div().flex().gap_1()
+                    .when(can_confirm, |row| row.child(confirm))
+                    .child(Button::new("hotfolder-cancel-delete").small().label("Cancel")
+                        .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, false, window, cx)))));
+        }
         if self.editor.is_none() {
             let mut bar = div().flex().gap_1().flex_shrink_0();
             if self.paused && self.snapshot.is_some() {
@@ -669,6 +818,15 @@ impl Render for HotFolderView {
             {
                 bar = bar.child(self.button("hotfolder-new", "New Rule", Intent::New, cx));
             }
+            if let (Some(rule), Some(snapshot)) = (&self.last_deleted, &self.snapshot)
+                && !snapshot.is_write_blocked() && !snapshot.rules.iter().any(|r| r.id == rule.id)
+            {
+                let receipt = self.receipt();
+                let revision = snapshot.revision;
+                let id = rule.id.clone();
+                bar = bar.child(Button::new("hotfolder-undo-delete").small().label("Undo Delete")
+                    .on_click(cx.listener(move |view, _, window, cx| view.undo_delete(receipt, revision, id.clone(), window, cx))));
+            }
             body = body.child(bar.child(self.button(
                 "hotfolder-reload",
                 "Reload",
@@ -676,15 +834,6 @@ impl Render for HotFolderView {
                 cx,
             )));
         }
-        let Some(snapshot) = &self.snapshot else {
-            return body;
-        };
-        body = body.child(Label::new(format!(
-            "Rules: {} · quarantined rows: {} · revision {}",
-            snapshot.rules.len(),
-            snapshot.quarantined_rows.len(),
-            snapshot.revision
-        )));
         if let Some(editor) = &self.editor {
             let watched = div()
                 .flex()
@@ -718,18 +867,26 @@ impl Render for HotFolderView {
                         .child(Input::new(field).aria_label(label)),
                 )
             };
-            return body
-                .child(Label::new("New disabled rule"))
+            let stale = self.snapshot.as_ref().is_none_or(|s| s.revision != editor.expected_revision || s.is_write_blocked());
+            let mut form = body
+                .child(Label::new(if editor.mode == EditorMode::New { "New disabled rule" } else { "Edit rule · saving disables it" }))
                 .child(input(&editor.name, "Rule name"))
                 .child(row("Watched directory", watched))
-                .child(row("Trigger", Label::new("New file")))
-                .child(row(
-                    "Scope",
-                    Label::new("Direct children · temporary files skipped"),
-                ))
-                .child(row("Action", Label::new("Rename")))
-                .child(input(&editor.prefix, "Rename prefix"))
-                .child(input(&editor.suffix, "Rename suffix"))
+                .child(row("Trigger", Label::new(match editor.rule.trigger { RuleTrigger::NewFile => "New file", RuleTrigger::ModifiedFile => "Modified file" })))
+                .child(row("Scope", Label::new(format!("{} · {} · {}", if editor.rule.include_subfolders { "Root and subfolders" } else { "Direct children" }, if editor.rule.include_temporary_files { "temporary files included" } else { "temporary files skipped" }, editor.rule.action.kind_name()))));
+            if matches!(editor.rule.action, RuleAction::Rename { .. }) {
+                form = form.child(input(&editor.prefix, "Rename prefix")).child(input(&editor.suffix, "Rename suffix"));
+            } else {
+                form = form.child(row("Action", Label::new(match &editor.rule.action {
+                    RuleAction::Copy { destination } | RuleAction::Move { destination } => format!("{} → {}", editor.rule.action.kind_name(), destination.display()),
+                    _ => editor.rule.action.kind_name().to_owned(),
+                })));
+            }
+            if stale {
+                form = form.child(Label::new("Stored rules changed or are unavailable. Reload and reopen the rule before saving."))
+                    .child(self.button("hotfolder-editor-reload", "Reload", Intent::Reload, cx));
+            }
+            return form
                 .child(
                     div()
                         .flex()
@@ -744,6 +901,14 @@ impl Render for HotFolderView {
                         ))
                         .child(self.button("hotfolder-cancel", "Cancel Draft", Intent::Cancel, cx)),
                 );
+        }
+        let Some(snapshot) = &self.snapshot else { return body; };
+        body = body.child(Label::new(format!(
+            "Rules: {} · quarantined rows: {} · revision {}",
+            snapshot.rules.len(), snapshot.quarantined_rows.len(), snapshot.revision
+        )));
+        if let Some(reason) = snapshot.write_block_reason() {
+            body = body.child(Label::new(format!("Rules are read-only: {reason}")));
         }
         if snapshot.rules.is_empty() {
             body = body.child(Label::new(
@@ -763,8 +928,15 @@ impl Render for HotFolderView {
                         let revision = snapshot.revision;
                         let id = rule.id.clone();
                         let enabled = rule.enabled;
-                        div().child(rule_row(rule)).child(Button::new(SharedString::from(format!("hotfolder-toggle-{}", rule.id.as_str()))).small().label(if enabled { "Disable" } else { "Enable" })
-                            .on_click(cx.listener(move |view, _, window, cx| view.rule_action(receipt, revision, id.clone(), enabled, window, cx))))
+                        let edit_id = id.clone();
+                        let delete_id = id.clone();
+                        div().child(rule_row(rule)).child(div().flex().gap_1()
+                            .child(Button::new(SharedString::from(format!("hotfolder-toggle-{}", rule.id.as_str()))).small().label(if enabled { "Disable" } else { "Enable" })
+                                .on_click(cx.listener(move |view, _, window, cx| view.rule_action(receipt, revision, id.clone(), enabled, window, cx))))
+                            .child(Button::new(SharedString::from(format!("hotfolder-edit-{}", rule.id.as_str()))).small().label("Edit")
+                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, edit_id.clone(), true, window, cx))))
+                            .child(Button::new(SharedString::from(format!("hotfolder-delete-{}", rule.id.as_str()))).small().label("Delete")
+                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, delete_id.clone(), false, window, cx)))))
                     })),
             );
         }
@@ -793,7 +965,10 @@ impl RootWindow {
         let epoch = self.search_command_epoch;
         let query = self.query.read(cx).value().to_string();
         if self.hotfolder_control_pending.is_some()
-            || self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).pending.is_some())
+            || self.hotfolder_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.pending.is_some() || view.editor.is_some() || view.preview.is_some() || view.delete_confirmation.is_some()
+            })
         {
             self.hotfolder_control_notice = Some((epoch, query, "Hot Folder is waiting for a control request.".into()));
             cx.notify();
@@ -943,7 +1118,7 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.hotfolder_view {
-            if view.read(cx).pending.is_some() || view.read(cx).preview.is_some() {
+            if view.read(cx).pending.is_some() || view.read(cx).preview.is_some() || view.read(cx).delete_confirmation.is_some() {
                 return;
             }
             view.update(cx, |view, cx| {
@@ -965,9 +1140,15 @@ impl RootWindow {
         let Some(owner) = self.hotfolder_view.clone() else {
             return false;
         };
-        let view = owner.read(cx);
-        let mount = view.mount;
-        if !view.owns_focus(window, cx)
+        let (mount, owns_focus, cancel_receipt) = {
+            let view = owner.read(cx);
+            (
+                view.mount,
+                view.owns_focus(window, cx),
+                (view.delete_confirmation.is_some() && view.pending.is_none()).then(|| view.receipt()),
+            )
+        };
+        if !owns_focus
             || !self.floating_workspace_mount_is_current(KEY, mount, cx)
             || window.has_active_dialog(cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -976,7 +1157,13 @@ impl RootWindow {
         }
         if !held {
             self.pane_escape_latched = true;
-            self.close_hotfolder_view(mount, window, cx);
+            if let Some(receipt) = cancel_receipt {
+                owner.update(cx, |view, cx| {
+                    view.cancel_delete(receipt, cx);
+                });
+            } else {
+                self.close_hotfolder_view(mount, window, cx);
+            }
         }
         true
     }
@@ -1377,6 +1564,98 @@ mod tests {
         wait(&driver, retired).unwrap();
         for _ in 0..64 { wait(&driver, driver.ensure_loaded().unwrap()).unwrap(); }
         assert!(matches!(driver.request_status(retired).unwrap(), HotFolderRequestStatus::OutcomeUnavailable(_)));
+        assert_eq!(std::fs::read(witness).unwrap(), b"unchanged");
+        driver.shutdown_and_reap();
+        driver.join_reaper().unwrap();
+    }
+
+    #[test]
+    fn edit_delete_undo_preserve_rule_data_and_require_current_receipts() {
+        use super::{DeleteConfirmation, MountIdentity, Receipt, edited_rule, reviewed_delete,
+            HotFolderCapabilityInputs, HotFolderRuntimeDriver, NativeActions, StrongActionConfirmation};
+        use multi_launcher::hotfolder::{InclusiveU64Range, RuleTrigger};
+        use std::{sync::Arc, time::{Duration, Instant}};
+        fn wait(driver: &HotFolderRuntimeDriver, id: u64) -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(ack) = driver.snapshot().acknowledgements.iter().find(|ack| ack.request_id == id) {
+                    return ack.result.clone();
+                }
+                assert!(Instant::now() < deadline, "Hot Folder request timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let store = HotFolderRulesStore::new(&root);
+        let raw = serde_json::json!({"action":{"kind":"future","payload":[8,9]}});
+        let document = serde_json::json!({"format_version":HOT_FOLDER_RULES_FORMAT_VERSION,"revision":3,"rules":[raw],"quarantined_rows":[]});
+        std::fs::write(store.path(), serde_json::to_vec(&document).unwrap()).unwrap();
+        let mut rule = fixture(temp.path());
+        std::fs::create_dir(&rule.watched_root).unwrap();
+        let witness = rule.watched_root.join("witness.txt");
+        std::fs::write(&witness, b"unchanged").unwrap();
+        rule.trigger = RuleTrigger::ModifiedFile;
+        rule.filter.extensions = vec!["txt".into()];
+        rule.include_subfolders = true;
+        rule.include_temporary_files = true;
+        rule.settle.sample_interval_ms = 300;
+        let mut driver = HotFolderRuntimeDriver::new(root, Arc::new(NativeActions));
+        let inputs = HotFolderCapabilityInputs::empty;
+        wait(&driver, driver.start(inputs()).unwrap()).unwrap();
+        wait(&driver, driver.save_new(3, rule.clone(), inputs()).unwrap()).unwrap();
+        let preview_id = driver.prepare_enable(4, rule.id.clone(), inputs()).unwrap();
+        wait(&driver, preview_id).unwrap();
+        let preview = driver.snapshot().enable_previews.into_iter().find(|p| p.request_id == preview_id).unwrap();
+        let confirmation = StrongActionConfirmation::from_explicit_confirmation(rule.id.clone(), preview.resulting_revision, preview.fingerprint);
+        wait(&driver, driver.confirm_enable(preview_id, confirmation, inputs()).unwrap()).unwrap();
+        let enabled = driver.snapshot().store.unwrap().rules.into_iter().find(|r| r.id == rule.id).unwrap();
+        assert!(enabled.enabled);
+        let revision = driver.snapshot().store.unwrap().revision;
+        let edited = edited_rule(enabled.clone(), "Edited".into(), Some(("new-".into(), "suffix".into())));
+        assert!(!edited.enabled);
+        wait(&driver, driver.save_edit(revision, edited.clone(), inputs()).unwrap()).unwrap();
+        assert!(wait(&driver, driver.save_edit(revision, edited.clone(), inputs()).unwrap()).is_err());
+        let snapshot = driver.snapshot().store.unwrap();
+        assert_eq!(snapshot.rules, vec![edited.clone()]);
+        assert_eq!(edited.id, enabled.id);
+        assert_eq!(edited.filter, enabled.filter);
+        assert!(edited.conditions == enabled.conditions);
+        assert_eq!(edited.settle, enabled.settle);
+        assert_eq!(edited.trigger, enabled.trigger);
+        assert_eq!(snapshot.quarantined_rows[0].raw, raw);
+        let mut non_rename = edited.clone();
+        non_rename.action = RuleAction::Copy { destination: temp.path().join("destination") };
+        non_rename.conditions.size_bytes = Some(InclusiveU64Range { min: Some(1), max: None });
+        let preserved = edited_rule(non_rename.clone(), "Copy".into(), Some(("ignored".into(), "".into())));
+        assert!(preserved.action == non_rename.action);
+        assert!(preserved.conditions == non_rename.conditions);
+        wait(&driver, driver.save_edit(snapshot.revision, preserved.clone(), inputs()).unwrap()).unwrap();
+        let snapshot = driver.snapshot().store.unwrap();
+        let receipt = Receipt { mount: MountIdentity { generation: 1, session_epoch: 1 }, generation: 7 };
+        let review = DeleteConfirmation { receipt, revision: snapshot.revision, id: rule.id.clone(), name: preserved.name.clone() };
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(reviewed_delete(&review, receipt, &snapshot, false).is_none());
+        assert!(reviewed_delete(&review, Receipt { generation: 8, ..receipt }, &snapshot, true).is_none());
+        assert!(reviewed_delete(&review, Receipt { mount: MountIdentity { generation: 2, session_epoch: 2 }, ..receipt }, &snapshot, true).is_none());
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        assert!(reviewed_delete(&review, receipt, &snapshot, true).is_some());
+        assert!(wait(&driver, driver.delete(revision, rule.id.clone(), inputs()).unwrap()).is_err());
+        wait(&driver, driver.delete(snapshot.revision, rule.id.clone(), inputs()).unwrap()).unwrap();
+        let deleted = driver.snapshot().store.unwrap();
+        assert!(reviewed_delete(&review, receipt, &deleted, true).is_none());
+        assert!(deleted.rules.is_empty());
+        assert_eq!(deleted.quarantined_rows[0].raw, raw);
+        wait(&driver, driver.save_new(deleted.revision, preserved.clone(), inputs()).unwrap()).unwrap();
+        let restored = driver.snapshot().store.unwrap();
+        assert!(!restored.rules[0].enabled);
+        assert!(wait(&driver, driver.save_new(restored.revision, preserved, inputs()).unwrap()).is_err());
+        let original = std::fs::read(store.path()).unwrap();
+        std::fs::write(store.path(), b"invalid document").unwrap();
+        assert!(wait(&driver, driver.reload(inputs()).unwrap()).is_err());
+        assert!(wait(&driver, driver.delete(restored.revision, rule.id, inputs()).unwrap()).is_err());
+        assert_eq!(std::fs::read(store.path()).unwrap(), b"invalid document");
+        std::fs::write(store.path(), original).unwrap();
         assert_eq!(std::fs::read(witness).unwrap(), b"unchanged");
         driver.shutdown_and_reap();
         driver.join_reaper().unwrap();
