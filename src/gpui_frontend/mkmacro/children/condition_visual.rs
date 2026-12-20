@@ -160,4 +160,52 @@ mod tests {
         fields[11] = "256".into();
         assert!(draft.compose(&fields.iter().map(String::as_str).collect::<Vec<_>>(), true).is_err());
     }
+
+    #[::core::prelude::v1::test]
+    fn nested_visual_picker_values_preserve_other_condition_data() {
+        use multi_launcher::mkmacro::{MkCoordinateTarget, MkPoint};
+        let original = MkCondition::ImageSearch {
+            search: MkImageSearchCondition {
+                image: MkImageRef::new("reference.png").unwrap(),
+                region: SearchRegion::Window { matcher: MkWindowMatcher {
+                    process: Some("old.exe".into()), ..Default::default()
+                } },
+                tolerance: 42, alpha: AlphaPolicy::Ignore, return_point: ReturnPoint::TopLeft,
+            },
+            found: false,
+        };
+        let draft = Draft::from_condition(original).unwrap();
+        let mut values = draft.values();
+        values[4] = "Rectangle".into();
+        for (field, value) in values[..4].iter_mut().zip(["-30", "12", "200", "100"]) {
+            *field = value.into();
+        }
+        let rectangle = draft.compose(&values.iter().map(String::as_str).collect::<Vec<_>>(), false).unwrap();
+        let MkCondition::ImageSearch { search, found } = rectangle else { panic!("image required") };
+        assert!(!found);
+        assert_eq!(search.region, SearchRegion::Rectangle {
+            rect: multi_launcher::mkmacro::ScreenRect::new(-30, 12, 200, 100)
+        });
+        assert_eq!(search.tolerance, 42);
+        assert_eq!(search.alpha, AlphaPolicy::Ignore);
+        assert_eq!(search.return_point, ReturnPoint::TopLeft);
+
+        let pixel = Draft::from_condition(MkCondition::PixelResult {
+            target: MkCoordinateTarget::WindowClient { matcher: MkWindowMatcher {
+                process: Some("app.exe".into()), ..Default::default()
+            }, point: MkPoint { x: 1, y: 2 } },
+            color: "#123456".into(), tolerance: 8,
+        }).unwrap();
+        let mut values = pixel.values();
+        values[0] = "-5".into();
+        values[1] = "9".into();
+        values[7] = "#ABCDEF".into();
+        let rebuilt = pixel.compose(&values.iter().map(String::as_str).collect::<Vec<_>>(), true).unwrap();
+        assert_eq!(rebuilt, MkCondition::PixelResult {
+            target: MkCoordinateTarget::WindowClient { matcher: MkWindowMatcher {
+                process: Some("app.exe".into()), ..Default::default()
+            }, point: MkPoint { x: -5, y: 9 } },
+            color: "#ABCDEF".into(), tolerance: 8,
+        });
+    }
 }

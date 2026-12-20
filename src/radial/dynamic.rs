@@ -247,6 +247,53 @@ pub struct DynamicSnapshots {
     pub launcher_results: Vec<DynamicCandidate>,
 }
 
+pub fn dynamic_candidate(entry: &crate::universal_actions::ResolvedActionTarget) -> DynamicCandidate {
+    let stable = entry.target.persistent_ref();
+    let action_id = match entry.target {
+        crate::universal_actions::ActionTarget::Window { .. } => {
+            crate::universal_actions::action_ids::WINDOW_ACTIVATE
+        }
+        crate::universal_actions::ActionTarget::ClipboardEntry { .. } => {
+            crate::universal_actions::action_ids::RESULT_EXECUTE
+        }
+        crate::universal_actions::ActionTarget::MkMacro { .. } => {
+            crate::universal_actions::action_ids::MKMACRO_RUN
+        }
+        crate::universal_actions::ActionTarget::Note { .. } => {
+            crate::universal_actions::action_ids::RESULT_EXECUTE
+        }
+        _ => crate::universal_actions::action_ids::RESULT_EXECUTE,
+    };
+    DynamicCandidate {
+        stable_id: format!(
+            "{:?}",
+            stable.as_ref().unwrap_or(
+                &crate::universal_actions::PersistableActionTargetRef::LegacyAction {
+                    action: entry.selected_action.clone()
+                }
+            )
+        ),
+        label: entry.selected_action.label.clone(),
+        action: stable.clone().map(|target| {
+            crate::universal_actions::PersistedUniversalActionRef {
+                target: Some(target),
+                action_id: action_id.clone(),
+            }
+        }),
+        runtime_action: stable.is_none().then(|| {
+            (
+                entry.target.clone(),
+                entry.selected_action.clone(),
+                action_id,
+            )
+        }),
+        runtime_identity: None,
+        unavailable_reason: None,
+        history_query: None,
+        kind: FrozenEntryKind::Action,
+    }
+}
+
 impl DynamicSnapshots {
     pub fn freeze(
         &self,

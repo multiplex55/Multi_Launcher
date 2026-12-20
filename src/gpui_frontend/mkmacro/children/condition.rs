@@ -1,4 +1,5 @@
 use super::*;
+use super::super::action_draft::ClickTarget;
 #[path = "condition_visual.rs"]
 mod visual;
 use multi_launcher::mkmacro::{
@@ -36,6 +37,8 @@ enum NodeKind {
         draft: visual::Draft,
         fields: Vec<Entity<InputState>>,
         found: bool,
+        revision: Rc<std::cell::Cell<u64>>,
+        _observers: Vec<Subscription>,
     },
     Retained(MkCondition),
 }
@@ -352,6 +355,21 @@ fn observe_matcher(
     })
 }
 
+fn observe_visual(
+    fields: &[Entity<InputState>], revision: &Rc<std::cell::Cell<u64>>,
+    window: &mut Window, cx: &mut Context<Pane>,
+) -> Vec<Subscription> {
+    fields.iter().map(|field| {
+        let revision = revision.clone();
+        cx.subscribe_in(field, window, move |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                revision.set(revision.get().wrapping_add(1));
+                cx.notify();
+            }
+        })
+    }).collect()
+}
+
 impl Node {
     fn new(
         condition: MkCondition,
@@ -402,8 +420,10 @@ impl Node {
 
     fn visual_kind(condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
         let Some(draft) = visual::Draft::from_condition(condition) else { unreachable!("visual condition required") };
-        let fields = draft.values().into_iter().map(|value| input(value, window, cx)).collect();
-        NodeKind::Visual { draft, fields, found }
+        let fields: Vec<_> = draft.values().into_iter().map(|value| input(value, window, cx)).collect();
+        let revision = Rc::new(std::cell::Cell::new(0_u64));
+        let observers = observe_visual(&fields, &revision, window, cx);
+        NodeKind::Visual { draft, fields, found, revision, _observers: observers }
     }
 
     fn window_kind(
@@ -519,10 +539,12 @@ impl Node {
                 *field = adopted;
             }
             *_observers = observe_matcher(self.id, fields, window, cx);
-        } else if let NodeKind::Visual { fields, .. } = &mut self.kind {
+        } else if let NodeKind::Visual { fields, revision, _observers, .. } = &mut self.kind {
             for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
                 *field = adopted;
             }
+            revision.set(revision.get().wrapping_add(1));
+            *_observers = observe_visual(fields, revision, window, cx);
         }
         for child in self.children_mut() {
             child.adopt_inputs(inputs, window, cx);
@@ -547,7 +569,7 @@ impl Node {
                 condition: Box::new(child.compose(cx)?),
             }),
             NodeKind::Retained(condition) => Ok(condition.clone()),
-            NodeKind::Visual { draft, fields, found } => {
+            NodeKind::Visual { draft, fields, found, .. } => {
                 let values = fields.iter().map(|field| read_input(field, cx)).collect::<Result<Vec<_>, _>>()?;
                 let values = values.iter().map(String::as_str).collect::<Vec<_>>();
                 validate_leaf(draft.compose(&values, *found).map_err(str::to_owned)?)
@@ -666,6 +688,111 @@ pub(super) struct WindowTarget {
     offer: CatalogOffer,
 }
 
+// A picker owns one visual leaf and the complete authored field snapshot.
+// Node IDs are never reused within a tree. Field identity also fences rebuilds.
+#[derive(Clone)]
+pub(super) struct VisualTarget {
+    route: Route,
+    fields: Vec<(Entity<InputState>, String)>,
+    kind: VisualPickerKind,
+    revision: Rc<std::cell::Cell<u64>>,
+    issued_revision: u64,
+    visibility_revision: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisualPickerKind { Region, Window, Point, Color }
+
+fn visual_picker_field_range(
+    kind: VisualPickerKind, pixel_target: Option<ClickTarget>, region_mode: &str,
+) -> Option<std::ops::Range<usize>> {
+    match (kind, pixel_target, region_mode) {
+        (VisualPickerKind::Region, None, "Rectangle") => Some(0..4),
+        (VisualPickerKind::Window, None, "Window" | "Client Area") => Some(6..10),
+        (VisualPickerKind::Window, Some(ClickTarget::MatchedWindow), _) => Some(3..7),
+        (VisualPickerKind::Point, Some(ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), _) => Some(0..2),
+        (VisualPickerKind::Color, Some(ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), _) => Some(7..8),
+        _ => None,
+    }
+}
+
+fn visual_picker_revision_current(
+    issued: &Rc<std::cell::Cell<u64>>, issued_revision: u64,
+    current: &Rc<std::cell::Cell<u64>>, issued_visibility: Option<u64>, current_visibility: Option<u64>,
+) -> bool {
+    Rc::ptr_eq(issued, current) && current.get() == issued_revision
+        && issued_visibility.is_some() && issued_visibility == current_visibility
+}
+
+impl VisualTarget {
+    fn capture(pane: &Pane, route: &Route, fields: &[Entity<InputState>], kind: VisualPickerKind,
+        revision: &Rc<std::cell::Cell<u64>>, cx: &App) -> Self {
+        Self {
+            route: route.clone(),
+            fields: fields.iter().map(|field| (field.clone(), field.read(cx).value().to_string())).collect(),
+            kind,
+            revision: revision.clone(),
+            issued_revision: revision.get(),
+            visibility_revision: pane.root.upgrade().and_then(|root| {
+                let root = root.read(cx);
+                (!root.restart_admission.is_fenced()).then(|| root.root_visibility.request_revision.load(
+                    std::sync::atomic::Ordering::Acquire))
+            }),
+        }
+    }
+
+    fn leaf<'a>(&self, pane: &'a Pane, cx: &App) -> Option<(&'a visual::Draft, &'a [Entity<InputState>])> {
+        let root = pane.root.upgrade()?;
+        let root = root.read(cx);
+        if root.restart_admission.is_fenced() || self.visibility_revision != Some(
+            root.root_visibility.request_revision.load(std::sync::atomic::Ordering::Acquire))
+        { return None; }
+        let editor = pane.editor.as_ref()?;
+        let node = self.route.resolve(&editor.condition.as_ref()?.root, &pane.mount,
+            pane.receipt, editor.comment.entity_id())?;
+        let NodeKind::Visual { draft, fields, revision, .. } = &node.kind else { return None; };
+        if !visual_picker_revision_current(&self.revision, self.issued_revision, revision,
+            self.visibility_revision, Some(root.root_visibility.request_revision.load(std::sync::atomic::Ordering::Acquire)))
+        { return None; }
+        if (matches!(self.kind, VisualPickerKind::Point | VisualPickerKind::Color) && !draft.is_pixel())
+            || (self.kind == VisualPickerKind::Region && draft.is_pixel())
+        {
+            return None;
+        }
+        if fields.len() != self.fields.len() || !fields.iter().zip(&self.fields).all(|(field, (issued, value))| {
+            field == issued && field.read(cx).value().as_str() == value && !field.read(cx).has_active_composition()
+        }) {
+            return None;
+        }
+        Some((draft, fields))
+    }
+
+    pub(super) fn picker_fields<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a [Entity<InputState>]> {
+        let (draft, fields) = self.leaf(pane, cx)?;
+        if self.kind == VisualPickerKind::Window { return None; }
+        let mode = if draft.is_pixel() { String::new() } else { fields.get(4)?.read(cx).value().to_string() };
+        fields.get(visual_picker_field_range(self.kind, draft.target(), &mode)?)
+    }
+
+    pub(super) fn window_fields<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a [Entity<InputState>]> {
+        let (draft, fields) = self.leaf(pane, cx)?;
+        if self.kind != VisualPickerKind::Window { return None; }
+        let mode = if draft.is_pixel() { String::new() } else { fields.get(4)?.read(cx).value().to_string() };
+        fields.get(visual_picker_field_range(self.kind, draft.target(), &mode)?)
+    }
+
+    pub(super) fn kind(&self) -> VisualPickerKind { self.kind }
+
+    pub(super) fn position_target(&self, pane: &Pane, cx: &App) -> Option<ClickTarget> {
+        self.picker_fields(pane, cx)?;
+        self.leaf(pane, cx)?.0.target()
+    }
+
+    pub(super) fn all_fields<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a [Entity<InputState>]> {
+        self.leaf(pane, cx).map(|(_, fields)| fields)
+    }
+}
+
 impl WindowTarget {
     pub(super) fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>; 4]> {
         let editor = pane.editor.as_ref()?;
@@ -721,7 +848,7 @@ enum Edit {
 impl Pane {
     fn condition_visual_fields(
         &self, draft: &visual::Draft, fields: &[Entity<InputState>], found: bool,
-        route: &Route, enabled: bool, cx: &mut Context<Self>,
+        revision: &Rc<std::cell::Cell<u64>>, route: &Route, enabled: bool, cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::super::action_draft::ClickTarget;
         let fill = appearance::to_hsla(appearance::current(cx).palette.window_surface);
@@ -751,6 +878,25 @@ impl Pane {
                     for (index, label) in [(3, "Executable"), (4, "Title contains"), (5, "Title regex"), (6, "Class")] {
                         panel = panel.child(field(index, label));
                     }
+                    let picker = VisualTarget::capture(self, route, fields, VisualPickerKind::Window, revision, cx);
+                    panel = panel.child(Button::new(("condition-pixel-window-picker", route.node))
+                        .label("Choose Window…").small().disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.open_condition_visual_window_picker(picker.clone(), window, cx);
+                        })));
+                }
+                for (kind, label) in [
+                    (VisualPickerKind::Point, "Pick Position"),
+                    (VisualPickerKind::Color, "Pick Color"),
+                ] {
+                    let picker = VisualTarget::capture(self, route, fields, kind, revision, cx);
+                    panel = panel.child(Button::new(("condition-pixel-picker", kind as u64))
+                        .label(label).small().disabled(!enabled || !cfg!(windows))
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if picker.picker_fields(pane, cx).is_some() {
+                                pane.start_condition_position_picker(picker.clone(), window, cx);
+                            }
+                        })));
                 }
             }
             return panel.child(field(7, "Color (#RRGGBB)")).child(field(8, "Tolerance (0–255)")).into_any_element();
@@ -763,11 +909,23 @@ impl Pane {
                 for (index, label) in [(0, "X"), (1, "Y"), (2, "Width"), (3, "Height")] {
                     panel = panel.child(field(index, label));
                 }
+                let picker = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
+                panel = panel.child(Button::new(("condition-region-picker", route.node))
+                    .label("Select Region…").small().disabled(!enabled || !cfg!(windows))
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.begin_condition_region_picker(picker.clone(), window, cx);
+                    })));
             }
             "Window" | "Client Area" => {
                 for (index, label) in [(6, "Executable"), (7, "Title contains"), (8, "Title regex"), (9, "Class")] {
                     panel = panel.child(field(index, label));
                 }
+                let picker = VisualTarget::capture(self, route, fields, VisualPickerKind::Window, revision, cx);
+                panel = panel.child(Button::new(("condition-visual-window-picker", route.node))
+                    .label("Choose Window…").small().disabled(!enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.open_condition_visual_window_picker(picker.clone(), window, cx);
+                    })));
             }
             _ => {}
         }
@@ -922,14 +1080,16 @@ impl Pane {
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
             }
             Edit::VisualFound { field, expected, selected } => {
-                let NodeKind::Visual { fields, found, draft } = &mut node.kind else { return; };
+                let NodeKind::Visual { fields, found, draft, revision, .. } = &mut node.kind else { return; };
                 if draft.is_pixel() || fields[0].entity_id() != field || *found != expected { return; }
                 *found = selected;
+                revision.set(revision.get().wrapping_add(1));
             }
             Edit::VisualTarget { field, expected, selected } => {
-                let NodeKind::Visual { fields, draft, .. } = &mut node.kind else { return; };
+                let NodeKind::Visual { fields, draft, revision, .. } = &mut node.kind else { return; };
                 if fields[0].entity_id() != field || draft.target() != Some(expected) { return; }
                 draft.select_target(selected);
+                revision.set(revision.get().wrapping_add(1));
             }
         }
         editor.error = None;
@@ -1017,8 +1177,8 @@ impl Pane {
                 ));
         }
         match &node.kind {
-            NodeKind::Visual { draft: visual, fields, found } => {
-                panel = panel.child(self.condition_visual_fields(visual, fields, *found, &route, enabled, cx));
+            NodeKind::Visual { draft: visual, fields, found, revision, .. } => {
+                panel = panel.child(self.condition_visual_fields(visual, fields, *found, revision, &route, enabled, cx));
             }
             NodeKind::Window { fields, empty, .. } => {
                 for (label, field) in ["Executable", "Title contains", "Title regex", "Class"]
@@ -1261,6 +1421,59 @@ fn visual_image_offer_current(
 ) -> bool {
     offered_mount.is_current() && offered_mount.matches(current_mount)
         && Rc::ptr_eq(offered_generation, current_generation)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_picker_receipt_rejects_replaced_edited_or_fenced_leaf() {
+    let revision = Rc::new(std::cell::Cell::new(4));
+    assert!(visual_picker_revision_current(&revision, 4, &revision, Some(9), Some(9)));
+    assert!(!visual_picker_revision_current(&revision, 4, &Rc::new(std::cell::Cell::new(4)), Some(9), Some(9)));
+    assert!(!visual_picker_revision_current(&revision, 4, &revision, Some(9), Some(10)));
+    assert!(!visual_picker_revision_current(&revision, 4, &revision, None, None));
+    revision.set(5);
+    assert!(!visual_picker_revision_current(&revision, 4, &revision, Some(9), Some(9)));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn nested_pixel_picker_uses_typed_target_and_rejects_changed_mode() {
+    use multi_launcher::mkmacro::{MkCoordinateTarget, MkPoint};
+    let mut draft = visual::Draft::from_condition(MkCondition::PixelResult {
+        target: MkCoordinateTarget::WindowClient {
+            matcher: MkWindowMatcher { process: Some("app.exe".into()), ..Default::default() },
+            point: MkPoint { x: -17, y: 42 },
+        },
+        color: "#123456".into(), tolerance: 8,
+    }).unwrap();
+    let fields = draft.values();
+    assert_eq!(fields[0], "-17");
+    assert_eq!(fields[3], "app.exe");
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Point, draft.target(), ""), Some(0..2));
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Color, draft.target(), ""), Some(7..8));
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Window, draft.target(), ""), Some(3..7));
+    draft.select_target(ClickTarget::Screen);
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Window, draft.target(), ""), None);
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Region, draft.target(), "Rectangle"), None);
+    assert_eq!(visual_picker_field_range(VisualPickerKind::Window, None, "Rectangle"), None);
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_picker_route_survives_sibling_edits_and_retires_removed_subtree() {
+    let owner = utility_mount::MountOwner::default();
+    let mount = owner.attach();
+    let receipt = Receipt::Manager { macro_id: 41, origin: Child::Editor { editor: 1, step: Some(51) } };
+    let draft = EntityId::from(7);
+    let route = Route { node: 5, mount: mount.clone(), receipt, draft };
+    let leaf = |id| Node { id, kind: NodeKind::All(vec![]) };
+    let mut root = Node { id: 1, kind: NodeKind::All(vec![
+        leaf(2), Node { id: 3, kind: NodeKind::Not(Box::new(leaf(5))) },
+    ]) };
+    assert!(root.remove_child(2));
+    assert_eq!(route.resolve(&root, &mount, receipt, draft).unwrap().id, 5);
+    *root.find_mut(3).unwrap() = leaf(6);
+    assert!(route.resolve(&root, &mount, receipt, draft).is_none());
 }
 
 #[cfg(test)]

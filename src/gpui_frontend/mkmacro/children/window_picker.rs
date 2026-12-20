@@ -39,6 +39,7 @@ enum Phase {
 enum Slot {
     Position(position_picker::PositionSlot),
     Condition(condition::WindowTarget),
+    ConditionVisual(condition::VisualTarget),
     Launcher(launcher::Source),
     Window(action_draft::Kind),
     Visual(action_draft::Kind, bool),
@@ -67,6 +68,7 @@ fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
 impl Slot {
     fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>]> {
         match self {
+            Self::ConditionVisual(target) => target.window_fields(pane, app),
             Self::Visual(kind, client_area) => {
                 let editor = pane.editor.as_ref()?;
                 if !visual_slot_matches(*kind, &editor.payload, *client_area, editor.fields[4].read(app).value().as_str()) {
@@ -399,6 +401,12 @@ impl Pane {
         self.open_window_picker(Slot::Condition(target), window, cx);
     }
 
+    pub(super) fn open_condition_visual_window_picker(
+        &mut self, target: condition::VisualTarget, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.open_window_picker(Slot::ConditionVisual(target), window, cx);
+    }
+
     fn open_window_picker(
         &mut self,
         slot: Slot,
@@ -520,7 +528,7 @@ impl Picker {
                 }
             }),
         ];
-        if matches!(self.destination.slot, Slot::Condition(_) | Slot::Launcher(_) | Slot::Window(_) | Slot::Visual(..))
+        if matches!(self.destination.slot, Slot::Condition(_) | Slot::ConditionVisual(_) | Slot::Launcher(_) | Slot::Window(_) | Slot::Visual(..))
             && let Some(manager) = manager.upgrade()
         {
             self.parent_observers.push(cx.observe(&manager, |view, _, cx| {

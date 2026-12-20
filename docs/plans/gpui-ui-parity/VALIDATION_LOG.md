@@ -5562,3 +5562,11 @@ Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --l
 The same command with `-E 'test(retained_root_date_prepare_waits_for_acceptance_and_rechecks_calendar_owner)'` passed 1/1, exit 0, UUID `5f1d89f1-1111-48a7-a2ba-dfd1ff2fefa4`. Build 6m16s, execution 1.004s. The full union was not rerun after that correction.
 
 Elevated read-only inspection confirmed PID 28184 still running the exact stable executable. It was preserved. No native rebuild ran. Actual editor, native recurrence and window-picker interaction and visual acceptance remain pending. Coordinator acceptance remains pending.
+
+## Radial R2 bridge and nested condition pickers
+
+The initial focused build exited 101 before tests with E0425 at region.rs:561. The missing binding was corrected to self.host.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial::bindings) | test(radial::dynamic) | test(radial_actions) | test(gpui_frontend::invocation) | test(mkmacro::children::condition) | test(condition_visual) | test(position_picker) | test(window_picker) | test(mkmacro::children::region)'` passed 149/149 across three binaries, with 11378 skipped. Build took 6m16s, tests 10.738s, total 421829ms. Run `cb587dc2-3c15-40a1-91dd-b32027a2d2e4`, exit 0 with `VERIFY_EXIT=0`. Log `gpui-radial-bridge-picker-verification-fixed.log`.
+
+Static reviews cleared after corrections to KeepOpen ownership, restart admission, typed pixel targets and matcher field slices. The focused tests cover shared binding and handoff checks and nested picker ownership. Native, visual and formal acceptance remain pending. No native build or interaction ran.

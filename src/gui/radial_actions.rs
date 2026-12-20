@@ -1,8 +1,10 @@
 use crate::radial::bindings::RadialBindingResolver;
 use crate::radial::bindings::{
     BindingUnavailable, PreparedBinding, PreparedCell, RadialPrepareEnvelope, RadialPrepareReply,
-    prepare_deferred_binding, project_menu_frame_with_style,
+    project_menu_frame_with_style,
 };
+#[cfg(test)]
+use crate::radial::bindings::prepare_deferred_binding;
 use crate::radial::context::{CompiledContextRules, InvocationContext};
 use crate::radial::dynamic::{
     DeferredBindingKind, DynamicCandidate, DynamicSnapshots, DynamicSourceState,
@@ -2782,95 +2784,9 @@ fn prepare_dynamic_bindings(
     }
 }
 
-fn prepared_cell(
-    binding: &crate::radial::model::ActionBinding,
-    resolved: Result<PreparedBinding, BindingUnavailable>,
-    invocation: &InvocationContext,
-    after_action: crate::radial::model::AfterActionPolicy,
-    history_query: &str,
-) -> PreparedCell {
-    if let Some(deferred) = prepare_deferred_binding(binding) {
-        return PreparedCell {
-            binding: deferred.binding,
-            availability: deferred.availability,
-            requirement: deferred.requirement,
-            after_action,
-            history_query: history_query.to_owned(),
-        };
-    }
-    let frozen = freeze_action_binding(binding, invocation);
-    let resolved = resolved.and_then(PreparedBinding::ensure_available);
-    let unavailable = resolved
-        .as_ref()
-        .err()
-        .map(|reason| format!("{reason:?}"))
-        .or_else(|| frozen.as_ref().err().map(|reason| format!("{reason:?}")));
-    let is_available = unavailable.is_none();
-    PreparedCell {
-        binding: frozen.unwrap_or(FrozenBinding::Informational),
-        availability: unavailable.map_or(FrozenAvailability::Available, |reason| {
-            FrozenAvailability::Unavailable { reason }
-        }),
-        requirement: if is_available {
-            resolved
-                .as_ref()
-                .map_or(InteractionRequirement::None, |prepared| {
-                    prepared.requirement
-                })
-        } else {
-            InteractionRequirement::None
-        },
-        after_action,
-        history_query: history_query.to_owned(),
-    }
-}
-
-fn freeze_action_binding(
-    binding: &crate::radial::model::ActionBinding,
-    invocation: &InvocationContext,
-) -> Result<FrozenBinding, BindingUnavailable> {
-    match binding {
-        crate::radial::model::ActionBinding::Persisted { .. } => {
-            Ok(FrozenBinding::Stable(binding.clone()))
-        }
-        crate::radial::model::ActionBinding::LauncherQuery { .. }
-        | crate::radial::model::ActionBinding::ExactCommand { .. } => {
-            prepare_deferred_binding(binding)
-                .map(|deferred| deferred.binding)
-                .ok_or(BindingUnavailable::Informational)
-        }
-        crate::radial::model::ActionBinding::Contextual {
-            selector,
-            action_id,
-        } => {
-            let window = match selector {
-                crate::radial::model::TargetSelector::CapturedForeground => {
-                    invocation.foreground.as_ref()
-                }
-                crate::radial::model::TargetSelector::UnderPointer => {
-                    invocation.under_pointer.as_ref()
-                }
-                crate::radial::model::TargetSelector::LastExternal => {
-                    invocation.last_external.as_ref()
-                }
-            }
-            .ok_or_else(|| BindingUnavailable::ContextTargetMissing {
-                selector: selector.clone(),
-            })?;
-            Ok(FrozenBinding::Contextual {
-                selector: selector.clone(),
-                action_id: action_id.clone(),
-                identity: crate::window_catalog::WindowTargetIdentity {
-                    hwnd: window.hwnd,
-                    pid: window.pid,
-                    executable: window.process_name.clone(),
-                    process_path: window.process_path.clone(),
-                    class_name: window.class_name.clone(),
-                },
-            })
-        }
-    }
-}
+use crate::radial::bindings::prepared_cell;
+#[cfg(test)]
+use crate::radial::bindings::freeze_action_binding;
 
 fn finalize_alternates(
     frame: &mut crate::radial::bindings::PreparedMenuFrame,
@@ -3029,52 +2945,7 @@ fn effective_after_action(
     crate::radial::model::effective_after_action(document, menu, cell)
 }
 
-fn dynamic_candidate(entry: &crate::universal_actions::ResolvedActionTarget) -> DynamicCandidate {
-    let stable = entry.target.persistent_ref();
-    let action_id = match entry.target {
-        crate::universal_actions::ActionTarget::Window { .. } => {
-            crate::universal_actions::action_ids::WINDOW_ACTIVATE
-        }
-        crate::universal_actions::ActionTarget::ClipboardEntry { .. } => {
-            crate::universal_actions::action_ids::RESULT_EXECUTE
-        }
-        crate::universal_actions::ActionTarget::MkMacro { .. } => {
-            crate::universal_actions::action_ids::MKMACRO_RUN
-        }
-        crate::universal_actions::ActionTarget::Note { .. } => {
-            crate::universal_actions::action_ids::RESULT_EXECUTE
-        }
-        _ => crate::universal_actions::action_ids::RESULT_EXECUTE,
-    };
-    DynamicCandidate {
-        stable_id: format!(
-            "{:?}",
-            stable.as_ref().unwrap_or(
-                &crate::universal_actions::PersistableActionTargetRef::LegacyAction {
-                    action: entry.selected_action.clone()
-                }
-            )
-        ),
-        label: entry.selected_action.label.clone(),
-        action: stable.clone().map(|target| {
-            crate::universal_actions::PersistedUniversalActionRef {
-                target: Some(target),
-                action_id: action_id.clone(),
-            }
-        }),
-        runtime_action: stable.is_none().then(|| {
-            (
-                entry.target.clone(),
-                entry.selected_action.clone(),
-                action_id,
-            )
-        }),
-        runtime_identity: None,
-        unavailable_reason: None,
-        history_query: None,
-        kind: FrozenEntryKind::Action,
-    }
-}
+use crate::radial::dynamic::dynamic_candidate;
 
 fn dynamic_candidate_with_window_identity(
     entry: &crate::universal_actions::ResolvedActionTarget,

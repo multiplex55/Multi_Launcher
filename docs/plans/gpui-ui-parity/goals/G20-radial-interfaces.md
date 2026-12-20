@@ -85,3 +85,7 @@ Preserve draft guards when navigating or closing, the distinction between Apply 
 Actual tests include `layered_scene_preserves_frame_identity_and_frontmost_hit_priority`, `internal_gap_is_protective_and_true_exterior_is_not_owned`, `transparent_pixels_inside_a_circle_still_belong_to_the_cell`, `bulk_edit_buffers_are_bound_to_exact_selection_and_generation`, `tree_search_navigation_guard_supports_cancel_discard_and_apply`, and `designer_viewport_matches_launcher_topmost_policy`. Discover their current targets and run affected filters. Retain their behavioral purpose when changing rendering internals.
 
 `radial_acceptance` and `perf_radial_probe` exist as feature-gated binaries. Reuse only bounded checks that address this migration's actual changes; historical acceptance suites do not become mandatory in full. Record native evidence separately from headless results. Complete the ledger and continue the next ready goal; unresolved native or child-surface behavior remains an explicit blocker rather than an accepted omission.
+
+## R2 runtime bridge
+
+GPUI preparation and dispatch use shared binding resolution, frozen action handoffs, KeepOpen token ownership and restart fencing. Dynamic application and eligible launcher rows are supported. Other dynamic sources, automatic ExecuteFirst, Designer and native acceptance remain pending. Static review cleared after corrections. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](../VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)

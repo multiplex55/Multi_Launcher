@@ -137,6 +137,7 @@ pub(super) struct PositionPicker {
     host: AnyWindowHandle,
     native: NativeWindow,
     slot: PositionSlot,
+    condition: Option<condition::VisualTarget>,
     pixel_color_target: Option<ClickTarget>,
     target: ClickTarget,
     space: CoordinateSpace,
@@ -149,6 +150,14 @@ pub(super) struct PositionPicker {
 
 impl PositionPicker {
     fn endpoint_is_current(&self, pane: &Pane, cx: &App) -> bool {
+        if let Some(target) = &self.condition {
+            return target.picker_fields(pane, cx).is_some_and(|fields| {
+                pane.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == self.draft)
+                    && fields.first() == self.x_y.first()
+                    && (target.kind() == condition::VisualPickerKind::Color
+                        || fields.get(1) == self.x_y.get(1))
+            });
+        }
         let Some(Editor {
             payload, fields, comment, ..
         }) = &pane.editor
@@ -218,6 +227,24 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_position_picker_for(slot, target, None, window, cx);
+    }
+
+    pub(super) fn start_condition_position_picker(
+        &mut self, receipt: condition::VisualTarget, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(target) = receipt.position_target(self, cx) else { return; };
+        let (slot, target) = if receipt.kind() == condition::VisualPickerKind::Color {
+            // Screen capture accepts physical screen coordinates.
+            (PositionSlot::PixelCheckColor, ClickTarget::Screen)
+        } else { (PositionSlot::Pixel, target) };
+        self.start_position_picker_for(slot, target, Some(receipt), window, cx);
+    }
+
+    fn start_position_picker_for(
+        &mut self, slot: PositionSlot, target: ClickTarget, condition: Option<condition::VisualTarget>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if self.position_picker.is_some()
             || !self.interactive(cx)
             || !self.in_host(window)
@@ -255,11 +282,17 @@ impl Pane {
         else {
             return;
         };
-        if slot.target(payload) != Some(target) {
+        if condition.is_none() && slot.target(payload) != Some(target) {
             return;
         }
-        let start = slot.fields_start();
-        let [x, y] = slot.coordinate_indices();
+        let fields = if let Some(condition) = &condition {
+            let Some(fields) = condition.all_fields(self, cx) else { return; };
+            fields
+        } else { fields };
+        let (start, [x, y]) = if let Some(condition) = &condition {
+            if condition.picker_fields(self, cx).is_none() { return; }
+            (0, if condition.kind() == condition::VisualPickerKind::Color { [7, 7] } else { [0, 1] })
+        } else { (slot.fields_start(), slot.coordinate_indices()) };
         let (Some(x), Some(y)) = (fields.get(x), fields.get(y)) else {
             return;
         };
@@ -297,6 +330,7 @@ impl Pane {
             host: self.host,
             native,
             slot,
+            condition,
             pixel_color_target: match (slot, payload) {
                 (PositionSlot::PixelCheckColor, action_draft::Payload::PixelCheck(draft)) => Some(draft.target()),
                 _ => None,
@@ -554,7 +588,7 @@ impl Pane {
                 if !picker.current(pane, window, cx) { cx.notify(); return; }
                 match result {
                     Ok(color) => {
-                        if let Some(control) = &pane.pixel_color {
+                        if picker.condition.is_none() && let Some(control) = &pane.pixel_color {
                             control.sync(&color, window, cx);
                         }
                         picker.x_y[0].update(cx, |input, cx| input.set_value(color, window, cx));

@@ -16,6 +16,96 @@ use crate::universal_actions::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
+pub fn prepared_cell(
+    binding: &crate::radial::model::ActionBinding,
+    resolved: Result<PreparedBinding, BindingUnavailable>,
+    invocation: &InvocationContext,
+    after_action: crate::radial::model::AfterActionPolicy,
+    history_query: &str,
+) -> PreparedCell {
+    if let Some(deferred) = prepare_deferred_binding(binding) {
+        return PreparedCell {
+            binding: deferred.binding,
+            availability: deferred.availability,
+            requirement: deferred.requirement,
+            after_action,
+            history_query: history_query.to_owned(),
+        };
+    }
+    let frozen = freeze_action_binding(binding, invocation);
+    let resolved = resolved.and_then(PreparedBinding::ensure_available);
+    let unavailable = resolved
+        .as_ref()
+        .err()
+        .map(|reason| format!("{reason:?}"))
+        .or_else(|| frozen.as_ref().err().map(|reason| format!("{reason:?}")));
+    let is_available = unavailable.is_none();
+    PreparedCell {
+        binding: frozen.unwrap_or(FrozenBinding::Informational),
+        availability: unavailable.map_or(FrozenAvailability::Available, |reason| {
+            FrozenAvailability::Unavailable { reason }
+        }),
+        requirement: if is_available {
+            resolved
+                .as_ref()
+                .map_or(InteractionRequirement::None, |prepared| {
+                    prepared.requirement
+                })
+        } else {
+            InteractionRequirement::None
+        },
+        after_action,
+        history_query: history_query.to_owned(),
+    }
+}
+
+pub(crate) fn freeze_action_binding(
+    binding: &crate::radial::model::ActionBinding,
+    invocation: &InvocationContext,
+) -> Result<FrozenBinding, BindingUnavailable> {
+    match binding {
+        crate::radial::model::ActionBinding::Persisted { .. } => {
+            Ok(FrozenBinding::Stable(binding.clone()))
+        }
+        crate::radial::model::ActionBinding::LauncherQuery { .. }
+        | crate::radial::model::ActionBinding::ExactCommand { .. } => {
+            prepare_deferred_binding(binding)
+                .map(|deferred| deferred.binding)
+                .ok_or(BindingUnavailable::Informational)
+        }
+        crate::radial::model::ActionBinding::Contextual {
+            selector,
+            action_id,
+        } => {
+            let window = match selector {
+                crate::radial::model::TargetSelector::CapturedForeground => {
+                    invocation.foreground.as_ref()
+                }
+                crate::radial::model::TargetSelector::UnderPointer => {
+                    invocation.under_pointer.as_ref()
+                }
+                crate::radial::model::TargetSelector::LastExternal => {
+                    invocation.last_external.as_ref()
+                }
+            }
+            .ok_or_else(|| BindingUnavailable::ContextTargetMissing {
+                selector: selector.clone(),
+            })?;
+            Ok(FrozenBinding::Contextual {
+                selector: selector.clone(),
+                action_id: action_id.clone(),
+                identity: crate::window_catalog::WindowTargetIdentity {
+                    hwnd: window.hwnd,
+                    pid: window.pid,
+                    executable: window.process_name.clone(),
+                    process_path: window.process_path.clone(),
+                    class_name: window.class_name.clone(),
+                },
+            })
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreparationGeneration(pub u64);
 

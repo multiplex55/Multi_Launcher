@@ -13,3 +13,7 @@ G20 owns `radial-runtime`. Bare `radial` opens the effective default menu. A `ra
 | RADIAL-RUNTIME-03 | Dispatch only the accepted current typed intent under the matching after-action and close acknowledgement rules. Preserve trigger-release and exclusive-action gates. Lifecycle cancellation retires the native input owner and clears queued handoffs. |
 
 Select `show_and_close_issue_one_typed_request_and_preserve_root_state`, `exact_id_wins_before_unique_case_insensitive_name`, `native_region_plan_preserves_protected_gaps_and_optional_center_hole`, `native_event_routing_and_layout_hit_test_choose_the_same_topmost_overlap`, `asynchronous_preparation_rejects_stale_reply_before_host_open`, `item_shortcut_uses_the_normal_close_ack_handoff_exactly_once` and `lifecycle_cancel_after_selection_clears_handoff_before_close_ack_and_release`. Native and GPUI remain pending.
+
+## R2 preparation and dispatch
+
+GPUI prepares frozen bindings and dispatches checked action handoffs through shared routes. KeepOpen retains an action token and restart admission is checked at dispatch. Dynamic application and eligible launcher rows are available. Other dynamic sources and automatic ExecuteFirst need further integration with a terminal provider snapshot. Designer and native acceptance remain pending.

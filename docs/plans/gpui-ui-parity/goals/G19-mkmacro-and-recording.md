@@ -88,3 +88,7 @@ Screen Recorder includes setup, asynchronous window list/refresh, display/rectan
 Existing integration targets include `mkmacro_authoring`, `mkmacro_recorder`, `mkmacro_runtime`, `mkmacro_store`, `mkmacro_visual`, and `mkmacro_launcher_integration`; select only affected tests. Recorder unit tests include `recording_duration_actual_edit_step_wheel_and_invalid_input`, `recording_setup_cancelled_path_does_not_admit_work`, and `recording_ui_reciprocal_capture_guards_reject_before_mutation`. Discover current compiled names before filtering. Add GPUI behavior cases for changed boundaries, not copies of rendering internals.
 
 Completion requires every editor and child, not merely successful macro execution. Persist progress and accepted commits, then continue. If a native capability is blocked, preserve partial work and record its dependent rows; do not silently omit that editor or launch an egui substitute. Broad nextest follows the shared strategy.
+
+## Nested condition pickers
+
+Region, window, point and color pickers bind the exact nested condition fields and editor ownership. Static review cleared after correcting typed pixel targets and matcher slices. Nested image import and capture and native and visual acceptance remain pending. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](../VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)

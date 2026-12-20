@@ -1,6 +1,33 @@
 //! GPUI owns the native radial controller on its application thread. All hook
 //! feedback goes back to the same service that produced the current turn.
 use super::invocation;
+use super::{Context, RootWindow, Window};
+use multi_launcher::radial::{
+    bindings::{PreparationGeneration, RadialPrepareEnvelope},
+    handoff::{DeferredResolutionEnvelope, RadialDispatchIdentity, RadialDispatchRequest},
+    model::{ConfigRevision, SessionId},
+};
+use multi_launcher::{
+    actions::Action,
+    commands::{Command, QueryCommand, parse_action},
+    radial::{
+        bindings::{
+            RadialBindingResolver, RadialPrepareReply, RadialPrepareRequest, prepared_cell,
+            project_menu_frame_with_style,
+        },
+        context::CompiledContextRules,
+        dynamic::{DynamicSnapshots, FrozenAvailability, FrozenBinding, dynamic_candidate},
+        handoff::{DeferredDispatchOrigin, InteractionRequirement, ResolvedDeferredSelection},
+        model::{
+            ActionBinding, AfterActionPolicy, CellContent, CellId, ClickGesture,
+            effective_after_action,
+        },
+    },
+    universal_actions::{
+        ActionTarget, ActionTargetResolver, ActionTargetResolverContext, PersistedActionCatalog,
+        UniversalActionOperation, UniversalActionRegistry, action_ids,
+    },
+};
 use multi_launcher::{
     commands::{RadialCommand, RadialCommandHost, handlers::handle_radial},
     hotkey::launcher_invocation::LauncherInvocationService,
@@ -16,12 +43,65 @@ use multi_launcher::{
     },
     settings::Settings,
 };
+use std::collections::BTreeMap;
 use std::{
     collections::HashMap,
     sync::{Arc, mpsc::Sender},
 };
 
 const FIRST_COMMAND: u64 = 1 << 63;
+
+enum Work {
+    Prepare(RadialPrepareEnvelope),
+    Resolve(DeferredResolutionEnvelope),
+    Dispatch(RadialDispatchRequest),
+}
+
+#[derive(Default)]
+struct Lease {
+    current: Option<(InvocationId, PreparationGeneration, ConfigRevision)>,
+    closed: Option<SessionId>,
+    opened: Option<SessionId>,
+    last_token: Option<(u64, u64)>,
+}
+
+impl Lease {
+    fn matches(&self, id: &RadialDispatchIdentity) -> bool {
+        self.current
+            == Some((
+                id.invocation_id,
+                id.preparation_generation,
+                id.config_revision,
+            ))
+    }
+
+    fn consume(&mut self, request: &RadialDispatchRequest) -> bool {
+        let id = &request.identity;
+        let token = (id.session_generation, id.token.ordinal);
+        if !self.matches(id)
+            || id.token.session_generation != id.session_generation
+            || self.last_token.is_some_and(|last| token <= last)
+        {
+            return false;
+        }
+        if self.opened.as_ref() == Some(&id.session_id)
+            && self.closed.is_none()
+            && request.requirement == InteractionRequirement::None
+            && matches!(
+                request.after_action,
+                AfterActionPolicy::KeepOpen | AfterActionPolicy::CloseCurrentMenu
+            )
+        {
+            self.last_token = Some(token);
+            return true;
+        }
+        if self.closed.as_ref() != Some(&id.session_id) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
 
 pub(super) struct Runtime {
     controller: RadialController,
@@ -33,6 +113,8 @@ pub(super) struct Runtime {
     wake: Sender<()>,
     next_command: u64,
     pending: Vec<InvocationIntent>,
+    work: Vec<Work>,
+    lease: Lease,
     external: HashMap<InvocationId, (MenuId, InteractionMode, u64)>,
 }
 
@@ -79,6 +161,8 @@ impl Runtime {
             always_on_top: settings.always_on_top,
             next_command: FIRST_COMMAND,
             pending: Vec::new(),
+            work: Vec::new(),
+            lease: Lease::default(),
             external: HashMap::new(),
         }
     }
@@ -93,11 +177,13 @@ impl Runtime {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.pending.is_empty() && self.controller.frontend_restart_idle()
+        self.work.is_empty() && self.pending.is_empty() && self.controller.frontend_restart_idle()
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), String> {
         self.available = false;
+        self.work.clear();
+        self.lease = Lease::default();
         self.pending.clear();
         self.external.clear();
         self.controller.shutdown_checked()
@@ -125,6 +211,8 @@ impl Runtime {
                     if notice.cancellation == Some(LifecycleCancellation::HookFailure) {
                         hook_failed = true;
                         self.available = false;
+                        self.work.clear();
+                        self.lease = Lease::default();
                         self.pending.clear();
                         self.external.clear();
                         self.controller.disable();
@@ -227,14 +315,26 @@ impl Runtime {
                     invocation_id: id,
                     session_id,
                 } => {
+                    if self.lease.current.is_some_and(|current| current.0 == id) {
+                        self.lease.opened = Some(session_id.clone());
+                    }
                     self.external.remove(&id);
                     service.feedback(F::RadialSessionOpened { id, session_id })?;
                 }
                 E::Closed {
                     invocation_id: id,
                     reason,
-                    ..
+                    session_id,
                 } => {
+                    if self.lease.current.is_some_and(|current| current.0 == id) {
+                        if reason == CloseReason::ActionHandoff
+                            && self.lease.opened.as_ref() == Some(&session_id)
+                        {
+                            self.lease.closed = Some(session_id);
+                        } else {
+                            self.lease = Lease::default();
+                        }
+                    }
                     self.external.remove(&id);
                     service.feedback(close_feedback(id, reason))?;
                 }
@@ -245,38 +345,38 @@ impl Runtime {
                     invocation_id,
                     message,
                 } => {
+                    if self
+                        .lease
+                        .current
+                        .is_some_and(|current| current.0 == invocation_id)
+                    {
+                        self.lease = Lease::default();
+                    }
                     self.external.remove(&invocation_id);
                     service.cancel_lifecycle(LifecycleCancellation::HostFailure)?;
                     error = Some(message);
                 }
                 E::PrepareRequested(envelope) => {
-                    // The preparation protocol has no negative reply. Retire the
-                    // waiting generation explicitly so it cannot open later.
-                    let id = envelope.request.invocation_id;
-                    self.external.remove(&id);
-                    self.controller.handle_intents(
-                        vec![InvocationIntent::CancelRadialLifecycle {
-                            id,
-                            reason: LifecycleCancellation::HostFailure,
-                        }],
-                        self.always_on_top,
-                    );
-                    service.feedback(F::RadialSessionClosed { id })?;
-                    error = Some("Radial action preparation is unavailable in GPUI.".into());
+                    let request = &envelope.request;
+                    self.lease = Lease {
+                        current: Some((
+                            request.invocation_id,
+                            request.generation,
+                            request.document.revision,
+                        )),
+                        ..Lease::default()
+                    };
+                    self.work.push(Work::Prepare(envelope));
                 }
                 E::DeferredResolutionRequested(envelope) => {
-                    let _ = envelope.reply.send(DeferredResolutionReply {
-                        identity: envelope.identity,
-                        attempt: envelope.attempt,
-                        result: DeferredResolutionResult::Failed(
-                            "Radial resolution is unavailable in GPUI.".into(),
-                        ),
-                    });
-                    let _ = envelope.wake.send(());
+                    self.work.push(Work::Resolve(envelope));
                 }
-                E::DispatchRequested(_) => {
-                    service.cancel_lifecycle(LifecycleCancellation::HostFailure)?;
-                    error = Some("Radial action dispatch is unavailable in GPUI.".into());
+                E::DispatchRequested(request) => {
+                    if self.lease.consume(&request) {
+                        self.work.push(Work::Dispatch(request));
+                    } else {
+                        error = Some("Radial dispatch has no current native handoff.".into());
+                    }
                 }
                 E::Error(message) | E::SubmenuPlacementFailed { message, .. } => {
                     error = Some(message)
@@ -294,6 +394,564 @@ impl Runtime {
             }
         }
         error.map_or(Ok(()), Err)
+    }
+}
+
+fn supported(command: &Command) -> bool {
+    if matches!(
+        command,
+        Command::Radial(RadialCommand::Edit | RadialCommand::Skins)
+    ) {
+        return false;
+    }
+    super::external_launch::ordinary_external(command).is_some()
+        || super::classify_installed_search_command(
+            command,
+            multi_launcher::commands::ActivationSource::RadialRelease,
+        )
+        .is_ok_and(|route| !matches!(route, super::InstalledSearchRoute::ScreenshotUnavailable))
+}
+
+fn operation(operation: UniversalActionOperation) -> Option<(Action, Command)> {
+    let (action, command) = match operation {
+        UniversalActionOperation::InvokePrimary(action) => {
+            let command = parse_action(&action).ok()?;
+            (action, command)
+        }
+        UniversalActionOperation::Command {
+            command,
+            original_action,
+        } => (original_action, command),
+        UniversalActionOperation::UiIntent(_) => return None,
+    };
+    supported(&command).then_some((action, command))
+}
+
+fn prepare(
+    request: &RadialPrepareRequest,
+    resolver: &RadialBindingResolver<'_>,
+    snapshots: &DynamicSnapshots,
+) -> Option<RadialPrepareReply> {
+    let document = &request.document;
+    let menu_id = request
+        .allow_context_rules
+        .then(|| CompiledContextRules::compile(&document.context_rules).ok())
+        .flatten()
+        .and_then(|rules| rules.select_menu(&request.context).cloned())
+        .unwrap_or_else(|| request.requested_menu_id.clone());
+    let mut frames = BTreeMap::new();
+    let mut unavailable = BTreeMap::new();
+    let query = &request.invocation_query;
+    for menu in &document.menus {
+        let mut cells = BTreeMap::new();
+        let mut dynamic = BTreeMap::new();
+        let mut alternates = BTreeMap::new();
+        let mut build = |id: &CellId, binding: &ActionBinding, policy| {
+            let resolved = resolver.resolve(binding, &request.context, query);
+            if menu.id == menu_id
+                && let Err(reason) = &resolved
+            {
+                unavailable.insert(id.clone(), reason.clone());
+            }
+            let mut cell = prepared_cell(
+                binding,
+                resolved,
+                &request.context,
+                effective_after_action(document, menu, policy),
+                query,
+            );
+            if let FrozenBinding::Deferred {
+                parsed_command: Some(command),
+                ..
+            } = &cell.binding
+                && !supported(command)
+            {
+                cell.availability = FrozenAvailability::Unavailable {
+                    reason: "Unsupported GPUI radial command".into(),
+                };
+            }
+            cell
+        };
+        for cell in menu.rings.iter().flat_map(|ring| &ring.cells) {
+            match &cell.content {
+                CellContent::Action { binding } => {
+                    cells.insert(cell.id.clone(), build(&cell.id, binding, cell.after_action));
+                }
+                CellContent::Dynamic { source } => {
+                    let mut frozen = snapshots.freeze(source, Some(query));
+                    for entry in &mut frozen.entries {
+                        if let Some(binding) = &entry.binding {
+                            match resolver.resolve_frozen(
+                                binding,
+                                &request.context,
+                                &entry.history_query,
+                            ) {
+                                Ok(item) if operation(item.action.operation.clone()).is_some() => {
+                                    entry.requirement = item.requirement
+                                }
+                                _ => {
+                                    entry.availability = FrozenAvailability::Unavailable {
+                                        reason: "Radial result is unavailable".into(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dynamic.insert(cell.id.clone(), frozen);
+                }
+                _ => {}
+            }
+            for alt in &cell.alternate_clicks {
+                let policy = if alt.gesture == ClickGesture::Secondary
+                    && alt.after_action == AfterActionPolicy::Inherit
+                {
+                    cell.secondary_after_action
+                } else {
+                    alt.after_action
+                };
+                alternates.insert(
+                    (cell.id.clone(), alt.gesture),
+                    build(&cell.id, &alt.action, policy),
+                );
+            }
+        }
+        for (name, primary, policy, secondary, second_policy) in [
+            (
+                "__center",
+                &menu.center_action,
+                menu.center_primary_after_action,
+                &menu.center_secondary_action,
+                menu.center_secondary_after_action,
+            ),
+            (
+                "__background",
+                &menu.background_action,
+                menu.background_primary_after_action,
+                &menu.background_secondary_action,
+                menu.background_secondary_after_action,
+            ),
+        ] {
+            let id = CellId::new(name);
+            if let Some(binding) = primary {
+                cells.insert(id.clone(), build(&id, binding, policy));
+            }
+            if let Some(binding) = secondary {
+                alternates.insert(
+                    (id.clone(), ClickGesture::Secondary),
+                    build(&id, binding, second_policy),
+                );
+            }
+        }
+        let style = multi_launcher::radial::skin::compile_menu_tree(document, menu).ok();
+        let mut frame = project_menu_frame_with_style(menu, cells, &dynamic, 0, style.as_ref());
+        frame.alternates = alternates;
+        for cell in frame
+            .cells
+            .values_mut()
+            .chain(frame.alternates.values_mut())
+        {
+            cell.after_action = effective_after_action(document, menu, cell.after_action);
+            if cell.availability == FrozenAvailability::Available
+                && (resolver
+                    .resolve_frozen(&cell.binding, &request.context, &cell.history_query)
+                    .ok()
+                    .and_then(|item| operation(item.action.operation))
+                    .is_none()
+                    || cell.after_action == AfterActionPolicy::KeepOpen
+                        && cell.requirement != InteractionRequirement::None)
+            {
+                cell.availability = FrozenAvailability::Unavailable {
+                    reason: "Action unavailable for this radial interaction".into(),
+                };
+            }
+        }
+        for (id, cell) in &mut frame.static_cells {
+            if let Some(finalized) = frame.cells.get(id) {
+                *cell = finalized.clone();
+            }
+        }
+        frames.insert(menu.id.clone(), frame);
+    }
+    let frame = frames.get(&menu_id)?.clone();
+    Some(RadialPrepareReply {
+        generation: request.generation,
+        invocation_id: request.invocation_id,
+        menu_id,
+        unavailable,
+        dynamic: frame.dynamic.clone(),
+        static_cells: frame.static_cells.clone(),
+        frame,
+        frames,
+    })
+}
+
+fn deferred(envelope: &DeferredResolutionEnvelope) -> DeferredResolutionResult {
+    use multi_launcher::radial::dynamic::DeferredBindingKind;
+    let (action, requirement, origin) = match &envelope.binding {
+        FrozenBinding::Deferred {
+            binding: ActionBinding::ExactCommand { command, args },
+            kind:
+                DeferredBindingKind::ExactCommand {
+                    required_interaction,
+                    ..
+                },
+            parsed_command: Some(parsed),
+        } => {
+            let action = Action {
+                label: command.clone(),
+                action: command.clone(),
+                desc: "Saved exact command".into(),
+                args: args.clone(),
+            };
+            if !supported(parsed) || parse_action(&action).as_ref().ok() != Some(parsed) {
+                return DeferredResolutionResult::Failed(
+                    "Saved radial command is no longer available".into(),
+                );
+            }
+            (
+                action,
+                *required_interaction,
+                DeferredDispatchOrigin::ExactCommand {
+                    command: command.clone(),
+                    args: args.clone(),
+                },
+            )
+        }
+        FrozenBinding::Deferred {
+            binding: ActionBinding::LauncherQuery { query, mode },
+            ..
+        } => {
+            let action = Action {
+                label: query.clone(),
+                action: format!("query:{query}"),
+                desc: "Saved launcher query".into(),
+                args: None,
+            };
+            (
+                action,
+                InteractionRequirement::LauncherUi,
+                DeferredDispatchOrigin::Query {
+                    query: query.clone(),
+                    mode: *mode,
+                    selected_action: None,
+                    provider_revision: None,
+                    result_catalog_versions: None,
+                    explanation: envelope.force_open_query.clone().or_else(|| {
+                        (*mode == multi_launcher::radial::model::QueryRunMode::ExecuteFirst)
+                            .then(|| "Select a result to run this radial query.".into())
+                    }),
+                },
+            )
+        }
+        _ => return DeferredResolutionResult::Failed("Invalid deferred radial binding".into()),
+    };
+    DeferredResolutionResult::Ready(ResolvedDeferredSelection {
+        binding: FrozenBinding::Runtime {
+            target: ActionTarget::Generic {
+                action: action.clone(),
+            },
+            selected_action: action,
+            action_id: action_ids::RESULT_EXECUTE,
+            identity: None,
+        },
+        requirement,
+        origin,
+    })
+}
+
+fn admit_dispatch(
+    request: &RadialDispatchRequest,
+    revision: ConfigRevision,
+    admission: &Arc<super::RestartAdmission>,
+) -> Option<super::EffectPermit> {
+    if request.identity.config_revision != revision {
+        return None;
+    }
+    admission.admit()
+}
+
+fn dispatch_command(
+    request: &RadialDispatchRequest,
+    resolver: &RadialBindingResolver<'_>,
+) -> Option<(Action, Command)> {
+    if let Some(origin) = &request.deferred_origin {
+        let FrozenBinding::Runtime {
+            selected_action: action,
+            action_id,
+            ..
+        } = &request.binding
+        else {
+            return None;
+        };
+        if *action_id != action_ids::RESULT_EXECUTE {
+            return None;
+        }
+        let command = match origin {
+            DeferredDispatchOrigin::ExactCommand { command, args }
+                if &action.action == command && &action.args == args =>
+            {
+                parse_action(action).ok()?
+            }
+            DeferredDispatchOrigin::Query {
+                query,
+                selected_action: None,
+                ..
+            } if action.action == format!("query:{query}")
+                && request.requirement == InteractionRequirement::LauncherUi =>
+            {
+                Command::Query(QueryCommand::Set {
+                    query: query.clone(),
+                    argument: None,
+                })
+            }
+            _ => return None,
+        };
+        return supported(&command).then(|| (action.clone(), command));
+    }
+    let resolved = resolver
+        .resolve_frozen(&request.binding, &request.context, &request.history_query)
+        .and_then(|item| item.ensure_available())
+        .ok()?;
+    if resolved.requirement != request.requirement {
+        return None;
+    }
+    operation(resolved.action.operation)
+}
+
+impl Runtime {
+    pub(super) fn has_work(&self) -> bool {
+        !self.work.is_empty()
+    }
+}
+
+impl RootWindow {
+    fn radial_catalog(
+        &self,
+        query: &str,
+        generation: u64,
+    ) -> (PersistedActionCatalog, DynamicSnapshots) {
+        let catalog = &self.search_catalog;
+        let context = ActionTargetResolverContext::new(
+            &catalog.folder_aliases_lc,
+            &catalog.bookmark_aliases_lc,
+            catalog.saved_actions(),
+        );
+        let resolve = |action: &Action| ActionTargetResolver.resolve(action, &context);
+        let mut entries: Vec<_> = catalog.actions.iter().map(resolve).collect();
+        let mut snapshots = DynamicSnapshots {
+            generation,
+            applications: entries.iter().map(dynamic_candidate).collect(),
+            ..Default::default()
+        };
+        entries.extend(catalog.commands.iter().map(resolve));
+        // Stock authoring persists the full action, including its display text.
+        // Direct controls stay available when their search provider is hidden.
+        for (label, command) in [("Show default radial menu", "radial"), ("Close radial menu", "radial close")] {
+            entries.push(resolve(&Action { label: label.into(), desc: "Radial menu".into(),
+                action: command.into(), args: None }));
+        }
+        entries.extend(self.radial_runtime.document.menus.iter().map(|menu| resolve(&Action {
+            label: format!("Show radial menu {}", menu.name),
+            desc: format!("Radial menu · exact ID {}", menu.id),
+            action: format!("radial show {}", menu.id), args: None,
+        })));
+        if self.launcher_results.query == query {
+            for row in &self.launcher_results.actions {
+                if !matches!(
+                    row.origin,
+                    super::LauncherResultOrigin::Saved
+                        | super::LauncherResultOrigin::Indexed { .. }
+                        | super::LauncherResultOrigin::CachedCommand
+                ) {
+                    continue;
+                }
+                let entry = resolve(&row.action);
+                snapshots.launcher_results.push(dynamic_candidate(&entry));
+                if !entries.iter().any(|present| {
+                    present.target == entry.target
+                        && present.selected_action == entry.selected_action
+                }) {
+                    entries.push(entry);
+                }
+            }
+        }
+        (PersistedActionCatalog::new(entries), snapshots)
+    }
+
+    // The service lock must be released before invoking any launcher command.
+    pub(super) fn finish_radial_work(
+        &mut self,
+        turn: &invocation::Turn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::sync::atomic::Ordering;
+        for work in std::mem::take(&mut self.radial_runtime.work) {
+            if !turn.current() || !self.radial_runtime.available {
+                break;
+            }
+            match work {
+                Work::Prepare(mut envelope) => {
+                    let request = &mut envelope.request;
+                    if self.radial_runtime.lease.current
+                        != Some((
+                            request.invocation_id,
+                            request.generation,
+                            request.document.revision,
+                        ))
+                    {
+                        continue;
+                    }
+                    request.invocation_query = self.query.read(cx).value().to_string();
+                    let (catalog, snapshots) =
+                        self.radial_catalog(&request.invocation_query, request.generation.0);
+                    let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+                    if let Some(reply) = prepare(request, &resolver, &snapshots)
+                        && envelope.reply.send(reply).is_ok()
+                    {
+                        let _ = envelope.wake.send(());
+                    } else {
+                        self.radial_runtime
+                            .pending
+                            .push(InvocationIntent::CancelRadialLifecycle {
+                                id: request.invocation_id,
+                                reason: LifecycleCancellation::HostFailure,
+                            });
+                        let _ = self.radial_runtime.wake.send(());
+                    }
+                }
+                Work::Resolve(envelope) => {
+                    if envelope.cancellation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let result = if self.radial_runtime.lease.matches(&envelope.identity) {
+                        deferred(&envelope)
+                    } else {
+                        DeferredResolutionResult::Cancelled
+                    };
+                    if !envelope.cancellation.load(Ordering::Acquire)
+                        && envelope
+                            .reply
+                            .send(DeferredResolutionReply {
+                                identity: envelope.identity,
+                                attempt: envelope.attempt,
+                                result,
+                            })
+                            .is_ok()
+                    {
+                        let _ = envelope.wake.send(());
+                    }
+                }
+                Work::Dispatch(request) => {
+                    let Some(permit) = admit_dispatch(
+                        &request,
+                        self.radial_runtime.document.revision,
+                        &self.restart_admission,
+                    ) else {
+                        continue;
+                    };
+                    let (catalog, _) = self.radial_catalog(
+                        &request.history_query,
+                        request.identity.preparation_generation.0,
+                    );
+                    let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+                    match dispatch_command(&request, &resolver) {
+                        Some((action, Command::External(command))) => {
+                            let indexed =
+                                &self.search_catalog.actions[self.search_catalog.saved_count..];
+                            if request.deferred_origin.is_none()
+                                && let Some(index) = indexed.iter().position(|row| row == &action)
+                            {
+                                let Some(generation) = self.search_catalog.index_generation else {
+                                    continue;
+                                };
+                                let row = super::LauncherSearchResult {
+                                    action: action.clone(),
+                                    origin: super::LauncherResultOrigin::Indexed {
+                                        generation,
+                                        index,
+                                    },
+                                    display_label: None,
+                                    hide_description: false,
+                                };
+                                if let Some(authority) =
+                                    super::indexed_applications::admitted_result(
+                                        &row,
+                                        self.indexed_applications.snapshot.as_ref(),
+                                        indexed,
+                                    )
+                                {
+                                    self.start_indexed_launch(
+                                        action,
+                                        command,
+                                        authority,
+                                        request.history_query,
+                                        request.source,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                self.start_external_launch(
+                                    action,
+                                    command,
+                                    request.history_query,
+                                    request.source,
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        Some((action, command)) => {
+                            let Ok(route) =
+                                super::classify_installed_search_command(&command, request.source)
+                            else {
+                                continue;
+                            };
+                            let show = matches!(route, super::InstalledSearchRoute::QuerySet(_));
+                            let invocation = multi_launcher::commands::CommandInvocation {
+                                command,
+                                original_action: action,
+                                query_override: None,
+                                source: request.source,
+                            };
+                            let visible = self.root_visibility.visible.load(Ordering::Acquire);
+                            let epoch = self.claim_search_command_epoch();
+                            self.dispatch_installed_route(
+                                super::InstalledSearchInvocation { invocation, route },
+                                request.history_query,
+                                epoch,
+                                permit,
+                                window,
+                                cx,
+                            );
+                            if show
+                                && !visible
+                                && turn.current()
+                                && !self.restart_admission.is_fenced()
+                            {
+                                turn.publish_tap();
+                            }
+                            if let Some(DeferredDispatchOrigin::Query {
+                                explanation: Some(reason),
+                                ..
+                            }) = request.deferred_origin
+                            {
+                                self.launcher_search_error = Some(reason);
+                            }
+                        }
+                        _ => {
+                            self.launcher_search_error =
+                                Some("The radial action is no longer available.".into())
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+        }
     }
 }
 
@@ -364,6 +1022,153 @@ impl RadialCommandHost for Runtime {
 mod tests {
     use super::*;
 
+    fn dispatch() -> RadialDispatchRequest {
+        RadialDispatchRequest {
+            identity: RadialDispatchIdentity {
+                session_id: SessionId::new("active"),
+                selected_cell_id: "one".into(),
+                invocation_id: InvocationId(8),
+                session_generation: 1,
+                token: multi_launcher::radial::session::DispatchToken {
+                    session_generation: 1,
+                    ordinal: 1,
+                },
+                config_revision: ConfigRevision(1),
+                preparation_generation: PreparationGeneration(12),
+            },
+            binding: FrozenBinding::Informational,
+            requirement: InteractionRequirement::None,
+            deferred_origin: None,
+            history_query: "captured".into(),
+            context: multi_launcher::radial::context::InvocationContext::empty(8),
+            after_action: AfterActionPolicy::CloseTree,
+            source: multi_launcher::commands::ActivationSource::RadialRelease,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn active_actions_and_closed_handoffs_consume_only_the_current_token() {
+        let mut request = dispatch();
+        let mut lease = Lease {
+            current: Some((
+                InvocationId(8),
+                PreparationGeneration(12),
+                ConfigRevision(1),
+            )),
+            opened: Some(request.identity.session_id.clone()),
+            ..Default::default()
+        };
+        assert!(!lease.consume(&request));
+        request.after_action = AfterActionPolicy::KeepOpen;
+        request.requirement = InteractionRequirement::ExternalInput;
+        assert!(!lease.consume(&request));
+        request.requirement = InteractionRequirement::None;
+        assert!(lease.consume(&request));
+        assert!(!lease.consume(&request));
+        request.identity.token.ordinal += 1;
+        assert!(lease.consume(&request));
+        request.identity.token.ordinal += 1;
+        request.after_action = AfterActionPolicy::CloseTree;
+        lease.closed = Some(SessionId::new("stale"));
+        assert!(!lease.consume(&request));
+        lease.closed = lease.opened.clone();
+        request.identity.preparation_generation.0 += 1;
+        assert!(!lease.consume(&request));
+        request.identity.preparation_generation.0 -= 1;
+        assert!(lease.consume(&request));
+        assert!(!lease.consume(&request));
+    }
+
+    #[::core::prelude::v1::test]
+    fn restart_and_revision_changes_block_even_acknowledged_dispatch() {
+        let request = dispatch();
+        let admission = Arc::new(super::super::RestartAdmission::default());
+        assert!(admit_dispatch(&request, ConfigRevision(2), &admission).is_none());
+        assert!(admit_dispatch(&request, ConfigRevision(1), &admission).is_some());
+        admission.fence();
+        assert!(admit_dispatch(&request, ConfigRevision(1), &admission).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn stable_action_revalidates_against_the_live_catalog() {
+        use multi_launcher::universal_actions::{PersistedUniversalActionRef, PersistableActionTargetRef,
+            ResolvedActionTarget};
+        let mut request = dispatch();
+        let action = Action { label: "Close radial menu".into(), desc: "Radial menu".into(),
+            action: "radial close".into(), args: None };
+        let catalog = PersistedActionCatalog::new(vec![ResolvedActionTarget {
+            target: ActionTarget::Generic { action: action.clone() }, selected_action: action.clone(),
+            custom_action_index: None,
+        }]);
+        let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+        request.binding = FrozenBinding::Stable(ActionBinding::Persisted {
+            action: PersistedUniversalActionRef { target: Some(PersistableActionTargetRef::LegacyAction { action }),
+                action_id: action_ids::RESULT_EXECUTE },
+        });
+        assert!(matches!(dispatch_command(&request, &resolver), Some((_, Command::Radial(RadialCommand::Close)))));
+        let empty = PersistedActionCatalog::new(Vec::new());
+        assert!(dispatch_command(&request, &RadialBindingResolver::new(&empty, &UniversalActionRegistry)).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn prepared_exact_command_round_trips_to_typed_dispatch_without_effects() {
+        let mut request = dispatch();
+        let mut document = RadialDocument::starter();
+        let menu = &mut document.menus[0];
+        let cell = &mut menu.rings[0].cells[0];
+        cell.content = CellContent::Action {
+            binding: ActionBinding::ExactCommand {
+                command: "radial close".into(),
+                args: None,
+            },
+        };
+        cell.after_action = AfterActionPolicy::CloseTree;
+        let id = cell.id.clone();
+        let prepare_request = RadialPrepareRequest {
+            generation: request.identity.preparation_generation,
+            invocation_id: request.identity.invocation_id,
+            requested_menu_id: menu.id.clone(),
+            document: Arc::new(document),
+            context: request.context.clone(),
+            invocation_query: request.history_query.clone(),
+            allow_context_rules: false,
+        };
+        let catalog = PersistedActionCatalog::new(Vec::new());
+        let resolver = RadialBindingResolver::new(&catalog, &UniversalActionRegistry);
+        let prepared = prepare(&prepare_request, &resolver, &DynamicSnapshots::default()).unwrap();
+        assert_eq!(prepared.frames.len(), prepare_request.document.menus.len());
+        let cell = &prepared.frame.cells[&id];
+        assert!(cell.availability.is_selectable());
+        assert_eq!(cell.history_query, "captured");
+        let envelope = DeferredResolutionEnvelope {
+            identity: request.identity.clone(),
+            attempt: 4,
+            binding: cell.binding.clone(),
+            history_query: cell.history_query.clone(),
+            last_provider_revision: None,
+            wait_for_provider_change: false,
+            force_open_query: None,
+            cancellation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reply: std::sync::mpsc::channel().0,
+            wake: std::sync::mpsc::channel().0,
+        };
+        let DeferredResolutionResult::Ready(result) = deferred(&envelope) else {
+            panic!("expected typed resolution")
+        };
+        request.binding = result.binding;
+        request.requirement = result.requirement;
+        request.deferred_origin = Some(result.origin);
+        assert!(matches!(
+            dispatch_command(&request, &resolver),
+            Some((_, Command::Radial(RadialCommand::Close)))
+        ));
+        request.deferred_origin = Some(DeferredDispatchOrigin::ExactCommand {
+            command: "radial".into(),
+            args: None,
+        });
+        assert!(dispatch_command(&request, &resolver).is_none());
+    }
+
     #[::core::prelude::v1::test]
     fn typed_controls_resolve_once_reject_unknown_and_retire_pending_commands() {
         let document = Arc::new(RadialDocument::starter());
@@ -379,6 +1184,8 @@ mod tests {
             wake,
             next_command: FIRST_COMMAND,
             pending: Vec::new(),
+            work: Vec::new(),
+            lease: Lease::default(),
             external: HashMap::new(),
         };
         runtime.command(&RadialCommand::ShowDefault).unwrap();

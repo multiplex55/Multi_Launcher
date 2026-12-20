@@ -268,3 +268,9 @@ Downloads Triage now supports canonical review marks and guarded single-entry re
 Base `694149e87` matched GitLab. Downloads shares exact multi-selection across review and Recycle, with singleton rename/inspect. Recycle uses paged confirmation, checked native ownership and the cancellable shared adapter. Review refresh restores only unchanged selected snapshots. Hot Folder now owns the shared runtime, supports checked Enable/Disable, reconciles persisted reloads and tracks request acknowledgements through completion or unavailable outcome. Native Rename/Copy/Move capability is supported. External automation and pause/resume command routing remain open.
 
 Focused Hot Folder verification passed 65/65 after correction. Reviews cleared. Native interaction, actual Recycle and visual acceptance remain pending. See [verification](VALIDATION_LOG.md#downloads-recycle-and-hot-folder-enablement).
+
+## Radial R2 bridge and nested condition pickers
+
+G20 connects GPUI preparation and dispatch to shared binding resolution and checked action handoffs. KeepOpen ownership and restart admission are fenced. Applications and eligible launcher results supply dynamic rows. Other dynamic sources, automatic ExecuteFirst, Designer and native acceptance remain pending.
+
+G19 connects nested condition region, window, point and color pickers with exact leaf and editor ownership. Nested image import and capture remain pending. Static reviews cleared after corrections. Focused Nextest passed 149/149. Native, visual and formal acceptance remain pending. [Receipt](VALIDATION_LOG.md#radial-r2-bridge-and-nested-condition-pickers)

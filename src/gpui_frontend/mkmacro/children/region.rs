@@ -147,6 +147,7 @@ mod visual_preview_tests {
 }
 
 pub(super) struct RegionPick {
+    condition: Option<condition::VisualTarget>,
     reference: Option<(EditorDraftReceipt, u64, crate::gpui_restart::EffectPermit)>,
     token: Rc<()>,
     mount: utility_mount::MountReceipt,
@@ -189,7 +190,12 @@ impl RegionPick {
                     .as_ref()
                     .is_some_and(|editor| editor.entity_id() == cx.entity_id())
             })
-            && pane.editor.as_ref().is_some_and(|editor| {
+            && if let Some(target) = &self.condition {
+                target.picker_fields(pane, cx).is_some_and(|fields| {
+                    fields.len() == self.fields.len() && fields.iter().zip(&self.fields)
+                        .all(|(field, (issued, _))| field == issued)
+                })
+            } else { pane.editor.as_ref().is_some_and(|editor| {
                 editor.comment.entity_id() == self.draft
                     && (if let Some((basis, revision, _)) = &self.reference {
                         basis.matches(editor, &editor.fields, cx)
@@ -232,7 +238,7 @@ impl RegionPick {
                                 && field.read(cx).value().as_str() == value.as_str()
                                 && !field.read(cx).has_active_composition()
                         })
-            })
+            }) }
     }
 }
 
@@ -546,13 +552,13 @@ impl Pane {
             }
         };
         let token = Rc::new(());
-        let host = self.host;
         let pick = RegionPick {
+            condition: None,
             reference: capture,
             token: token.clone(),
             mount: self.mount.clone(),
             receipt: self.receipt,
-            host,
+            host: self.host,
             native,
             draft,
             fields,
@@ -578,6 +584,14 @@ impl Pane {
         if !pick.current(self, window, cx) {
             return;
         }
+        self.launch_region_pick(pick, token, select, window, cx);
+    }
+
+    fn launch_region_pick(
+        &mut self, pick: RegionPick, token: Rc<()>, select: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let host = self.host;
         self.region_pick = Some(pick);
         if select {
             self.focus.focus(window, cx);
@@ -604,6 +618,49 @@ impl Pane {
             }
         })
         .detach();
+    }
+
+    pub(super) fn begin_condition_region_picker(
+        &mut self, target: condition::VisualTarget, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.interactive(cx) || !self.in_host(window) || !self.mount.is_current()
+            || self.field_host != self.host.window_id() || !window.is_window_active()
+            || self.position_picker.is_some() || window.has_active_dialog(cx)
+            || window.has_active_prompt() || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        { return; }
+        let Some(native) = checked_native_window(window).ok().flatten().filter(|native|
+            self.native_host == Some(*native) && current_foreground_identity() == Some(native.identity)
+                && native_window_is_valid(*native)) else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        if let Err(error) = root.read(cx).recording.admit_capture() {
+            self.region_error(error, cx); return;
+        }
+        if root.read(cx).ocr_session.is_some() {
+            self.region_error(crate::gpui_frontend::ocr_selection::WAIT.into(), cx); return;
+        }
+        let Some(fields) = target.picker_fields(self, cx).filter(|fields| fields.len() == 4).map(|fields| {
+            std::array::from_fn(|index| {
+                let field = fields[index].clone();
+                let value = field.read(cx).value().to_string();
+                (field, value)
+            })
+        }) else { return; };
+        let Some(editor) = self.editor.as_ref() else { return; };
+        let overlay = root.read(cx).mkmacro_region_overlay.get_or_init(Default::default);
+        let operation = match overlay.select() {
+            Ok(operation) => operation,
+            Err(error) => { self.region_error(error, cx); return; }
+        };
+        let token = Rc::new(());
+        let pick = RegionPick {
+            condition: Some(target), reference: None, token: token.clone(),
+            mount: self.mount.clone(), receipt: self.receipt, host: self.host, native,
+            draft: editor.comment.entity_id(), fields, visual_monitor: None,
+            visual_preview: None, monitor_generation: None, operation, selecting: true,
+        };
+        if !pick.current(self, window, cx) { return; }
+        self.region_capture_error = None;
+        self.launch_region_pick(pick, token, true, window, cx);
     }
 
     fn clear_region(&mut self, token: &Rc<()>, cx: &mut Context<Self>) {

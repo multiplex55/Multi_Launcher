@@ -64,3 +64,7 @@ Test OCR runs one read-only recognition or search against the exact current draf
 ## Pixel action authoring
 
 Find Pixel and Check Pixel use typed drafts with stock defaults and edited-field bounds while preserving untouched legacy values. Region, matcher, point and color pickers check ownership and retain their binding across rehost. RGB picker and swatch support color editing. Test Pixel reads through the shared backend against the current draft. Focused tests used a fake backend and performed no actual effects. Native and visual verification and formal acceptance remain pending. [Validation](../VALIDATION_LOG.md#radial-startup-restoration-and-mkmacro-pixel-actions)
+
+## Nested visual condition pickers
+
+Nested visual conditions use the shared region, window, point and color picker paths. Receipts bind the leaf fields, revision, mount and editor. Static review covered typed pixel targets and matcher field slices. Nested image import and capture and native and visual acceptance remain pending.

@@ -15767,6 +15767,13 @@ impl RootWindow {
             cx.notify();
             return;
         };
+        self.dispatch_installed_route(installed_invocation, query, search_command_epoch, operation, window, cx);
+    }
+
+    fn dispatch_installed_route(
+        &mut self, installed_invocation: InstalledSearchInvocation, query: String,
+        search_command_epoch: u64, operation: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         let InstalledSearchInvocation { invocation, route } = installed_invocation;
         match route {
             #[cfg(windows)]
@@ -24556,15 +24563,20 @@ pub(crate) fn run_foundation_window(
                         turn.clear_quick_help();
                         break;
                     };
-                    let passive_changed = root_view.update(&mut *cx, |root, cx| {
+                    let (passive_changed, radial_work) = root_view.update(&mut *cx, |root, cx| {
                         let visible = root.root_visibility.visible.load(Ordering::Acquire);
                         let (changed, error) = root.radial_runtime.drain(&root.invocation, &turn, visible);
                         if let Some(error) = error {
                             root.launcher_search_error = Some(error);
                             cx.notify();
                         }
-                        changed
+                        (changed, root.radial_runtime.has_work())
                     });
+                    if radial_work {
+                        let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                            root.finish_radial_work(&turn, window, cx);
+                        });
+                    }
                     mkmacro::drain_recorder_shortcuts(&root_view, cx);
                     if let Some(pending) = mkmacro_commands.take_launcher_command() {
                         let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
