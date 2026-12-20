@@ -1,5 +1,9 @@
 # MkMacro Action Editor
 
+## OCR action authoring
+
+Find OCR, Click OCR and Read OCR use typed drafts with stock modes and bounds. Region and window selection are checked against the current draft. Installed language discovery and refresh run asynchronously, with errors and stale generations handled. Shared validation governs Apply. Recognition effects and native acceptance remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+
 Test Image Search runs the shared matcher asynchronously without clicking. Matched bounds can be previewed, and nonmatch and error results provide feedback. Current draft, mount and OCR ownership guard capture and preview. [Focused verification](../VALIDATION_LOG.md#notes-preferences-and-mkmacro-image-search-testing) passed. Native acceptance remains pending.
 
 Reference capture retains the selected region's pixels for naming and preview. Unsaved previews block competing edits and Apply until saved or cancelled. Closing the editor cancels the preview. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Image search testing and native acceptance remain pending.

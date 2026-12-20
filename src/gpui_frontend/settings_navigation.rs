@@ -54,6 +54,9 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    RadialScope,
+    RadialDelay,
+    RadialDiagnostics,
     FileSearch(settings_file_search::Control),
     NoteSaveOnClose,
     NoteShowDetails,
@@ -135,6 +138,9 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "radial.tooltip_scope" => Self::RadialScope,
+            "radial.tooltip_delay" => Self::RadialDelay,
+            "radial.expected_layout_diagnostics" => Self::RadialDiagnostics,
             id if id.starts_with("plugin.file_search.") => Self::FileSearch(settings_file_search::Control::from_id(id)?),
             "notes.save_on_close" => Self::NoteSaveOnClose,
             "notes.show_details" => Self::NoteShowDetails,
@@ -181,6 +187,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics => Some(MainSection::Radial),
             Self::FileSearch(_) => Some(MainSection::FileSearch),
             Self::NoteSaveOnClose | Self::NoteShowDetails | Self::NoteMoreLimit | Self::NotePanelWidth
             | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
@@ -304,6 +311,7 @@ impl SettingsNavigation {
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        radial: Option<Entity<settings_radial::RadialSettings>>,
         file_search: Option<Entity<settings_file_search::FileSearchSection>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -331,6 +339,7 @@ impl SettingsNavigation {
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(radial) = radial { watchers.push(cx.observe(&radial, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
@@ -870,6 +879,9 @@ impl NavigationDelivery {
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
+                MainSection::Radial => root.settings_radial.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
             };
             if focused {
                 root.settings_panel_scroll.scroll_to_top_of_item(item);
@@ -915,6 +927,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
         Some(MainSection::MouseGestures) => false,
     }
@@ -1360,6 +1373,20 @@ mod tests {
             .expect("the stock Calculator Settings search entry is registered");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
         assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_tooltip_search_routes_to_mounted_controls() {
+        let catalog = SettingsCatalog::default();
+        for (query, id, target) in [
+            ("radial tooltip scope", "radial.tooltip_scope", Target::RadialScope),
+            ("radial tooltip delay", "radial.tooltip_delay", Target::RadialDelay),
+            ("radial expected layout diagnostics", "radial.expected_layout_diagnostics", Target::RadialDiagnostics),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id).unwrap();
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Radial));
+        }
     }
 
     #[test]

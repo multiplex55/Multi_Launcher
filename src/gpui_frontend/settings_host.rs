@@ -2653,6 +2653,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy())
     }
 

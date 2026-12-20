@@ -1113,6 +1113,7 @@ mod tests {
         let mut draft = SequenceDraft::new("First", vec![Step::LiteralText { text: "fixture".into() }]);
         draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
         let id = snapshot.upsert(draft.clone()).unwrap();
+        draft.name = "Second".into();
         draft.hotkey = Some(HotkeyChord::new("F14").unwrap());
         let sibling = snapshot.upsert(draft).unwrap();
         store.commit(&mut snapshot).unwrap();

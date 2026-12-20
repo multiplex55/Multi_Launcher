@@ -331,6 +331,43 @@ fn ocr_outputs(outputs: &MkOcrOutputs, m: u64, s: Option<u64>, out: &mut Vec<MkD
 pub fn can_run(ds: &[MkDiagnostic]) -> bool {
     !ds.iter().any(|d| d.severity == DiagnosticSeverity::Fatal)
 }
+/// Validate an OCR authoring draft without querying monitors or running OCR.
+pub fn validate_authored_ocr_action(action: &MkAction) -> Vec<MkDiagnostic> {
+    let mut out = Vec::new();
+    validate_ocr_action(action, MonitorValidation::NotRequested, 0, None, &mut out);
+    out
+}
+
+fn validate_ocr_action(
+    action: &MkAction, monitors: MonitorValidation<'_>, m: u64, s: Option<u64>,
+    out: &mut Vec<MkDiagnostic>,
+) {
+    match action {
+        MkAction::OcrFindText(p) => {
+            ocr_search(&p.search, monitors, m, s, out);
+            ocr_wait(&p.wait, m, s, out);
+            ocr_outputs(&p.outputs, m, s, out);
+        }
+        MkAction::OcrClickText(p) => {
+            ocr_search(&p.search, monitors, m, s, out);
+            ocr_wait(&p.wait, m, s, out);
+            if p.clicks == 0 {
+                push(out, m, s, "invalid_ocr_click_count", "OCR click count must be at least 1");
+            }
+        }
+        MkAction::OcrReadText(p) => {
+            ocr_language(&p.language, m, s, out);
+            ocr_region(&p.region, monitors, m, s, out);
+            if p.output_variable.trim().is_empty() {
+                push(out, m, s, "missing_ocr_read_output", "OCR Read Text requires an output variable");
+            } else if let Err(reason) = validate_variable_name(&p.output_variable) {
+                push(out, m, s, "invalid_ocr_read_output", format!("OCR Read Text output variable is invalid: {reason}"));
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn validate_document(doc: &MkMacroDocument, asset_root: Option<&Path>) -> Vec<MkDiagnostic> {
     validate_document_with_context(
         doc,
@@ -759,44 +796,8 @@ fn analyze_document_with_context(
                         _ => {}
                     }
                 }
-                MkAction::OcrFindText(p) => {
-                    ocr_search(&p.search, context.monitors, m.id, sid, &mut out);
-                    ocr_wait(&p.wait, m.id, sid, &mut out);
-                    ocr_outputs(&p.outputs, m.id, sid, &mut out);
-                }
-                MkAction::OcrClickText(p) => {
-                    ocr_search(&p.search, context.monitors, m.id, sid, &mut out);
-                    ocr_wait(&p.wait, m.id, sid, &mut out);
-                    if p.clicks == 0 {
-                        push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "invalid_ocr_click_count",
-                            "OCR click count must be at least 1",
-                        );
-                    }
-                }
-                MkAction::OcrReadText(p) => {
-                    ocr_language(&p.language, m.id, sid, &mut out);
-                    ocr_region(&p.region, context.monitors, m.id, sid, &mut out);
-                    if p.output_variable.trim().is_empty() {
-                        push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "missing_ocr_read_output",
-                            "OCR Read Text requires an output variable",
-                        );
-                    } else if let Err(reason) = validate_variable_name(&p.output_variable) {
-                        push(
-                            &mut out,
-                            m.id,
-                            sid,
-                            "invalid_ocr_read_output",
-                            format!("OCR Read Text output variable is invalid: {reason}"),
-                        );
-                    }
+                action @ (MkAction::OcrFindText(_) | MkAction::OcrClickText(_) | MkAction::OcrReadText(_)) => {
+                    validate_ocr_action(action, context.monitors, m.id, sid, &mut out);
                 }
                 MkAction::FindPixel(p) => {
                     if p.search_id == 0 || !seen_pixel_ids.insert(p.search_id) {

@@ -55,7 +55,7 @@ fn window_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
 
 fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload, client_area: bool, mode: &str) -> bool {
     let actual = match payload {
-        action_draft::Payload::Image { kind, .. } => *kind,
+        action_draft::Payload::Image { kind, .. } | action_draft::Payload::Ocr { kind, .. } => *kind,
         action_draft::Payload::Screenshot(_) => action_draft::Kind::CaptureScreenshot,
         action_draft::Payload::VisualWait(_) => action_draft::Kind::WaitForVisualChange,
         _ => return false,
@@ -147,6 +147,10 @@ mod window_slot_tests {
         assert!(!visual_slot_matches(Kind::CaptureScreenshot, &draft, false, "Client Area"));
         assert!(!visual_slot_matches(Kind::CaptureScreenshot, &draft, false, "Rectangle"));
         assert!(!visual_slot_matches(Kind::WaitForVisualChange, &draft, false, "Window"));
+        let ocr = Payload::from_action(Kind::OcrFind.default_action()).unwrap();
+        assert!(visual_slot_matches(Kind::OcrFind, &ocr, true, "Client Area"));
+        assert!(!visual_slot_matches(Kind::OcrClick, &ocr, true, "Client Area"));
+        assert!(!visual_slot_matches(Kind::OcrFind, &ocr, true, "Window"));
     }
 
     #[::core::prelude::v1::test]

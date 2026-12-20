@@ -225,6 +225,9 @@ pub enum ScopedSetting {
     NoteMaxOutlineDepth,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
+    RadialTooltipScope,
+    RadialTooltipDelay,
+    RadialExpectedLayoutDiagnostics,
 }
 
 /// Path equality normalizes components. Settings edits, conflicts and
@@ -265,6 +268,7 @@ pub enum ScopedSettingValue {
     WheelCycleGate(WheelCycleGate),
     NoteViewMode(NoteViewMode),
     NoteExternalOpen(NoteExternalOpen),
+    TooltipScope(crate::radial::model::TooltipScope),
 }
 
 // Keep the durable and live setting field lists in sync.
@@ -402,6 +406,9 @@ impl ScopedSetting {
             Self::NoteMaxOutlineDepth => ("note", Some("max_outline_depth")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
+            Self::RadialTooltipScope => ("radial", Some("tooltip_scope")),
+            Self::RadialTooltipDelay => ("radial", Some("tooltip_delay_ms")),
+            Self::RadialExpectedLayoutDiagnostics => ("radial", Some("show_expected_layout_diagnostics")),
             mouse => ("plugin_settings", mouse.mouse_key()),
         }
     }
@@ -469,6 +476,9 @@ impl ScopedSetting {
             Self::NoteMaxOutlineDepth => Count(settings.note.max_outline_depth),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
+            Self::RadialTooltipScope => TooltipScope(settings.radial.tooltip_scope),
+            Self::RadialTooltipDelay => Milliseconds(settings.radial.tooltip_delay_ms),
+            Self::RadialExpectedLayoutDiagnostics => Bool(settings.radial.show_expected_layout_diagnostics),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
         }
     }
@@ -527,6 +537,8 @@ impl ScopedSetting {
                     && config.max_matches_per_content_file <= 1_000
                     && config.ui_preferences == Default::default()
             }
+            (Self::RadialTooltipScope, TooltipScope(_)) | (Self::RadialExpectedLayoutDiagnostics, Bool(_)) => true,
+            (Self::RadialTooltipDelay, Milliseconds(_)) => true,
             (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
             (Self::NoteExternalOpen, NoteExternalOpen(_)) => true,
             (Self::NoteMaxOutlineDepth, Count(depth)) => (1..=6).contains(depth),
@@ -570,6 +582,7 @@ impl ScopedSettingValue {
             Self::WheelCycleGate(value) => serde_json::to_string(value),
             Self::NoteViewMode(value) => serde_json::to_string(value),
             Self::NoteExternalOpen(value) => serde_json::to_string(value),
+            Self::TooltipScope(value) => serde_json::to_string(value),
         }
         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         serde_json::value::RawValue::from_string(text)
@@ -1375,11 +1388,15 @@ impl Settings {
             .or(seen.contains(&ScopedSetting::NoteShowDetails).then_some(ScopedSetting::NoteShowDetails));
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let radial_field = [ScopedSetting::RadialTooltipScope, ScopedSetting::RadialTooltipDelay, ScopedSetting::RadialExpectedLayoutDiagnostics]
+            .into_iter().find(|field| seen.contains(field));
+        let strict_group = radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
+        } else if let Some(field) = radial_field {
+            field
         } else if clipboard_group {
             ScopedSetting::ClipboardModifyHideAfterApply
         } else if color_picker_group {
@@ -1440,6 +1457,16 @@ impl Settings {
             if note_preview_field.is_some() && let Some(note) = root.get("note") {
                 super::omni_preferences::unique_object(note.get())
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            }
+        }
+        if radial_field.is_some() && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root = if let Some(root) = &positional_root { root.clone() } else {
+                super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+            };
+            if let Some(radial) = root.get("radial") {
+                super::omni_preferences::unique_object(radial.get())
+                    .map_err(|error| ScopedSettingsError::Store(format!("Invalid Radial settings: {error}")))?;
             }
         }
         if clipboard_group {
@@ -1572,7 +1599,7 @@ impl Settings {
             let (key, member) = change.field.keys();
             if let Some(member) = member {
                 let mut nested: RawSettingsObject = match root.get(key) {
-                    Some(value) if matches!(key, "paste_sequence" | "note") => super::omni_preferences::unique_object(value.get())
+                    Some(value) if matches!(key, "paste_sequence" | "note" | "radial") => super::omni_preferences::unique_object(value.get())
                         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
                     Some(value) => match serde_json::from_str(value.get()) {
                         Ok(object) => object,
@@ -1609,6 +1636,12 @@ impl Settings {
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         let candidate_settings = parse_effective_settings(path, &candidate)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        if radial_field.is_some() && candidate_settings.radial.enabled
+            && !(crate::radial::settings::MIN_TOOLTIP_DELAY_MS..=crate::radial::settings::MAX_TOOLTIP_DELAY_MS)
+                .contains(&candidate_settings.radial.tooltip_delay_ms)
+        {
+            return Err(ScopedSettingsError::Invalid(ScopedSetting::RadialTooltipDelay));
+        }
         if changes
             .iter()
             .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
@@ -1688,6 +1721,78 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[::core::prelude::v1::test]
+    fn radial_tooltip_patch_preserves_siblings_and_detects_conflicts() {
+        use crate::radial::model::TooltipScope;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"radial":{"tooltip_scope":"all_cells","tooltip_delay_ms":300,"future":123456789012345678901},"other":7}"#).unwrap();
+        let change = Change {
+            field: Field::RadialTooltipScope,
+            baseline: Value::TooltipScope(TooltipScope::AllCells),
+            desired: Value::TooltipScope(TooltipScope::TruncatedOnly),
+        };
+        // A concurrent edit to a sibling must survive the scoped save.
+        std::fs::write(&path, br#"{"radial":{"tooltip_scope":"all_cells","tooltip_delay_ms":725,"future":123456789012345678901},"other":7}"#).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).unwrap();
+        assert_eq!(ack.values, vec![(change.field, change.desired.clone())]);
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        assert!(bytes.contains("123456789012345678901"));
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.radial.tooltip_scope, TooltipScope::TruncatedOnly);
+        assert_eq!(saved.radial.tooltip_delay_ms, 725);
+        std::fs::write(&path, br#"{"radial":{"tooltip_scope":"off"}}"#).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]),
+            Err(ScopedSettingsError::Conflict(Field::RadialTooltipScope)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_tooltip_delay_bounds_and_diagnostics_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"radial":{"tooltip_delay_ms":300}}"#).unwrap();
+        let delay = |value| Change { field: Field::RadialTooltipDelay,
+            baseline: Value::Milliseconds(300), desired: Value::Milliseconds(value) };
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[delay(5001)]),
+            Err(ScopedSettingsError::Invalid(Field::RadialTooltipDelay)));
+        let diagnostics = Change { field: Field::RadialExpectedLayoutDiagnostics,
+            baseline: Value::Bool(false), desired: Value::Bool(true) };
+        Settings::save_scoped_preferences_checked(&path, &[delay(0), diagnostics]).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.radial.tooltip_delay_ms, 0);
+        assert!(saved.radial.show_expected_layout_diagnostics);
+        assert!(Field::RadialTooltipDelay.valid(&Value::Milliseconds(5000)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn radial_disabled_preserves_legacy_delay_while_editing_other_fields() {
+        use crate::radial::model::TooltipScope;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = r#"{"radial":{"enabled":false,"tooltip_delay_ms":7000,"tooltip_scope":"all_cells","future":{"x":1}}}"#;
+        std::fs::write(&path, source).unwrap();
+        let changes = [
+            Change { field: Field::RadialTooltipScope, baseline: Value::TooltipScope(TooltipScope::AllCells),
+                desired: Value::TooltipScope(TooltipScope::Off) },
+            Change { field: Field::RadialExpectedLayoutDiagnostics, baseline: Value::Bool(false), desired: Value::Bool(true) },
+        ];
+        Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.radial.tooltip_delay_ms, 7000);
+        assert_eq!(saved.radial.tooltip_scope, TooltipScope::Off);
+        assert!(saved.radial.show_expected_layout_diagnostics);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["radial"]["future"], serde_json::json!({"x": 1}));
+
+        let enabled = source.replace("false", "true");
+        std::fs::write(&path, &enabled).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &changes),
+            Err(ScopedSettingsError::Invalid(Field::RadialTooltipDelay)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), enabled);
+    }
 
     #[test]
     fn file_search_configuration_checked_patch_preserves_live_ui_and_opaque_siblings() {

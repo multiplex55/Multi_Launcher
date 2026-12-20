@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## Radial preferences and MkMacro OCR drafts
+
+G06 adds Radial tooltip scope, delay and diagnostics to Settings. Sparse checked leaves preserve disabled legacy delay values, validate delay when enabled and use the existing restart classifier. Semantic dirty tracking and the failure acknowledgement guard remain in place. Other Radial settings remain pending.
+
+G19 adds typed Find OCR, Click OCR and Read OCR drafts with stock modes and bounds, checked region/window selection and shared validation. Installed language discovery and refresh are asynchronous with error and stale-generation handling. OCR recognition effects remain pending.
+
+Focused verification had a fixture naming failure, corrected and verified by a single targeted test. The broader run remains recorded as failed. Native, visual, effects and formal acceptance remain pending. [Receipts](VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+
 ## Notes preferences and MkMacro image search testing
 
 G06 adds note details by default, tag/link preview limit and panel dimensions through sparse checked saves. The live catalog supplies these defaults to new Note Editors. Numeric formatting alone leaves settings clean. Settings search routes to these controls.

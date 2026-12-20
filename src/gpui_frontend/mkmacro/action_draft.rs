@@ -125,6 +125,11 @@ mod window_action_tests {
         assert!(draft.compose(["", "Window", "", "", "0", "86400001"]).is_err());
     }
 }
+#[path = "ocr_draft.rs"]
+pub(super) mod ocr_draft;
+
+pub(super) fn ocr_region(action: &MkAction) -> Option<&SearchRegion> { ocr_draft::region(action) }
+
 use multi_launcher::mkmacro::{
     MkScreenshotPayload, MkScreenshotDestination, MkScreenshotFormat, MkFileCollisionPolicy,
     SearchRegion, WaitForVisualChange, MkImagePayload, MkImageRef, MkImageOutputs, MkImageNotFoundPolicy,
@@ -200,7 +205,7 @@ fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>
 }
 
 pub(super) fn compose_visual_region(original: &SearchRegion, fields: &[&str]) -> Result<SearchRegion, &'static str> {
-    if fields.len() != 20 && fields.len() != 21 { return Err("Visual action fields changed."); }
+    if fields.len() < 10 { return Err("Visual action fields changed."); }
     match fields[4].trim() {
         "Desktop" => Ok(SearchRegion::Desktop),
         "Monitor" => Ok(SearchRegion::Monitor { index: fields[5].trim().parse().map_err(|_| "Enter a monitor index.")? }),
@@ -386,6 +391,9 @@ pub(super) enum Kind {
     WaitForVisualChange,
     ImageFind,
     ImageClick,
+    OcrFind,
+    OcrClick,
+    OcrRead,
     Notify,
     PlaySound,
     Process,
@@ -437,7 +445,7 @@ impl Kind {
         matches!(self, Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose)
     }
 
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 51] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -486,6 +494,9 @@ impl Kind {
         Self::WaitForVisualChange,
         Self::ImageFind,
         Self::ImageClick,
+        Self::OcrFind,
+        Self::OcrClick,
+        Self::OcrRead,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -537,6 +548,9 @@ impl Kind {
             Self::WaitForVisualChange => 45,
             Self::ImageFind => 46,
             Self::ImageClick => 47,
+            Self::OcrFind => 48,
+            Self::OcrClick => 49,
+            Self::OcrRead => 50,
         }
     }
     pub fn name(self) -> &'static str {
@@ -546,6 +560,9 @@ impl Kind {
             Self::WaitForVisualChange => "Wait for Visual Change",
             Self::ImageFind => "Find Image",
             Self::ImageClick => "Click Image",
+            Self::OcrFind => "Find Text",
+            Self::OcrClick => "Click Text",
+            Self::OcrRead => "Read Text Into Variable",
             Self::Press => "Key Press",
             Self::Down => "Key Down",
             Self::Up => "Key Up",
@@ -597,6 +614,9 @@ impl Kind {
             MkAction::WaitForVisualChange(_) => Some(Self::WaitForVisualChange),
             MkAction::ImageFind(_) => Some(Self::ImageFind),
             MkAction::ImageClick(_) => Some(Self::ImageClick),
+            MkAction::OcrFindText(_) => Some(Self::OcrFind),
+            MkAction::OcrClickText(_) => Some(Self::OcrClick),
+            MkAction::OcrReadText(_) => Some(Self::OcrRead),
             MkAction::Delay(_) => Some(Self::Delay),
             MkAction::KeyPress(_) => Some(Self::Press),
             MkAction::KeyDown(_) => Some(Self::Down),
@@ -661,6 +681,7 @@ impl Kind {
                 collision: MkFileCollisionPolicy::Unique, path_output: None,
             }),
             Self::WaitForVisualChange => MkAction::WaitForVisualChange(WaitForVisualChange::default()),
+            Self::OcrFind | Self::OcrClick | Self::OcrRead => ocr_draft::default_action(self),
             Self::ImageFind | Self::ImageClick => {
                 let payload = MkImagePayload {
                     image: MkImageRef::default(), wait: MkWaitOptions { timeout_ms: 5000, poll_interval_ms: 100 },
@@ -780,7 +801,7 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
-            Self::CaptureScreenshot | Self::WaitForVisualChange | Self::ImageFind | Self::ImageClick => "Visual",
+            Self::CaptureScreenshot | Self::WaitForVisualChange | Self::ImageFind | Self::ImageClick | Self::OcrFind | Self::OcrClick | Self::OcrRead => "Visual",
             Self::WindowActivate | Self::WindowClose | Self::WindowWait | Self::WindowMoveResize | Self::WindowMinimize | Self::WindowMaximize | Self::WindowRestore | Self::DesktopCreate | Self::DesktopLeft | Self::DesktopRight | Self::DesktopClose | Self::DesktopGoTo => "Windows",
             Self::Notify | Self::PlaySound => "Notifications",
             Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
@@ -800,6 +821,10 @@ impl Kind {
             || (self == Self::DesktopGoTo && ["go", "goto", "number"].iter().any(|term| term.contains(query)))
             || self.category().to_ascii_lowercase().contains(query)
             || (self == Self::CaptureScreenshot && ["screenshot", "capture", "clipboard", "image"].iter().any(|term| term.contains(query)))
+            || (matches!(self, Self::OcrFind | Self::OcrClick | Self::OcrRead) && ["ocr", "text", "recognize"].iter().any(|term| term.contains(query)))
+            || (self == Self::OcrFind && "search".contains(query))
+            || (self == Self::OcrClick && "click".contains(query))
+            || (self == Self::OcrRead && ["read", "variable"].iter().any(|term| term.contains(query)))
             || (self == Self::ImageFind && "image".contains(query))
             || (self == Self::ImageClick && ["image", "click"].iter().any(|term| term.contains(query)))
             || (self == Self::WaitForVisualChange && ["wait", "change", "screen", "visual"].iter().any(|term| term.contains(query)))
@@ -1254,6 +1279,7 @@ impl MouseDragDraft {
 
 pub(super) enum Payload {
     Image { kind: Kind, payload: MkImagePayload },
+    Ocr { kind: Kind, action: MkAction },
     Screenshot(MkScreenshotPayload),
     VisualWait(WaitForVisualChange),
     /// Kept byte-for-byte for annotation editing when the action editor has no
@@ -1397,6 +1423,9 @@ impl Payload {
             MkAction::ClickWithinRegion(payload) => Self::ClickWithinRegion(payload),
             MkAction::ImageFind(payload) => Self::Image { kind: Kind::ImageFind, payload },
             MkAction::ImageClick(payload) => Self::Image { kind: Kind::ImageClick, payload },
+            action @ MkAction::OcrFindText(_) => Self::Ocr { kind: Kind::OcrFind, action },
+            action @ MkAction::OcrClickText(_) => Self::Ocr { kind: Kind::OcrClick, action },
+            action @ MkAction::OcrReadText(_) => Self::Ocr { kind: Kind::OcrRead, action },
             MkAction::CaptureScreenshot(payload) => Self::Screenshot(payload),
             MkAction::WaitForVisualChange(payload) => Self::VisualWait(payload),
             MkAction::RepeatStart { count } => Self::Repeat(count),
@@ -1501,6 +1530,7 @@ impl Payload {
                 payload.clicks.to_string(),
                 payload.edge_padding_px.to_string(),
             ].into(),
+            Self::Ocr { action, .. } => ocr_draft::values(action),
             Self::Image { payload, .. } => {
                 let mut fields = visual_values(&payload.region, None, None);
                 fields.extend([
@@ -1694,7 +1724,7 @@ impl Payload {
                     | Kind::Break
                     | Kind::Continue
                     | Kind::DesktopCreate | Kind::DesktopLeft | Kind::DesktopRight | Kind::DesktopClose | Kind::DesktopGoTo
-                    | Kind::CaptureScreenshot | Kind::WaitForVisualChange | Kind::ImageFind | Kind::ImageClick
+                    | Kind::CaptureScreenshot | Kind::WaitForVisualChange | Kind::ImageFind | Kind::ImageClick | Kind::OcrFind | Kind::OcrClick | Kind::OcrRead
                     | Kind::WaitUntil
                     | Kind::WindowActivate | Kind::WindowClose | Kind::WindowWait | Kind::WindowMoveResize | Kind::WindowMinimize | Kind::WindowMaximize | Kind::WindowRestore
                     | Kind::SetVariable
@@ -1826,6 +1856,7 @@ impl Payload {
             Self::MouseClick { draft, .. } => draft.compose(fields),
             Self::MouseMove(draft) => draft.compose(fields),
             Self::MouseDrag(draft) => draft.compose(fields),
+            Self::Ocr { action, .. } => ocr_draft::compose(action, fields),
             Self::Image { kind, payload: original } => {
                 if fields.len() != 21 { return Err("Image fields changed."); }
                 let mut payload = original.clone();
@@ -3177,7 +3208,7 @@ mod tests {
                 | Kind::DesktopRight
                 | Kind::DesktopClose
                 | Kind::DesktopGoTo
-                | Kind::ImageFind | Kind::ImageClick
+                | Kind::ImageFind | Kind::ImageClick | Kind::OcrFind | Kind::OcrClick | Kind::OcrRead
                 | Kind::CaptureScreenshot
                 | Kind::WaitForVisualChange
                 | Kind::WaitUntil

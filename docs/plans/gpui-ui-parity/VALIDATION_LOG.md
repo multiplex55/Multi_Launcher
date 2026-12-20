@@ -1,5 +1,15 @@
 # Validation log
 
+## Radial preferences and MkMacro OCR drafts
+
+The focused union initially encountered two compilation failures from the standard test macro being shadowed. After correction, run `8d5d125c-2bcc-4bd8-84e2-f1325861748d` exited 100 with 212/213 passed and 11278 skipped. Build took 7m34s and tests 12.059s. The failing fixture reused a new sequence name. Its distinct-name correction passed the targeted rerun.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(settings_radial) | test(radial_tooltip) | test(scoped_preferences) | test(settings_navigation) | test(invocation_reconfigure) | test(ocr_draft) | test(ocr_actions) | test(mkmacro::action_draft) | test(window_picker) | test(mkmacro::validation)'`
+
+An initial exact filter selected zero tests and exited 4. The corrected filter `test(=gpui_frontend::invocation_reconfigure::tests::saved_start_binding_set_and_clear_preserve_other_installed_routes)` passed 1/1, exit 0, with 11490 skipped. Build took 1.37s and tests 0.268s. Run `67adb085-cfb4-4c7d-b6ab-33377ae9ab14`, log `gpui-radial-ocr-route-correction-r2.log`.
+
+No native build, visual check or real OCR effect ran. Formal acceptance remains pending.
+
 ## Notes preferences and MkMacro image search testing
 
 Focused Nextest passed 91/91 across 3 binaries, with 11390 skipped. Build took 6m54s and tests 5.473s. Run `7f8c258f-0e96-412d-86f7-0e30fffd80ba`, log `gpui-notes-image-test-verification-final.log`.

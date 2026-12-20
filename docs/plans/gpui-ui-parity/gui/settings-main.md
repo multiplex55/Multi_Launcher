@@ -1,5 +1,9 @@
 # Main Settings
 
+## Radial tooltip preferences
+
+The Radial section exposes tooltip scope, delay and diagnostics. Checked saves update only selected leaves. Semantic dirty tracking ignores numeric formatting changes. A disabled legacy delay is preserved, and delay validation applies when enabled. Restart handling uses the existing classifier and save failures retain the acknowledgement guard. Other Radial preferences remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+
 G06 owns `settings-main`. `settings` is its canonical utility presentation and geometry key. The native egui toolbar and Settings search exposure are recorded in `G06-EGUI-SETTINGS-NAVIGATION`. `G03-C2B-REVERSE-SETTINGS-WINDOWS` verifies the idle restart footer, dirty draft denial, confirmation Cancel and one same-profile GPUI child. [Validation log](../VALIDATION_LOG.md)
 
 ## Routes and ownership

@@ -14,6 +14,7 @@ mod play_sound;
 mod direct_open;
 mod image_assets;
 mod image_test;
+mod ocr_actions;
 mod binding_form;
 mod clipboard_write;
 pub(super) use binding_form::BindingContext;
@@ -262,6 +263,9 @@ pub(in crate::gpui_frontend) struct Pane {
     region_capture_error: Option<String>,
     visual_monitors: Option<Vec<multi_launcher::mkmacro::MonitorDescriptor>>,
     visual_monitor_generation: Rc<()>,
+    ocr_languages: Option<Result<Vec<multi_launcher::mkmacro::OcrLanguageInfo>, String>>,
+    ocr_language_request: Option<Rc<()>>,
+    ocr_language_generation: Rc<()>,
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
     folder_picker: Option<Arc<()>>,
@@ -406,6 +410,9 @@ impl Pane {
             region_capture_error: None,
             visual_monitors: None,
             visual_monitor_generation: Rc::new(()),
+            ocr_languages: None,
+            ocr_language_request: None,
+            ocr_language_generation: Rc::new(()),
             position_capture_error: None,
             window_picker: None,
             folder_picker: None,
@@ -536,13 +543,16 @@ impl Pane {
             error: None,
         });
         if pane.editor.as_ref().is_some_and(|editor| {
-            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. })
+            matches!(editor.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. })
                 && matches!(editor.fields[4].read(cx).value().as_str(), "Monitor" | "Desktop")
         }) {
             pane.refresh_visual_monitors(cx);
         }
         if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Image { .. })) {
             pane.refresh_image_assets(cx);
+        }
+        if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Ocr { .. })) {
+            pane.refresh_ocr_languages(cx);
         }
         pane.observe_click_matcher(window, cx);
         pane.observe_launcher_query(window, cx);
@@ -2684,7 +2694,7 @@ impl Pane {
                         })));
             }
             "Window" | "Client Area" => {
-                let kind = if let action_draft::Payload::Image { kind, .. } = &editor.payload {
+                let kind = if let action_draft::Payload::Image { kind, .. } | action_draft::Payload::Ocr { kind, .. } = &editor.payload {
                     *kind
                 } else if matches!(editor.payload, action_draft::Payload::Screenshot(_)) {
                     action_draft::Kind::CaptureScreenshot
@@ -2712,6 +2722,39 @@ impl Pane {
             _ => {}
         }
         match &editor.payload {
+            action_draft::Payload::Ocr { kind, .. } => {
+                if *kind != action_draft::Kind::OcrRead {
+                    form = form.child(field(10, "Text or template"));
+                }
+                form = form.child(choice(11, "OCR language", &["Auto", "Language tag"], cx));
+                if editor.fields[11].read(cx).value().as_str() == "Language tag" {
+                    form = form.child(field(12, "Language tag"));
+                }
+                form = form.child(self.ocr_language_controls(cx));
+                if *kind == action_draft::Kind::OcrRead {
+                    form = form.child(field(20, "Output variable"));
+                } else {
+                    form = form.child(choice(13, "Match mode", &["Contains", "Whole word phrase", "Regex"], cx))
+                        .child(choice(14, "Case sensitive", &["No", "Yes"], cx))
+                        .child(choice(15, "Occurrence", &["First", "Nth"], cx));
+                    if editor.fields[15].read(cx).value().as_str() == "Nth" {
+                        form = form.child(field(16, "Occurrence number"));
+                    }
+                    form = form.child(field(17, "Timeout (ms, 0 = unlimited)"))
+                        .child(field(18, "Poll interval (ms)"))
+                        .child(choice(19, "When not found", &["Continue", "Fail"], cx));
+                    if *kind == action_draft::Kind::OcrFind {
+                        form = form.children([
+                            "Found variable (optional)", "Matched text variable (optional)",
+                            "Point variable (optional)", "X variable (optional)",
+                            "Y variable (optional)", "Match count variable (optional)",
+                        ].into_iter().enumerate().map(|(index, label)| field(20 + index, label)));
+                    } else {
+                        form = form.child(choice(26, "Mouse button", &["Left", "Right", "Middle", "X1", "X2"], cx))
+                            .child(field(27, "Clicks")).child(field(28, "X offset")).child(field(29, "Y offset"));
+                    }
+                }
+            }
             action_draft::Payload::Image { .. } => {
                 form = form.child(self.image_asset_controls(cx)).child(field(10, "Managed PNG filename"))
                     .child(field(11, "Timeout (ms, 0 = unlimited)"))
@@ -3071,7 +3114,7 @@ impl Pane {
                     self.mouse_move_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseDrag(_)) {
                     self.mouse_drag_fields(cx)
-                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. }) {
+                } else if matches!(delay.payload, action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. }) {
                     self.visual_action_fields(cx)
                 } else if let action_draft::Payload::ClickWithinRegion(payload) = &delay.payload {
                     self.region_fields(payload, cx)

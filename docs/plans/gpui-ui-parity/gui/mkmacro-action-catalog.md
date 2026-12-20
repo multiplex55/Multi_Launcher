@@ -1,5 +1,9 @@
 # MkMacro Action Catalog
 
+## OCR actions
+
+Find OCR, Click OCR and Read OCR open typed drafts with stock modes and bounds. Their configuration is checked in the [Action Editor](mkmacro-action-editor.md). Recognition effects remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+
 G19 owns `mkmacro-action-catalog`, titled Add Action. The current [MkMacro](mkmacro.md) + Action effect opens the retained catalog. The existing action registry owns stable action definitions and explicit support. A configurable catalog selection stages a draft in the [Action Editor](mkmacro-action-editor.md).
 
 | Criterion | Source-backed behavior |

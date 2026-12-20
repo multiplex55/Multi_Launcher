@@ -224,16 +224,17 @@ pub(super) enum MainSection {
     Screenshot,
     ColorPicker,
     Calculator,
+    Radial,
     MouseGestures,
     Notes,
     FileSearch,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 12] = [
+    pub(super) const ORDER: [Self; 13] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::MouseGestures, Self::Notes, Self::FileSearch,
+        Self::Calculator, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch,
     ];
 
     fn index(self) -> usize {
@@ -251,6 +252,7 @@ impl MainSection {
             Self::Screenshot => "Screenshot",
             Self::ColorPicker => "Color Picker",
             Self::Calculator => "Calculator",
+            Self::Radial => "Radial",
             Self::FileSearch => "File Search",
             Self::MouseGestures => "mouse_gestures settings",
             Self::Notes => "Notes",
@@ -265,7 +267,7 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Radial
             | Self::MouseGestures | Self::Notes | Self::FileSearch => Stock::Plugins,
         }.default_open()
     }
@@ -537,6 +539,7 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::Radial => self.settings_radial.is_some(),
             MainSection::FileSearch => self.settings_file_search.is_some(),
             MainSection::MouseGestures => gesture_section_present(
                 self.search_catalog.providers.plugins(), self.enabled_plugins.as_ref(),
@@ -758,6 +761,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy());
         let visible = !transitioning;
         let section_focus = self.settings_editor.section_focus
@@ -795,6 +799,7 @@ impl RootWindow {
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
             calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
+            radial: visible.then(|| self.settings_radial.clone()).flatten(),
             file_search: visible.then(|| self.settings_file_search.clone()).flatten(),
             busy,
             status: if transitioning {
@@ -888,6 +893,7 @@ pub(super) struct SettingsEditorPanel {
     pub screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+    pub radial: Option<Entity<settings_radial::RadialSettings>>,
     pub file_search: Option<Entity<settings_file_search::FileSearchSection>>,
     pub hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
     disclosure: SettingsDisclosure,
@@ -1004,6 +1010,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
             self.calculator.map(IntoElement::into_any_element),
+            self.radial.map(IntoElement::into_any_element),
             self.gestures.map(IntoElement::into_any_element),
             notes,
             self.file_search.map(IntoElement::into_any_element),
@@ -1757,7 +1764,7 @@ mod tests {
         let without = |section| section != MainSection::MouseGestures;
         assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
         assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
-        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(12));
+        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(13));
     }
 
     #[test]
