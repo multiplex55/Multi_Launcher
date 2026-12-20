@@ -3207,6 +3207,7 @@ struct RootWindow {
     hash_session: Arc<Mutex<HashSession>>,
     // The root owns the shared center independently of Hash presentation mounts.
     activity_center: multi_launcher::activity::ActivityCenter,
+    transfer_jobs: Arc<Mutex<multi_launcher::file_transfer::TransferJobs>>,
     activity_view: Option<Entity<activity::ActivityView>>,
     pinboard: Entity<multi_launcher::pinboard::Pinboard>,
     pinboard_host: pinboard_host::Host,
@@ -6222,6 +6223,7 @@ struct AcceptedRestart {
     child_windows: Vec<AnyWindowHandle>,
     native_windows: Vec<NativeWindow>,
     invocation: Arc<invocation::Owner>,
+    transfer_jobs: Arc<Mutex<multi_launcher::file_transfer::TransferJobs>>,
     coordinate_controller: Arc<Mutex<CoordinateToolController>>,
     coordinate_shutdown_complete: Arc<AtomicBool>,
     restart_retiring: Arc<AtomicBool>,
@@ -10172,6 +10174,10 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
         stopwatch_search::active_restart_blocker()?;
+        let transfers = self.transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        if transfers.active.is_some() || !transfers.queued.is_empty() {
+            return Err("Finish or cancel File Operations transfers before restarting.".into());
+        }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(dashboard_editor::WAIT.into()); }
         let gesture_reservation = multi_launcher::plugins::mouse_gestures::reserve_frontend_restart()
             .map_err(|error| format!("Mouse Gestures prevents restart: {error}. Disable gestures and stop click observation, or quit and reopen."))?;
@@ -11294,6 +11300,7 @@ impl RootWindow {
             child_windows: snapshot.child_windows,
             native_windows: snapshot.native_windows,
             invocation: Arc::clone(&self.invocation),
+            transfer_jobs: self.transfer_jobs.clone(),
             coordinate_controller: Arc::clone(&self.coordinate_hud_probe_controller),
             coordinate_shutdown_complete: Arc::clone(&self.coordinate_shutdown_complete),
             restart_retiring: Arc::clone(&self.restart_retiring),
@@ -11345,6 +11352,7 @@ impl RootWindow {
             cx.background_executor().timer(Duration::from_millis(40)).await;
         }
         let invocation = Arc::clone(&accepted.invocation);
+        let transfer_jobs = accepted.transfer_jobs.clone();
         let coordinate_controller = Arc::clone(&accepted.coordinate_controller);
         let coordinate_shutdown_complete = Arc::clone(&accepted.coordinate_shutdown_complete);
         let gesture_owner = accepted.gesture_owner.clone();
@@ -11355,6 +11363,7 @@ impl RootWindow {
             .background_executor()
             .spawn(async move {
                 invocation.stop_checked()?;
+                transfer_jobs.lock().map_err(|_| "File Operations owner is unavailable".to_owned())?.shutdown();
                 mkmacro::playback::shutdown_for_restart(mkmacro_restart_reservation)?;
                 let _hotfolder_reservation = hotfolder_restart_reservation;
                 hotfolder_runtime.lock().map_err(|_| "Hot Folder owner is unavailable".to_owned())?.shutdown_for_frontend_restart()?;
@@ -22840,6 +22849,8 @@ pub(crate) fn run_foundation_window(
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
     let (activity_center, hash_session) = new_activity_hash_session();
+    let transfer_jobs = Arc::new(Mutex::new(multi_launcher::file_transfer::TransferJobs::with_data_root(activity_center.clone(), app_data_root.clone())));
+    let transfer_jobs_for_root = transfer_jobs.clone();
     let batch_rename_coordinator = batch_rename::start_coordinator(&app_data_root, activity_center.clone());
     let batch_rename_for_root = batch_rename_coordinator.clone();
     let replace_runtime = search_replace::start_replace_runtime(&app_data_root, activity_center.clone());
@@ -23377,6 +23388,7 @@ pub(crate) fn run_foundation_window(
                 calculation_pad_tool_key,
                 hash_session: session_for_root,
                 activity_center,
+                transfer_jobs: transfer_jobs_for_root.clone(),
                 activity_view: None,
                 pinboard: pinboard_for_root,
                 pinboard_host: Default::default(),
@@ -26174,6 +26186,7 @@ pub(crate) fn run_foundation_window(
     if let Some(timer) = timer_lifetime { if let Err(error) = timer.shutdown() { tracing::error!(%error, "Timer shutdown failed"); } }
     if let Some(restore) = timer_restore { let _ = restore.join(); }
     visibility_after_run.deactivate();
+    transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown();
     let restart_exit = restart_exit_after_run.borrow_mut().take();
 
     hash_wake_signal.close();

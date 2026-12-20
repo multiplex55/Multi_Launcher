@@ -43,7 +43,7 @@ pub use jobs::{
     TransferHistoryQuery, TransferHistoryResponse, TransferHistoryValue, TransferJobError,
     TransferJobId, TransferJobInfo, TransferJobPhase, TransferJobProgress, TransferJobResult,
     TransferJobStatus, TransferJobs, TransferQueueSnapshot, TransferReceiptFailure,
-    TransferReceiptId,
+    TransferReceiptId, TransferQueueClient,
 };
 pub use plan::{
     ApprovedTarget, ApprovedTransferEntry, ApprovedTransferPlan, GroupChoice, ReviewBlock,

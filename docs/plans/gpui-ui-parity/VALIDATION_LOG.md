@@ -1,5 +1,13 @@
 # Validation log
 
+## File Operations queue and MkMacro direct-open authoring
+
+Base `ee5b6b8cd` matched GitLab. Reviews cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(file_operations_center) | test(mkmacro::action_draft) | test(mkmacro::children::direct_open) | test(direct_open) | test(mkmacro_folder_picker)'` initially encountered E0061, E0277 and E0282, corrected before the successful run. Run `67234d2e-24e3-4843-ab18-24f7fb64daf4` passed 82/82, exit 0, build 13m49s, execution 5.001s. Warning cleanup and final queue selection passed 3/3, exit 0, run `a3fd6e14-b0f3-49c1-a453-25f4d645f3b4`, build 26.04s, execution 0.492s.
+
+Tests cover actual frontend approval and enqueue helpers, durable persistence and failure, mixed blocked/stale choices, separate Start, no write before Start, byte-identical output and receipt, and stable accessibility job IDs. MkMacro checks typed OpenFolder/OpenUrl defaults, roundtrip, validation and guarded folder-picker mount, draft, input and attempt. Interactive and Apply use reviewed authority. No real launch ran.
+
+`cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 101 after approximately 439966 ms with OS error 5 removing `target/fast-dev/multi_launcher.exe`. PID 28184 held that exact stable executable with `--ui=gpui`. Ownership was unknown, so it was preserved. The old artifact SHA began `8A8E39FA`. Native queue smoke remains blocked until a fresh stable build can be produced safely. The stale artifact was not used for native verification. Recovery, Retry and Undo remain pending.
+
 ## Hot Folder registered paths and G15 Sensitivity companion
 
 Base `ed8cea426` matched GitLab. Review corrections cleared. Elevated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotfolder) | test(saved_launcher) | test(sensitivity) | test(launch_branch)'` initially required corrections to the test macro and missing Runtime inputs. Final run `2b5cc276-27b7-4115-add8-d5a76d08a69f` passed 97/97, exit 0, build 6m48s, execution 8.526s. Injected launch tests perform no external process or network probes. Clipboard export tests use an injected clipboard.

@@ -178,7 +178,7 @@ mod tests {
                 .into_iter()
                 .filter(|candidate| candidate.category() == "Programs & Launcher")
                 .collect::<Vec<_>>(),
-            [kind, action_draft::Kind::LauncherCommand],
+            [kind, action_draft::Kind::LauncherCommand, action_draft::Kind::OpenFolder, action_draft::Kind::OpenUrl],
         );
         for term in ["run program", "programs", "start a program", "run", "launch"] {
             assert!(kind.matches_query(term), "missing catalog match for {term}");

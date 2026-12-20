@@ -1,5 +1,9 @@
 # File Operations Center
 
+The [queue checkpoint](../VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) adds root-owned durable TransferJobs and receipts, exact review generation/ticket/choice checks and blocked-row Skip. Group decisions require compatible current selection. Queue explicitly approves and enqueues; separate Start arms the current queue only. Exact job controls cover pause, resume, cancel and reorder across retained queue, active and history views. Restart and shutdown retain ownership.
+
+Focused tests cover frontend approval/enqueue, persistence failures, mixed blocked/stale choices, no write before Start, output and receipt identity, and stable accessibility job IDs. Native queue smoke remains blocked by the running stable executable. Recovery, Retry and Undo remain pending, with acceptance outstanding.
+
 The [G11 draft checkpoint](../VALIDATION_LOG.md#g11-file-operations-draft-authoring-checkpoint) adds checked Copy, Move and Duplicate authoring, ordered source selection, destination and verification controls. Focused tests passed 42/42 in the authorized environment and independent re-review cleared the batch. Native draft authoring, queue and recovery acceptance remain pending.
 
 The [post-correction paired replay](../VALIDATION_LOG.md#file-operations-paired-rehost-replay-2026-12-19) verified GPUI direct Pop Out/Dock draft and review retention and picker cancellation. Stock native retention and Dock, GPUI hidden-root/tray rollback, and broader workflows remain pending.

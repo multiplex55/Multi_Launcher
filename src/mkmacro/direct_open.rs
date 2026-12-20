@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DirectOpenError {
+pub enum DirectOpenError {
     Empty,
     MalformedTemplate,
     MissingVariable,
@@ -25,7 +25,7 @@ pub(crate) enum DirectOpenError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DirectOpenField {
+pub enum DirectOpenField {
     FolderPath,
     Url,
 }
@@ -40,7 +40,7 @@ impl DirectOpenField {
 }
 
 impl DirectOpenError {
-    pub(crate) fn safe_message(self, field: DirectOpenField) -> &'static str {
+    pub fn safe_message(self, field: DirectOpenField) -> &'static str {
         match (field, self) {
             (_, Self::Empty) => "A value is required",
             (_, Self::MalformedTemplate) => "The interpolation template is malformed",
@@ -95,7 +95,7 @@ impl fmt::Debug for OpenUrlTarget {
     }
 }
 
-pub(crate) fn validate_open_folder_template(template: &str) -> Result<(), DirectOpenError> {
+pub fn validate_open_folder_template(template: &str) -> Result<(), DirectOpenError> {
     if template.trim().is_empty() {
         return Err(DirectOpenError::Empty);
     }
@@ -105,7 +105,7 @@ pub(crate) fn validate_open_folder_template(template: &str) -> Result<(), Direct
     Ok(())
 }
 
-pub(crate) fn validate_open_url_template(template: &str) -> Result<(), DirectOpenError> {
+pub fn validate_open_url_template(template: &str) -> Result<(), DirectOpenError> {
     if template.trim().is_empty() {
         return Err(DirectOpenError::Empty);
     }

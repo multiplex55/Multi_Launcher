@@ -596,13 +596,14 @@ fn durable_preview(plan: &ApprovedTransferPlan) -> Result<QueuePreview, Transfer
 
 /// Borrowable queue commands for background callers. The transfer worker
 /// and its lifetime remain owned by TransferJobs.
-pub(crate) struct TransferQueueClient {
+#[derive(Clone)]
+pub struct TransferQueueClient {
     shared: Arc<Shared>,
     activity: ActivityCenter,
 }
 
 impl TransferQueueClient {
-    pub(crate) fn enqueue(
+    pub fn enqueue(
         &self,
         plan: ApprovedTransferPlan,
     ) -> Result<TransferJobId, TransferJobError> {
@@ -692,7 +693,7 @@ impl TransferQueueClient {
         Ok(id)
     }
 
-    pub(crate) fn try_reorder(
+    pub fn try_reorder(
         &self,
         id: TransferJobId,
         before: Option<TransferJobId>,
@@ -752,7 +753,7 @@ impl TransferQueueClient {
         Ok(true)
     }
 
-    pub(crate) fn try_cancel(&self, id: TransferJobId) -> Result<bool, TransferJobError> {
+    pub fn try_cancel(&self, id: TransferJobId) -> Result<bool, TransferJobError> {
         {
             let state = self.shared.lock();
             if let Some(job) = state.active.as_ref().filter(|job| job.info.id == id) {
@@ -801,7 +802,7 @@ impl TransferQueueClient {
 }
 
 impl TransferJobs {
-    pub(crate) fn queue_client(&self) -> TransferQueueClient {
+    pub fn queue_client(&self) -> TransferQueueClient {
         TransferQueueClient {
             shared: self.shared.clone(),
             activity: self.activity.clone(),

@@ -1,5 +1,13 @@
 # GPUI parity continuation status
 
+## File Operations Center queue and MkMacro direct-open authoring
+
+Base `ee5b6b8cd` matched GitLab. File Operations Center retains root-owned TransferJobs and receipts. Exact review generation, ticket and choices govern approval, including blocked-row Skip. Group choices require compatible selections and retire when selection changes. Queue explicitly approves and enqueues without starting work. A separate Start acts on the current queue, with later additions unarmed. Queue, active and history controls retain exact job identity and support pause, resume, cancel and reorder. Restart and shutdown retain ownership.
+
+MkMacro adds typed OpenFolder and OpenUrl drafts with defaults, roundtrip and validation. The native folder picker checks mount, draft, input and attempt. Interactive and Apply use reviewed authority. No external launch ran.
+
+Reviews cleared. Focused tests passed 82/82 and final queue tests passed 3/3. Frontend approval and enqueue helpers, persistence and failure, mixed blocked/stale choices, no write before Start and byte-identical output/receipt have coverage. Stable build failed to replace the running stable executable, so native queue smoke remains blocked. PID 28184 was preserved because ownership was unknown. No native test used the stale executable. Recovery, Retry and Undo remain next. Full acceptance remains pending. [Receipts](VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring)
+
 ## G15 Charts companion and shutdown diagnostics
 
 Base `9b699907d` matched GitLab. Charts retains the Tools opener and typed vector, sequence and sensitivity sources across five modes. The canonical scene supplies native Line, Rect, Circle and Text rendering, hit testing, pan and zoom. Checked current-image copy uses an injected boundary. Stock options, bar labels, precise RGBA and thickness, distribution keyboard summary and bins, and axis/log/named references are covered. Bar-label edits reject stale exact ChartStamp values. Retained native hosting registration and accessibility IDs are checked. Reviews cleared.

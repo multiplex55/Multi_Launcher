@@ -5,7 +5,9 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     file_operations::ScanCancellation,
     file_transfer::{
-        EntryKind, ReviewState, SourceObservation, TransferAction, TransferDraft, TransferReview,
+        EntryKind, GroupChoice, ReviewChoice, ReviewGeneration, ReviewState, SourceNodeId,
+        SourceObservation, TransferAction, TransferDraft, TransferLeaf, TransferReview, TransferJobId,
+        TargetOccupancy, ApprovedTransferPlan, TransferQueueClient,
         inspect_picked_source_tree, inspect_source_tree, recheck_source_metadata, review_transfer,
     },
     plugin::Plugin,
@@ -69,6 +71,14 @@ struct ReviewRequest {
     transfer: TransferDraft,
 }
 
+fn approve_review(review: &TransferReview, generation: ReviewGeneration, cancel: &ScanCancellation) -> Result<ApprovedTransferPlan, String> {
+    review.approve(generation, cancel).map_err(|e| e.to_string())
+}
+
+fn enqueue_reviewed(client: &TransferQueueClient, plan: ApprovedTransferPlan) -> Result<(), String> {
+    client.enqueue(plan).map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn review_draft(request: &ReviewRequest, cancel: &ScanCancellation) -> Result<TransferReview, String> {
     // File picks must not silently expand into trees. File Search can supply either kind.
     let tree = match request.expected_kind {
@@ -103,7 +113,7 @@ struct Draft {
     review_page: usize,
     picker: Option<Arc<AtomicBool>>,
     pending: Option<ScanCancellation>,
-    review: Option<TransferReview>,
+    review: Option<Arc<TransferReview>>,
     notice: Option<String>,
 }
 
@@ -216,7 +226,7 @@ impl Draft {
             return;
         }
         match result {
-            Ok(review) => self.review = Some(review),
+            Ok(review) => self.review = Some(Arc::new(review)),
             Err(error) => self.notice = Some(error),
         }
     }
@@ -280,6 +290,9 @@ pub(super) struct FileOperationsCenterView {
     pub(super) host_error: Option<String>,
     pub(super) geometry_error: Option<String>,
     draft: Draft,
+    selected: HashSet<SourceNodeId>,
+    alternative: Option<(SourceNodeId, Entity<InputState>)>,
+    selection_scope: Option<(Ticket, ReviewGeneration)>,
 }
 
 impl FileOperationsCenterView {
@@ -293,9 +306,17 @@ impl FileOperationsCenterView {
         let owner = MountOwner::default();
         let receipt = owner.attach();
         let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                if weak.update(cx, |view: &mut Self, cx| {
+                    if view.open() { cx.notify(); true } else { false }
+                }).unwrap_or(false) == false { break; }
+            }
+        }).detach();
         Self {
             presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
-            draft: Draft::default(), host_error: None, geometry_error: None,
+            draft: Draft::default(), selected: HashSet::new(), alternative: None, selection_scope: None, host_error: None, geometry_error: None,
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
         }
     }
@@ -535,11 +556,128 @@ impl FileOperationsCenterView {
         .detach();
         cx.notify();
     }
+
+    fn review_choice(
+        &mut self, ticket: Ticket, generation: ReviewGeneration,
+        choice: impl FnOnce(&TransferReview, &ScanCancellation) -> Result<TransferReview, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current(ticket, cx) || self.draft.pending.is_some() { return; }
+        let Some(review) = self.draft.review.clone().filter(|r| r.generation() == generation) else { return; };
+        let Some(permit) = self.admission.admit() else { return; };
+        let cancel = ScanCancellation::new();
+        self.draft.pending = Some(cancel.clone());
+        let task = cx.background_executor().spawn(async move { choice(&review, &cancel) });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.current(ticket, cx) && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation)
+                    && view.draft.pending.take().is_some()
+                {
+                    match result {
+                        Ok(review) => { view.draft.review = Some(Arc::new(review)); view.selected.clear(); view.alternative = None; view.draft.notice = None; }
+                        Err(error) => view.draft.notice = Some(error),
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn queue(&mut self, ticket: Ticket, generation: ReviewGeneration, cx: &mut Context<Self>) {
+        if !self.current(ticket, cx) || self.draft.pending.is_some() { return; }
+        let Some(review) = self.draft.review.clone().filter(|r| r.generation() == generation) else { return; };
+        let Some(permit) = self.admission.admit() else { return; };
+        let cancel = ScanCancellation::new();
+        self.draft.pending = Some(cancel.clone());
+        let task = cx.background_executor().spawn(async move { approve_review(&review, generation, &cancel) });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !view.current(ticket, cx) || !view.draft.review.as_ref().is_some_and(|r| r.generation() == generation)
+                    || view.draft.pending.take().is_none() { return; }
+                let plan = match result {
+                    Ok(plan) => plan,
+                    Err(error) => { view.draft.notice = Some(error); cx.notify(); return; }
+                };
+                let Some(root) = view.root.upgrade() else { return; };
+                let client = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue_client();
+                // Approval has been accepted. Consume this review before durable enqueue.
+                view.draft.invalidate();
+                let issued = view.draft.ticket(view.mount);
+                let task = cx.background_executor().spawn(async move { enqueue_reviewed(&client, plan) });
+                cx.spawn(async move |weak, cx| {
+                    let _permit = _permit;
+                    let result = task.await;
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.current(issued, cx) {
+                            view.draft.notice = Some(match result {
+                                Ok(_) => "Queued. Select Start to run the job.".into(),
+                                Err(error) => error,
+                            });
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn queue_command(&mut self, ticket: Ticket, command: QueueCommand, cx: &mut Context<Self>) {
+        if !self.current(ticket, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let jobs = root.read(cx).transfer_jobs.clone();
+        let Some(permit) = self.admission.admit() else { return; };
+        let client = {
+            let mut jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match command {
+                QueueCommand::Start => {
+                    if let Err(error) = jobs.start() { self.draft.notice = Some(error.to_string()); }
+                    cx.notify();
+                    return;
+                }
+                QueueCommand::Pause(id) => { jobs.pause(id); cx.notify(); return; }
+                QueueCommand::Resume(id) => { jobs.resume(id); cx.notify(); return; }
+                _ => jobs.queue_client(),
+            }
+        };
+        let task = cx.background_executor().spawn(async move {
+            match command {
+                QueueCommand::Cancel(id) => client.try_cancel(id).map(|_| ()).map_err(|e| e.to_string()),
+                QueueCommand::Reorder(id, before) => client.try_reorder(id, before).map(|_| ()).map_err(|e| e.to_string()),
+                _ => Ok(()),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.current(ticket, cx) {
+                    if let Err(error) = result { view.draft.notice = Some(error); }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
 }
+
+#[derive(Clone, Copy)]
+enum QueueCommand { Start, Pause(TransferJobId), Resume(TransferJobId), Cancel(TransferJobId), Reorder(TransferJobId, Option<TransferJobId>) }
 
 impl Render for FileOperationsCenterView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ticket = self.draft.ticket(self.mount);
+        let scope = self.draft.review.as_ref().map(|review| (ticket, review.generation()));
+        if self.selection_scope != scope {
+            self.selected.clear();
+            self.alternative = None;
+            self.selection_scope = scope;
+        }
         let busy = self.draft.pending.is_some() || self.close_blocked();
         let root = self.root.clone();
         let action = self.draft.action;
@@ -632,6 +770,7 @@ impl Render for FileOperationsCenterView {
             body = body.child(Label::new(message.clone()).id("file-operations-notice"));
         }
         if let Some(review) = &self.draft.review {
+            let generation = review.generation();
             body = body.child(Label::new("Review"));
             const PAGE_ROWS: usize = 50;
             let pages = review.rows().len().div_ceil(PAGE_ROWS).max(1);
@@ -670,6 +809,136 @@ impl Render for FileOperationsCenterView {
                     .unwrap_or_else(|| "Destination unavailable".into());
                 let text = format!("{} → {} — {}", entry.path().display(), target, state);
                 body = body.child(Label::new(text).id(format!("file-operations-review-row-{index}")).whitespace_normal());
+                let node = row.source();
+                {
+                    let source_kind = match entry.observation() {
+                        SourceObservation::Ready(source) => Some(source.metadata().kind),
+                        _ => None,
+                    };
+                    let target_kind = match row.state() {
+                        ReviewState::Conflict(target) | ReviewState::Replace(target) => match target.occupancy() {
+                            TargetOccupancy::Occupied(entry) => Some(entry.metadata().kind),
+                            _ => None,
+                        },
+                        ReviewState::Merge { .. } => Some(EntryKind::Directory),
+                        _ => None,
+                    };
+                    let mut choices = div().flex().flex_wrap().gap_2();
+                    if matches!(row.state(), ReviewState::Conflict(_)) {
+                        let selected = self.selected.contains(&node);
+                        choices = choices.child(Button::new(format!("select-{index}"))
+                            .label(if selected { "Deselect" } else { "Select" }).disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.current(ticket, cx) && view.draft.pending.is_none()
+                                    && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
+                                    if !view.selected.remove(&node) { view.selected.insert(node); }
+                                    cx.notify();
+                                }
+                            })));
+                    }
+                    for (label, allowed, choice) in [
+                        ("Reset", true, ReviewChoice::Reset),
+                        ("Skip", true, ReviewChoice::Skip),
+                        ("Replace", source_kind == Some(EntryKind::File) && target_kind == Some(EntryKind::File), ReviewChoice::Replace),
+                        ("Merge", source_kind == Some(EntryKind::Directory) && target_kind == Some(EntryKind::Directory), ReviewChoice::Merge),
+                    ] {
+                        choices = choices.child(Button::new(format!("{label}-{index}")).label(label)
+                            .disabled(busy || !allowed)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let choice = choice.clone();
+                                view.review_choice(ticket, generation, move |review, cancel| review.choose(generation, node, choice, cancel).map_err(|e| e.to_string()), cx);
+                            })));
+                    }
+                    choices = choices.child(Button::new(format!("keep-{index}")).label("Keep both…").disabled(busy || !matches!(row.state(), ReviewState::Conflict(_)))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.current(ticket, cx) && view.draft.pending.is_none()
+                                && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
+                                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Alternative filename"));
+                                view.alternative = Some((node, input));
+                                cx.notify();
+                            }
+                        })));
+                    body = body.child(choices);
+                    if let Some((_, input)) = self.alternative.as_ref().filter(|(id, _)| *id == node) {
+                        let input = input.clone();
+                        body = body.child(div().flex().gap_2().child(Input::new(&input).disabled(busy))
+                            .child(Button::new(format!("confirm-keep-{index}")).label("Use name").disabled(busy)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let name = input.read(cx).value();
+                                    match TransferLeaf::new(std::ffi::OsStr::new(name.as_ref())) {
+                                        Ok(leaf) => view.review_choice(ticket, generation, move |review, cancel|
+                                            review.choose(generation, node, ReviewChoice::KeepBoth(leaf), cancel).map_err(|e| e.to_string()), cx),
+                                        Err(error) => { view.draft.notice = Some(error.to_string()); cx.notify(); }
+                                    }
+                                }))));
+                    }
+                }
+            }
+            let mut group = div().flex().gap_2();
+            let mut selected_class = None;
+            let mut compatible = true;
+            for row in review.rows().iter().filter(|row| self.selected.contains(&row.source())) {
+                let class = match row.state() {
+                    ReviewState::Conflict(target) => match target.occupancy() {
+                        TargetOccupancy::Occupied(target) => review.source().get(row.source()).and_then(|source| match source.observation() {
+                            SourceObservation::Ready(source) => Some((source.metadata().kind, target.metadata().kind)),
+                            _ => None,
+                        }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if class.is_none() || selected_class.is_some_and(|previous| Some(previous) != class) { compatible = false; }
+                if selected_class.is_none() { selected_class = class; }
+            }
+            for (label, choice) in [("Skip selected", GroupChoice::Skip), ("Replace selected", GroupChoice::Replace)] {
+                let nodes: Vec<_> = self.selected.iter().copied().collect();
+                let allowed = compatible && (matches!(choice, GroupChoice::Skip) || selected_class == Some((EntryKind::File, EntryKind::File)));
+                group = group.child(Button::new(label).label(label).disabled(busy || nodes.is_empty() || !allowed)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let nodes = nodes.clone();
+                        view.review_choice(ticket, generation, move |review, cancel|
+                            review.choose_group(generation, &nodes, choice, cancel).map_err(|e| e.to_string()), cx);
+                    })));
+            }
+            body = body.child(group).child(Button::new("queue-reviewed-transfer").label("Queue reviewed transfer")
+                .disabled(busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_))))
+                .on_click(cx.listener(move |view, _, _, cx| view.queue(ticket, generation, cx))));
+        }
+        if let Some(root) = self.root.upgrade() {
+            let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+            body = body.child(Label::new("Transfer queue"))
+                .child(Button::new("start-transfers").label("Start")
+                    .disabled(!snapshot.queued.iter().any(|job| !job.armed))
+                    .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Start, cx))));
+            if snapshot.persistence_uncertain || snapshot.newer_snapshot_incomplete {
+                body = body.child(Label::new("Transfer history persistence needs attention."));
+            }
+            if let Some(job) = &snapshot.active {
+                let id = job.id;
+                body = body.child(Label::new(format!("Active #{} · {:?} · {} / {} files", id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get())))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("pause-transfer").label("Pause")
+                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))))
+                        .child(Button::new("resume-transfer").label("Resume")
+                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Resume(id), cx))))
+                        .child(Button::new("cancel-active-transfer").label("Cancel")
+                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx)))));
+            }
+            for (index, job) in snapshot.queued.iter().enumerate() {
+                let id = job.id;
+                let before = index.checked_sub(1).map(|i| snapshot.queued[i].id);
+                let name = job.roots.first().map(|p| p.display().to_string()).unwrap_or_default();
+                body = body.child(Label::new(format!("#{} · {} · {}", id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get())))
+                    .child(div().flex().gap_2()
+                        .child(Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
+                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))))
+                        .child(Button::new(format!("move-queued-{}", id.get())).label("Move up").disabled(before.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Reorder(id, before), cx)))));
+            }
+            body = body.child(Label::new("Transfer history"));
+            for job in &snapshot.history {
+                body = body.child(Label::new(format!("#{} · {:?}", job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get())));
             }
         }
         div()
@@ -1076,6 +1345,78 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_rows_can_be_skipped_and_durable_enqueue_failure_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("ready.bin");
+        let missing = dir.path().join("missing.bin");
+        let destination = dir.path().join("out");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&source, b"original").unwrap();
+        let mut draft = Draft::default();
+        draft.sources = vec![missing, source.clone()];
+        draft.destination = Some(destination.clone());
+        let (ticket, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        draft.finish_review(mount(1), ticket, &request, super::review_draft(&request, &cancel));
+        let review = draft.review.as_ref().unwrap();
+        let generation = review.generation();
+        assert!(super::approve_review(review, generation, &cancel).is_err());
+        let blocked = review.rows().iter().find(|row| matches!(row.state(), super::ReviewState::Blocked(_))).unwrap().source();
+        let skipped = review.choose(generation, blocked, super::ReviewChoice::Skip, &cancel).unwrap();
+        assert!(super::approve_review(&skipped, generation, &cancel).is_err());
+        let plan = super::approve_review(&skipped, skipped.generation(), &cancel).unwrap();
+        std::fs::write(dir.path().join("transfers"), b"occupied").unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let jobs = multi_launcher::file_transfer::TransferJobs::with_data_root(multi_launcher::activity::ActivityCenter::new(), root);
+        assert!(super::enqueue_reviewed(&jobs.queue_client(), plan).is_err());
+        assert!(jobs.snapshot().queued.is_empty());
+        assert!(jobs.snapshot().active.is_none());
+        assert!(!destination.join("ready.bin").exists());
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+    }
+    #[test]
+    fn file_operations_center_async_review_queue_and_start_are_separate() {
+        use multi_launcher::file_transfer::TransferJobs;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.bin");
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&source, b"reviewed bytes").unwrap();
+        let mut draft = Draft::default();
+        draft.select(source.clone());
+        draft.destination = Some(destination.clone());
+        let (ticket, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        draft.finish_review(mount(1), ticket, &request, super::review_draft(&request, &cancel));
+        let review = draft.review.as_ref().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut jobs = TransferJobs::with_data_root(multi_launcher::activity::ActivityCenter::new(), root);
+        let plan = review.approve(review.generation(), &cancel).unwrap();
+        let duplicate = review.approve(review.generation(), &cancel).unwrap();
+        super::enqueue_reviewed(&jobs.queue_client(), plan).unwrap();
+        assert!(super::enqueue_reviewed(&jobs.queue_client(), duplicate).is_err());
+        assert!(jobs.snapshot().queued[0].receipt_id.is_some());
+        assert!(!destination.join("source.bin").exists());
+        assert!(!jobs.snapshot().queued[0].armed);
+        jobs.start().unwrap();
+        let later_source = dir.path().join("later.bin");
+        std::fs::write(&later_source, b"later bytes").unwrap();
+        let mut later = Draft::default();
+        later.select(later_source);
+        later.destination = Some(destination.clone());
+        let (ticket, request, cancel) = later.begin_review(mount(1)).unwrap();
+        later.finish_review(mount(1), ticket, &request, super::review_draft(&request, &cancel));
+        let review = later.review.as_ref().unwrap();
+        super::enqueue_reviewed(&jobs.queue_client(), super::approve_review(review, review.generation(), &cancel).unwrap()).unwrap();
+        assert!(!jobs.snapshot().queued[0].armed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while jobs.snapshot().history.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(destination.join("source.bin")).unwrap(), b"reviewed bytes");
+        assert!(!destination.join("later.bin").exists());
+        jobs.shutdown();
+    }
     use super::{ActionKind, Draft, MountIdentity, PickerKind, Presentation, provider_is_current, review_draft, search_providers};
     use multi_launcher::file_transfer::{ReviewState, TransferAction};
     use std::collections::{HashMap, HashSet};

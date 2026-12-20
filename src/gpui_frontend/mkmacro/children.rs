@@ -11,6 +11,7 @@ mod condition;
 mod notify;
 mod process;
 mod play_sound;
+mod direct_open;
 mod binding_form;
 pub(super) use binding_form::BindingContext;
 mod repeat_form;
@@ -164,6 +165,10 @@ struct Editor {
     error: Option<String>,
 }
 
+fn child_interaction_allowed(folder_picker_pending: bool, live: impl FnOnce() -> bool) -> bool {
+    !folder_picker_pending && live()
+}
+
 #[derive(Clone)]
 struct EditorDraftReceipt {
     draft: EntityId,
@@ -242,6 +247,7 @@ pub(in crate::gpui_frontend) struct Pane {
     region_capture_error: Option<String>,
     position_capture_error: Option<String>,
     window_picker: Option<Entity<window_picker::Picker>>,
+    folder_picker: Option<Arc<()>>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
 }
@@ -378,6 +384,7 @@ impl Pane {
             region_capture_error: None,
             position_capture_error: None,
             window_picker: None,
+            folder_picker: None,
             rehost_button_bounds: Rc::default(),
             attached_frame_bounds: Rc::default(),
         }
@@ -462,6 +469,8 @@ impl Pane {
             &payload,
             action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
                 | action_draft::Payload::Notify(_)
+                | action_draft::Payload::OpenFolder(_)
+                | action_draft::Payload::OpenUrl(_)
         ) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
@@ -1225,10 +1234,12 @@ impl Pane {
     }
 
     fn interactive(&self, cx: &App) -> bool {
-        if let Some(review) = &self.review {
-            return review.live(self);
-        }
-        self.window_picker.is_none() && !self.selecting_region() && self.picker_parent_interactive(cx)
+        child_interaction_allowed(self.folder_picker.is_some(), || {
+            if let Some(review) = &self.review {
+                return review.live(self);
+            }
+            self.window_picker.is_none() && !self.selecting_region() && self.picker_parent_interactive(cx)
+        })
     }
 
     fn picker_parent_interactive(&self, cx: &App) -> bool {
@@ -1273,6 +1284,7 @@ impl Pane {
     }
 
     fn apply(&mut self, target: Option<binding_form::OpenTarget>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive(cx) || !self.in_host(window) { return; }
         if self.composing_review_text(cx) { return; }
         if self.position_picker.is_some() || self.selecting_region() { return; }
         let Some(editor) = self.editor.as_mut() else {
@@ -1429,6 +1441,12 @@ impl Pane {
                                 })
                                 .when(kind == action_draft::Kind::Process, |button| {
                                     button.tooltip(action_draft::RUN_PROGRAM_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::OpenFolder, |button| {
+                                    button.tooltip(action_draft::OPEN_FOLDER_DESCRIPTION)
+                                })
+                                .when(kind == action_draft::Kind::OpenUrl, |button| {
+                                    button.tooltip(action_draft::OPEN_URL_DESCRIPTION)
                                 })
                                 .when(logic, |button| button.small().h(px(28.)))
                                 .track_focus(&self.triggers[kind.index()])
@@ -2664,6 +2682,8 @@ impl Pane {
                     self.launcher_command_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Process { .. }) {
                     self.process_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::OpenFolder(_) | action_draft::Payload::OpenUrl(_)) {
+                    self.direct_open_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::Notify(_)) {
                     self.notify_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::PlaySound(_)) {

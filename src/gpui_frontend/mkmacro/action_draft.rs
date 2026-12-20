@@ -2,7 +2,7 @@ use super::*;
 use multi_launcher::mkmacro::{
     MkClickWithinRegionPayload, MkCondition, MkCoordinateTarget, MkErrorPolicy, MkKey,
     MkMouseButton, MkMouseDragPayload, MkMouseMovePayload, MkMousePayload, MkMouseScrollAxis,
-    MkLauncherCommandPayload, MkNotifyPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload,
+    MkLauncherCommandPayload, MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkPoint, MkProcessPayload,
     MkRetry, MkStep, MkStepMetadata, MkTextMode, MkCallMacroPayload, MkReturnPayload,
     MkTextPayload, MkValue, MkValueSource, MkWaitOptions, MkWindowMatcher, ScreenRect,
     keyboard::{display_name, key_inventory, key_validation_error},
@@ -82,6 +82,8 @@ pub(super) enum Kind {
     PlaySound,
     Process,
     LauncherCommand,
+    OpenFolder,
+    OpenUrl,
     WaitUntil,
     SetVariable,
     UnsetVariable,
@@ -95,6 +97,8 @@ pub(super) const NOTIFY_DESCRIPTION: &str = "Display a silent Windows notificati
 pub(super) const EMPTY_NOTIFY_TITLE: &str = "Notification title cannot be empty";
 pub(super) const LAUNCHER_COMMAND_DESCRIPTION: &str = "Run a launcher command";
 pub(super) const RUN_PROGRAM_DESCRIPTION: &str = "Start a program";
+pub(super) const OPEN_FOLDER_DESCRIPTION: &str = "Open a folder in File Explorer";
+pub(super) const OPEN_URL_DESCRIPTION: &str = "Open an HTTP or HTTPS URL in the default browser";
 pub(super) const PROCESS_ARGUMENTS_FIELD: usize = 1;
 pub(super) const PROCESS_WORKING_DIRECTORY_FIELD: usize = 2;
 pub(super) const PROCESS_FIELD_COUNT: usize = 3;
@@ -104,7 +108,7 @@ pub(super) const SET_VARIABLE_DESCRIPTION: &str = "Store a value";
 pub(super) const UNSET_VARIABLE_DESCRIPTION: &str = "Remove a value";
 
 impl Kind {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::Delay,
         Self::Press,
         Self::Down,
@@ -130,6 +134,8 @@ impl Kind {
         Self::UnsetVariable,
         Self::Process,
         Self::LauncherCommand,
+        Self::OpenFolder,
+        Self::OpenUrl,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -158,6 +164,8 @@ impl Kind {
             Self::CallMacro => 22,
             Self::LauncherCommand => 23,
             Self::Process => 24,
+            Self::OpenFolder => 25,
+            Self::OpenUrl => 26,
         }
     }
     pub fn name(self) -> &'static str {
@@ -187,6 +195,8 @@ impl Kind {
             Self::CallMacro => "Call Macro",
             Self::Process => "Run Program",
             Self::LauncherCommand => "Launcher Command",
+            Self::OpenFolder => "Open Folder",
+            Self::OpenUrl => "Open URL",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -216,6 +226,8 @@ impl Kind {
             MkAction::CallMacro(_) => Some(Self::CallMacro),
             MkAction::Process(_) => Some(Self::Process),
             MkAction::LauncherCommand(_) => Some(Self::LauncherCommand),
+            MkAction::OpenFolder(_) => Some(Self::OpenFolder),
+            MkAction::OpenUrl(_) => Some(Self::OpenUrl),
             _ => None,
         }
     }
@@ -228,6 +240,8 @@ impl Kind {
             },
             Self::Notify => MkAction::Notify(MkNotifyPayload::default()),
             Self::PlaySound => MkAction::PlaySound(MkPlaySoundPayload::default()),
+            Self::OpenFolder => MkAction::OpenFolder(MkOpenFolderPayload { path: r"C:\Temp\DirectOpenDemo".into() }),
+            Self::OpenUrl => MkAction::OpenUrl(MkOpenUrlPayload { url: "https://example.test/".into() }),
             Self::Return => MkAction::Return(MkReturnPayload::default()),
             Self::CallMacro => MkAction::CallMacro(Default::default()),
             Self::Process => MkAction::Process(MkProcessPayload {
@@ -297,7 +311,7 @@ impl Kind {
         match self {
             Self::Delay | Self::WaitUntil => "Timing",
             Self::Notify | Self::PlaySound => "Notifications",
-            Self::Process | Self::LauncherCommand => "Programs & Launcher",
+            Self::Process | Self::LauncherCommand | Self::OpenFolder | Self::OpenUrl => "Programs & Launcher",
             Self::SetVariable | Self::UnsetVariable => "Variables",
             Self::Repeat | Self::If | Self::While | Self::Return | Self::CallMacro => "Logic",
             Self::MouseClick | Self::MouseMove | Self::MouseDrag | Self::MouseScroll | Self::MouseDown | Self::MouseUp | Self::ClickWithinRegion => "Mouse",
@@ -329,6 +343,12 @@ impl Kind {
             || (self == Self::LauncherCommand
                 && (LAUNCHER_COMMAND_DESCRIPTION.to_ascii_lowercase().contains(query)
                     || ["run", "launch"].iter().any(|term| term.contains(query))))
+            || (self == Self::OpenFolder
+                && (OPEN_FOLDER_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["folder", "directory", "browse", "explorer", "path"].iter().any(|term| term.contains(query))))
+            || (self == Self::OpenUrl
+                && (OPEN_URL_DESCRIPTION.to_ascii_lowercase().contains(query)
+                    || ["url", "http", "https", "browser", "website", "direct"].iter().any(|term| term.contains(query))))
     }
 }
 
@@ -765,6 +785,8 @@ pub(super) enum Payload {
     Text(MkTextPayload),
     Notify(MkNotifyPayload),
     PlaySound(MkPlaySoundPayload),
+    OpenFolder(MkOpenFolderPayload),
+    OpenUrl(MkOpenUrlPayload),
     Process {
         payload: MkProcessPayload,
         /// Retained across child-window transfers because joined arguments are
@@ -852,6 +874,8 @@ impl Payload {
             MkAction::Text(payload) => Self::Text(payload),
             MkAction::Notify(payload) => Self::Notify(payload),
             MkAction::PlaySound(payload) => Self::PlaySound(payload),
+            MkAction::OpenFolder(payload) => Self::OpenFolder(payload),
+            MkAction::OpenUrl(payload) => Self::OpenUrl(payload),
             MkAction::Process(payload) => Self::Process {
                 payload,
                 arguments_edited: false,
@@ -901,6 +925,8 @@ impl Payload {
             Self::Text(_) => Vec::new(),
             Self::Notify(payload) => vec![payload.title.clone()],
             Self::PlaySound(_) => Vec::new(),
+            Self::OpenFolder(payload) => vec![payload.path.clone()],
+            Self::OpenUrl(payload) => vec![payload.url.clone()],
             Self::Process { payload, .. } => vec![
                 payload.program.clone(),
                 payload.arguments.join(" "),
@@ -1032,6 +1058,8 @@ impl Payload {
                     | Kind::Return
                     | Kind::CallMacro
                     | Kind::LauncherCommand
+                    | Kind::OpenFolder
+                    | Kind::OpenUrl
                     | Kind::MouseScroll
                     | Kind::MouseClick
                     | Kind::MouseDown
@@ -1089,6 +1117,18 @@ impl Payload {
                     return Err("Play Sound fields changed.");
                 }
                 Ok(MkAction::PlaySound(payload.clone()))
+            }
+            Self::OpenFolder(_) => {
+                let [path] = fields else { return Err("Open Folder fields changed."); };
+                use multi_launcher::mkmacro::direct_open::{DirectOpenField, validate_open_folder_template};
+                validate_open_folder_template(path).map_err(|error| error.safe_message(DirectOpenField::FolderPath))?;
+                Ok(MkAction::OpenFolder(MkOpenFolderPayload { path: (*path).to_owned() }))
+            }
+            Self::OpenUrl(_) => {
+                let [url] = fields else { return Err("Open URL fields changed."); };
+                use multi_launcher::mkmacro::direct_open::{DirectOpenField, validate_open_url_template};
+                validate_open_url_template(url).map_err(|error| error.safe_message(DirectOpenField::Url))?;
+                Ok(MkAction::OpenUrl(MkOpenUrlPayload { url: (*url).to_owned() }))
             }
             Self::Process {
                 payload: original,
@@ -2161,6 +2201,8 @@ mod tests {
                 | Kind::Return
                 | Kind::CallMacro
                 | Kind::LauncherCommand
+                | Kind::OpenFolder
+                | Kind::OpenUrl
                 | Kind::MouseScroll
                 | Kind::MouseClick
                 | Kind::MouseDown
