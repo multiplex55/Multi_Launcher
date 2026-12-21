@@ -23,6 +23,7 @@ pub(crate) struct SystemDataSnapshot {
 pub(crate) struct ProcessSnapshot {
     pub name: String,
     pub pid: u32,
+    pub birth: Option<u64>,
 }
 
 trait SystemDataProvider: Send + 'static {
@@ -43,9 +44,60 @@ impl SystemDataProvider for ProductionSystemDataProvider {
             .map(|process| ProcessSnapshot {
                 name: process.name().to_string_lossy().into_owned(),
                 pid: process.pid().as_u32(),
+                birth: None,
             })
             .collect();
         system_snapshot(&system, processes)
+    }
+}
+
+/// Process search captures the Windows identity together with its snapshot.
+/// The start-time check prevents pairing a reused PID with an older sysinfo row.
+struct ProcessIdentityProvider;
+
+#[cfg(windows)]
+fn process_name_and_birth(pid: u32) -> Option<(String, u64)> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    if pid == 0 { return None; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let result = (|| {
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+        if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 { return None; }
+        let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        if birth == 0 { return None; }
+        let mut path = vec![0u16; 32768];
+        let mut size = path.len() as u32;
+        unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(path.as_mut_ptr()), &mut size) }.ok()?;
+        let path = String::from_utf16_lossy(path.get(..size as usize)?);
+        let name = std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned();
+        Some((name, birth))
+    })();
+    unsafe { let _ = CloseHandle(handle); }
+    result
+}
+
+#[cfg(not(windows))]
+fn process_name_and_birth(_: u32) -> Option<(String, u64)> { None }
+
+impl SystemDataProvider for ProcessIdentityProvider {
+    fn refresh(&mut self) -> SystemDataSnapshot {
+        let mut system = System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let processes = system.processes().values().map(|process| {
+            let pid = process.pid().as_u32();
+            let name = process.name().to_string_lossy().into_owned();
+            let birth = process_name_and_birth(pid).filter(|(native_name, birth)| {
+                native_name.eq_ignore_ascii_case(&name) &&
+                birth.checked_div(10_000_000)
+                    .and_then(|seconds| seconds.checked_sub(11_644_473_600))
+                    .is_some_and(|seconds| seconds == process.start_time() && seconds != 0)
+            }).map(|(_, birth)| birth);
+            ProcessSnapshot { name, pid, birth }
+        }).collect();
+        SystemDataSnapshot { processes: Arc::new(processes), ..Default::default() }
     }
 }
 
@@ -156,6 +208,12 @@ pub(crate) struct SystemDataRuntime {
 }
 
 impl SystemDataRuntime {
+    pub(crate) fn start_process_search(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(wake);
+        Self::start_with_provider(ProcessIdentityProvider, updates)
+    }
+
     pub(crate) fn start(updates: Arc<PluginSearchUpdates>) -> Self {
         Self::start_with_provider(ProductionSystemDataProvider, updates)
     }
@@ -400,6 +458,7 @@ mod tests {
                     processes: Arc::new(vec![ProcessSnapshot {
                         name: "sample.exe".into(),
                         pid: 42,
+                        birth: None,
                     }]),
                     cpu_usage: 12.0,
                     total_memory: 100,

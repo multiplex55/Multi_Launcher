@@ -226,6 +226,7 @@ impl DashboardDataSnapshot {
             crate::plugins::system_data::ProcessSnapshot {
                 name: process.name().to_string_lossy().into_owned(),
                 pid: process.pid().as_u32(),
+                birth: None,
             }
         }).collect::<Vec<_>>();
         Ok(Self {
@@ -589,6 +590,7 @@ impl DashboardDataBackend for ProductionDashboardBackend {
                 .map(|process| crate::plugins::system_data::ProcessSnapshot {
                     name: process.name().to_string_lossy().into_owned(),
                     pid: process.pid().as_u32(),
+                    birth: None,
                 })
                 .collect::<Vec<_>>();
             next.processes = Arc::new(crate::plugins::processes::actions_from_snapshot(

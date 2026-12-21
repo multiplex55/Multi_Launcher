@@ -548,3 +548,7 @@ Scoped Jump covers clipboard browsing and Table Utility navigation with ownershi
 ## G18/G17 password policy and visual image import
 
 Password policy, reveal and protected copy use checked ownership. Diagram Visual imports bounded images with guarded document publication and hydration. Manual connector routes, layers and presets remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#password-policy-and-visual-image-import)
+
+## G20/G21 radial cell media and process search
+
+Radial cell media and checked process search use shared source ownership. Process picker async ownership and legacy LivePreview remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#radial-cell-media-and-process-search)

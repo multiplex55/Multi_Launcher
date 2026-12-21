@@ -135,6 +135,7 @@ enum FirstRoute {
     Saved(ExternalCommand),
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
+    Process(super::process_search::Authority),
 }
 
 #[cfg(windows)]
@@ -267,7 +268,7 @@ mod tests {
     };
     use multi_launcher::actions::Action;
     use multi_launcher::commands::{ActivationSource, QueryPolicy, VisibilityPolicy};
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_receipt_requires_exact_root_foreground_revision_and_binding() {
         assert!(receipt_current(true, true, true, false, true));
         assert!(!receipt_current(false, true, true, false, true));
@@ -276,7 +277,7 @@ mod tests {
         assert!(!receipt_current(true, true, true, true, true));
         assert!(!receipt_current(true, true, true, false, false));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_query_uses_stock_show_and_exact_text() {
         let action = Action {
             label: "gesture".into(),
@@ -314,7 +315,7 @@ mod tests {
         assert!(query_set_outcome_text(&query_outcome(multiline).unwrap()).is_none());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_query_execute_preserves_exact_text_and_source() {
         let action = |value: &str| Action {
             label: "gesture".into(), desc: "Mouse gesture".into(), action: value.into(), args: None,
@@ -328,7 +329,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_query_execute_only_claims_actual_terminal_row_zero() {
         let action = |value: &str, args: Option<&str>| Action {
             label: value.into(), desc: "Test row".into(), action: value.into(), args: args.map(str::to_owned),
@@ -344,7 +345,8 @@ mod tests {
         assert!(!first_result_still_current(&results, generation, "hash", &row));
         assert!(first_live_result(&results, false, "hash").is_none());
         assert!(first_live_result(&results, true, "other").is_none());
-        for first in [action("queryexec:hash", None), action("query:hash", None), action("launcher:toggle", None)] {
+        for first in [action("queryexec:hash", None), action("query:hash", None), action("launcher:toggle", None),
+            action("process:kill:42", None), action("process:switch:42", None)] {
             results.replace_test_actions("hash".into(), vec![first, hash.clone()], Default::default(), 10);
             assert!(first_live_result(&results, true, "hash").is_none());
         }
@@ -353,7 +355,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
+    #[::core::prelude::v1::test]
     fn indexed_gesture_requires_current_exact_first_index_row() {
         use super::{indexed_first_route, FirstRoute, LauncherResultOrigin};
         use crate::gpui_frontend::indexed_applications::Identity;
@@ -391,7 +393,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_query_execute_admits_only_exact_saved_executable_row() {
         use super::{FirstRoute, LauncherResultOrigin};
 
@@ -425,7 +427,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
+    #[::core::prelude::v1::test]
     fn saved_associations_require_exact_first_saved_row_and_supported_shape() {
         use super::{external_launch::AssociationKind, FirstRoute, LauncherResultOrigin};
 
@@ -448,19 +450,19 @@ mod tests {
             assert!(first_live_result(&results, true, "app").is_none());
         }
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_toggle_uses_the_opposite_visibility_edge() {
         assert!(toggle_destination(false));
         assert!(!toggle_destination(true));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn established_visibility_requests_take_priority_over_gestures() {
         assert!(supersedes_pending_gesture(true, false, true));
         assert!(!supersedes_pending_gesture(true, true, true));
         assert!(supersedes_pending_gesture(true, true, false));
         assert!(!supersedes_pending_gesture(false, false, false));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn gesture_commit_preserves_prior_return_target_when_root_was_foreground() {
         let root = ForegroundIdentity {
             hwnd: 1,
@@ -486,7 +488,7 @@ mod tests {
             Some(external)
         );
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn failed_show_compensation_uses_effect_ownership_not_source_authority() {
         assert!(owns_native_show(true, true, true, true));
         assert!(!owns_native_show(true, false, true, true));
@@ -534,6 +536,12 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "processes") {
+                let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                let authority = self.search_catalog.providers.processes.identity(
+                    &execution.query, &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref())?;
+                return Some((row, FirstRoute::Process(authority)));
+            }
             let indexed = self.search_catalog.actions.get(self.search_catalog.saved_count..)?;
             let route = indexed_first_route(&row, self.indexed_applications.snapshot.as_ref(), indexed)?;
             Some((row, route))
@@ -578,12 +586,19 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::Process(authority) => {
+                let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                if authority.live() && self.search_catalog.providers.processes.current(
+                    &query, &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref()) {
+                    self.start_gesture_process_switch(row.action, authority, query, request, turn, window, cx);
+                }
+            }
             route => {
                 let (command, indexed, association) = match route {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility => return,
+                    FirstRoute::Utility | FirstRoute::Process(_) => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

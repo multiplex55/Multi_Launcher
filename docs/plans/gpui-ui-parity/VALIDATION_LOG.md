@@ -6021,3 +6021,13 @@ Run e3c210d9-e830-4647-869f-594d9b506501 passed 262/262, 11603 skipped. Build 14
 Password policy and mode editing preserve invalid drafts and debounce valid canonical persistence. Reveal and copy check exact rendered result ID, revision and mount. Protected asynchronous copy checks real publication. Tests use fake secrets.
 
 Diagram import uses bounded PNG/JPEG selection and off-thread preparation with mount, document, revision, native and restart checks. One checked AddImageReference publishes. Cache and hydration share a single off-thread lane across replacement, with a 4,194,304 aggregate output pixel budget. Rotation, layer opacity, selected outline, save/open and undo/redo are covered. Manual connector routes, layers and presets remain open. Native, visual and formal acceptance remain pending.
+
+## Radial cell media and process search
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial::authoring) | test(radial_designer) | test(cell_media) | test(process_search) | test(process_switch) | test(system_data) | test(gesture_query) | test(external_launch) | test(search_providers)'`
+
+Run 9a6f03b8-5a33-4c8b-afe7-89ca41d6ea5d passed 280/280, 11593 skipped. Build 16m01s, tests 15.806s, exit 0. Log gpui-radial-media-process-search-verification-all-test-attrs.log. Two built-in test recursion corrections and independent review fixes preceded the pass.
+
+Radial tooltip supports Inherit/Clear/Set and icon Inherit/Clear. External, search path, resource and managed picker sources bind the same cell with atomic provenance and undo. Legacy LivePreview has no stock or GPUI production caller. Isolated native and embedded previews remain available.
+
+Process search shares SystemDataRuntime and same-handle native FILETIME/name capture. Ordinary and gesture activation check exact first terminal row, PID birth and HWND, native, turn, membership, capability, focus, modal and restart authority, with expected foreground handoff. Unknown birth and Kill remain unpublishable. Processes picker async ownership remains open. Native, visual and formal acceptance remain pending.

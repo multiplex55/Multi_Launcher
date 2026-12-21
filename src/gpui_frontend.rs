@@ -189,6 +189,7 @@ mod result_viewport;
 mod jump_mode;
 mod search_providers;
 mod sysinfo_search;
+mod process_search;
 mod network_search;
 mod layout_preview;
 pub(crate) mod root_placement;
@@ -2323,6 +2324,8 @@ fn provider_action_is_publishable(
         providers.browser_tabs.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "sysinfo" {
         providers.sysinfo.current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "processes" {
+        providers.processes.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "network" {
         providers.network.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "layout" {
@@ -12853,7 +12856,8 @@ impl RootWindow {
         self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins()
-                .filter(|plugin| plugin.name() != "sysinfo" || self.project_sysinfo(&query)),
+                .filter(|plugin| plugin.name() != "sysinfo" || self.project_sysinfo(&query))
+                .filter(|plugin| plugin.name() != "processes" || self.project_processes(&query)),
             &query,
             effective.as_deref(),
             self.enabled_capabilities.as_ref(),
@@ -14893,6 +14897,14 @@ impl RootWindow {
             ) {
                 self.claim_search_command_epoch();
                 self.open_cpu_list(count, window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "processes") {
+            if let Some(authority) = self.search_catalog.providers.processes.identity(
+                &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                self.start_checked_process_switch(result.action, authority, query, source, window, cx);
             }
             return;
         }
@@ -19018,6 +19030,10 @@ impl RootWindow {
 
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.external_launch.retire_process_if_blocked(
+            window.has_active_dialog(cx) || window.has_active_prompt()
+                || self.root_menu_or_dialog_open(&window.context_stack()),
+        );
         self.reconcile_ocr_source(cx);
         let viewport = window.viewport_size();
         self.floating_workspace.set_client_viewport(AppliedWindowSize {
@@ -23080,6 +23096,7 @@ pub(crate) fn run_foundation_window(
         launcher_search_catalog.refresh_commands(enabled_plugins.as_ref(), enabled_capabilities.as_ref());
     }
     let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
+    let processes_for_quit = launcher_search_catalog.providers.processes.shutdown_handle();
     let mut virtual_desktop_rules_startup = None;
     let virtual_desktop_rules = match multi_launcher::plugins::virtual_desktop::RuleRuntimeOwner::start() {
         Ok(owner) => {
@@ -23378,6 +23395,9 @@ pub(crate) fn run_foundation_window(
             let sysinfo_task = sysinfo_for_quit.take().map(|provider| {
                 app.background_executor().spawn(async move { drop(provider) })
             });
+            let processes_task = processes_for_quit.take().map(|provider| {
+                app.background_executor().spawn(async move { drop(provider) })
+            });
             let mut timer = None;
             let mut gesture = None;
             let mut pad_recovery = None;
@@ -23509,6 +23529,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(driver) = recording_shutdown { trace_shutdown("recording", driver).await; }
                 if let Some(shutdown) = pin_shutdown { trace_shutdown("pin", shutdown).await; }
                 if let Some(task) = sysinfo_task { trace_shutdown("sysinfo", task).await; }
+                if let Some(task) = processes_task { trace_shutdown("processes", task).await; }
                 if let Some(task) = cpu_list_task { trace_shutdown("cpu_list", task).await; }
                 if let Some(task) = data_health_task { trace_shutdown("data_health", task).await; }
                 if let Some(task) = network_task { trace_shutdown("network", task).await; }
@@ -24027,7 +24048,7 @@ pub(crate) fn run_foundation_window(
             }
             *network_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_network_watch(cx)));
             *layout_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_layout_watch(cx)));
-            root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
+            root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_process_search_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
             #[cfg(windows)]
             {
                 let keypad_subscription = root.update(cx, |_, cx| {
@@ -26713,6 +26734,7 @@ pub(crate) fn run_foundation_window(
                                 let query = root.query.read(cx).value().to_string();
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)
+                                    || root.resume_processes(&query)
                                 {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();

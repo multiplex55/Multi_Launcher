@@ -809,6 +809,7 @@ impl PluginEditorView {
             if plugin.id() == "layout" {
                 root.search_catalog.providers.layout.retire();
             }
+            root.search_catalog.providers.processes.retire();
             // Serialize the transition with mutation admission. The slot lock
             // also prevents replacing the owner while authority is revoked.
             let todo_slot = root.todo_owner.clone();
@@ -954,6 +955,7 @@ impl PluginEditorView {
                             if let Ok(Some(enabled)) = &disposition && !enabled.contains("layout") {
                                 root.search_catalog.providers.layout.retire();
                             }
+                            root.search_catalog.providers.processes.retire();
                             root.radial_runtime.invalidate_query_configuration();
                             let hotfolder_committed = disposition.is_ok();
                             let hotfolder_uncertain = matches!(&disposition, Err(true));
@@ -1123,6 +1125,9 @@ impl PluginEditorView {
             let receiver = root
                 .settings_save_workers
                 .begin_plugin_capability_save(root.settings_path.clone(), request)?;
+            if name == "processes" {
+                root.search_catalog.providers.processes.retire();
+            }
             Ok::<_, String>((
                 receiver,
                 permit,
@@ -1252,6 +1257,9 @@ impl PluginEditorView {
                     }
                     if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "layout") {
                         root.search_catalog.providers.layout.retire();
+                    }
+                    if root.enabled_capabilities != map {
+                        root.search_catalog.providers.processes.retire();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
                     root.enabled_capabilities = map;

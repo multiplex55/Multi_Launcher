@@ -200,6 +200,7 @@ mod tests {
             processes: Arc::new(vec![ProcessSnapshot {
                 name: "sample.exe".into(),
                 pid: 42,
+                birth: None,
             }]),
             ..SystemDataSnapshot::default()
         }));

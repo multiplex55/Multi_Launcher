@@ -12,6 +12,39 @@ use crate::radial::model::{
 };
 use crate::radial::skin::StyleField;
 
+/// Replace cell media overrides as one draft transaction, preserving their provenance.
+pub fn set_cell_media(
+    session: &mut RadialAuthoringSession,
+    selection: &StableSelection,
+    generation: DraftGeneration,
+    icon: Option<Override<crate::radial::model::MediaReference>>,
+    tooltip: Option<Override<String>>,
+    choice: Option<&super::skin::ResourceChoice>,
+) -> Result<(), String> {
+    if session.selection.as_ref() != Some(selection) || session.generation != generation
+        || session.pending_request.is_some() || session.conflict.is_some() {
+        return Err("The selected cell changed.".into());
+    }
+    let StableSelection::Cell { menu_id, ring_id, cell_id } = selection else {
+        return Err("Select a cell first.".into());
+    };
+    let mut document = (*session.draft).clone();
+    let cell = find_ring_mut(&mut document, menu_id, ring_id).map_err(|error| format!("{error:?}"))?
+        .cells.iter_mut().find(|cell| &cell.id == cell_id).ok_or("Cell is missing.")?;
+    if let Some(icon) = icon { cell.icon = icon; }
+    if let Some(tooltip) = tooltip { cell.tooltip = tooltip; }
+    let mut assets = session.pending_assets.clone();
+    if let Some(choice) = choice {
+        if let super::skin::ResourceChoice::Managed { record, .. } = choice
+            && !document.assets.iter().any(|asset| asset.id == record.id) {
+            document.assets.push(record.clone());
+        }
+        choice.stage(&mut assets);
+    }
+    crate::radial::validation::validate(&document).map_err(|error| format!("{error:?}"))?;
+    session.replace_document_and_assets_atomic(document, assets).map_err(|error| format!("{error:?}"))
+}
+
 /// One item input change, addressed by its persistent ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemInputEdit {
@@ -2358,6 +2391,30 @@ mod tests {
             }
         }
         targets
+    }
+
+    #[test]
+    fn cell_media_preserves_override_provenance_and_rejects_stale_edits() {
+        let mut session = session();
+        let target = select_first_cells(&mut session, 1).remove(0);
+        let selection = StableSelection::Cell { menu_id: target.menu_id, ring_id: target.ring_id, cell_id: target.cell_id };
+        session.select(Some(selection.clone()));
+        let generation = session.generation;
+        set_cell_media(&mut session, &selection, generation, Some(Override::Clear), Some(Override::Value("Tip".into())), None).unwrap();
+        let edited = session.draft.clone();
+        assert!(set_cell_media(&mut session, &selection, generation, Some(Override::Inherit), None, None).is_err());
+        assert_eq!(session.draft, edited);
+        let generation = session.generation;
+        assert!(set_cell_media(&mut session, &selection, generation, Some(Override::Value(
+            crate::radial::model::MediaReference::SearchPath { file_name: "../invalid.png".into() }
+        )), None, None).is_err());
+        assert_eq!(session.draft, edited);
+        set_cell_media(&mut session, &selection, generation, Some(Override::Inherit), Some(Override::Inherit), None).unwrap();
+        let cell = &session.draft.menus[0].rings[0].cells[0];
+        assert_eq!(cell.icon, Override::Inherit);
+        assert_eq!(cell.tooltip, Override::Inherit);
+        assert!(session.undo());
+        assert_eq!(session.draft, edited);
     }
 
     #[test]

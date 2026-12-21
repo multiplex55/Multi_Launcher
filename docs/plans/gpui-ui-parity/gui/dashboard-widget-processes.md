@@ -9,3 +9,5 @@ G23 owns `dashboard-widget-processes`. The `ProcessesWidget::settings_ui` callba
 Select `cached_process_results_preserve_modes_and_filtering`, `requests_arriving_during_work_form_a_followup_batch` and `static_and_manual_widgets_are_event_driven`. Use generated process identities without invoking Kill.
 
 Native and GPUI remain pending.
+
+Process search uses shared runtime and checked native identity for activation. Processes picker async ownership remains open. [Verification](../VALIDATION_LOG.md#radial-cell-media-and-process-search)

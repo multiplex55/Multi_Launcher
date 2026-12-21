@@ -10,6 +10,7 @@ mod appearance;
 mod gallery;
 pub(super) mod actions;
 mod bulk;
+mod cell_media;
 mod item_inputs;
 mod trigger_inputs;
 mod packages;
@@ -51,6 +52,8 @@ pub(super) struct Designer {
     bulk_input_scope: Option<bulk::BulkInputScope>,
     bulk_picker_token: Option<Arc<()>>,
     item_input: Option<item_inputs::Editor>,
+    cell_media_text: Entity<InputState>,
+    cell_media_edit: Option<cell_media::Editor>,
     trigger_input: Option<trigger_inputs::Editor>,
     item_input_text: Entity<InputState>,
     item_input_focus: FocusHandle,
@@ -96,6 +99,7 @@ impl Designer {
         }).detach();
         let bulk_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bulk value"));
         let item_input_text = cx.new(|cx| InputState::new(window, cx).placeholder("Shortcut or hotstring"));
+        let cell_media_text = cx.new(|cx| InputState::new(window, cx).placeholder("Cell tooltip or icon value"));
         for input in [&name, &query, &radius, &style_input, &simple_input, &bulk_input, &item_input_text] {
             cx.subscribe_in(input, window, |view, _, event: &InputEvent, _, _| {
                 if matches!(event, InputEvent::Change) { view.retire_test_authority(); }
@@ -104,7 +108,7 @@ impl Designer {
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
         let skins = skins || work_area.preferences.show_skins;
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, contextual_targets, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, trigger_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, contextual_targets, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, cell_media_text, cell_media_edit: None, trigger_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -236,6 +240,7 @@ impl Designer {
         if !self.apply_name(cx) { return; }
         self.retire_test_authority();
         self.session.select(Some(selection));
+        self.cell_media_edit = None;
         self.style_field = None;
         self.style_widgets = Default::default();
         self.bulk_field = None;
@@ -557,6 +562,7 @@ impl Render for Designer {
                 panel = panel.child(self.section_toggle("Appearance", cx));
                 if self.work_area.section_open("Appearance") { panel = panel.child(self.appearance_panel(window, cx)); }
                 panel = panel.child(self.item_input_list(cx));
+                panel = panel.child(self.cell_media_panel(cx));
             }
             if show_inspector && !matches!(self.session.selection, Some(StableSelection::CellSet(_))) {
                 panel = panel.child(Input::new(&self.name).aria_label("Selected name or cell label"))

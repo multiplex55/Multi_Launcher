@@ -1058,6 +1058,7 @@ fn named_paste_catalog_keeps_explicit_open_aliases_non_executable() {
 pub(super) struct InstalledLauncherProviders {
     pub(super) browser_tabs: super::browser_tabs::Owner,
     pub(super) sysinfo: super::sysinfo_search::Owner,
+    pub(super) processes: super::process_search::Owner,
     pub(super) network: super::network_search::Owner,
     pub(super) layout: super::layout_preview::Owner,
     pub(super) history: super::history_search::Provider,
@@ -1274,7 +1275,7 @@ impl InstalledLauncherProviders {
             // The remaining installed adapters route by explicit prefix.
             "notes" | "screenshot" | "pinboard" | "screen_draw" | "timer"
             | "calendar" | "todo" | "mouse_gestures" | "clipboard"
-            | "snippets" | "tempfile" | "browser_tabs" | "sysinfo"
+            | "snippets" | "tempfile" | "browser_tabs" | "sysinfo" | "processes"
             | "network" | "clipboard_modify" | "paste_sequence" | "file_search"
             | "mkmacro" | "macros" | "diff" | "random" | "windows"
             | "recording" | "image_compare" | "brightness" | "volume"
@@ -1501,6 +1502,7 @@ impl InstalledLauncherProviders {
             missing: MissingMetadata,
             browser_tabs: super::browser_tabs::Owner::default(),
             sysinfo: super::sysinfo_search::Owner::default(),
+            processes: super::process_search::Owner::default(),
             network: super::network_search::Owner::default(),
             layout: super::layout_preview::Owner::default(),
             omni: Arc::new(omni),
@@ -1681,6 +1683,7 @@ impl InstalledLauncherProviders {
             Some(&multi_launcher::plugins::recycle::RecyclePlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.browser_tabs as &dyn multi_launcher::plugin::Plugin),
             Some(&self.sysinfo as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.processes as &dyn multi_launcher::plugin::Plugin),
             Some(&self.network as &dyn multi_launcher::plugin::Plugin),
             Some(&self.layout as &dyn multi_launcher::plugin::Plugin),
             Some(&self.clipboard_modify as &dyn multi_launcher::plugin::Plugin),
