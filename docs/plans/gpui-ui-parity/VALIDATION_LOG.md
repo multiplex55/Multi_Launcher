@@ -6197,3 +6197,13 @@ Run 52587b52-a63b-4d3e-bf25-2c0caed491d7 passed 421/421, 11569 skipped. Build 2m
 Workspace uses a shared background load/save lane with visible, revocable permits and exact CAS/rebase. Autosave waits 500ms and checks setting, path, membership and epoch. Busy open is guarded. Hidden save-on-exit uses checked save; otherwise quit, native close and restart require exact entity/revision idle discard confirmation. Cancel preserves state. View-independent APIs are ready for Virtual Desktop bind/unbind.
 
 Batch Rename tree uses accepted directory rows without reparse or fabricated entries. Depth-first preorder uses ordinal sibling order and checks generation, native and mount authority. Use as root retires proof and confirmation and rescans with rules and recursion retained. No rename effect occurs. Native and formal acceptance remain pending.
+
+## Regex oversized drafts and workspace bindings
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(virtual_desktop) | test(external_launch) | test(multi_manager) | test(workspace_draft) | test(regex_tester) | test(regex_history) | test(regex_presets)'`
+
+Run a1eb7f10-3d71-4a3c-bb8f-66ef2ce77cfe passed 723/723, 11272 skipped. Build 9m59s, tests 52.110s, exit 0. Log gpui-workspace-desktop-regex-verification-context-fix.log. E0521/E0502 corrections used current UI delivery context in the relationship installer. Todo and Note adapter behavior remains unchanged.
+
+Bindings use root-retained draft basis, owner, revision, raw source and rows with exact desktop snapshot. Stock multiword navigation retains stable ID and original basis. Direct typed projection works while hidden without revealing the editor and preserves visible siblings. Off-thread source and desktop validation precede final one-shot UI claim. Manual and configured autosave use CAS and hidden exit handling. Visible and hidden settlement and pending effect completion trigger refresh.
+
+Regex bounds UTF-8 preview to 128 bytes while preserving oversized drafts across history, presets and rehost. Clear checks exact epoch and mount. Hidden input receives no focus and stale clipboard work is invalidated. Native, visual and formal acceptance remain pending.

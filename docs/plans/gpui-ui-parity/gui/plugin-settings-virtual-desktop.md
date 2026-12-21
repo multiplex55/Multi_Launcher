@@ -20,3 +20,5 @@ Window list, details and move use checked catalog and native identity receipts. 
 Create, close and rename use checked same-session desktop identities. Launch and bind remain open. [Verification](../VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)
 
 Launch uses checked child identity, bounded discovery and move/follow receipts. Bind/unbind awaits a retained workspace draft owner. [Verification](../VALIDATION_LOG.md#timer-sound-and-virtual-desktop-launch)
+
+Bind/unbind uses retained workspace draft authority and checked desktop snapshots, including hidden operation. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)

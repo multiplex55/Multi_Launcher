@@ -65,3 +65,5 @@ Both placements show one of the eleven stock sections through a single selector.
 ### GPUI Selected match details
 
 The stock capture choices, scalar position, exact ranges, local Copy controls and disclosures now have paired default and compact Windows evidence. The retained capture choice survives navigation and rehosting. Native clipboard effects and remaining preview and Jump details are open. [Evidence](../evidence/visual/regex-tester/README.md#paired-selected-match-details)
+
+Oversized drafts retain their content across history, presets and rehost, with bounded previews and checked clearing. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)

@@ -204,7 +204,21 @@ impl VirtualDesktopPlugin {
                 || rest.eq_ignore_ascii_case("close current")
                 || strip_command(rest, "rename").is_some()
                 || strip_command(rest, "launch").is_some()
+                || strip_command(rest, "bind workspace").is_some()
+                || strip_command(rest, "unbind workspace").is_some()
         })
+    }
+
+    pub fn search_workspace_snapshot(query: &str, snapshot: &VirtualDesktopSnapshot, workspaces: &[crate::multi_manager::workspace_catalog::WorkspaceDescriptor]) -> Option<Vec<Action>> {
+        let rest = strip_command(query.trim(), "vd")?;
+        if let Some(input) = strip_command(rest, "bind workspace") {
+            if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return Some(vec![row]); }
+            Some(Self::workspace_bind_rows(snapshot, input, workspaces))
+        } else {
+            let input = strip_command(rest, "unbind workspace")?;
+            if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return Some(vec![row]); }
+            Some(Self::workspace_unbind_rows(input, workspaces))
+        }
     }
 
     pub fn search_launch_snapshot(query: &str, snapshot: &VirtualDesktopSnapshot, actions: &[Action], timeout_ms: u64) -> Option<Vec<Action>> {
@@ -720,8 +734,11 @@ impl VirtualDesktopPlugin {
         snapshot: &VirtualDesktopSnapshot,
         input: &str,
     ) -> Vec<Action> {
+        Self::workspace_bind_rows(snapshot, input, &self.workspaces.snapshot())
+    }
+
+    fn workspace_bind_rows(snapshot: &VirtualDesktopSnapshot, input: &str, workspaces: &[crate::multi_manager::workspace_catalog::WorkspaceDescriptor]) -> Vec<Action> {
         let input = input.trim();
-        let workspaces = self.workspaces.snapshot();
         let mut full_matches = workspaces
             .iter()
             .filter_map(|workspace| {
@@ -779,10 +796,12 @@ impl VirtualDesktopPlugin {
     }
 
     fn workspace_unbind_actions(&self, input: &str) -> Vec<Action> {
+        Self::workspace_unbind_rows(input, &self.workspaces.snapshot())
+    }
+
+    fn workspace_unbind_rows(input: &str, workspaces: &[crate::multi_manager::workspace_catalog::WorkspaceDescriptor]) -> Vec<Action> {
         let filter = input.trim().to_ascii_lowercase();
-        self.workspaces
-            .snapshot()
-            .into_iter()
+        workspaces.iter()
             .filter_map(|workspace| {
                 let label = workspace_label(&workspace);
                 (filter.is_empty()
@@ -794,7 +813,7 @@ impl VirtualDesktopPlugin {
                         "MultiManager virtual desktop binding".into(),
                         "vd:unbind-workspace",
                         &VirtualDesktopWorkspacePayload {
-                            workspace_id: workspace.id,
+                            workspace_id: workspace.id.clone(),
                             target: None,
                             cached_name: None,
                         },

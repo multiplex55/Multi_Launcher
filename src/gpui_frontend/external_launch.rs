@@ -2751,6 +2751,7 @@ impl RootWindow {
         if !self.root_visibility.is_current_visible_revision(revision, native)
             || self.root_visibility.has_current_visibility_request() { return; }
         if let Some(text) = authority.query_target() {
+            if authority.workspace_basis().is_some_and(|basis| self.workspace_binding_basis(cx).as_ref() != Some(basis)) { return; }
             self.search_catalog.providers.virtual_desktop.bind_navigation(&authority);
             self.set_launcher_query_and_local_focus(text.to_owned(), true, window, cx);
             return;
@@ -4526,6 +4527,10 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        if matches!(&request.command, RunCommand::VirtualDesktop { authority, .. } if authority.is_workspace_binding()) {
+            self.spawn_workspace_binding_worker(ticket, request, window_handle, cx);
+            return;
+        }
         let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
@@ -4545,6 +4550,7 @@ impl RootWindow {
                         return;
                     };
                     root.apply_external_receipt(ticket, receipt, window, cx);
+                    root.refresh_virtual_desktop_workspace_query(cx);
                     if root.external_launch.take_deferred_notes_wake() {
                         root.search_catalog.providers.notes_wake.notify();
                         root.todo_wake.notify();
@@ -4570,6 +4576,58 @@ impl RootWindow {
             }
         })
         .detach();
+    }
+
+    fn spawn_workspace_binding_worker(&mut self, ticket: u64, request: Request, host: AnyWindowHandle, cx: &mut Context<Self>) {
+        let RunCommand::VirtualDesktop { authority, guard, .. } = &request.command else { return; };
+        let authority = authority.clone();
+        let guard = guard.clone();
+        let task = cx.background_executor().spawn(async move { authority.verify_workspace_binding(&|| guard.current()) });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let verified = task.await;
+            let effect = host.update(cx, |_, window, app| root.update(app, |root, cx| {
+                let RunCommand::VirtualDesktop { authority, guard, .. } = &request.command else { return Err("Invalid workspace binding".to_owned()); };
+                let current = root.external_launch.pending.as_ref().is_some_and(|pending| pending.ticket == ticket
+                    && pending.stamp.presentation_is_current(host.window_id(), root.launcher_results.generation,
+                        root.root_visibility.request_revision.load(Ordering::Acquire), root.query.read(cx).value().as_str(),
+                        root.root_visibility.visible.load(Ordering::Acquire))
+                    && root.external_owner_is_current(pending.stamp.focus.as_ref(), window, cx));
+                if !current || !guard.current() || !window.is_window_active() || window.has_active_dialog(cx)
+                    || window.has_active_prompt() || root.root_menu_or_dialog_open(&window.context_stack())
+                    || !root.virtual_desktop_query_eligible(&request.query) || !authority.live() {
+                    return Err("Workspace binding was superseded".into());
+                }
+                verified?;
+                if !guard.effect_current() { return Err("Workspace binding was superseded".into()); }
+                authority.apply_workspace_binding(root, cx)
+            }));
+            let effect = match effect { Ok(Ok(effect)) => effect, _ => Err("Workspace binding was superseded".into()) };
+            let task = cx.background_executor().spawn(async move {
+                let outcome = CommandBus.complete_checked_virtual_desktop_action(&request.action, request.source,
+                    multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: request.settings.clear_query_after_run,
+                        hide_after_run: request.settings.hide_after_run, refocus: false }, effect.map_err(anyhow::Error::msg));
+                let result = bookkeep(outcome, &request,
+                    |entry, limit| multi_launcher::history::append_history(entry, limit).map_err(|e| e.to_string()),
+                    |key| multi_launcher::usage::record_usage(multi_launcher::usage::USAGE_FILE, key).map_err(|e| e.to_string()));
+                (request, result)
+            });
+            let (request, result) = task.await;
+            let delivered = host.update(cx, |_, window, app| root.update(app, |root, cx| {
+                if let Some(receipt) = root.external_launch.finish(ticket, request, result) {
+                    root.apply_external_receipt(ticket, receipt, window, cx);
+                    root.refresh_virtual_desktop_workspace_query(cx);
+                }
+            }));
+            if !matches!(delivered, Ok(Ok(()))) {
+                let _ = root.update(cx, |root, cx| {
+                    if root.external_launch.pending.as_ref().is_some_and(|pending| pending.ticket == ticket) {
+                        root.external_launch.pending.take();
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     fn settle_virtual_desktop_mutation(&mut self, receipt: &Receipt, visible: bool, cx: &mut Context<Self>) {

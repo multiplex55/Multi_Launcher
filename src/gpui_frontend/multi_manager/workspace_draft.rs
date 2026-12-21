@@ -130,7 +130,7 @@ impl WorkspaceDraftOwner {
         else { AutosaveDecision::Save }
     }
 
-    pub(super) fn start_background_load(&mut self, admission: Arc<RestartAdmission>, cx: &mut Context<Self>) -> bool {
+    pub(super) fn start_background_load(&mut self, root: WeakEntity<RootWindow>, admission: Arc<RestartAdmission>, cx: &mut Context<Self>) -> bool {
         if self.draft.dirty() { return false; }
         let Some(permit) = admission.admit() else { return false; };
         let Some(epoch) = self.draft.begin_load() else { return false; };
@@ -143,16 +143,26 @@ impl WorkspaceDraftOwner {
         });
         cx.spawn(async move |weak, cx| {
             let (permit, result) = task.await;
-            let _ = weak.update(cx, |owner, cx| {
-                if !owner.draft.finish_load(epoch) { return; }
+            let settled = weak.update(cx, |owner, cx| {
+                if !owner.draft.finish_load(epoch) { return None; }
                 owner.background_lease = None;
                 match result {
                     Ok(snapshot) => { owner.draft.loaded(snapshot); owner.error = None; }
                     Err(error) => owner.error = Some(format!("Could not load workspaces: {error:#}")),
                 }
                 cx.notify();
+                Some(owner.error.clone())
             });
             drop(permit);
+            if let Ok(Some(error)) = settled {
+                let _ = root.update(cx, |root, cx| {
+                    let query = root.query.read(cx).value().to_string();
+                    if super::super::virtual_desktop_search::workspace_query(&query) {
+                        if let Some(error) = error { root.launcher_search_error = Some(error); cx.notify(); }
+                        else { root.refresh_virtual_desktop_workspace_query(cx); }
+                    }
+                });
+            }
         }).detach();
         true
     }
@@ -185,7 +195,9 @@ impl WorkspaceDraftOwner {
             });
             drop(permit);
             if let Ok(Some(outcome)) = outcome {
-                let _ = root.update(cx, |root, cx| match outcome {
+                let _ = root.update(cx, |root, cx| {
+                    root.refresh_virtual_desktop_workspace_query(cx);
+                    match outcome {
                     Ok(()) => match continuation {
                         MultiManagerSaveContinuation::Quit => root.request_quit(cx),
                         MultiManagerSaveContinuation::Restart { context, expected_drafts, settings } => root.resume_restart_after_multi_manager_save(context, expected_drafts, settings, cx),
@@ -194,6 +206,7 @@ impl WorkspaceDraftOwner {
                     Err(message) => {
                         let settings = match &continuation { MultiManagerSaveContinuation::Restart { settings, .. } => settings.as_ref(), _ => None };
                         root.finish_multi_manager_restart_save_failure(settings, Some(message), cx);
+                    }
                     }
                 });
             }
@@ -246,6 +259,16 @@ impl WorkspaceDraftHandle {
     pub(super) fn rows(&self) -> Arc<Vec<MmWorkspace>> { self.0.borrow().rows.clone() }
     pub(super) fn rows_mut(&self) -> RefMut<'_, Vec<MmWorkspace>> {
         RefMut::map(self.0.borrow_mut(), WorkspaceDraft::rows_mut)
+    }
+    pub(super) fn stage_desktop_binding(&self, id: &str, binding: Option<multi_launcher::virtual_desktop::VirtualDesktopBinding>) -> Result<bool, String> {
+        let mut draft = self.0.borrow_mut();
+        if draft.busy() { return Err("Workspace draft is busy".into()); }
+        let mut matches = draft.rows.iter().enumerate().filter(|(_, row)| row.id == id).map(|(index, _)| index);
+        let index = matches.next().ok_or("Workspace not found")?;
+        if matches.next().is_some() { return Err("Ambiguous workspace ID".into()); }
+        if draft.rows[index].virtual_desktop == binding { return Ok(false); }
+        draft.rows_mut()[index].virtual_desktop = binding;
+        Ok(true)
     }
     pub(super) fn revision(&self) -> u64 { self.0.borrow().revision() }
     pub(super) fn bump(&self) { self.0.borrow_mut().bump(); }
@@ -420,5 +443,25 @@ mod tests {
         assert!(owner.discard_if_current(revision));
         assert_eq!(handle.rows()[0].name, "One");
         assert!(!owner.blocks_close());
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_binding_stages_only_exact_workspace_and_preserves_siblings() {
+        let (_dir, source) = fixture();
+        let owner = WorkspaceDraftOwner::new(source.path().to_owned());
+        let handle = owner.handle();
+        handle.loaded(source.clone());
+        handle.rows_mut().push(MmWorkspace { id: "second".into(), name: "Unsaved sibling".into(), ..Default::default() });
+        handle.bump();
+        let binding = multi_launcher::virtual_desktop::VirtualDesktopBinding { id: multi_launcher::virtual_desktop::VirtualDesktopId::parse("00000001-0000-0000-0000-000000000000").unwrap(), cached_name: Some("Desk".into()) };
+        assert_eq!(handle.stage_desktop_binding("one", Some(binding.clone())), Ok(true));
+        handle.bump();
+        assert_eq!(owner.handle().rows()[0].virtual_desktop, Some(binding));
+        assert_eq!(owner.handle().rows()[1].name, "Unsaved sibling");
+        assert!(multi_launcher::multi_manager::store::checked_workspace_source_is_current(&source));
+        assert_eq!(handle.stage_desktop_binding("one", None), Ok(true));
+        handle.bump();
+        handle.rows_mut().push(MmWorkspace { id: "one".into(), ..Default::default() });
+        assert!(handle.stage_desktop_binding("one", None).is_err());
     }
 }

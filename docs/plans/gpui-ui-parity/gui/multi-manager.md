@@ -23,3 +23,5 @@ Windows replay verified saved chord Home and Target movement, disabled runtime, 
 ## Settings and persistence
 
 The independent attached Settings form supports checked source paths, startup Reconnect, capture exclusion, Enabled, the hotkey poll interval, Auto-save, and Save on launcher exit. Its collapsible title bar retains unsaved fields. Live Windows replay verified the Auto-save settings round trip, conflict-safe workspace and Reconnect binding writes, and persistence on both ordinary exit and confirmed restart into egui. Other settings remain open. [Settings and persistence replay](../evidence/visual/multi-manager/README.md#attached-settings-collapse)
+
+Virtual Desktop bindings use retained draft ownership and checked persistence. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)

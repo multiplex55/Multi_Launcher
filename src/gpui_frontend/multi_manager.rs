@@ -10,6 +10,22 @@ mod member_geometry;
 mod titles;
 mod workspace_draft;
 pub(super) use workspace_draft::WorkspaceDraftOwner;
+
+#[derive(Clone, Debug)]
+pub(super) struct WorkspaceBindingBasis {
+    pub(super) owner: EntityId,
+    pub(super) revision: u64,
+    pub(super) snapshot: Arc<CheckedWorkspaceSnapshot>,
+    pub(super) rows: Arc<Vec<MmWorkspace>>,
+}
+
+impl PartialEq for WorkspaceBindingBasis {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.revision == other.revision && self.rows == other.rows
+            && self.snapshot.path() == other.snapshot.path() && self.snapshot.source() == other.snapshot.source()
+    }
+}
+impl Eq for WorkspaceBindingBasis {}
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
     model::{MmBindingStatus, MmWorkspace, PendingCaptureAction, new_workspace_id},
@@ -1351,6 +1367,7 @@ impl MultiManagerView {
         cx.spawn(async move |_, cx| {
             let _ =
                 root.update(cx, |root, cx| {
+                    root.refresh_virtual_desktop_workspace_query(cx);
                     if root.multi_manager_view.as_ref().is_some_and(|view| {
                         view.entity_id() == entity && view.read(cx).blocks_close()
                     }) {
@@ -2152,6 +2169,7 @@ impl MultiManagerView {
 
     fn workspace_edited(&mut self, cx: &mut Context<Self>) {
         self.workspace_draft.bump();
+        self.settle_wait(cx);
         if !self.auto_save || (!self.dirty() && !self.member_autosave_pending) {
             return;
         }
@@ -4038,9 +4056,57 @@ impl RootWindow {
         let owner = self.ensure_multi_manager_workspace_draft(cx)?;
         if !owner.read(cx).handle().has_snapshot() && !owner.read(cx).busy() {
             let admission = self.restart_admission.clone();
-            if !owner.update(cx, |owner, cx| owner.start_background_load(admission, cx)) { return None; }
+            let root = cx.entity().downgrade();
+            if !owner.update(cx, |owner, cx| owner.start_background_load(root, admission, cx)) { return None; }
         }
         Some(owner)
+    }
+
+    pub(super) fn workspace_binding_basis(&self, cx: &App) -> Option<WorkspaceBindingBasis> {
+        if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+            || self.plugin_membership_uncertain || self.multi_manager_paths_uncertain
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("MultiManager"))
+            || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close(cx))
+            || self.multi_manager_view.as_ref().is_some_and(|view| { let view = view.read(cx); view.pending || view.editing() || view.review.is_some() || view.capture_slot.is_some() || (view.open && !view.workspace_ready) })
+        { return None; }
+        let owner = self.multi_manager_workspace_draft.as_ref()?;
+        let draft = owner.read(cx);
+        if draft.busy() { return None; }
+        let handle = draft.handle();
+        let base = self.search_catalog.multi_manager_settings_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if handle.path() != state::resolve_relative_to(base, &self.search_catalog.multi_manager_settings.workspaces_path) { return None; }
+        Some(WorkspaceBindingBasis { owner: owner.entity_id(), revision: handle.revision(), snapshot: Arc::new(handle.snapshot()?), rows: handle.rows() })
+    }
+
+    pub(super) fn refresh_virtual_desktop_workspace_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.read(cx).value().to_string();
+        if !super::virtual_desktop_search::workspace_query(&query) { return; }
+        let basis = self.workspace_binding_basis(cx);
+        if super::virtual_desktop_search::workspace_refresh_ready(&query, self.project_virtual_desktop(&query), basis.is_some(), self.external_launch.is_pending())
+            && basis.as_ref().is_some_and(|basis| !self.search_catalog.providers.virtual_desktop.workspace_projection_current(&query, basis)) {
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+    }
+
+    pub(super) fn apply_workspace_binding(&mut self, basis: &WorkspaceBindingBasis, id: &str, binding: Option<multi_launcher::virtual_desktop::VirtualDesktopBinding>, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.workspace_binding_basis(cx).as_ref() != Some(basis) { return Err("Workspace draft changed; search again.".into()); }
+        let owner = self.multi_manager_workspace_draft.as_ref().ok_or("Workspace draft unavailable")?.clone();
+        let changed = owner.update(cx, |owner, cx| {
+            let handle = owner.handle();
+            let changed = handle.stage_desktop_binding(id, binding)?;
+            if changed { cx.notify(); }
+            Ok::<_, String>(changed)
+        })?;
+        if changed {
+            self.multi_manager_auto.retire();
+            if let Some(view) = self.multi_manager_view.as_ref().filter(|view| view.read(cx).open) {
+                view.update(cx, |view, cx| { view.retire_auto_reconnect(); view.overlays.clear(); view.workspace_edited(cx); cx.notify(); });
+            } else {
+                owner.update(cx, |owner, cx| { owner.handle().bump(); cx.notify(); });
+                self.schedule_hidden_multi_manager_autosave(cx);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn schedule_hidden_multi_manager_autosave(&mut self, cx: &mut Context<Self>) {

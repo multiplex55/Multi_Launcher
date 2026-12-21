@@ -264,9 +264,12 @@ pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Co
                 view.clipboard_epochs.main_changed(true);
                 view.session.draft.pattern = entry.pattern.clone();
                 view.session.draft.flags = entry.flags;
-                view.mount.pattern.focus_handle(cx).focus(window, cx);
+                if entry.pattern.len() <= view.session.policy().pattern_bytes {
+                    view.mount.pattern.focus_handle(cx).focus(window, cx);
+                } else { view.focus_anchor(window, cx); }
                 view.finish_prepared_change(cx);
-                view.mount.pattern.update(cx, |input, cx| input.set_value(entry.pattern.clone(), window, cx));
+                let displayed = super::regex_tester::editable_pattern(&entry.pattern, view.session.policy().pattern_bytes);
+                view.mount.pattern.update(cx, |input, cx| input.set_value(displayed, window, cx));
             })));
     }
     panel.child(rows).into_any_element()

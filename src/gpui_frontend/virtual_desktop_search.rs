@@ -105,6 +105,76 @@ enum Target {
     Mutation(VirtualDesktopMutation),
     InvalidMutation(String),
     Launch(multi_launcher::commands::VirtualDesktopLaunchPayload),
+    WorkspaceBinding { basis: multi_manager::WorkspaceBindingBasis, id: String, binding: Option<multi_launcher::virtual_desktop::VirtualDesktopBinding> },
+    WorkspaceQuery { basis: multi_manager::WorkspaceBindingBasis, id: String, text: String },
+}
+
+#[derive(Clone)]
+struct WorkspaceNavigation {
+    basis: multi_manager::WorkspaceBindingBasis,
+    id: String,
+    text: String,
+}
+
+impl WorkspaceNavigation {
+    fn applies_to(&self, query: &str) -> bool {
+        let prefix = self.text.trim_end();
+        query.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && query.get(prefix.len()..).is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    }
+    fn current(&self, basis: &multi_manager::WorkspaceBindingBasis) -> bool { &self.basis == basis }
+}
+
+pub(super) fn workspace_query(query: &str) -> bool {
+    let effective = split_action_filters(query).0;
+    let mut parts = effective.split_whitespace();
+    parts.next().is_some_and(|s| s.eq_ignore_ascii_case("vd"))
+        && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("bind") || s.eq_ignore_ascii_case("unbind"))
+        && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("workspace"))
+}
+
+pub(super) fn workspace_refresh_ready(query: &str, eligible: bool, basis_ready: bool, external_pending: bool) -> bool {
+    workspace_query(query) && eligible && basis_ready && !external_pending
+}
+
+fn project_workspace(query: &str, snapshot: VirtualDesktopSnapshot, basis: multi_manager::WorkspaceBindingBasis, navigation: Option<WorkspaceNavigation>) -> Projection {
+    let descriptors = basis.rows.iter().map(|row| multi_launcher::multi_manager::workspace_catalog::WorkspaceDescriptor { id: row.id.clone(), name: row.name.clone() }).collect::<Vec<_>>();
+    let actions = VirtualDesktopPlugin::search_workspace_snapshot(query, &snapshot, &descriptors).unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut diagnostics = Vec::new();
+    for action in actions {
+        let target = match parse_action(&action).ok() {
+            Some(Command::VirtualDesktop(VirtualDesktopCommand::BindWorkspace { workspace_id, target, cached_name })) => {
+                let Ok(id) = VirtualDesktopId::parse(&target) else { continue; };
+                Target::WorkspaceBinding { basis: basis.clone(), id: workspace_id, binding: Some(multi_launcher::virtual_desktop::VirtualDesktopBinding { id, cached_name }) }
+            }
+            Some(Command::VirtualDesktop(VirtualDesktopCommand::UnbindWorkspace { workspace_id })) =>
+                Target::WorkspaceBinding { basis: basis.clone(), id: workspace_id, binding: None },
+            _ => {
+                if let Some(text) = action.action.strip_prefix("query:") {
+                    if workspace_query(text) {
+                        let mut matches = descriptors.iter().filter(|row| {
+                            let label = if row.name.trim().is_empty() { row.id.as_str() } else { row.name.trim() };
+                            text == format!("vd bind workspace {label} ")
+                        });
+                        let Some(row) = matches.next() else { continue; };
+                        if matches.next().is_some() { continue; }
+                        Target::WorkspaceQuery { basis: basis.clone(), id: row.id.clone(), text: text.into() }
+                    }
+                    else { diagnostics.push(action); continue; }
+                } else { continue; }
+            }
+        };
+        if let Target::WorkspaceBinding { id, .. } = &target
+            && basis.rows.iter().filter(|row| &row.id == id).count() != 1 { continue; }
+        if let Some(navigation) = &navigation {
+            if !navigation.current(&basis) { continue; }
+            if let Target::WorkspaceBinding { id, .. } | Target::WorkspaceQuery { id, .. } = &target
+                && id != &navigation.id { continue; }
+        }
+        rows.push((action, target));
+    }
+    Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics, catalog_generation: None, launch_source: None, workspace_source: Some(basis) }
 }
 
 fn validate_mutation(mutation: &VirtualDesktopMutation, snapshot: &VirtualDesktopSnapshot) -> Result<(), String> {
@@ -137,6 +207,7 @@ struct Projection {
     diagnostics: Vec<Action>,
     catalog_generation: Option<u64>,
     launch_source: Option<(Arc<AtomicU64>, u64)>,
+    workspace_source: Option<multi_manager::WorkspaceBindingBasis>,
 }
 
 fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
@@ -202,6 +273,7 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
         diagnostics,
         catalog_generation: None,
         launch_source: None,
+        workspace_source: None,
     }
 }
 
@@ -239,7 +311,7 @@ fn project_windows(
         else { diagnostics.push(action); }
     }
     Projection { query: query.to_owned(), snapshot: Some(snapshot), rows, diagnostics,
-        catalog_generation: Some(catalog.generation), launch_source: None }
+        catalog_generation: Some(catalog.generation), launch_source: None, workspace_source: None }
 }
 
 fn project_launch(query: &str, snapshot: VirtualDesktopSnapshot, actions: &[Action], timeout: u64,
@@ -258,7 +330,7 @@ fn project_launch(query: &str, snapshot: VirtualDesktopSnapshot, actions: &[Acti
         }
     }
     Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics,
-        catalog_generation: None, launch_source: Some(source) }
+        catalog_generation: None, launch_source: Some(source), workspace_source: None }
 }
 
 #[derive(Clone)]
@@ -295,10 +367,28 @@ impl Authority {
         Ok(())
     }
     pub(super) fn is_mutation(&self) -> bool {
-        matches!(self.target, Target::Mutation(_))
+        matches!(self.target, Target::Mutation(_) | Target::WorkspaceBinding { .. })
     }
     pub(super) fn query_target(&self) -> Option<&str> {
-        match &self.target { Target::Query { text, .. } => Some(text), _ => None }
+        match &self.target { Target::Query { text, .. } | Target::WorkspaceQuery { text, .. } => Some(text), _ => None }
+    }
+
+    pub(super) fn workspace_basis(&self) -> Option<&multi_manager::WorkspaceBindingBasis> {
+        match &self.target { Target::WorkspaceBinding { basis, .. } | Target::WorkspaceQuery { basis, .. } => Some(basis), _ => None }
+    }
+    pub(super) fn is_workspace_binding(&self) -> bool { matches!(self.target, Target::WorkspaceBinding { .. }) }
+    pub(super) fn verify_workspace_binding(&self, current: &dyn Fn() -> bool) -> Result<(), String> {
+        let Target::WorkspaceBinding { basis, .. } = &self.target else { return Err("Invalid workspace binding".into()); };
+        if !self.live() || !current() || self.claimed.swap(true, Ordering::AcqRel)
+            || self.backend.snapshot()? != self.snapshot
+            || !multi_launcher::multi_manager::store::checked_workspace_source_is_current(&basis.snapshot) || !current()
+        { return Err("Workspace or desktop source changed; search again.".into()); }
+        Ok(())
+    }
+    pub(super) fn apply_workspace_binding(&self, root: &mut RootWindow, cx: &mut Context<RootWindow>) -> Result<(), String> {
+        let Target::WorkspaceBinding { basis, id, binding } = &self.target else { return Err("Invalid workspace binding".into()); };
+        if !self.live() || !self.claimed.load(Ordering::Acquire) { return Err("Workspace binding was superseded".into()); }
+        root.apply_workspace_binding(basis, id, binding.clone(), cx)
     }
 
     pub(super) fn foreground_target_current(&self) -> bool {
@@ -452,7 +542,7 @@ impl Authority {
             }
             Target::InvalidMutation(error) => Err(error.clone()),
             Target::Launch(_) => Err("Virtual Desktop launch requires its checked host".into()),
-            Target::Query { .. } | Target::Activate(_) =>
+            Target::Query { .. } | Target::Activate(_) | Target::WorkspaceBinding { .. } | Target::WorkspaceQuery { .. } =>
                 Err("Virtual Desktop action requires its dedicated host".into()),
             Target::Move { window, desktop, follow } => {
                 if *follow { return Err("Window follow requires the checked activation host".into()); }
@@ -473,6 +563,7 @@ pub(super) struct Owner {
     projected: Mutex<Option<Projection>>,
     pending: Mutex<Option<(String, u64)>>,
     navigation: Mutex<Option<WindowReceipt>>,
+    workspace_navigation: Mutex<Option<WorkspaceNavigation>>,
     launch_timeout: AtomicU64,
 }
 
@@ -484,6 +575,7 @@ impl Default for Owner {
             projected: Mutex::new(None),
             pending: Mutex::new(None),
             navigation: Mutex::new(None),
+            workspace_navigation: Mutex::new(None),
             launch_timeout: AtomicU64::new(10_000),
         }
     }
@@ -512,6 +604,15 @@ impl Owner {
         if let Target::Query { window: Some(window), .. } = &authority.target {
             *self.navigation.lock().unwrap_or_else(|e| e.into_inner()) = Some(window.clone());
         }
+        if let Target::WorkspaceQuery { basis, id, text } = &authority.target {
+            *self.workspace_navigation.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorkspaceNavigation { basis: basis.clone(), id: id.clone(), text: text.clone() });
+        }
+    }
+
+    fn workspace_navigation_for(&self, query: &str) -> Option<WorkspaceNavigation> {
+        let mut navigation = self.workspace_navigation.lock().unwrap_or_else(|e| e.into_inner());
+        if !navigation.as_ref().is_some_and(|item| item.applies_to(query)) { *navigation = None; }
+        navigation.clone()
     }
 
     fn navigation_for(&self, query: &str) -> Option<WindowReceipt> {
@@ -531,6 +632,11 @@ impl Owner {
     pub(super) fn window_catalog_changed(&self, generation: u64) -> bool {
         self.projected.lock().is_ok_and(|p| p.as_ref()
             .and_then(|p| p.catalog_generation).is_some_and(|old| old != generation))
+    }
+    pub(super) fn workspace_projection_current(&self, query: &str, basis: &multi_manager::WorkspaceBindingBasis) -> bool {
+        let query = split_action_filters(query).0;
+        self.projected.lock().is_ok_and(|p| p.as_ref().is_some_and(|p|
+            p.query == query && p.workspace_source.as_ref() == Some(basis)))
     }
     pub(super) fn retire(&self) {
         *self.navigation.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -637,6 +743,8 @@ impl Plugin for Owner {
             "vd close current ",
             "vd rename ",
             "vd windows ",
+            "vd bind workspace ",
+            "vd unbind workspace ",
         ]
         .into_iter()
         .map(|query| Action {
@@ -717,12 +825,27 @@ impl RootWindow {
         scroll: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let owner = &self.search_catalog.providers.virtual_desktop;
+        let effective = split_action_filters(query).0;
+        let workspace_navigation = self.search_catalog.providers.virtual_desktop.workspace_navigation_for(&effective);
         if !self.project_virtual_desktop(query) {
-            owner.retire();
+            self.search_catalog.providers.virtual_desktop.retire();
             return false;
         }
-        let effective = split_action_filters(query).0;
+        let binding_basis = if workspace_query(&effective) {
+            if self.workspace_binding_basis(cx).is_none() {
+                let _ = self.prepare_hidden_multi_manager_draft(cx);
+            }
+            let Some(basis) = self.workspace_binding_basis(cx) else {
+                self.search_catalog.providers.virtual_desktop.retire_projection();
+                return false;
+            };
+            Some(basis)
+        } else { None };
+        let owner = &self.search_catalog.providers.virtual_desktop;
+        if let Some(basis) = &binding_basis {
+            let stale = owner.projected.lock().is_ok_and(|projection| projection.as_ref().is_some_and(|p| p.workspace_source.as_ref() != Some(basis)));
+            if stale { owner.retire_projection(); }
+        }
         if owner.has_projection(&effective) {
             return false;
         }
@@ -802,10 +925,13 @@ impl RootWindow {
                                         query: query_for_worker, snapshot: None, rows: Vec::new(),
                                         catalog_generation: None,
                                         launch_source: None,
+                                        workspace_source: None,
                                         diagnostics: vec![Action { label: "Windows are unavailable".into(),
                                             desc: error.into(), action: "query:vd ".into(), args: None }],
                                     },
                                 }
+                            } else if let Some(basis) = binding_basis {
+                                project_workspace(&query_for_worker, snapshot, basis, workspace_navigation)
                             } else if let Some((actions, timeout, source, revision)) = launch_data {
                                 project_launch(&query_for_worker, snapshot, &actions, timeout, (source, revision))
                             } else { project(&query_for_worker, snapshot) }
@@ -816,6 +942,7 @@ impl RootWindow {
                             rows: Vec::new(),
                             catalog_generation: None,
                             launch_source: None,
+                            workspace_source: None,
                             diagnostics: vec![Action {
                                 label: "Virtual desktops are unavailable".into(),
                                 desc: format!(
@@ -828,10 +955,11 @@ impl RootWindow {
                     },
                 ))
             },
-            |root, (revision, projection)| {
+            |root, (revision, projection), cx| {
                 if !root.project_virtual_desktop(&projection.query) {
                     return false;
                 }
+                if projection.workspace_source.as_ref().is_some_and(|basis| root.workspace_binding_basis(cx).as_ref() != Some(basis)) { return false; }
                 let owner = &root.search_catalog.providers.virtual_desktop;
                 if owner.epoch.load(Ordering::Acquire) != revision {
                     return false;
@@ -895,6 +1023,43 @@ mod tests {
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn workspace_projection_uses_stock_multiword_labels_and_stable_ids() {
+        use multi_launcher::multi_manager::{model::MmWorkspace, store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let rows = vec![MmWorkspace { id: "stable".into(), name: "Writing Room".into(), ..Default::default() }];
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let source = store::load_checked_workspaces(&path, || true).unwrap();
+        let basis = multi_manager::WorkspaceBindingBasis { owner: EntityId::from(1), revision: 2, rows: Arc::new(rows), snapshot: Arc::new(source) };
+        let chooser = project_workspace("vd bind workspace Writing", snapshot(), basis.clone(), None);
+        assert_eq!(chooser.rows.len(), 1);
+        assert!(matches!(&chooser.rows[0].1, Target::WorkspaceQuery { text, .. } if text == "vd bind workspace Writing Room "));
+        let navigation = WorkspaceNavigation { basis: basis.clone(), id: "stable".into(), text: "vd bind workspace Writing Room ".into() };
+        assert!(navigation.applies_to("VD BIND WORKSPACE Writing Room 2"));
+        assert!(!navigation.applies_to("vd bind workspace Writing Roommate 2"));
+        let owner = Owner::default();
+        *owner.workspace_navigation.lock().unwrap() = Some(navigation.clone());
+        owner.retire();
+        assert!(owner.workspace_navigation_for("vd bind workspace Writing Room 2").is_some());
+        assert!(owner.workspace_navigation_for("vd list").is_none());
+        assert!(owner.workspace_navigation_for("vd bind workspace Writing Room 2").is_none());
+        let chosen = project_workspace("vd bind workspace Writing Room 2", snapshot(), basis.clone(), Some(navigation.clone()));
+        assert_eq!(chosen.rows.len(), 1);
+        assert!(matches!(&chosen.rows[0].1, Target::WorkspaceBinding { id: workspace, binding: Some(binding), .. } if workspace == "stable" && binding.id == id(2)));
+        let mut replacement = basis.clone();
+        replacement.revision += 1;
+        Arc::make_mut(&mut replacement.rows)[0].id = "replacement".into();
+        assert!(project_workspace("vd bind workspace Writing Room 2", snapshot(), replacement.clone(), Some(navigation)).rows.is_empty());
+        assert_eq!(project_workspace("vd bind workspace Writing Room 2", snapshot(), replacement, None).rows.len(), 1);
+        let unbind = project_workspace("vd unbind workspace Writing", snapshot(), basis, None);
+        assert!(matches!(&unbind.rows[0].1, Target::WorkspaceBinding { id, binding: None, .. } if id == "stable"));
+        assert!(!workspace_refresh_ready("vd bind workspace", true, false, false));
+        assert!(workspace_refresh_ready("vd bind workspace", true, true, false));
+        assert!(!workspace_refresh_ready("vd bind workspace", true, true, true));
+        assert!(!workspace_refresh_ready("vd list", true, true, false));
+    }
+
     struct FakeDesktop {
         state: Mutex<Result<VirtualDesktopSnapshot, String>>,
         switches: AtomicUsize,
@@ -950,6 +1115,7 @@ mod tests {
             projected: Mutex::new(Some(project(query, snapshot()))),
             pending: Mutex::new(None),
             navigation: Mutex::new(None),
+            workspace_navigation: Mutex::new(None),
             launch_timeout: AtomicU64::new(10_000),
         };
         (owner, backend)

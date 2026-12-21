@@ -12843,7 +12843,7 @@ impl RootWindow {
     fn start_relationship_search<P: Send + 'static>(
         &mut self,
         project: impl FnOnce() -> Option<P> + Send + 'static,
-        install: impl FnOnce(&mut Self, P) -> bool + 'static,
+        install: impl FnOnce(&mut Self, P, &mut Context<Self>) -> bool + 'static,
         query: String,
         scroll_to_search: bool,
         cx: &mut Context<Self>,
@@ -12882,7 +12882,7 @@ impl RootWindow {
                 if root.launcher_results.generation != generation
                     || root.launcher_results.query != query
                     || root.query.read(cx).value().as_str() != query
-                    || !install(root, projection)
+                    || !install(root, projection, cx)
                 {
                     return;
                 }
@@ -12957,7 +12957,7 @@ impl RootWindow {
         }
         if let Some(request) = self.todo_links_request(&query) {
             self.start_relationship_search(
-                move || request.project(), Self::install_todo_links, query, scroll_to_search, cx,
+                move || request.project(), |root, projection, _| root.install_todo_links(projection), query, scroll_to_search, cx,
             );
             return false;
         }
@@ -12970,7 +12970,7 @@ impl RootWindow {
         {
             self.start_relationship_search(
                 move || request.project(),
-                |root, projection| root.search_catalog.providers.install_note_relationship(projection),
+                |root, projection, _| root.search_catalog.providers.install_note_relationship(projection),
                 query, scroll_to_search, cx,
             );
             return false;

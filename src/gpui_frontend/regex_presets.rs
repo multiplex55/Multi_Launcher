@@ -233,10 +233,13 @@ impl RegexWorkspace {
         self.mount.cases.clear();
         self.session
             .mark_test_cases_changed(std::time::Instant::now());
-        self.mount.pattern.focus_handle(cx).focus(window, cx);
+        if preset.pattern.len() <= self.session.policy().pattern_bytes {
+            self.mount.pattern.focus_handle(cx).focus(window, cx);
+        } else { self.focus_anchor(window, cx); }
         self.finish_prepared_change(cx);
+        let displayed_pattern = super::regex_tester::editable_pattern(&preset.pattern, self.session.policy().pattern_bytes);
         self.mount.pattern.update(cx, |input, cx| {
-            input.set_value(preset.pattern.clone(), window, cx)
+            input.set_value(displayed_pattern, window, cx)
         });
         if let Some(text) = &preset.sample_text {
             self.mount

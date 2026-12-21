@@ -471,6 +471,28 @@ fn preview(text: &str) -> String {
         output
     }
 }
+
+fn oversized_pattern_preview(text: &str) -> String {
+    let mut end = text.len().min(128);
+    while !text.is_char_boundary(end) { end -= 1; }
+    let mut preview = text[..end].to_owned();
+    if end < text.len() { preview.push('…'); }
+    preview
+}
+
+fn clear_oversized_pattern(pattern: &mut String, limit: usize) -> bool {
+    if pattern.len() <= limit { return false; }
+    pattern.clear();
+    true
+}
+
+pub(super) fn editable_pattern(pattern: &str, limit: usize) -> String {
+    if pattern.len() <= limit { pattern.to_owned() } else { String::new() }
+}
+
+fn oversized_clear_current(rendered: u64, current: u64, length: usize, limit: usize) -> bool {
+    rendered == current && length > limit
+}
 pub(super) struct RegexMount {
     pub(super) receipt: utility_mount::MountReceipt,
     pub(super) window: AnyWindowHandle,
@@ -703,19 +725,24 @@ impl RegexMount {
             }
         });
         let pattern_receipt = receipt.clone();
-        let pattern_sub = cx.subscribe(
+        let pattern_sub = cx.subscribe_in(
             &pattern,
-            move |view: &mut RegexWorkspace, input: Entity<InputState>, event: &InputEvent, cx| {
+            window,
+            move |view: &mut RegexWorkspace, input: &Entity<InputState>, event: &InputEvent, window, cx| {
                 if pattern_receipt.is_current()
                     && view.open
                     && !view.rehosting
                     && !view.admission.is_fenced()
+                    && view.session.draft.pattern.len() <= view.session.policy().pattern_bytes
                     && matches!(event, InputEvent::Change)
                 {
                     let next = input.read(cx).value().to_string();
                     if next != view.session.draft.pattern {
                         view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
                         view.session.draft.pattern = next;
+                        if view.session.draft.pattern.len() > view.session.policy().pattern_bytes {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         view.changed(true, cx);
                     }
                 }
@@ -904,7 +931,7 @@ impl RegexWorkspace {
         let jump_controller = self.mount.jump.core.controller.fresh();
         let owner = utility_mount::MountOwner::default();
         let mount = RegexMount::new(window, cx, &owner, host, native, jump_controller, self.section);
-        let pattern = self.session.draft.pattern.clone();
+        let pattern = editable_pattern(&self.session.draft.pattern, self.session.policy().pattern_bytes);
         let text = self.session.draft.test_text.clone();
         let replacement = self.session.draft.replacement.clone();
         mount
@@ -966,7 +993,7 @@ impl RegexWorkspace {
     }
     fn restore_editor_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = match self.editor_focus {
-            EditorFocus::Pattern => Some(self.pattern.focus_handle(cx)),
+            EditorFocus::Pattern if self.session.draft.pattern.len() <= self.session.policy().pattern_bytes => Some(self.pattern.focus_handle(cx)),
             EditorFocus::Text if self.session.draft.test_text.len() <= self.session.policy().text_bytes =>
                 Some(self.text.focus_handle(cx)),
             EditorFocus::Replacement if self.showing(Section::Substitution) && self.session.draft.replacement.len() <= self.session.policy().replacement_bytes =>
@@ -978,7 +1005,9 @@ impl RegexWorkspace {
             EditorFocus::CaseText(id) if self.showing(Section::TestCases) && self.cases_expanded => self.cases.get(&id).map(|case| case.input.focus_handle(cx)),
             _ => None,
         };
-        target.unwrap_or_else(|| self.pattern.focus_handle(cx)).focus(window, cx);
+        if let Some(target) = target { target.focus(window, cx); }
+        else if self.session.draft.pattern.len() <= self.session.policy().pattern_bytes { self.pattern.focus_handle(cx).focus(window, cx); }
+        else { self.focus.focus(window, cx); }
     }
     pub(super) fn finish_popout_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.is_focused(window) {
@@ -1375,6 +1404,29 @@ impl RegexWorkspace {
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let limit = self.session.policy().pattern_bytes;
+        if self.session.draft.pattern.len() > limit {
+            let receipt = self.mount.receipt.clone();
+            let epoch = self.clipboard_epochs.pattern.load(Ordering::Acquire);
+            return div().flex().flex_col().gap_1()
+                .child(Label::new(format!("Pattern retained ({} bytes), above the {limit}-byte evaluation limit.", self.session.draft.pattern.len())))
+                .child(Label::new(oversized_pattern_preview(&self.session.draft.pattern)).id("regex-pattern-oversize-preview"))
+                .child(Button::new("regex-pattern-clear").label("Clear pattern")
+                    .disabled(self.rehosting || self.admission.is_fenced())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !receipt.is_current() || !receipt.matches(&view.mount.receipt)
+                            || !view.information_change_current(window, cx) || !window.is_window_active()
+                            || !oversized_clear_current(epoch, view.clipboard_epochs.pattern.load(Ordering::Acquire),
+                                view.session.draft.pattern.len(), view.session.policy().pattern_bytes) { return; }
+                        let limit = view.session.policy().pattern_bytes;
+                        if !clear_oversized_pattern(&mut view.session.draft.pattern, limit) { return; }
+                        view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
+                        view.mount.pattern.update(cx, |input, cx| input.set_value("", window, cx));
+                        view.changed(true, cx);
+                        view.mount.pattern.focus_handle(cx).focus(window, cx);
+                    })))
+                .into_any_element();
+        }
         let pattern_geometry = self.mount.pattern_geometry.clone();
         let geometry_receipt = self.mount.receipt.clone();
         let geometry_host = self.mount.window;
@@ -2012,6 +2064,38 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn oversized_pattern_preview_and_editor_respect_byte_limit() {
+        let exact = "éé";
+        assert_eq!(super::editable_pattern(exact, 4), exact);
+        assert_eq!(super::editable_pattern("ééx", 4), "");
+        let text = format!("{}érest", "a".repeat(127));
+        assert_eq!(super::oversized_pattern_preview(&text), format!("{}…", "a".repeat(127)));
+        assert_eq!(super::oversized_pattern_preview(exact), exact);
+    }
+
+    #[::core::prelude::v1::test]
+    fn explicit_clear_preserves_threshold_and_invalidates_pending_pattern_copy() {
+        use std::sync::atomic::Ordering;
+        let epochs = super::super::regex_clipboard::Epochs::default();
+        let pending = epochs.pattern.load(Ordering::Acquire);
+        let mut pattern = "éé".to_owned();
+        assert!(!super::clear_oversized_pattern(&mut pattern, 4));
+        assert_eq!(pattern, "éé");
+        assert!(super::clear_oversized_pattern(&mut pattern, 3));
+        epochs.pattern.fetch_add(1, Ordering::AcqRel);
+        epochs.main_changed(true);
+        assert!(pattern.is_empty());
+        assert_ne!(pending, epochs.pattern.load(Ordering::Acquire));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rendered_oversized_clear_cannot_remove_a_replacement() {
+        assert!(super::oversized_clear_current(7, 7, 5, 4));
+        assert!(!super::oversized_clear_current(7, 8, 9, 4));
+        assert!(!super::oversized_clear_current(7, 7, 4, 4));
+    }
+
     use super::{
         Modifiers, advance_due, capture_choices, clamp_capture_index, pending_timer, preview,
         provider_is_current, standalone_close_key, timer_current,
