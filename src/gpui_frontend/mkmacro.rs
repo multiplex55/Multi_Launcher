@@ -19,6 +19,7 @@ mod floating;
 mod folders;
 pub(super) mod playback;
 mod invocation_parameters;
+mod packages;
 pub(super) mod named;
 #[cfg(windows)]
 mod launcher_command;
@@ -294,6 +295,7 @@ pub(super) struct Manager {
     playback_properties: playback_properties::Properties,
     playback_hotkey: Option<playback_hotkey::Editor>,
     invocation_parameters: Option<invocation_parameters::Prompt>,
+    package_panel: Option<packages::Panel>,
     child: Child,
     close_prompt: bool,
     authoring_confirmation: Option<Arc<authoring::AuthoringConfirmation>>,
@@ -413,6 +415,7 @@ impl Manager {
             playback_properties: Default::default(),
             playback_hotkey: None,
             invocation_parameters: None,
+            package_panel: None,
             child: Child::None,
             close_prompt: false,
             authoring_confirmation: None,
@@ -1119,6 +1122,7 @@ impl Manager {
         self.open = false;
         self.authoring_confirmation = None;
         self.folder_operation = None;
+        self.package_panel = None;
         self.marker_menu.dismiss();
         self.recording_controls.retire_record_options();
         self.playback_hotkey = None;
@@ -1126,6 +1130,11 @@ impl Manager {
     }
 
     pub(super) fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.package_panel.is_some() {
+            self.status = Some("Close MkMacro Reuse before closing the editor.".into());
+            cx.notify();
+            return false;
+        }
         if self.busy()
             || self.fenced()
             || self.children_moving(cx)
@@ -1833,7 +1842,7 @@ impl Manager {
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.playback_hotkey.is_some() || self.busy()
+        if self.package_panel.is_some() || self.playback_hotkey.is_some() || self.busy()
             || self.authoring_confirmation.is_some()
             || self.folder_delete_pending()
             || self.close_prompt
@@ -1901,6 +1910,14 @@ impl Manager {
         }
         if !self.live(&self.mount, window) || !self.focus_is_exact(window, cx) {
             return false;
+        }
+        if self.package_panel.is_some() {
+            if self.busy() || self.package_panel.as_ref().is_some_and(packages::Panel::is_picking) {
+                return true;
+            }
+            self.package_panel = None;
+            cx.notify();
+            return true;
         }
         if self.busy() {
             return true;
@@ -2972,6 +2989,7 @@ impl Manager {
                     .on_click(cx.listener(|view, _, window, cx| view.open_recording_review(window, cx)))
             }))
             .child(self.step_search_menu(cx))
+            .child(self.package_toolbar(cx))
             .child(self.button(
                 "mkmacro-add-action",
                 "+ Action",
@@ -3053,6 +3071,9 @@ impl Render for Manager {
         }
         if self.invocation_parameters.is_some() {
             return self.invocation_parameters_panel(window, cx).into_any_element();
+        }
+        if self.package_panel.is_some() {
+            return self.package_panel_view(window, cx).into_any_element();
         }
         if !self.rehosting {
             self.ensure_playback_host(window, cx);

@@ -5941,3 +5941,13 @@ Run aa39889a-231b-462f-9da6-1bb646d53c5c passed 112/112, 11707 skipped. Build 2m
 Calendar stock intent projection permits checked Run for plain Open and Fill Query for other intents. History checks exact snapshot and canonical uniquely saved target receipt. Worker source validation is separate from completion layout to permit its own audit. Arbitrary history Run remains unavailable.
 
 Quick Tools uses existing activation for exact ordinary saved, indexed, folder, bookmark, Note and Todo first rows with current snapshot, host and focus checks and synchronous terminal settlement. Async and Omni remain pending. Native, visual and formal acceptance remain pending.
+
+## Macro packages and gesture sources
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(mkmacro::package) | test(mkmacro::templates) | test(mkmacro::store) | test(package_receipt) | test(packages::tests) | test(action_source) | test(gesture_query_picker) | test(gesture_editor) | test(mouse_gestures_dialog) | test(plugins::clipboard)'`
+
+Run 23f8c5c1-2b18-4236-b421-4f25bdc914d5 passed 127/127, 11697 skipped. Build 11m38s, tests 7.232s, exit 0. Log gpui-macro-package-gesture-action-source-verification-test-attr.log. Initial test macro recursion was corrected with a qualified built-in attribute.
+
+Macro GPUI supports Reuse selected, library export, import review and apply, Save Template, New from Template and Help. Checked picker, native host, visibility, restart and selection tokens guard asynchronous I/O. Pending panels retain ownership through terminal settlement. Shared checked template publication and import asset/document rollback are covered.
+
+Gesture sources project folders, bookmarks, notes, Todo, snippets, clipboard and emoji through the shared read-only resolver. Exact rows are rechecked. Supported folders and URLs convert to Execute with arguments preserved. Unsupported internal rows remain visible and disabled. Processes has no installed async owner. Native, visual and formal acceptance remain pending.

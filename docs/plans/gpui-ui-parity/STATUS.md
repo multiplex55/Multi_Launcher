@@ -516,3 +516,7 @@ The checked macro broker owns typed prompts and verifies native foreground handb
 ## G23 dashboard Calendar, History and Quick Tools
 
 Calendar checked Run covers plain Open and other intents fill the query. History checks exact snapshot and unique canonical saved target. Quick Tools checks synchronous first-row activation for supported sources. Async and Omni remain pending, alongside native, visual and formal acceptance. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)
+
+## G19/G21 macro packages and gesture sources
+
+Macro package and template workflows use checked review and application. Gesture list sources use the shared read-only resolver and checked concrete execution. Process async ownership and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#macro-packages-and-gesture-sources)

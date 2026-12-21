@@ -1141,6 +1141,45 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    /// Resolve a gesture editor list without replacing the foreground Search
+    /// projection. The caller supplies current membership and capability gates.
+    pub(super) fn gesture_action_choices(
+        &self, name: &str, filter: &str, todo: &TodoOwnerSlot,
+        enabled: Option<&HashSet<String>>,
+        caps: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> Vec<Action> {
+        use multi_launcher::plugin::Plugin;
+        let Some(plugin) = self.plugins().find(|plugin| plugin.name() == name) else {
+            return Vec::new();
+        };
+        if enabled.is_some_and(|set| !set.contains(name))
+            || !multi_launcher::settings::provider_search_capability_enabled(caps, name)
+        {
+            return Vec::new();
+        }
+        multi_launcher::mouse_gestures::action_source::resolve_action_source(
+            name, filter, |query| match name {
+                "folders" => self.folders.as_ref().map(|p| p.search(query)).unwrap_or_default(),
+                "bookmarks" => self.bookmarks.as_ref().map(|p| p.search(query)).unwrap_or_default(),
+                "notes" => self.pinned_notes().map(|p| p.search(query)).unwrap_or_default(),
+                "todo" => {
+                    let Some((_, snapshot)) = MentionTodos::checked(todo) else { return Vec::new(); };
+                    let filter = multi_launcher::common::strip_prefix_ci(query, "todo list")
+                        .or_else(|| multi_launcher::common::strip_prefix_ci(query, "todo"));
+                    filter.map(|filter| multi_launcher::plugins::todo::project_todo_list(&snapshot.entries, filter))
+                        .unwrap_or_default()
+                }
+                "snippets" => self.snippets.owner.lock().ok().and_then(|owner| owner.clone())
+                    .map(|owner| owner.snapshot()).filter(|snapshot| snapshot.healthy)
+                    .map(|snapshot| multi_launcher::plugins::snippets::search_with_entries(query, &snapshot.entries))
+                    .unwrap_or_default(),
+                "clipboard" => multi_launcher::plugins::clipboard::project_history_list(query,
+                    &multi_launcher::plugins::clipboard::load_history(multi_launcher::plugins::clipboard::CLIPBOARD_FILE).unwrap_or_default()),
+                "emoji" => plugin.search(query),
+                _ => Vec::new(),
+            }, || plugin.commands(),
+        )
+    }
     /// Read-only projection for the radial query surface. Each admitted owner
     /// must either supply a projection or prove this particular query empty.
     pub(super) fn retained_projection(

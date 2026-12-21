@@ -111,12 +111,22 @@ impl PackageImportPlan {
         current_draft: &MkMacroDocument,
         authoring_revision: u64,
     ) -> Result<std::sync::Arc<MkMacroDocument>> {
+        self.apply_checked(store, current_draft, authoring_revision, || true)
+    }
+
+    pub fn apply_checked(
+        &self,
+        store: &MkMacroStore,
+        current_draft: &MkMacroDocument,
+        authoring_revision: u64,
+        current: impl Fn() -> bool,
+    ) -> Result<std::sync::Arc<MkMacroDocument>> {
         ensure!(
             current_draft == &self.expected_draft
                 && authoring_revision == self.expected_authoring_revision,
             "the authoring draft changed; preview the import again"
         );
-        store.apply_package_import(self)
+        store.apply_package_import_checked(self, current)
     }
 }
 
@@ -1608,6 +1618,11 @@ mod tests {
                 .apply_package_import_with_injected_failure(&plan, 1)
                 .is_err()
         );
+        let checks = std::cell::Cell::new(0);
+        assert!(plan.apply_checked(&destination, &baseline, 0, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        }).is_err());
         assert_eq!(destination.snapshot().as_ref(), baseline.as_ref());
         assert!(destination.package_document_bytes().unwrap().is_none());
         assert_eq!(

@@ -78,3 +78,5 @@ GPUI instance-owned playback and recorder receipts check context, target, held s
 Owned Run and Debug support typed parameter binding and checked render tokens and target. Outputs require nested Call Macro. Global and hotkey prompting remain pending. [Verification](../VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)
 
 The checked global prompt verifies foreground handback, route and target. Top-level outputs remain unsupported. [Verification](../VALIDATION_LOG.md#global-macro-prompt-and-gesture-origin)
+
+Package and template workflows use checked review, async ownership and rollback. [Verification](../VALIDATION_LOG.md#macro-packages-and-gesture-sources)

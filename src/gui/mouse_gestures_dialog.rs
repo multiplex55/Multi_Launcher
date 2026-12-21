@@ -64,49 +64,10 @@ fn register_mouse_gesture_target(
     directive
 }
 
-fn list_query_prefix_for_plugin(plugin_name: &str) -> Option<(&'static str, Option<&'static str>)> {
-    match plugin_name {
-        "folders" => Some(("f list", Some("f"))),
-        "bookmarks" => Some(("bm list", Some("bm"))),
-        "clipboard" => Some(("cb list", Some("cb"))),
-        "emoji" => Some(("emoji list", Some("emoji"))),
-        "note" | "notes" => Some(("note list", Some("note search"))),
-        "processes" => Some(("ps", Some("pss"))),
-        "todo" => Some(("todo list", Some("todo"))),
-        "snippets" => Some(("cs list", Some("cs"))),
-        _ => None,
-    }
-}
-
-fn has_concrete_actions(actions: &[crate::actions::Action]) -> bool {
-    actions
-        .iter()
-        .any(|action| !action.action.trim_start().starts_with("query:"))
-}
-
 fn resolve_action_source(plugin: &dyn Plugin, filter: &str) -> Vec<crate::actions::Action> {
-    if let Some((prefix, alternate_prefix)) = list_query_prefix_for_plugin(plugin.name()) {
-        let filter = filter.trim();
-        for candidate in [Some(prefix), alternate_prefix] {
-            let Some(candidate) = candidate else {
-                continue;
-            };
-
-            let query = if filter.is_empty() {
-                candidate.to_string()
-            } else {
-                format!("{candidate} {filter}")
-            };
-            let actions = plugin.search(&query);
-            if actions.is_empty() {
-                continue;
-            }
-            if has_concrete_actions(&actions) {
-                return actions;
-            }
-        }
-    }
-    plugin.commands()
+    crate::mouse_gestures::action_source::resolve_action_source(
+        plugin.name(), filter, |query| plugin.search(query), || plugin.commands(),
+    )
 }
 
 fn apply_recording_to_entry(

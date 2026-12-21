@@ -18,6 +18,19 @@ use std::sync::{
 
 pub const CLIPBOARD_FILE: &str = "clipboard_history.json";
 
+/// Project stored history without reading the system clipboard or updating it.
+pub fn project_history_list(query: &str, history: &VecDeque<String>) -> Vec<Action> {
+    let Some(rest) = crate::common::strip_prefix_ci(query.trim(), "cb") else { return Vec::new(); };
+    let filter = rest.trim().to_lowercase();
+    let filter = if filter == "list" { "" } else { filter.as_str() };
+    history.iter().enumerate()
+        .filter(|(_, entry)| entry.to_lowercase().contains(filter))
+        .map(|(index, entry)| Action {
+            label: entry.clone(), desc: "Clipboard".into(),
+            action: format!("clipboard:copy:{index}"), args: None,
+        }).collect()
+}
+
 static CLIPBOARD_VERSION: AtomicU64 = AtomicU64::new(0);
 static CLIPBOARD_TRANSACTION: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 

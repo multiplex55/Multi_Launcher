@@ -80,6 +80,19 @@ impl MkMacroStore {
         name: &str,
         description: &str,
     ) -> Result<MkMacroTemplateCatalog> {
+        self.save_macro_template_checked(document, root_id, name, description, || true)
+    }
+
+    /// Recheck the authoring owner immediately before publishing the catalog.
+    pub fn save_macro_template_checked(
+        &self,
+        document: &MkMacroDocument,
+        root_id: u64,
+        name: &str,
+        description: &str,
+        current: impl Fn() -> bool,
+    ) -> Result<MkMacroTemplateCatalog> {
+        ensure!(current(), "the macro editor changed before saving the template");
         let name = name.trim();
         ensure!(!name.is_empty(), "template name cannot be empty");
         let mut catalog = self.load_template_catalog()?;
@@ -107,6 +120,7 @@ impl MkMacroStore {
             description: description.trim().to_owned(),
             package,
         });
+        ensure!(current(), "the macro editor changed before saving the template");
         persist_catalog(&self.template_catalog_path(), &catalog)?;
         Ok(catalog)
     }
@@ -367,6 +381,19 @@ mod tests {
         let loaded = store.load_template_catalog().unwrap();
         assert_eq!(loaded, saved);
         assert_eq!(*store.snapshot(), MkMacroDocument::default());
+    }
+
+    #[test]
+    fn revoked_template_owner_does_not_publish_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = store.save_macro_template_checked(&document(), 1, "Root", "", || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert!(result.is_err());
+        assert!(!store.template_catalog_path().exists());
     }
 
     #[test]

@@ -458,20 +458,23 @@ impl MkMacroStore {
     /// document transaction, then asset authoring. Watcher reload and ordinary
     /// image authoring therefore cannot interleave with asset publication,
     /// document persistence, or the final snapshot publication.
-    pub(crate) fn apply_package_import(
+    pub(crate) fn apply_package_import_checked(
         &self,
         plan: &super::package::PackageImportPlan,
+        current: impl Fn() -> bool,
     ) -> Result<Arc<MkMacroDocument>> {
-        self.apply_package_import_transaction(plan, |_| Ok(()))
+        self.apply_package_import_transaction(plan, |_| Ok(()), current)
     }
 
     fn apply_package_import_transaction(
         &self,
         plan: &super::package::PackageImportPlan,
         mut after_asset_publication: impl FnMut(usize) -> Result<()>,
+        current: impl Fn() -> bool,
     ) -> Result<Arc<MkMacroDocument>> {
         let _transaction = self.inner.transaction.lock().unwrap();
         let _authoring = self.inner.asset_authoring.lock().unwrap();
+        anyhow::ensure!(current(), "package import owner changed");
         ensure_package_state(
             self,
             &plan.expected_persisted,
@@ -517,6 +520,7 @@ impl MkMacroStore {
         let mut created = Vec::new();
         let result = (|| -> Result<()> {
             for (index, (file, destination, asset_index)) in staged.into_iter().enumerate() {
+                anyhow::ensure!(current(), "package import owner changed");
                 file.persist_noclobber(&destination)
                     .map_err(|error| error.error)
                     .with_context(|| format!("publish package image {}", destination.display()))?;
@@ -537,6 +541,7 @@ impl MkMacroStore {
             if self.package_asset_inventory()? != expected_assets {
                 anyhow::bail!("mkmacro assets changed during import; preview the import again")
             }
+            anyhow::ensure!(current(), "package import owner changed");
             persist(&self.inner.path, &plan.candidate)?;
             Ok(())
         })();
@@ -576,7 +581,7 @@ impl MkMacroStore {
                 anyhow::bail!("injected package import failure")
             }
             Ok(())
-        })
+        }, || true)
     }
 
     #[cfg(test)]
@@ -585,7 +590,7 @@ impl MkMacroStore {
         plan: &super::package::PackageImportPlan,
         after_asset_publication: impl FnMut(usize) -> Result<()>,
     ) -> Result<Arc<MkMacroDocument>> {
-        self.apply_package_import_transaction(plan, after_asset_publication)
+        self.apply_package_import_transaction(plan, after_asset_publication, || true)
     }
 
     pub fn import_png(&self, source: &Path) -> Result<ImageImportResult> {
