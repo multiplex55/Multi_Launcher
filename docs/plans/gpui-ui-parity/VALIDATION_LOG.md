@@ -5853,3 +5853,9 @@ Focused locked fast-dev Nextest run `fbb4e744-3177-477c-9f3e-2cd59dd516aa` passe
 An E0502 borrow-order correction preceded the run. A 288/289 retry exposed a baseline egui fixture that omitted the production eframe raw_input_hook. The fixture was corrected without weakening CancelClose or capture writer retirement assertions. Independent review cleared the corrections.
 
 Hot Folder tests cover owner reservation, pending generations, exact gate restoration after known cancellation and fail-closed unknown outcomes without driver replacement. Native paused reenable and full transaction proof remain pending. Recorder tests cover stock source/format defaults, exact display and region validation, owned overlay native/revision fencing, drain before permit retirement, ticket clearing and frozen chooser/no-clobber behavior. Capture uses a fake backend. Native capture, replay, visual evidence and formal acceptance remain pending.
+
+## Pinboard controls and Mouse Settings
+
+Focused locked fast-dev Nextest used `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pinboard) | test(mouse_settings) | test(coordinate_tool) | test(utility_host) | test(utility_mount) | test(floating_workspace) | test(settings_editor) | test(settings_navigation) | test(note_editor) | test(gesture_editor)'`. Run e22ae82b-3427-4c93-9cbd-d555c20284f6 passed 518 tests with 11,223 skipped. Build 6m43s, tests 33.876s, exit 0. Log gpui-pinboard-controls-mouse-settings-verification-final.log.
+
+The prior recursive #[test] macro import was corrected, along with eight compilation diagnostics. Tests cover exact pin mount and desired/acknowledged recovery, original-pixel lease and stale effect checks, PNG extension and no-clobber publication, chooser semantics, retained Mouse Settings drafts and checked navigation. Native live pin, DPI, focus, rendering and formal acceptance remain pending.

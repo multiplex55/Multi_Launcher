@@ -9,3 +9,5 @@ G22 owns `image-pin`, the deferred per-pin window after accepted static region c
 | IMAGE-PIN-03 | Copy and Save As use canonical static or latest complete live pixels. Preserve exact native chooser owner, cancel, PNG destination and overwrite behavior. Accepted write jobs have their own completion lifecycle. Use generated pixels and injected authorizations for isolated checks. |
 
 Select `fake_capture_waits_for_both_native_acknowledgements_and_restores_before_commit`, `pinboard_live_selection_resolves_source_then_restores_hidden_root_without_snapshot`, `pin_controls_use_exact_child_commands_and_reject_invalid_owners` and `pin_opacity_ui_toolbar_and_pin_list_share_validated_state`. Native and GPUI remain pending.
+
+Copy and Save retain original pixels under a lease and recheck stale effects. PNG extension appending and no-clobber publication preserve explicit chooser semantics. Native live pin evidence remains pending. [Verification](../VALIDATION_LOG.md#pinboard-controls-and-mouse-settings)

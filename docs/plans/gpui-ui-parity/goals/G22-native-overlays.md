@@ -84,3 +84,7 @@ OCR includes region selection, recognizing/no-text/error states, editable result
 Actual tests include `fake_capture_waits_for_both_native_acknowledgements_and_restores_before_commit`, `missing_root_ack_never_dispatches_selection_or_captures_pixels`, `pinboard_repeated_capture_selector_error_restores_once_and_allows_fresh_attempt`, `zoom_uses_signed_physical_monitor_bounds_not_work_area_or_dpi`, and `toolbar_viewport_policy_is_fixed_topmost_and_absent_from_taskbar`. Discover exact compiled filters. Existing `coordinate_tool_smoke`, `passive_overlay_smoke`, and `pin_opacity_smoke` binaries can supply bounded relevant checks after inspection; their existence is not proof of GPUI behavior.
 
 Headless results cannot establish click-through, OS focus, capture exclusion, or monitor geometry. Keep native evidence separately pending until observed. Finish all required surfaces, update the ledger, and continue. If a required platform capability fails, preserve work and report the precise blocker rather than accepting reduced behavior or an egui substitute.
+
+### Pinboard controls and Mouse Settings checkpoint
+
+Checked static pin controls and retained Mouse Settings are implemented with focused verification. Exact mount and lease checks protect pin effects, and checked navigation protects admitted Settings section changes. Live pin, native, DPI, focus, rendering and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#pinboard-controls-and-mouse-settings)

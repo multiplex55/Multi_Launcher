@@ -229,13 +229,14 @@ pub(super) enum MainSection {
     MouseGestures,
     Notes,
     FileSearch,
+    Mouse,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 14] = [
+    pub(super) const ORDER: [Self; 15] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch,
+        Self::Calculator, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse,
     ];
 
     fn index(self) -> usize {
@@ -257,6 +258,7 @@ impl MainSection {
             Self::Radial => "Radial",
             Self::FileSearch => "File Search",
             Self::MouseGestures => "mouse_gestures settings",
+            Self::Mouse => "Mouse",
             Self::Notes => "Notes",
         }
     }
@@ -270,7 +272,7 @@ impl MainSection {
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Radial
-            | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch => Stock::Plugins,
+            | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
 
@@ -349,6 +351,11 @@ pub(super) struct DashboardHandoff {
 }
 
 impl SettingsEditorState {
+    fn mouse_disclosure_current(&self, mount: floating_workspace::MountIdentity, shell: &SettingsShellReceipt, disclosure: u64) -> bool {
+        self.is_current(mount) && shell.is_current(self) && self.host.matches(shell)
+            && !self.attached_collapsed() && self.disclosure_revision() == disclosure
+            && self.section_expanded(MainSection::Mouse)
+    }
     pub(super) fn attach(
         &mut self,
         window: WindowId,
@@ -548,6 +555,7 @@ impl RootWindow {
                 self.search_catalog.providers.plugins(), self.enabled_plugins.as_ref(),
             ),
             MainSection::Notes => self.settings_actions.is_some(),
+            MainSection::Mouse => self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("mouse")),
         }
     }
 
@@ -806,6 +814,13 @@ impl RootWindow {
             browser_tabs: visible.then(|| self.settings_browser_tabs.clone()).flatten(),
             radial: visible.then(|| self.settings_radial.clone()).flatten(),
             file_search: visible.then(|| self.settings_file_search.clone()).flatten(),
+            mouse: (visible && self.settings_section_present(MainSection::Mouse)).then(|| MouseSection {
+                root: cx.weak_entity(),
+                origin: self.settings_editor.shell_receipt().map(|shell| MouseSectionOrigin {
+                    shell, mount, disclosure: self.settings_editor.disclosure_revision(),
+                    visibility: self.root_visibility.request_revision.load(Ordering::Acquire),
+                }),
+            }),
             busy,
             status: if transitioning {
                 self.settings_editor.status.clone().or_else(|| Some("Moving Settings to the selected window…".to_owned()))
@@ -856,6 +871,51 @@ pub(super) fn contains_focus(
 }
 
 #[derive(IntoElement)]
+struct MouseSection {
+    root: WeakEntity<RootWindow>,
+    origin: Option<MouseSectionOrigin>,
+}
+
+#[derive(Clone)]
+pub(super) struct MouseSectionOrigin {
+    pub(super) shell: SettingsShellReceipt,
+    mount: floating_workspace::MountIdentity,
+    disclosure: u64,
+    visibility: u64,
+}
+impl MouseSectionOrigin {
+    pub(super) fn current(&self, root: &RootWindow) -> bool {
+        !root.restart_admission.is_fenced()
+            && !root.settings_host.transition_pending()
+            && !root.settings_host.recovery_pending()
+            && root.root_visibility.is_current(self.visibility, true)
+            && root.settings_editor.mouse_disclosure_current(self.mount, &self.shell, self.disclosure)
+            && root.settings_section_present(MainSection::Mouse)
+            && match self.shell.presentation {
+                SettingsPresentation::Attached => root.native_window == Some(self.shell.native)
+                    && root.root_window.is_some_and(|host| host.window_id() == self.shell.window)
+                    && root.floating_workspace.is_mounted(FLOATING_KEY, self.mount)
+                    && json_utility::native_host_current(&root.root_visibility, self.visibility, Some(self.shell.native), false),
+                SettingsPresentation::Popout => root.settings_host.native_host_current(&self.shell, self.shell.window)
+                    && checked_hash_popup_visible(self.shell.native),
+            }
+    }
+}
+
+impl RenderOnce for MouseSection {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().flex().flex_col().items_start()
+            .child(Label::new("Configure mouse tools and coordinate display."))
+            .child(Button::new("settings-open-mouse").small().label("Open Mouse Settings...").disabled(self.origin.is_none())
+                .on_click(move |_, window, app| {
+                    if let (Some(root), Some(origin)) = (self.root.upgrade(), self.origin.clone()) {
+                        settings_navigation::MouseOpenRequest::Section(origin).dispatch(&root, window, app);
+                    }
+                }))
+    }
+}
+
+#[derive(IntoElement)]
 struct GestureSection {
     root: WeakEntity<RootWindow>,
     origin: Option<GestureSectionOrigin>,
@@ -888,6 +948,7 @@ impl RenderOnce for GestureSection {
 #[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
     gestures: Option<GestureSection>,
+    mouse: Option<MouseSection>,
     pub root: WeakEntity<RootWindow>,
     pub mount: floating_workspace::MountIdentity,
     pub navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
@@ -1021,6 +1082,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.gestures.map(IntoElement::into_any_element),
             notes,
             self.file_search.map(IntoElement::into_any_element),
+            self.mouse.map(IntoElement::into_any_element),
         ];
         let sections: Vec<_> = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
             let body = body?;

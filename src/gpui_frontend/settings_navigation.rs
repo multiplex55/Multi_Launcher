@@ -13,6 +13,7 @@ enum SearchTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
     Gesture(GestureTarget),
+    Mouse(&'static str),
     DashboardEditor,
     LauncherHotkey,
     PasteSequences,
@@ -192,6 +193,7 @@ impl Target {
             "notes.outline_default_open" => Self::NoteOutlineDefaultOpen,
             "notes.max_outline_depth" => Self::NoteMaxOutlineDepth,
             "plugin.notes.external_open" => Self::NoteExternalOpen,
+            _ if id.starts_with("mouse.") => Self::Mouse(mouse_settings::control_id(id)?),
             _ => return None,
         })
     }
@@ -214,6 +216,7 @@ impl Target {
     pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
             Self::DashboardEditor | Self::Gesture(_) => None,
+            Self::Mouse(_) => Some(MainSection::Mouse),
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
@@ -646,6 +649,12 @@ fn navigate(
         return;
     }
     let target = match target {
+        SearchTarget::Main(Target::Mouse(id)) => {
+            MouseOpenRequest::Search(MouseSearchRequest {
+                id, receipt, frame_mount, issued, epoch, serial, expected_query,
+            }).dispatch(&root_entity, window, app);
+            return;
+        }
         SearchTarget::Main(Target::Gesture(target)) => {
             let request = GestureRequest {
                 target, receipt, frame_mount, issued, epoch, serial, expected_query,
@@ -702,6 +711,108 @@ pub(super) struct GestureRequest {
     epoch: u64,
     serial: u64,
     expected_query: String,
+}
+
+#[derive(Clone)]
+pub(super) struct MouseSearchRequest {
+    id: &'static str,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+}
+
+#[derive(Clone)]
+pub(super) enum MouseOpenRequest {
+    Search(MouseSearchRequest),
+    Section(settings_editor::MouseSectionOrigin),
+}
+impl MouseOpenRequest {
+    fn shell(&self) -> &settings_editor::SettingsShellReceipt {
+        match self {
+            Self::Search(request) => request.receipt.shell_receipt(),
+            Self::Section(origin) => &origin.shell,
+        }
+    }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        match self {
+            Self::Section(origin) => origin.current(root),
+            Self::Search(request) => {
+                let Some(nav) = root.settings_navigation.as_ref() else { return false; };
+                let state = nav.read(cx);
+                let shell = request.receipt.shell_receipt();
+                !root.restart_admission.is_fenced()
+                    && !root.settings_host.transition_pending()
+                    && !root.settings_host.recovery_pending()
+                    && root.settings_section_present(MainSection::Mouse)
+                    && root.settings_editor.is_current(request.frame_mount)
+                    && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(shell))
+                    && root.settings_operation_session_current(&request.receipt, nav.entity_id(), &state.mount, request.epoch)
+                    && root.root_visibility.is_current(request.receipt.visibility_revision(), true)
+                    && state.delivery_serial.is_current(request.serial)
+                    && navigation_receipt_current(&request.issued, &state.mount, request.epoch, state.query_epoch,
+                        &request.expected_query, state.input.read(cx).value().as_str())
+                    && state.catalog.search(&request.expected_query).iter().any(|entry|
+                        Target::from_id(entry.id.as_str()) == Some(Target::Mouse(request.id)))
+                    && match shell.presentation {
+                        settings_editor::SettingsPresentation::Attached => root.settings_shell_host_current(shell, shell.window, cx),
+                        settings_editor::SettingsPresentation::Popout => root.settings_host.native_host_current(shell, shell.window)
+                            && checked_hash_popup_visible(shell.native),
+                    }
+            }
+        }
+    }
+    pub(super) fn dispatch(self, entity: &Entity<RootWindow>, window: &mut Window, app: &mut App) {
+        if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(app) { return; }
+        let state = entity.read(app);
+        let Some(launcher) = state.root_window else { return; };
+        let origin = window.window_handle().window_id();
+        let shell = self.shell();
+        if !self.current(state, app) || !state.settings_interaction_current(window, app)
+            || !state.settings_shell_host_current(shell, origin, app)
+            || checked_native_window(window).ok().flatten() != Some(shell.native)
+            || current_foreground_identity() != Some(shell.native.identity)
+        { return; }
+        if launcher.window_id() == origin {
+            entity.update(app, |root, cx| self.open(root, window, cx));
+        } else {
+            let _ = update_kit_window_content(launcher, entity, app, |root, window, cx| {
+                let Some(native) = root.native_window else { return; };
+                if self.current(root, cx) && root.settings_shell_host_current(self.shell(), origin, cx)
+                    && current_foreground_identity() == Some(self.shell().native.identity)
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && !window.has_active_dialog(cx) && activate_native_window(native).is_ok()
+                { self.after_activation(root, native, window, cx, 2); }
+            });
+        }
+    }
+    fn after_activation(self, root: &mut RootWindow, native: NativeWindow, window: &mut Window, cx: &mut Context<RootWindow>, retries: u8) {
+        if !self.current(root, cx) || root.native_window != Some(native)
+            || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) || window.has_active_dialog(cx)
+        { return; }
+        if window.is_window_active() {
+            self.open(root, window, cx);
+        } else if retries > 0 {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, app| {
+                let _ = weak.update(app, |root, cx| self.after_activation(root, native, window, cx, retries - 1));
+            });
+            window.refresh();
+        }
+    }
+    fn open(self, root: &mut RootWindow, window: &mut Window, cx: &mut Context<RootWindow>) {
+        root.open_mouse_settings_from_request(self, window, cx);
+    }
+    pub(super) fn group(&self) -> Option<mouse_settings::Group> {
+        match self {
+            Self::Search(request) => Some(mouse_settings::control_group(request.id)),
+            Self::Section(_) => None,
+        }
+    }
 }
 
 impl GestureRequest {
@@ -907,7 +1018,7 @@ impl NavigationDelivery {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
                 // The dedicated gesture editor receives navigation before inline delivery.
-                MainSection::MouseGestures => false,
+                MainSection::MouseGestures | MainSection::Mouse => false,
                 MainSection::FileSearch => root.settings_file_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
@@ -966,6 +1077,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
+        Some(MainSection::Mouse) => root.settings_section_present(MainSection::Mouse),
         Some(MainSection::MouseGestures) => false,
     }
 }

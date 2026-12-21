@@ -78,6 +78,7 @@ mod image_compare;
 mod brightness;
 mod volume;
 mod volume_host;
+mod mouse_settings;
 mod cpu_list;
 mod data_health_host;
 mod data_health_view;
@@ -2401,6 +2402,7 @@ enum InstalledSearchRoute {
     Activity,
     JsonUtility(multi_launcher::commands::JsonUtilityIntent),
     XmlUtility,
+    MouseSettings,
     RegexTester,
     ScreenshotCapture(
         multi_launcher::commands::ScreenshotMode,
@@ -2537,6 +2539,7 @@ fn classify_installed_search_command(
         Command::Crop(multi_launcher::commands::CropCommand::Screenshot) => Ok(InstalledSearchRoute::CropScreenshot),
         Command::ColorPick(multi_launcher::commands::ColorPickCommand::Pick) => Ok(InstalledSearchRoute::ColorPick),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
+        Command::CoordinateTool(multi_launcher::commands::CoordinateToolCommand::Settings) => Ok(InstalledSearchRoute::MouseSettings),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
             if label.is_empty() {
@@ -3255,6 +3258,7 @@ struct RootWindow {
     image_compare: image_compare::Host,
     brightness: brightness::Host,
     volume: volume_host::Host,
+    mouse_settings: mouse_settings::Host,
     cpu_list: cpu_list::Host,
     data_health: data_health_host::Host,
     recording: screen_recorder_controller::Host,
@@ -6985,6 +6989,8 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 brightness::KEY => self.brightness.view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                mouse_settings::KEY => self.mouse_settings.view.as_ref()
+                    .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 volume_host::KEY => self.volume.view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 cpu_list::KEY => self.cpu_list.view.as_ref()
@@ -7361,6 +7367,7 @@ impl RootWindow {
                 screen_recorder::KEY => self.focus_screen_recorder(false, window, cx),
                 image_compare::KEY => self.focus_image_compare(false, window, cx),
                 brightness::KEY => self.focus_brightness(false, window, cx),
+                mouse_settings::KEY => self.focus_mouse_settings(false, window, cx),
                 volume_host::KEY => self.focus_volume(false, window, cx),
                 cpu_list::KEY => self.focus_cpu_list(false, window, cx),
                 data_health_host::KEY => self.focus_data_health(false, window, cx),
@@ -7613,6 +7620,7 @@ impl RootWindow {
                 | screen_recorder::KEY
                 | image_compare::KEY
                 | brightness::KEY
+                    | mouse_settings::KEY
                 | volume_host::KEY
                 | cpu_list::KEY
                 | data_health_host::KEY
@@ -7681,6 +7689,7 @@ impl RootWindow {
             screen_recorder::KEY => self.focus_screen_recorder(false, window, cx),
             image_compare::KEY => self.focus_image_compare(false, window, cx),
             brightness::KEY => self.focus_brightness(false, window, cx),
+            mouse_settings::KEY => self.focus_mouse_settings(false, window, cx),
             volume_host::KEY => self.focus_volume(false, window, cx),
             cpu_list::KEY => self.focus_cpu_list(false, window, cx),
             data_health_host::KEY => self.focus_data_health(false, window, cx),
@@ -8361,6 +8370,7 @@ impl RootWindow {
             screen_recorder::KEY => self.focus_screen_recorder(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             image_compare::KEY => self.focus_image_compare(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             brightness::KEY => self.focus_brightness(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            mouse_settings::KEY => self.focus_mouse_settings(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             volume_host::KEY => self.focus_volume(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             cpu_list::KEY => self.focus_cpu_list(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             data_health_host::KEY => self.focus_data_health(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
@@ -8814,6 +8824,8 @@ impl RootWindow {
                 brightness::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, brightness::DEFAULT_SIZE),
             )),
+            mouse_settings::KEY => Some((mouse_settings::MIN_SIZE, mouse_settings::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, mouse_settings::DEFAULT_SIZE))),
             volume_host::KEY => Some((
                 volume_host::MIN_SIZE,
                 volume_host::MAX_SIZE,
@@ -8999,6 +9011,8 @@ impl RootWindow {
             image_compare::KEY => self.image_compare.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             brightness::KEY => self.brightness.view.as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            mouse_settings::KEY => self.mouse_settings.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             volume_host::KEY => self.volume.view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
@@ -9229,6 +9243,7 @@ impl RootWindow {
             | screen_recorder::KEY
             | image_compare::KEY
             | brightness::KEY
+            | mouse_settings::KEY
             | volume_host::KEY
             | cpu_list::KEY
             | data_health_host::KEY
@@ -9281,6 +9296,7 @@ impl RootWindow {
             Some(screen_recorder::KEY) => self.focus_screen_recorder(false, window, cx),
             Some(image_compare::KEY) => self.focus_image_compare(false, window, cx),
             Some(brightness::KEY) => self.focus_brightness(false, window, cx),
+            Some(mouse_settings::KEY) => self.focus_mouse_settings(false, window, cx),
             Some(volume_host::KEY) => self.focus_volume(false, window, cx),
             Some(cpu_list::KEY) => self.focus_cpu_list(false, window, cx),
             Some(data_health_host::KEY) => self.focus_data_health(false, window, cx),
@@ -10830,6 +10846,11 @@ impl RootWindow {
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The File Search window has no checked native handle.".to_owned()); }
         }
+        if let Some((window, native)) = self.mouse_settings_restart_window(cx)? {
+            child_windows.push(window);
+            if let Some(native) = native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Mouse Settings window has no checked native handle.".into()); }
+        }
         if self.json_view.as_ref().is_some_and(|view| view.read(cx).rehosting) {
             return Err("JSON Utility is changing presentation. Wait for it to finish before restarting.".to_owned());
         }
@@ -11305,6 +11326,7 @@ impl RootWindow {
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
         self.brightness.retire();
+        self.shutdown_mouse_settings(cx);
         self.volume.retire();
         self.cpu_list.retire();
         self.data_health.retire();
@@ -15879,6 +15901,7 @@ impl RootWindow {
                 drop(operation);
                 self.open_json_utility(intent, Some(self.query.focus_handle(cx)), window, cx);
             }
+            InstalledSearchRoute::MouseSettings => { drop(operation); self.open_mouse_settings(window, cx); }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
             InstalledSearchRoute::MarkdownStudio => { drop(operation); self.open_markdown_studio(window, cx); }
             InstalledSearchRoute::DiagramStudio => { drop(operation); self.open_diagram_studio(window, cx); }
@@ -18568,6 +18591,7 @@ impl RootWindow {
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
         self.brightness.retire();
+        self.shutdown_mouse_settings(cx);
         self.volume.retire();
         self.cpu_list.retire();
         self.data_health.retire();
@@ -20210,6 +20234,7 @@ impl Render for RootWindow {
         let mut floating_screen_recorder = screen_recorder::render_current_frame(self, cx, metrics, palette);
         let mut floating_image_compare = image_compare::render_current_frame(self, cx, metrics, palette);
         let mut floating_brightness = brightness::render_current_frame(self, cx, metrics, palette);
+        let mut floating_mouse_settings = mouse_settings::render_current_frame(self, cx, metrics, palette);
         let mut floating_volume = volume_host::render_current_frame(self, cx, metrics, palette);
         let mut floating_cpu_list = cpu_list::render_current_frame(self, cx, metrics, palette);
         let mut floating_data_health = data_health_host::render_current_frame(self, cx, metrics, palette);
@@ -20311,6 +20336,8 @@ impl Render for RootWindow {
             } else if key == image_compare::KEY && let Some(frame) = floating_image_compare.take() {
                 workspace = workspace.child(frame);
             } else if key == brightness::KEY && let Some(frame) = floating_brightness.take() {
+                workspace = workspace.child(frame);
+            } else if key == mouse_settings::KEY && let Some(frame) = floating_mouse_settings.take() {
                 workspace = workspace.child(frame);
             } else if key == volume_host::KEY && let Some(frame) = floating_volume.take() {
                 workspace = workspace.child(frame);
@@ -22077,6 +22104,9 @@ impl RootWindow {
             utility_mount::UtilityKind::PluginEditor => self.plugin_editor.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window)
             }),
+            utility_mount::UtilityKind::MouseSettings => self.mouse_settings.view.as_ref().is_some_and(|view| {
+                view.read(cx).dock_destination_current(receipt, window)
+            }),
             utility_mount::UtilityKind::MouseGestureSettings => self.gesture_settings.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window)
             }),
@@ -23531,6 +23561,7 @@ pub(crate) fn run_foundation_window(
                 image_compare: image_compare::Host::default(),
                 brightness: brightness::Host::new(brightness_for_root),
                 volume: volume_host::Host::new(volume_for_root),
+                mouse_settings: mouse_settings::Host::default(),
                 cpu_list: cpu_list::Host::new(cpu_list_for_root),
                 data_health: data_health_host::Host::new(data_health_for_root, data_health_settings, data_startup_diagnostics),
                 recording: screen_recorder_controller::Host::default(),
@@ -25383,13 +25414,15 @@ pub(crate) fn run_foundation_window(
                                 let gesture_view = gesture_receipt.as_ref().and_then(|_| root.gesture_editor.as_ref()).cloned();
                                 let dashboard_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DashboardEditor).map(|(mount, _)| mount.clone());
                                 let dashboard_view = dashboard_receipt.as_ref().and_then(|_| root.dashboard_editor.as_ref()).cloned();
+                                let mouse_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseSettings).map(|(mount, _)| mount.clone());
+                                let mouse_settings_view = mouse_settings_receipt.as_ref().and_then(|_| root.mouse_settings.view.as_ref()).cloned();
                                 let gesture_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestureSettings).map(|(mount, _)| mount.clone());
                                 let gesture_settings_view = gesture_settings_receipt.as_ref().and_then(|_| root.gesture_settings.as_ref()).cloned();
                                 let plugin_editor_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PluginEditor).map(|(mount, _)| mount.clone());
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_review_view.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && mouse_settings_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_review_view.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
@@ -25505,7 +25538,23 @@ pub(crate) fn run_foundation_window(
                                             cx.notify();
                                         }
                                     }
-                                } else if let (Some(view), Some(receipt)) = (gesture_settings_view, gesture_settings_receipt) {
+                                } else if let (Some(view), Some(receipt)) = (mouse_settings_view, mouse_settings_receipt) {
+                                    let kind = utility_mount::UtilityKind::MouseSettings;
+                                    if root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx) {
+                                        if let Some(mount) = view.read(cx).mount() {
+                                            root.floating_workspace.mount(mouse_settings::KEY, mount);
+                                            if root.floating_workspace.raise(mouse_settings::KEY) {
+                                                utility_focus_delivered = view.update(cx, |view, cx| {
+                                                    <mouse_settings::Panel as utility_host::HostedUtility>::focus(view, window, cx);
+                                                    view.owns_focus(window, cx)
+                                                }) && receipt.is_current()
+                                                    && root.floating_workspace.is_mounted(mouse_settings::KEY, mount)
+                                                    && root.floating_workspace.focused_window() == Some(mouse_settings::KEY)
+                                                    && root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx);
+                                                cx.notify();
+                                            }
+                                        }
+                                    }                                } else if let (Some(view), Some(receipt)) = (gesture_settings_view, gesture_settings_receipt) {
                                     let kind = utility_mount::UtilityKind::MouseGestureSettings;
                                     if root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx) {
                                         let mount = view.read(cx).floating_mount();

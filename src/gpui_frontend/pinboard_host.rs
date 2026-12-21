@@ -27,46 +27,219 @@ struct PinWindow {
     window: AnyWindowHandle,
     view: Entity<PinView>,
     _closed: Subscription,
+    native_controls: Option<NativeControls>,
+    layered_owned: bool,
+    active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(super) struct ListRow {
     pub mount: PinMount,
     pub dimensions: (u32, u32),
     pub preview: Option<Arc<RenderImage>>,
+    pub click_through: bool,
+    pub topmost: bool,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeControls {
+    topmost: bool,
+    click_through: bool,
+    opacity: u8,
+}
+
+impl NativeControls {
+    fn from_pin(pin: &multi_launcher::pinboard::Pin) -> Self {
+        Self {
+            topmost: pin.always_on_top(),
+            click_through: pin.click_through(),
+            opacity: pin.opacity_percent(),
+        }
+    }
+
+    fn changed(mut self, action: Control) -> Self {
+        match action {
+            Control::Topmost => self.topmost = !self.topmost,
+            Control::ClickThrough => self.click_through = !self.click_through,
+            Control::Recover => self.click_through = false,
+            Control::Opacity(delta) => self.opacity = next_opacity(self.opacity, delta),
+            Control::ResetOpacity => self.opacity = 100,
+            _ => {}
+        }
+        self
+    }
+}
+
+fn acknowledge_native(
+    confirmed: &mut Option<NativeControls>,
+    desired: NativeControls,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    *confirmed = result.as_ref().ok().map(|_| desired);
+    result
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Fit,
+    Actual,
+    Zoom(i16),
+    Topmost,
+    ClickThrough,
+    Recover,
+    Opacity(i16),
+    ResetOpacity,
+    Copy,
+    Save,
 }
 
 struct PinView {
+    owner: WeakEntity<RootWindow>,
+    dimensions: (u32, u32),
+    actual: bool,
+    zoom: f32,
+    controls: NativeControls,
+    native_confirmed: bool,
     image: Option<Arc<RenderImage>>,
-    mount: Option<Mount>,
+    mount: Option<PinMount>,
+}
+
+impl PinView {
+    fn control(&mut self, action: Control, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mount) = self.mount else { return };
+        if window.window_handle().window_id() != mount.mount.0
+            || checked_native_window(window).ok().flatten() != Some(mount.mount.1)
+        {
+            return;
+        }
+        if let Ok(Some((controls, confirmed))) = self.owner.update(cx, |root, cx| {
+            root.apply_pin_control(mount, action, Some(window), cx)
+        }) {
+            self.controls = controls;
+            self.native_confirmed = confirmed;
+            match action {
+                Control::Fit => {
+                    self.actual = false;
+                    self.zoom = 1.0;
+                }
+                Control::Actual => {
+                    self.actual = true;
+                    self.zoom = 1.0;
+                }
+                Control::Zoom(delta) => {
+                    self.actual = true;
+                    self.zoom = next_zoom(self.zoom, delta);
+                }
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
 }
 
 impl Render for PinView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button =
+            |name: &'static str, label: &'static str, action: Control, cx: &mut Context<Self>| {
+                Button::new(name)
+                    .label(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.control(action, window, cx);
+                    }))
+            };
+        let controls = self.controls;
+        let toolbar = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .p_1()
+            .child(button("pin-fit", "Fit", Control::Fit, cx))
+            .child(button("pin-actual", "1:1", Control::Actual, cx))
+            .child(button("pin-zoom-out", "Zoom −", Control::Zoom(-10), cx))
+            .child(button("pin-zoom-in", "Zoom +", Control::Zoom(10), cx))
+            .child(button("pin-copy", "Copy Image", Control::Copy, cx))
+            .child(button("pin-save", "Save As", Control::Save, cx))
+            .child(button(
+                "pin-topmost",
+                if controls.topmost {
+                    "On Top ✓"
+                } else {
+                    "On Top"
+                },
+                Control::Topmost,
+                cx,
+            ))
+            .child(button(
+                "pin-click-through",
+                if controls.click_through {
+                    "Click-Through ✓"
+                } else {
+                    "Click-Through"
+                },
+                Control::ClickThrough,
+                cx,
+            ))
+            .child(button("pin-opacity-down", "−", Control::Opacity(-10), cx))
+            .child(format!("{}%", controls.opacity))
+            .child(button("pin-opacity-up", "+", Control::Opacity(10), cx))
+            .child(button(
+                "pin-opacity-reset",
+                "Reset opacity",
+                Control::ResetOpacity,
+                cx,
+            ))
+            .children((!self.native_confirmed).then_some("Native controls awaiting confirmation"))
+            .child(
+                Button::new("screenshot-pin-close")
+                    .label("Close")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if let Some(mount) = view.mount
+                            && window.window_handle().window_id() == mount.mount.0
+                            && checked_native_window(window).ok().flatten() == Some(mount.mount.1)
+                            && view
+                                .owner
+                                .update(cx, |root, _| {
+                                    root.pinboard_host
+                                        .windows
+                                        .get(&mount.id)
+                                        .is_some_and(|host| {
+                                            if host.mount != mount {
+                                                return false;
+                                            }
+                                            host.active.store(false, Ordering::Release);
+                                            true
+                                        })
+                                })
+                                .unwrap_or(false)
+                        {
+                            window.remove_window();
+                        }
+                    })),
+            );
+        let image = self.image.as_ref().map(|image| {
+            if self.actual {
+                let scale = window.scale_factor().max(f32::EPSILON);
+                img(image.clone())
+                    .w(px(self.dimensions.0 as f32 * self.zoom / scale))
+                    .h(px(self.dimensions.1 as f32 * self.zoom / scale))
+                    .flex_shrink_0()
+            } else {
+                img(image.clone()).size_full()
+            }
+        });
         div()
             .id("screenshot-pin")
             .size_full()
             .flex()
             .flex_col()
+            .child(toolbar)
             .child(
-                div().flex().justify_end().p_1().child(
-                    Button::new("screenshot-pin-close")
-                        .label("Close")
-                        .on_click(cx.listener(|view, _, window, _| {
-                            if let Some((id, native)) = view.mount
-                                && window.window_handle().window_id() == id
-                                && checked_native_window(window).ok().flatten() == Some(native)
-                            {
-                                window.remove_window();
-                            }
-                        })),
-                ),
-            )
-            .child(
-                div().flex_1().min_h(px(0.)).overflow_hidden().children(
-                    self.image
-                        .as_ref()
-                        .map(|image| img(image.clone()).size_full()),
-                ),
+                div()
+                    .id("pin-image-viewport")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_scroll()
+                    .children(image),
             )
     }
 }
@@ -219,6 +392,122 @@ fn pin_frame(_: NativeWindow, _: bool) -> Result<(), String> {
     Err("Native screenshot pin frames require Windows.".into())
 }
 
+#[cfg(windows)]
+fn apply_native_controls(
+    native: NativeWindow,
+    desired: NativeControls,
+    layered_owned: &mut bool,
+) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::{COLORREF, GetLastError, HWND, SetLastError, WIN32_ERROR},
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, LWA_ALPHA,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        },
+    };
+    if !native_window_is_valid(native) {
+        return Err("The screenshot pin window has retired.".into());
+    }
+    let hwnd = HWND(native.identity.hwnd as *mut std::ffi::c_void);
+    // SAFETY: native is the checked process-owned pin HWND, used on the UI thread.
+    let old = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let needs_layer = desired.click_through || desired.opacity < 100;
+    let mut style = old;
+    if needs_layer && old & WS_EX_LAYERED.0 == 0 {
+        style |= WS_EX_LAYERED.0;
+    } else if !needs_layer && *layered_owned {
+        style &= !WS_EX_LAYERED.0;
+    }
+    if desired.click_through {
+        style |= WS_EX_TRANSPARENT.0;
+    } else {
+        style &= !WS_EX_TRANSPARENT.0;
+    }
+    if style != old {
+        if !native_window_is_valid(native) {
+            return Err("The screenshot pin window has retired.".into());
+        }
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let previous = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) };
+        let error = unsafe { GetLastError() };
+        if previous == 0 && error != WIN32_ERROR(0) {
+            return Err(format!("Could not update screenshot pin styles: {error:?}"));
+        }
+        if old & WS_EX_LAYERED.0 == 0 && style & WS_EX_LAYERED.0 != 0 {
+            *layered_owned = true;
+        } else if style & WS_EX_LAYERED.0 == 0 {
+            *layered_owned = false;
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        }
+        .map_err(|error| format!("Could not refresh screenshot pin styles: {error}"))?;
+    }
+    if !native_window_is_valid(native) {
+        return Err("The screenshot pin window has retired.".into());
+    }
+    if needs_layer {
+        let alpha = ((u16::from(desired.opacity) * 255 + 50) / 100) as u8;
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) }
+            .map_err(|error| format!("Could not apply screenshot pin opacity: {error}"))?;
+    }
+    let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    if topmost != desired.topmost {
+        if !native_window_is_valid(native) {
+            return Err("The screenshot pin window has retired.".into());
+        }
+        let order = HWND((if desired.topmost { -1isize } else { -2isize }) as *mut _);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                order,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        }
+        .map_err(|error| format!("Could not change screenshot pin window order: {error}"))?;
+    }
+    if !native_window_is_valid(native) {
+        return Err("The screenshot pin window has retired.".into());
+    }
+    let actual = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (actual & WS_EX_TOPMOST.0 != 0) != desired.topmost
+        || (actual & WS_EX_TRANSPARENT.0 != 0) != desired.click_through
+        || (needs_layer && actual & WS_EX_LAYERED.0 == 0)
+    {
+        return Err("Windows did not confirm the screenshot pin controls.".into());
+    }
+    if needs_layer {
+        let mut alpha = 0;
+        let mut flags = LWA_ALPHA;
+        unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .map_err(|error| format!("Could not confirm screenshot pin opacity: {error}"))?;
+        let expected = ((u16::from(desired.opacity) * 255 + 50) / 100) as u8;
+        if flags.0 & LWA_ALPHA.0 == 0 || alpha != expected {
+            return Err("Windows did not confirm screenshot pin opacity.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_native_controls(_: NativeWindow, _: NativeControls, _: &mut bool) -> Result<(), String> {
+    Err("Native screenshot pin controls require Windows.".into())
+}
+
 fn measure(native: NativeWindow) -> Result<NativeWindowMetrics, String> {
     let target = checked_geometry_target(native).ok_or("The screenshot pin HWND is stale.")?;
     native_window_metrics(target, 1.)?.ok_or_else(|| "Missing screenshot pin geometry.".into())
@@ -317,6 +606,16 @@ impl PinWindow {
         };
         let (window, view) = gpui_kit::open_window(options, app, |_, app| {
             app.new(|_| PinView {
+                owner: root.clone(),
+                dimensions: snapshot.physical_dimensions(),
+                actual: false,
+                zoom: 1.0,
+                controls: NativeControls {
+                    topmost: true,
+                    click_through: false,
+                    opacity: 100,
+                },
+                native_confirmed: true,
                 image: None,
                 mount: None,
             })
@@ -340,15 +639,16 @@ impl PinWindow {
                     }
                 });
                 let source = snapshot.image_handle();
+                let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 view.update(app, |view, cx| {
-                    view.mount = Some(mount.mount);
+                    view.mount = Some(mount);
                     let convert = cx.background_executor().spawn(async move {
                         screenshot_editor::bgra_for_render_image(source.pixels())
                     });
                     cx.spawn_in(window, async move |view, cx| {
                         let pixels = convert.await;
                         let _ = view.update_in(cx, |view, window, cx| {
-                            if view.mount != Some(mount.mount)
+                            if view.mount != Some(mount)
                                 || checked_native_window(window).ok().flatten() != Some(native)
                             {
                                 return;
@@ -391,6 +691,13 @@ impl PinWindow {
                     window: handle,
                     view: view.clone(),
                     _closed: closed,
+                    native_controls: Some(NativeControls {
+                        topmost: true,
+                        click_through: false,
+                        opacity: 100,
+                    }),
+                    layered_owned: false,
+                    active,
                 })
             })
             .map_err(|error| format!("Could not mount the screenshot pin: {error}"))
@@ -406,7 +713,7 @@ impl PinWindow {
             .update(app, |_, window, app| {
                 let (id, native) = self.mount.mount;
                 (window.window_handle().window_id() == id
-                    && self.view.read(app).mount == Some((id, native))
+                    && self.view.read(app).mount == Some(self.mount)
                     && checked_native_window(window).ok().flatten() == Some(native)
                     && native_window_is_valid(native))
                 .then_some(self.mount)
@@ -416,6 +723,7 @@ impl PinWindow {
     }
 
     fn release(self, app: &mut App) {
+        self.active.store(false, Ordering::Release);
         let image = self.view.update(app, |view, _| {
             view.mount = None;
             view.image.take()
@@ -621,6 +929,9 @@ impl Host {
                     mount: host.mount,
                     dimensions: snapshot.physical_dimensions(),
                     preview: host.view.read(app).image.clone(),
+                    click_through: pin.click_through(),
+                    topmost: pin.always_on_top(),
+                    confirmed: host.native_controls == Some(NativeControls::from_pin(pin)),
                 })
             })
             .collect()
@@ -677,6 +988,201 @@ fn current_list_target(board: &Pinboard, current: PinMount, rendered: PinMount) 
             .is_some_and(|pin| pin.snapshot().is_some())
 }
 
+fn next_opacity(current: u8, delta: i16) -> u8 {
+    i16::from(current).saturating_add(delta).clamp(
+        i16::from(multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT),
+        i16::from(multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT),
+    ) as u8
+}
+
+fn next_zoom(current: f32, delta: i16) -> f32 {
+    (current + f32::from(delta) / 100.0).clamp(0.1, 8.0)
+}
+
+struct ExportAuthority {
+    mount: PinMount,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn claim_export_with(
+    active: &std::sync::atomic::AtomicBool,
+    native_valid: impl FnOnce() -> bool,
+) -> bool {
+    // Each mount has its own retirement flag. The successful atomic operation
+    // claims the effect before retirement; a later mount never shares this flag.
+    native_valid()
+        && active
+            .compare_exchange(true, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+impl ExportAuthority {
+    fn claim(&self) -> bool {
+        claim_export_with(&self.active, || native_window_is_valid(self.mount.mount.1))
+    }
+}
+
+fn save_selected_png(
+    pixels: &image::RgbaImage,
+    mut path: std::path::PathBuf,
+    claim: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let appended = match path.extension().and_then(|extension| extension.to_str()) {
+        None => {
+            path.set_extension("png");
+            true
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("png") => false,
+        Some(_) => return Err("Screenshot pins can be saved as PNG files.".into()),
+    };
+    if !claim() {
+        return Ok(());
+    }
+    // The picker confirmed the selected name only. An added extension can
+    // resolve to an existing file that the picker never asked to overwrite.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(!appended)
+        .truncate(!appended)
+        .create_new(appended)
+        .open(&path)
+        .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(file),
+        pixels.as_raw(),
+        pixels.width(),
+        pixels.height(),
+        image::ColorType::Rgba8,
+    )
+    .map_err(|error| format!("Could not save {}: {error}", path.display()))
+}
+
+fn export_image(
+    image: multi_launcher::pinboard::PinImageHandle,
+    picker: Option<rfd::FileDialog>,
+    authority: ExportAuthority,
+) -> Result<(), String> {
+    if !authority.claim() {
+        return Ok(());
+    }
+    let pixels = image.pixels();
+    if let Some(picker) = picker {
+        let Some(path) = picker.save_file() else {
+            return Ok(());
+        };
+        if !authority.claim() {
+            return Ok(());
+        }
+        save_selected_png(pixels, path, || authority.claim())
+    } else {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Could not open the image clipboard: {error}"))?;
+        if !authority.claim() {
+            return Ok(());
+        }
+        clipboard
+            .set_image(arboard::ImageData {
+                width: pixels.width() as usize,
+                height: pixels.height() as usize,
+                bytes: std::borrow::Cow::Borrowed(pixels.as_raw()),
+            })
+            .map_err(|error| format!("Could not copy screenshot pin: {error}"))
+    }
+}
+
+impl RootWindow {
+    fn apply_pin_control(
+        &mut self,
+        mount: PinMount,
+        action: Control,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<(NativeControls, bool)> {
+        if self.pinboard_host.is_busy() || self.pinboard_host.windows.get(&mount.id)?.mount != mount
+        {
+            return None;
+        }
+        if let Some(window) = window.as_deref() {
+            if window.window_handle().window_id() != mount.mount.0
+                || checked_native_window(window).ok().flatten() != Some(mount.mount.1)
+            {
+                return None;
+            }
+        } else if self.pinboard_host.windows.get(&mount.id)?.checked(cx) != Some(mount) {
+            return None;
+        }
+        let pin = self.pinboard.read(cx).get(mount.id)?;
+        let desired = NativeControls::from_pin(pin).changed(action);
+        let image = pin.snapshot()?.image_handle();
+        let _permit = self.restart_admission.admit()?;
+        match action {
+            Control::Copy | Control::Save => {
+                let authority = ExportAuthority {
+                    mount,
+                    active: self.pinboard_host.windows.get(&mount.id)?.active.clone(),
+                };
+                let picker = match action {
+                    Control::Save => Some(
+                        rfd::FileDialog::new()
+                            .set_parent(&*window?)
+                            .add_filter("PNG image", &["png"])
+                            .set_file_name(format!("screenshot-pin-{}.png", mount.id.get())),
+                    ),
+                    _ => None,
+                };
+                let task = cx.background_executor().spawn(async move {
+                    let _permit = _permit;
+                    export_image(image, picker, authority)
+                });
+                let root = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    if let Err(error) = task.await {
+                        let _ = root.update(cx, |root, cx| {
+                            root.launcher_search_error = Some(error);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return Some((
+                    desired,
+                    self.pinboard_host.windows.get(&mount.id)?.native_controls == Some(desired),
+                ));
+            }
+            _ => {}
+        }
+        self.pinboard.update(cx, |board, cx| {
+            if let Some(pin) = board.get_mut(mount.id) {
+                pin.set_always_on_top(desired.topmost);
+                pin.set_click_through(desired.click_through);
+                let _ = pin.set_opacity_percent(desired.opacity);
+                if matches!(action, Control::Fit | Control::Actual) {
+                    let _ = pin.set_zoom(1.0);
+                } else if let Control::Zoom(delta) = action {
+                    let _ = pin.set_zoom(next_zoom(pin.zoom(), delta));
+                }
+                cx.notify();
+            }
+        });
+        let host = self.pinboard_host.windows.get_mut(&mount.id)?;
+        if !matches!(action, Control::Fit | Control::Actual | Control::Zoom(_)) {
+            if let Err(error) = acknowledge_native(
+                &mut host.native_controls,
+                desired,
+                apply_native_controls(mount.mount.1, desired, &mut host.layered_owned),
+            ) {
+                self.launcher_search_error = Some(error);
+            }
+        }
+        let confirmed = host.native_controls == Some(desired);
+        if let Some(list) = &self.pinboard_list_view {
+            list.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+        Some((desired, confirmed))
+    }
+}
+
 /// Resolve each rendered receipt against the live board. Release the root
 /// update before removing windows so native close observers can retire their
 /// exact models and images, even when closing a batch from the list.
@@ -702,15 +1208,18 @@ pub(super) fn close_from_list(
             .iter()
             .filter_map(|mount| {
                 let host = root.pinboard_host.windows.get(&mount.id)?;
-                current_list_target(root.pinboard.read(cx), host.mount, *mount)
-                    .then_some((host.window, *mount))
+                current_list_target(root.pinboard.read(cx), host.mount, *mount).then_some((
+                    host.window,
+                    *mount,
+                    host.active.clone(),
+                ))
             })
             .collect::<Vec<_>>();
         Some((permit, windows))
     }) else {
         return;
     };
-    for (handle, mount) in windows {
+    for (handle, mount, active) in windows {
         let closed = handle.update(app, |_, window, _| {
             if window.window_handle().window_id() != mount.mount.0
                 || checked_native_window(window).ok().flatten() != Some(mount.mount.1)
@@ -718,6 +1227,7 @@ pub(super) fn close_from_list(
             {
                 return false;
             }
+            active.store(false, Ordering::Release);
             window.remove_window();
             true
         });
@@ -739,6 +1249,40 @@ pub(super) fn close_from_list(
         }
     }
     drop(permit);
+}
+
+pub(super) fn recover_from_list(
+    root: &WeakEntity<RootWindow>,
+    list: floating_workspace::MountIdentity,
+    requested: &[PinMount],
+    parent: &mut Window,
+    app: &mut App,
+) {
+    let _ = root.update(app, |root, cx| {
+        if root.pinboard_host.is_busy()
+            || root.checked_pin_root(parent).is_none()
+            || !root.floating_workspace_mount_is_current(pinboard_list::KEY, list, cx)
+            || !parent.is_window_active()
+            || parent.has_active_dialog(cx)
+            || parent.has_active_prompt()
+        {
+            return;
+        }
+        for mount in requested {
+            if let Some((controls, confirmed)) =
+                root.apply_pin_control(*mount, Control::Recover, None, cx)
+                && let Some(host) = root.pinboard_host.windows.get(&mount.id)
+            {
+                host.view.update(cx, |view, cx| {
+                    if view.mount == Some(*mount) {
+                        view.controls = controls;
+                        view.native_confirmed = confirmed;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    });
 }
 
 impl RootWindow {
@@ -1023,12 +1567,89 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        ForegroundIdentity, NativeWindow, NativeWindowMetrics, PinMount, Pinboard, ScreenRect,
-        WindowBounds, WindowId, client_size, current_list_target, geometry, placement_settled,
-        seed_bounds, settle_first_show, stage_receipt,
+        Control, ForegroundIdentity, NativeControls, NativeWindow, NativeWindowMetrics, PinMount,
+        Pinboard, ScreenRect, WindowBounds, WindowId, acknowledge_native, claim_export_with,
+        client_size, current_list_target, geometry, next_opacity, next_zoom, placement_settled,
+        save_selected_png, seed_bounds, settle_first_show, stage_receipt,
     };
     use multi_launcher::pinboard::PinCaptureOperationId;
     use multi_launcher::utility_geometry_binding::NativeWindowRect;
+
+    #[test]
+    fn export_rejects_retired_or_invalid_native_mount_at_claim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let active = AtomicBool::new(true);
+        assert!(!claim_export_with(&active, || false));
+        assert!(claim_export_with(&active, || true));
+        assert!(!claim_export_with(&active, || {
+            active.store(false, Ordering::Release);
+            true
+        }));
+        assert!(!claim_export_with(&active, || true));
+    }
+
+    #[test]
+    fn save_rechecks_authority_and_never_clobbers_an_appended_extension() {
+        let directory = tempfile::tempdir().unwrap();
+        let selected = directory.path().join("pin");
+        let png = selected.with_extension("png");
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 4]));
+        std::fs::write(&png, b"existing").unwrap();
+        assert!(save_selected_png(&pixels, selected.clone(), || true).is_err());
+        assert_eq!(std::fs::read(&png).unwrap(), b"existing");
+        std::fs::remove_file(&png).unwrap();
+        save_selected_png(&pixels, selected.clone(), || false).unwrap();
+        assert!(!png.exists());
+        save_selected_png(&pixels, selected, || true).unwrap();
+        assert_eq!(image::open(png).unwrap().to_rgba8(), pixels);
+    }
+
+    #[test]
+    fn native_controls_require_acknowledgement_and_recovery_preserves_other_settings() {
+        let original = NativeControls {
+            topmost: false,
+            click_through: true,
+            opacity: 40,
+        };
+        let recovered = original.changed(Control::Recover);
+        assert_eq!(
+            recovered,
+            NativeControls {
+                click_through: false,
+                ..original
+            }
+        );
+        let mut confirmed = Some(original);
+        assert!(
+            acknowledge_native(&mut confirmed, recovered, Err("native failure".into())).is_err()
+        );
+        assert_eq!(confirmed, None);
+        acknowledge_native(&mut confirmed, recovered, Ok(())).unwrap();
+        assert_eq!(confirmed, Some(recovered));
+        assert_eq!(next_opacity(10, -10), 10);
+        assert_eq!(next_opacity(99, i16::MAX), 100);
+        assert_eq!(next_zoom(0.1, -10), 0.1);
+        assert_eq!(next_zoom(8.0, 10), 8.0);
+    }
+
+    #[test]
+    fn export_lease_preserves_original_pixels_after_pin_retirement() {
+        let mut board = Pinboard::default();
+        let identity = board
+            .reserve_capture(PinCaptureOperationId::new(9).unwrap())
+            .unwrap();
+        let rect = ScreenRect::new(-12, -8, 2, 1);
+        board.reserve_selected_rect(identity, rect).unwrap();
+        let pixels = image::RgbaImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        board.stage_capture(identity, rect, pixels).unwrap();
+        let id = board.commit_capture(identity).unwrap();
+        let lease = board.get(id).unwrap().snapshot().unwrap().image_handle();
+        assert!(board.close(id));
+        assert_eq!(lease.pixels().as_raw(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(board.image_bytes(), 8);
+        drop(lease);
+        assert_eq!(board.image_bytes(), 0);
+    }
 
     #[test]
     fn pin_window_list_close_rejects_reused_windows_and_retired_models() {

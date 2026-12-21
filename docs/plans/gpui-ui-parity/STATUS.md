@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Pinboard controls and Mouse Settings checkpoint
+
+G22 implements checked static pin controls with exact native mount identity and desired/acknowledged state and recovery. Copy and Save retain original pixels under a lease and recheck stale effects. PNG extension appending and no-clobber publication preserve explicit chooser semantics. Live pin evidence remains pending.
+
+Mouse Settings retains typed dock/popout appearance drafts and passive session toggles through the shared controller. Background effects and durable/runtime settlement remain separate. Checked Settings navigation receipts guard admitted section changes. Reset and focused tests are covered. Native, DPI, focus, rendering and formal acceptance remain pending. Coordinator acceptance is pending. [Verification](VALIDATION_LOG.md#pinboard-controls-and-mouse-settings)
+
 ## Hot Folder membership and Screen Recorder Desktop/Region/MP4
 
 P0.14 Hot Folder membership reserves the owner and fences pending generations. Known cancellation restores the exact admission gate, unknown outcomes fail closed, and transitions retain the existing driver. Native paused reenable and full transaction evidence remain pending.

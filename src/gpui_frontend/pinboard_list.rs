@@ -59,6 +59,7 @@ pub(super) struct PinboardListView {
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
     close_all: FocusHandle,
+    recover_all: FocusHandle,
     owner: WeakEntity<RootWindow>,
     pinboard: Entity<Pinboard>,
 }
@@ -83,6 +84,7 @@ impl PinboardListView {
             receipt,
             focus: cx.focus_handle(),
             close_all: cx.focus_handle(),
+            recover_all: cx.focus_handle(),
             owner,
             pinboard,
         }
@@ -96,6 +98,8 @@ impl PinboardListView {
         if self.is_current(self.mount) && !self.owns_focus(window, cx) {
             if self.pinboard.read(cx).is_empty() {
                 self.focus.focus(window, cx);
+            } else if self.pinboard.read(cx).pins().any(|pin| pin.click_through()) {
+                self.recover_all.focus(window, cx);
             } else {
                 self.close_all.focus(window, cx);
             }
@@ -125,6 +129,13 @@ impl Render for PinboardListView {
         let rows = root.pinboard_host.rows(self.pinboard.read(cx), cx);
         let enabled = !root.pinboard_host.is_busy() && !root.restart_admission.is_fenced();
         let mounts = rows.iter().map(|row| row.mount).collect::<Vec<_>>();
+        let recover = rows
+            .iter()
+            .filter(|row| row.click_through || !row.confirmed)
+            .map(|row| row.mount)
+            .collect::<Vec<_>>();
+        let recover_owner = self.owner.clone();
+        let can_recover = enabled && !recover.is_empty();
         let empty = mounts.is_empty();
         let owner = self.owner.clone();
         let mount = self.mount;
@@ -149,9 +160,19 @@ impl Render for PinboardListView {
                     .gap_2()
                     .child(
                         Button::new("screenshot-pins-recover-all")
+                            .track_focus(&self.recover_all)
                             .label("Recover All")
-                            .disabled(true)
-                            .tab_stop(false),
+                            .disabled(!can_recover)
+                            .tab_stop(can_recover)
+                            .on_click(move |_, window, app| {
+                                pinboard_host::recover_from_list(
+                                    &recover_owner,
+                                    mount,
+                                    &recover,
+                                    window,
+                                    app,
+                                );
+                            }),
                     )
                     .child(
                         Button::new("screenshot-pins-close-all")
@@ -198,6 +219,18 @@ impl Render for PinboardListView {
                 };
                 let target = row.mount;
                 let owner = self.owner.clone();
+                let recover_owner = self.owner.clone();
+                let recover_target = row.mount;
+                let can_recover = enabled && (row.click_through || !row.confirmed);
+                let status = if !row.confirmed {
+                    "Native controls awaiting confirmation"
+                } else if row.click_through {
+                    "Click-through"
+                } else if row.topmost {
+                    "Always on Top"
+                } else {
+                    "Normal window"
+                };
                 let (width, height) = row.dimensions;
                 let label = format!("Pin {id} · {width} × {height}");
                 entries =
@@ -221,29 +254,48 @@ impl Render for PinboardListView {
                                     .child(Label::new(label).id(SharedString::from(format!(
                                         "screenshot-pin-title-{id}"
                                     ))))
-                                    .child(Label::new("Always on Top").id(SharedString::from(
-                                        format!("screenshot-pin-status-{id}"),
-                                    )))
+                                    .child(Label::new(status).id(SharedString::from(format!(
+                                        "screenshot-pin-status-{id}"
+                                    ))))
                                     .child(
-                                        div().flex().child(
-                                            Button::new(SharedString::from(format!(
-                                                "screenshot-pin-close-{id}"
-                                            )))
-                                            .label("Close")
-                                            .accessibility_label(format!(
-                                                "Close screenshot pin {id}"
-                                            ))
-                                            .disabled(!enabled)
-                                            .on_click(move |_, window, app| {
-                                                pinboard_host::close_from_list(
-                                                    &owner,
-                                                    mount,
-                                                    &[target],
-                                                    window,
-                                                    app,
-                                                );
-                                            }),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "screenshot-pin-recover-{id}"
+                                                )))
+                                                .label("Recover")
+                                                .disabled(!can_recover)
+                                                .on_click(move |_, window, app| {
+                                                    pinboard_host::recover_from_list(
+                                                        &recover_owner,
+                                                        mount,
+                                                        &[recover_target],
+                                                        window,
+                                                        app,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "screenshot-pin-close-{id}"
+                                                )))
+                                                .label("Close")
+                                                .accessibility_label(format!(
+                                                    "Close screenshot pin {id}"
+                                                ))
+                                                .disabled(!enabled)
+                                                .on_click(move |_, window, app| {
+                                                    pinboard_host::close_from_list(
+                                                        &owner,
+                                                        mount,
+                                                        &[target],
+                                                        window,
+                                                        app,
+                                                    );
+                                                }),
+                                            ),
                                     ),
                             ),
                     );

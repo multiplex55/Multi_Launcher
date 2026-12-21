@@ -2852,7 +2852,7 @@ fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 // Native reveal bypasses GPUI's deferred placement of a hidden window.
@@ -3224,6 +3224,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Timer => &mut root.timer_retiring,
         utility_mount::UtilityKind::MouseGestures => &mut root.gesture_retiring,
         utility_mount::UtilityKind::MouseGestureSettings => &mut root.gesture_settings_retiring,
+        utility_mount::UtilityKind::MouseSettings => &mut root.mouse_settings.retiring,
         utility_mount::UtilityKind::PluginEditor => &mut root.plugin_editor_retiring,
         utility_mount::UtilityKind::DashboardEditor => &mut root.dashboard_editor_retiring,
         utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
@@ -3297,7 +3298,7 @@ impl RootWindow {
     fn reattach_regex_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<super::regex_tester::RegexWorkspace>(cx);
     }
-    fn reattach_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reattach_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>) {
         let Some(view) = T::workspace(self) else {
             return;
         };
@@ -3643,7 +3644,7 @@ impl RootWindow {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
 
-    fn reveal_hosted_popup_if<T: HostedUtility>(
+    pub(super) fn reveal_hosted_popup_if<T: HostedUtility>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4302,7 +4303,7 @@ impl RootWindow {
         self.start_hosted_rehost::<search_replace::SearchReplaceView>(popout, gesture, source, None, None, cx);
     }
 
-    fn start_hosted_rehost<T: HostedUtility>(
+    pub(super) fn start_hosted_rehost<T: HostedUtility>(
         &mut self,
         popout: bool,
         gesture: Option<hash_dock::Gesture>,

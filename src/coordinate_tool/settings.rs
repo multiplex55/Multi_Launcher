@@ -403,6 +403,191 @@ impl Default for CoordinateToolPreferences {
 }
 
 impl CoordinateToolPreferences {
+    /// Merge only edited fields into the latest preferences.
+    pub fn merge_draft(&mut self, baseline: &Self, draft: &Self) {
+        let current = self;
+        if draft.space != baseline.space {
+            current.space = draft.space;
+        }
+        if draft.hud_detail != baseline.hud_detail {
+            current.hud_detail = draft.hud_detail;
+        }
+        if draft.cursor_offset.x != baseline.cursor_offset.x {
+            current.cursor_offset.x = draft.cursor_offset.x;
+        }
+        if draft.cursor_offset.y != baseline.cursor_offset.y {
+            current.cursor_offset.y = draft.cursor_offset.y;
+        }
+        if draft.crosshair.color != baseline.crosshair.color {
+            current.crosshair.color = draft.crosshair.color;
+        }
+        if draft.crosshair.thickness != baseline.crosshair.thickness {
+            current.crosshair.thickness = draft.crosshair.thickness;
+        }
+        if draft.crosshair.arm_length != baseline.crosshair.arm_length {
+            current.crosshair.arm_length = draft.crosshair.arm_length;
+        }
+        if draft.crosshair.center_gap != baseline.crosshair.center_gap {
+            current.crosshair.center_gap = draft.crosshair.center_gap;
+        }
+        if draft.crosshair.opacity != baseline.crosshair.opacity {
+            current.crosshair.opacity = draft.crosshair.opacity;
+        }
+        if draft.crosshair.virtual_desktop_guides != baseline.crosshair.virtual_desktop_guides {
+            current.crosshair.virtual_desktop_guides = draft.crosshair.virtual_desktop_guides;
+        }
+        if draft.crosshair.high_contrast_outline != baseline.crosshair.high_contrast_outline {
+            current.crosshair.high_contrast_outline = draft.crosshair.high_contrast_outline;
+        }
+        if draft.halo.radius != baseline.halo.radius {
+            current.halo.radius = draft.halo.radius;
+        }
+        if draft.halo.inversion_strength != baseline.halo.inversion_strength {
+            current.halo.inversion_strength = draft.halo.inversion_strength;
+        }
+        if draft.halo.outline_enabled != baseline.halo.outline_enabled {
+            current.halo.outline_enabled = draft.halo.outline_enabled;
+        }
+        if draft.halo.outline_color != baseline.halo.outline_color {
+            current.halo.outline_color = draft.halo.outline_color;
+        }
+        if draft.halo.outline_thickness != baseline.halo.outline_thickness {
+            current.halo.outline_thickness = draft.halo.outline_thickness;
+        }
+        if draft.zoom.mode != baseline.zoom.mode {
+            current.zoom.mode = draft.zoom.mode;
+        }
+        if draft.zoom.zoom_factor != baseline.zoom.zoom_factor {
+            current.zoom.zoom_factor = draft.zoom.zoom_factor;
+        }
+        if draft.zoom.diameter != baseline.zoom.diameter {
+            current.zoom.diameter = draft.zoom.diameter;
+        }
+        if draft.zoom.destination_offset.x != baseline.zoom.destination_offset.x {
+            current.zoom.destination_offset.x = draft.zoom.destination_offset.x;
+        }
+        if draft.zoom.destination_offset.y != baseline.zoom.destination_offset.y {
+            current.zoom.destination_offset.y = draft.zoom.destination_offset.y;
+        }
+        if draft.zoom.outline_enabled != baseline.zoom.outline_enabled {
+            current.zoom.outline_enabled = draft.zoom.outline_enabled;
+        }
+        if draft.zoom.outline_color != baseline.zoom.outline_color {
+            current.zoom.outline_color = draft.zoom.outline_color;
+        }
+        if draft.zoom.outline_thickness != baseline.zoom.outline_thickness {
+            current.zoom.outline_thickness = draft.zoom.outline_thickness;
+        }
+        if draft.click.style != baseline.click.style {
+            current.click.style = draft.click.style;
+        }
+        if draft.click.color != baseline.click.color {
+            current.click.color = draft.click.color;
+        }
+        if draft.click.size_px != baseline.click.size_px {
+            current.click.size_px = draft.click.size_px;
+        }
+        if draft.click.opacity != baseline.click.opacity {
+            current.click.opacity = draft.click.opacity;
+        }
+        if draft.click.duration_ms != baseline.click.duration_ms {
+            current.click.duration_ms = draft.click.duration_ms;
+        }
+    }
+
+    /// Reject concurrent edits to the same field while preserving unrelated changes.
+    pub fn merge_draft_checked(&mut self, baseline: &Self, draft: &Self) -> Result<(), String> {
+        if draft.space != baseline.space && self.space != baseline.space && self.space != draft.space {
+            return Err("Coordinate preference changed elsewhere: space".into());
+        }
+        if draft.hud_detail != baseline.hud_detail && self.hud_detail != baseline.hud_detail && self.hud_detail != draft.hud_detail {
+            return Err("Coordinate preference changed elsewhere: hud_detail".into());
+        }
+        if draft.cursor_offset.x != baseline.cursor_offset.x && self.cursor_offset.x != baseline.cursor_offset.x && self.cursor_offset.x != draft.cursor_offset.x {
+            return Err("Coordinate preference changed elsewhere: cursor_offset.x".into());
+        }
+        if draft.cursor_offset.y != baseline.cursor_offset.y && self.cursor_offset.y != baseline.cursor_offset.y && self.cursor_offset.y != draft.cursor_offset.y {
+            return Err("Coordinate preference changed elsewhere: cursor_offset.y".into());
+        }
+        if draft.crosshair.color != baseline.crosshair.color && self.crosshair.color != baseline.crosshair.color && self.crosshair.color != draft.crosshair.color {
+            return Err("Coordinate preference changed elsewhere: crosshair.color".into());
+        }
+        if draft.crosshair.thickness != baseline.crosshair.thickness && self.crosshair.thickness != baseline.crosshair.thickness && self.crosshair.thickness != draft.crosshair.thickness {
+            return Err("Coordinate preference changed elsewhere: crosshair.thickness".into());
+        }
+        if draft.crosshair.arm_length != baseline.crosshair.arm_length && self.crosshair.arm_length != baseline.crosshair.arm_length && self.crosshair.arm_length != draft.crosshair.arm_length {
+            return Err("Coordinate preference changed elsewhere: crosshair.arm_length".into());
+        }
+        if draft.crosshair.center_gap != baseline.crosshair.center_gap && self.crosshair.center_gap != baseline.crosshair.center_gap && self.crosshair.center_gap != draft.crosshair.center_gap {
+            return Err("Coordinate preference changed elsewhere: crosshair.center_gap".into());
+        }
+        if draft.crosshair.opacity != baseline.crosshair.opacity && self.crosshair.opacity != baseline.crosshair.opacity && self.crosshair.opacity != draft.crosshair.opacity {
+            return Err("Coordinate preference changed elsewhere: crosshair.opacity".into());
+        }
+        if draft.crosshair.virtual_desktop_guides != baseline.crosshair.virtual_desktop_guides && self.crosshair.virtual_desktop_guides != baseline.crosshair.virtual_desktop_guides && self.crosshair.virtual_desktop_guides != draft.crosshair.virtual_desktop_guides {
+            return Err("Coordinate preference changed elsewhere: crosshair.virtual_desktop_guides".into());
+        }
+        if draft.crosshair.high_contrast_outline != baseline.crosshair.high_contrast_outline && self.crosshair.high_contrast_outline != baseline.crosshair.high_contrast_outline && self.crosshair.high_contrast_outline != draft.crosshair.high_contrast_outline {
+            return Err("Coordinate preference changed elsewhere: crosshair.high_contrast_outline".into());
+        }
+        if draft.halo.radius != baseline.halo.radius && self.halo.radius != baseline.halo.radius && self.halo.radius != draft.halo.radius {
+            return Err("Coordinate preference changed elsewhere: halo.radius".into());
+        }
+        if draft.halo.inversion_strength != baseline.halo.inversion_strength && self.halo.inversion_strength != baseline.halo.inversion_strength && self.halo.inversion_strength != draft.halo.inversion_strength {
+            return Err("Coordinate preference changed elsewhere: halo.inversion_strength".into());
+        }
+        if draft.halo.outline_enabled != baseline.halo.outline_enabled && self.halo.outline_enabled != baseline.halo.outline_enabled && self.halo.outline_enabled != draft.halo.outline_enabled {
+            return Err("Coordinate preference changed elsewhere: halo.outline_enabled".into());
+        }
+        if draft.halo.outline_color != baseline.halo.outline_color && self.halo.outline_color != baseline.halo.outline_color && self.halo.outline_color != draft.halo.outline_color {
+            return Err("Coordinate preference changed elsewhere: halo.outline_color".into());
+        }
+        if draft.halo.outline_thickness != baseline.halo.outline_thickness && self.halo.outline_thickness != baseline.halo.outline_thickness && self.halo.outline_thickness != draft.halo.outline_thickness {
+            return Err("Coordinate preference changed elsewhere: halo.outline_thickness".into());
+        }
+        if draft.zoom.mode != baseline.zoom.mode && self.zoom.mode != baseline.zoom.mode && self.zoom.mode != draft.zoom.mode {
+            return Err("Coordinate preference changed elsewhere: zoom.mode".into());
+        }
+        if draft.zoom.zoom_factor != baseline.zoom.zoom_factor && self.zoom.zoom_factor != baseline.zoom.zoom_factor && self.zoom.zoom_factor != draft.zoom.zoom_factor {
+            return Err("Coordinate preference changed elsewhere: zoom.zoom_factor".into());
+        }
+        if draft.zoom.diameter != baseline.zoom.diameter && self.zoom.diameter != baseline.zoom.diameter && self.zoom.diameter != draft.zoom.diameter {
+            return Err("Coordinate preference changed elsewhere: zoom.diameter".into());
+        }
+        if draft.zoom.destination_offset.x != baseline.zoom.destination_offset.x && self.zoom.destination_offset.x != baseline.zoom.destination_offset.x && self.zoom.destination_offset.x != draft.zoom.destination_offset.x {
+            return Err("Coordinate preference changed elsewhere: zoom.destination_offset.x".into());
+        }
+        if draft.zoom.destination_offset.y != baseline.zoom.destination_offset.y && self.zoom.destination_offset.y != baseline.zoom.destination_offset.y && self.zoom.destination_offset.y != draft.zoom.destination_offset.y {
+            return Err("Coordinate preference changed elsewhere: zoom.destination_offset.y".into());
+        }
+        if draft.zoom.outline_enabled != baseline.zoom.outline_enabled && self.zoom.outline_enabled != baseline.zoom.outline_enabled && self.zoom.outline_enabled != draft.zoom.outline_enabled {
+            return Err("Coordinate preference changed elsewhere: zoom.outline_enabled".into());
+        }
+        if draft.zoom.outline_color != baseline.zoom.outline_color && self.zoom.outline_color != baseline.zoom.outline_color && self.zoom.outline_color != draft.zoom.outline_color {
+            return Err("Coordinate preference changed elsewhere: zoom.outline_color".into());
+        }
+        if draft.zoom.outline_thickness != baseline.zoom.outline_thickness && self.zoom.outline_thickness != baseline.zoom.outline_thickness && self.zoom.outline_thickness != draft.zoom.outline_thickness {
+            return Err("Coordinate preference changed elsewhere: zoom.outline_thickness".into());
+        }
+        if draft.click.style != baseline.click.style && self.click.style != baseline.click.style && self.click.style != draft.click.style {
+            return Err("Coordinate preference changed elsewhere: click.style".into());
+        }
+        if draft.click.color != baseline.click.color && self.click.color != baseline.click.color && self.click.color != draft.click.color {
+            return Err("Coordinate preference changed elsewhere: click.color".into());
+        }
+        if draft.click.size_px != baseline.click.size_px && self.click.size_px != baseline.click.size_px && self.click.size_px != draft.click.size_px {
+            return Err("Coordinate preference changed elsewhere: click.size_px".into());
+        }
+        if draft.click.opacity != baseline.click.opacity && self.click.opacity != baseline.click.opacity && self.click.opacity != draft.click.opacity {
+            return Err("Coordinate preference changed elsewhere: click.opacity".into());
+        }
+        if draft.click.duration_ms != baseline.click.duration_ms && self.click.duration_ms != baseline.click.duration_ms && self.click.duration_ms != draft.click.duration_ms {
+            return Err("Coordinate preference changed elsewhere: click.duration_ms".into());
+        }
+        self.merge_draft(baseline, draft);
+        Ok(())
+    }
+
     pub fn normalized(mut self) -> Self {
         self.cursor_offset.x = self.cursor_offset.x.clamp(-512, 512);
         self.cursor_offset.y = self.cursor_offset.y.clamp(-512, 512);

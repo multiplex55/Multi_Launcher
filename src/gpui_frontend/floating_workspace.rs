@@ -26,6 +26,7 @@ pub(super) enum FloatingWindowKey {
     ImageCompare,
     Brightness,
     Volume,
+    MouseSettings,
     CpuList,
     DataHealth,
     QuickNotes(QuickNotesWindowId),

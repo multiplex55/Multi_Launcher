@@ -1853,6 +1853,7 @@ fn floating_owner_has_focus(
         mkmacro::FLOATING_KEY => root.mkmacro.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search_preview::FLOATING_KEY => root.attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::MouseSettings => root.mouse_settings.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::PinboardList | floating_workspace::FloatingWindowKey::NotificationInbox => false,
         floating_workspace::FloatingWindowKey::ScreenshotEditor(_) | image_crop::KEY => false,
         qr_generator::FLOATING_KEY => root.qr_generator_view.as_ref()
