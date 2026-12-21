@@ -584,3 +584,7 @@ Keys Search checks original foreground handback and input authority. Layout adds
 ## G03/G06/G24 Data Health and Virtual Desktop search
 
 Data Backup uses serialized acknowledgement and refresh. Data Folder and Virtual Desktop search use checked current source authority. Virtual Desktop create, close, rename, windows, launch and bind remain open. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#data-health-and-virtual-desktop-search)
+
+## Process Kill and System Search
+
+Stock process and system actions use checked one-shot effect ownership. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#process-kill-and-system-search)

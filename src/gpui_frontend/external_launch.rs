@@ -855,6 +855,8 @@ pub(super) enum RunCommand {
     },
     VirtualDesktop { authority: super::virtual_desktop_search::Authority, guard: OmniGuard, switched: Arc<AtomicBool> },
     ProcessSwitch { delivery: ProcessDelivery, guard: OmniGuard },
+    SystemSearch { command: multi_launcher::commands::SystemCommand, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64> },
+    ProcessKill { authority: super::process_search::KillAuthority, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64> },
     GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
     GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
     TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
@@ -1180,6 +1182,7 @@ struct Pending {
     permit: EffectPermit,
     window_catalog: bool,
     process_switch: bool,
+    process_kill: bool,
     virtual_desktop_effect: bool,
     keys_effect: bool,
     media_effect: bool,
@@ -1320,7 +1323,7 @@ impl ExternalLaunch {
     }
 
     pub(super) fn retire_process_if_blocked(&self, blocked: bool) {
-        if let Some(pending) = &self.pending && (pending.process_switch || pending.virtual_desktop_effect || pending.keys_effect || pending.media_effect || pending.task_manager_effect || pending.provider_copy) && blocked {
+        if let Some(pending) = &self.pending && (pending.process_switch || pending.process_kill || pending.virtual_desktop_effect || pending.keys_effect || pending.media_effect || pending.task_manager_effect || pending.provider_copy) && blocked {
             if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
             if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
         }
@@ -1400,6 +1403,7 @@ impl ExternalLaunch {
             permit,
             window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..)),
             process_switch: matches!(&request.command, RunCommand::ProcessSwitch { .. }),
+            process_kill: matches!(&request.command, RunCommand::ProcessKill { .. } | RunCommand::SystemSearch { .. }),
             virtual_desktop_effect: matches!(&request.command, RunCommand::VirtualDesktop { .. }),
             keys_effect: matches!(&request.command, RunCommand::KeysSearch { .. }),
             media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), task_manager_effect: matches!(&request.command, RunCommand::TaskManagerSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }),
@@ -1410,12 +1414,12 @@ impl ExternalLaunch {
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
             omni_lease: match &request.command {
                 RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
-                RunCommand::VirtualDesktop { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+                RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
             query_retire_lease: matches!(&request.command,
                 RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
-                | RunCommand::VirtualDesktop { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+                | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::KeysSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1940,6 +1944,31 @@ fn execute_request(
     copy: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> Result<CommandOutcome, CommandError> {
     match &request.command {
+        RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } => {
+            let current = || guard.current() && !super::system_search::visibility_pending(&guard.visibility)
+                && generation_signal.load(Ordering::Acquire) == *generation
+                && activation_signal.load(Ordering::Acquire) == *activation_epoch;
+            let effect = if super::system_search::current_row(&request.query, &request.action, None, None).as_ref() == Some(command) {
+                super::system_search::execute(command, || guard.effect_current() && current())
+            } else { Err(anyhow::anyhow!("System action changed")) };
+            CommandBus.complete_checked_system_action(&request.action, request.source,
+                multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run, refocus: true }, effect)
+        }
+        RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } => {
+            use multi_launcher::commands::{Command, SystemCommand};
+            if !matches!(multi_launcher::commands::parse_action(&request.action),
+                Ok(Command::System(SystemCommand::ProcessKill(pid))) if pid == authority.pid()) {
+                return Err(CommandError::new("processes", "Invalid process kill"));
+            }
+            let effect = authority.execute(&|| guard.current() && generation_signal.load(Ordering::Acquire) == *generation
+                && activation_signal.load(Ordering::Acquire) == *activation_epoch, &|| guard.effect_current());
+            CommandBus.complete_checked_process_kill(authority.pid(), &request.action, request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run, refocus: true,
+                }, effect.map_err(anyhow::Error::msg))
+        }
         RunCommand::VirtualDesktop { authority, guard, switched } => {
             if !authority.matches_action(&request.action) {
                 return Err(CommandError::new("virtual_desktop", "Invalid Virtual Desktop action"));
@@ -2613,7 +2642,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-            RunCommand::VirtualDesktop { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
+            RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -2726,6 +2755,46 @@ impl RootWindow {
     }
 
     #[cfg(windows)]
+    #[cfg(windows)]
+    pub(super) fn start_checked_system(&mut self, action: Action, command: multi_launcher::commands::SystemCommand,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack())
+            || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || super::system_search::current_row(&query, &action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()).as_ref() != Some(&command) { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.root_visibility.is_current_visible_revision(revision, native) || self.root_visibility.has_current_visibility_request() { return; }
+        let activation_epoch = self.claim_search_command_epoch();
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision, native, admission: self.restart_admission.clone() };
+        let request = RunCommand::SystemSearch { command, guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), activation_epoch, activation_signal: self.search_command_epoch_signal.clone() };
+        self.start_run(action, request, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_checked_process_kill(
+        &mut self, action: Action, authority: super::process_search::KillAuthority, query: String,
+        source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !authority.live()
+            || !matches!(source, ActivationSource::Click | ActivationSource::Enter) { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let activation_epoch = self.claim_search_command_epoch();
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision, native, admission: self.restart_admission.clone() };
+        let command = RunCommand::ProcessKill { authority, guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), activation_epoch,
+            activation_signal: self.search_command_epoch_signal.clone() };
+        self.start_run(action, command, query, source, None, window, cx);
+    }
+
     pub(super) fn start_checked_process_switch(
         &mut self, action: Action, authority: super::process_search::Authority, query: String,
         source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
@@ -4097,6 +4166,25 @@ impl RootWindow {
             }
         }
         self.bind_dashboard_snippet_query(ticket, &request, window, cx);
+        if let RunCommand::ProcessKill { guard, .. } | RunCommand::SystemSearch { guard, .. } = &request.command {
+            if let Some(focus) = window.focused(cx) {
+                let gate = guard.effect_gate.clone();
+                let lease = guard.lease.clone();
+                let blur = cx.on_blur(&focus, window, move |_, _, _| {
+                    gate.revoke_pending(); lease.store(false, Ordering::Release);
+                });
+                let gate = guard.effect_gate.clone();
+                let lease = guard.lease.clone();
+                let activation = cx.observe_window_activation(window, move |_, window, _| {
+                    if !window.is_window_active() { gate.revoke_pending(); lease.store(false, Ordering::Release); }
+                });
+                if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                    pending.focus_guard = Some(gpui_kit::Subscription::join(blur, activation));
+                }
+            } else {
+                guard.effect_gate.revoke_pending(); guard.lease.store(false, Ordering::Release);
+            }
+        }
         if let RunCommand::VirtualDesktop { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let gate = guard.effect_gate.clone();
@@ -4151,7 +4239,7 @@ impl RootWindow {
             }
         }
         if let RunCommand::TimerSearchMutation { guard, .. }
-        | RunCommand::VirtualDesktop { guard, .. } | RunCommand::ProcessSwitch { guard, .. }
+        | RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. }
         | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. }
         | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } = &request.command
         {
@@ -4211,7 +4299,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+        if matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -4220,6 +4308,21 @@ impl RootWindow {
                         .is_some_and(|pending| {
                             let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
                             let guard_current = match &request.command {
+                                RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+                                    guard.current() && !super::system_search::visibility_pending(&guard.visibility) && root.native_window == Some(guard.native)
+                                    && generation_signal.load(Ordering::Acquire) == *generation && activation_signal.load(Ordering::Acquire) == *activation_epoch
+                                    && root.plugin_membership_pending.is_none() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !root.root_menu_or_dialog_open(&window.context_stack())
+                                    && super::system_search::current_row(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()).as_ref() == Some(command),
+                                RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+                                    guard.current() && authority.live() && root.native_window == Some(guard.native)
+                                    && generation_signal.load(Ordering::Acquire) == *generation
+                                    && activation_signal.load(Ordering::Acquire) == *activation_epoch
+                                    && root.plugin_membership_pending.is_none()
+                                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !root.root_menu_or_dialog_open(&window.context_stack())
+                                    && root.search_catalog.providers.processes.kill_identity(&request.query, &request.action,
+                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()).is_some(),
                                 RunCommand::VirtualDesktop { authority, guard, .. } => guard.current()
                                     && root.native_window == Some(guard.native) && authority.live()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
@@ -4375,7 +4478,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::VirtualDesktop { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -4521,6 +4624,16 @@ impl RootWindow {
                     && current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity)
                     && !window.has_active_dialog(cx) && !window.has_active_prompt());
         let switch_current = match &receipt.request.command {
+            RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+                guard.current() && !super::system_search::visibility_pending(&guard.visibility)
+                    && self.native_window == Some(guard.native) && generation_signal.load(Ordering::Acquire) == *generation
+                    && activation_signal.load(Ordering::Acquire) == *activation_epoch && self.plugin_membership_pending.is_none()
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && super::system_search::current_row(&receipt.request.query, &receipt.request.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()).as_ref() == Some(command),
+            RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+                authority.live() && guard.current() && generation_signal.load(Ordering::Acquire) == *generation
+                    && activation_signal.load(Ordering::Acquire) == *activation_epoch
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::VirtualDesktop { authority, guard, switched } => authority.live()
                 && (desktop_handoff || (guard.current() && window.is_window_active()))
                 && (receipt.result.outcome.is_err() || !guard.effect_gate.is_entered() || switched.load(Ordering::Acquire)),
@@ -5261,7 +5374,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "media".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: true, task_manager_effect: false, provider_copy: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: true, task_manager_effect: false, provider_copy: false,
             clipboard_effect: false, clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -5291,7 +5404,7 @@ mod tests {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "vd next".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: true,
-            process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false,
+            process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false,
             provider_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
             query_guard: None, snippet_effect: false, omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()),
             omni_category_effect: false, query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -5312,7 +5425,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "ps".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: true, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: true, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -5547,7 +5660,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
@@ -5571,7 +5684,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
@@ -5600,7 +5713,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -5632,7 +5745,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
             query_retire_lease: false, shell_handoff: true, history_effect: true,
@@ -5673,7 +5786,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });

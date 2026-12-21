@@ -1,9 +1,32 @@
 //! Process search shares the bounded system-data refresh worker. Only a
-//! snapshot-backed Switch row with a known creation time can be dispatched.
+//! snapshot-backed row with a known creation time can be dispatched.
 use super::*;
 use multi_launcher::common::query::split_action_filters;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::processes::{ProcessIdentity, ProcessesPlugin};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone)]
+pub(super) struct KillAuthority {
+    identity: ProcessIdentity,
+    epoch: Arc<AtomicU64>,
+    revision: u64,
+    claimed: Arc<AtomicBool>,
+}
+
+impl KillAuthority {
+    pub(super) fn pid(&self) -> u32 { self.identity.pid() }
+    pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision }
+    pub(super) fn execute(&self, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool) -> Result<(), String> {
+        self.execute_with(current, |current| self.identity.terminate_checked(current, claim))
+    }
+    fn execute_with(&self, current: &dyn Fn() -> bool, effect: impl FnOnce(&dyn Fn() -> bool) -> Result<(), String>) -> Result<(), String> {
+        if !self.live() || !current() || self.claimed.swap(true, Ordering::AcqRel) {
+            return Err("Process request was superseded".into());
+        }
+        effect(&|| self.live() && current())
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Authority {
@@ -86,7 +109,21 @@ impl Owner {
     }
 
     pub(super) fn current(&self, query: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
-        self.identity(query, row, enabled, caps).is_some()
+        self.identity(query, row, enabled, caps).is_some() || self.kill_identity(query, row, enabled, caps).is_some()
+    }
+
+    pub(super) fn kill_identity(&self, query: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<KillAuthority> {
+        let effective = split_action_filters(query).0;
+        if !eligible(query, enabled, caps) || !self.shutdown.provider.lock().ok()?.is_some() { return None; }
+        let projection = self.projected.lock().ok()?;
+        let (projected, rows) = projection.as_ref()?;
+        if projected != &effective { return None; }
+        let mut matches = rows.iter().filter(|(action, _)| action == row);
+        let identity = matches.next()?.1?;
+        if matches.next().is_some() || !matches!(parse_action(row),
+            Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessKill(pid))) if pid == identity.pid()) { return None; }
+        Some(KillAuthority { identity, epoch: self.shutdown.epoch.clone(), revision: self.shutdown.epoch.load(Ordering::Acquire),
+            claimed: Arc::new(AtomicBool::new(false)) })
     }
 
     fn accepts_wake(&self, signal: &Arc<HashWakeSignal>, query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -152,6 +189,28 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn kill_requires_exact_known_identity_and_is_single_use() {
+        use std::sync::atomic::AtomicUsize;
+        let owner = Owner::default();
+        let row = Action { label: "Kill sample.exe".into(), desc: "PID 42".into(), action: "process:kill:42".into(), args: None };
+        let identity = ProcessIdentity::from_snapshot(42, 123).unwrap();
+        *owner.projected.lock().unwrap() = Some(("psk sample".into(), vec![(row.clone(), Some(identity))]));
+        assert!(owner.identity("psk sample", &row, None, None).is_none());
+        assert!(owner.kill_identity("psk sample", &row, Some(&HashSet::new()), None).is_none());
+        let authority = owner.kill_identity("psk sample", &row, None, None).unwrap();
+        let effects = AtomicUsize::new(0);
+        assert!(authority.execute_with(&|| true, |_| { effects.fetch_add(1, Ordering::AcqRel); Err("failed".into()) }).is_err());
+        assert!(authority.execute_with(&|| true, |_| { effects.fetch_add(1, Ordering::AcqRel); Ok(()) }).is_err());
+        assert_eq!(effects.load(Ordering::Acquire), 1);
+        let authority = owner.kill_identity("psk sample", &row, None, None).unwrap();
+        assert!(authority.execute_with(&|| false, |_| panic!("blocked")).is_err());
+        owner.retire();
+        assert!(authority.execute_with(&|| true, |_| panic!("retired")).is_err());
+        *owner.projected.lock().unwrap() = Some(("psk sample".into(), vec![(row.clone(), None)]));
+        assert!(owner.kill_identity("psk sample", &row, None, None).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn unknown_birth_and_revoked_projection_never_authorize_a_switch() {

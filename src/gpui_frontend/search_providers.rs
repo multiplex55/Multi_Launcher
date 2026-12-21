@@ -1289,6 +1289,7 @@ impl InstalledLauncherProviders {
             "volume" => return Ok(Plugin::search(&multi_launcher::plugins::volume::VolumeDialogPlugin, query)),
             "ocr" => return Ok(Plugin::search(&multi_launcher::plugins::ocr::OcrPlugin, query)),
             "data" => return Ok(Plugin::search(&super::data_health_host::HealthProvider, query)),
+            "system" => return Ok(Plugin::search(&super::system_search::Provider, query)),
             _ => {}
         }
         if name == "random" && !query.trim().eq_ignore_ascii_case("password") {
@@ -1768,6 +1769,7 @@ impl InstalledLauncherProviders {
             Some(&multi_launcher::plugins::brightness::BrightnessPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::volume::VolumeDialogPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&super::data_health_host::HealthProvider as &dyn multi_launcher::plugin::Plugin),
+            Some(&super::system_search::Provider as &dyn multi_launcher::plugin::Plugin),
             Some(&self.unit_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.base_convert as &dyn multi_launcher::plugin::Plugin),
             Some(&self.convert_panel as &dyn multi_launcher::plugin::Plugin),

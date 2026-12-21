@@ -200,6 +200,7 @@ mod jump_mode;
 mod search_providers;
 mod sysinfo_search;
 mod process_search;
+mod system_search;
 mod network_search;
 mod layout_preview;
 pub(crate) mod root_placement;
@@ -15008,7 +15009,22 @@ impl RootWindow {
             }
             return;
         }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "system") {
+            if let Some(command) = system_search::current_activation(origin, source, &query, &result,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                #[cfg(windows)]
+                self.start_checked_system(result.action, command, query, source, window, cx);
+            }
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "processes") {
+            if let Some(authority) = self.search_catalog.providers.processes.kill_identity(
+                &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                #[cfg(windows)]
+                self.start_checked_process_kill(result.action, authority, query, source, window, cx);
+                return;
+            }
             if let Some(authority) = self.search_catalog.providers.processes.identity(
                 &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {

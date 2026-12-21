@@ -6109,3 +6109,11 @@ Layout filtered List routes to Load with exact snapshots. Remove checks under th
 Run d86bf348-9406-48ea-b4cd-2cb002331497 passed 176/176, 11768 skipped. Build 6m48s, tests 11.947s, exit 0. Log gpui-data-health-virtual-desktop-verification-fix.log. E0502 in plugin_editor.rs was corrected by dropping the iterator.
 
 Explicit backup serializes snapshot acknowledgement and refresh. Data Folder checks the exact stock row before activation. Virtual Desktop list, current, next, previous and switch use bounded ordered GUID snapshots and guarded effects in the same COM session. Diagnostic rows remain nonexecutable. Tests cover modal revocation and drift. Create, close, rename, windows, launch and bind remain pending. Native and formal acceptance remain pending.
+
+## Process Kill and System Search
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(process_search) | test(plugins::processes) | test(process_kill) | test(system_search) | test(plugins::system) | test(external_launch)'`
+
+Run 5d2e13ce-6b5d-4c4e-a388-6a9d351f8a97 passed 75/75, 11873 skipped. Build 7m08s, tests 4.399s, exit 0. Log gpui-process-system-search-verification-test-attr.log. Fully qualifying the core test marker corrected recursive attribute expansion.
+
+Stock ps, psk and pss rows use same-handle birth validation and termination with RAII and no PID fallback. System sys shutdown, reboot, lock and logoff use guarded one-shot effects. Source, membership, modal, visibility and epoch checks preserve stock completion. Stock confirmation excludes these actions. Tests use fake effects. Native and formal acceptance remain pending.

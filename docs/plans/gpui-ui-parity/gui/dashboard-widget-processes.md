@@ -11,3 +11,5 @@ Select `cached_process_results_preserve_modes_and_filtering`, `requests_arriving
 Native and GPUI remain pending.
 
 Process search uses shared runtime and checked native identity for activation. Processes picker async ownership remains open. [Verification](../VALIDATION_LOG.md#radial-cell-media-and-process-search)
+
+Process Kill checks birth on the same native handle before termination. [Verification](../VALIDATION_LOG.md#process-kill-and-system-search)

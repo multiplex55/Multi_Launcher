@@ -8,7 +8,7 @@ pub struct ProcessesPlugin {
     _runtime: Option<SystemDataRuntime>,
 }
 
-/// Identity of the process represented by a stock Switch search result.
+/// Identity of the process represented by a stock process search result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pid: u32,
@@ -16,6 +16,10 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
+    pub fn from_snapshot(pid: u32, birth: u64) -> Option<Self> {
+        (pid != 0 && birth != 0).then_some(Self { pid, birth })
+    }
+
     pub fn pid(self) -> u32 { self.pid }
 
     pub fn is_current(self) -> bool {
@@ -24,6 +28,51 @@ impl ProcessIdentity {
 
     fn matches_birth(self, observed: Option<u64>) -> bool {
         self.pid != 0 && self.birth != 0 && observed == Some(self.birth)
+    }
+
+    /// Terminate only the process represented by this identity. The same
+    /// handle supplies the creation time and receives the termination request.
+    pub fn terminate_checked(self, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+            use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+            struct ProcessHandle(HANDLE);
+            impl Drop for ProcessHandle {
+                fn drop(&mut self) {
+                    // The handle is uniquely owned after a successful OpenProcess.
+                    let _ = unsafe { CloseHandle(self.0) };
+                }
+            }
+            self.terminate_with(current, claim,
+                || unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, self.pid) }
+                    .map(ProcessHandle).map_err(|e| format!("Could not open process {}: {e}", self.pid)),
+                |handle| {
+                    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
+                        .map_err(|e| format!("Could not verify process creation time: {e}"))?;
+                    if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 { return Err("Process has exited".into()); }
+                    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+                },
+                |handle| unsafe { TerminateProcess(handle.0, 1) }.map_err(|e| format!("Could not terminate process {}: {e}", self.pid)),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (current, claim);
+            Err("Process termination is available only on Windows".into())
+        }
+    }
+
+    fn terminate_with<H>(self, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+        open: impl FnOnce() -> Result<H, String>, birth: impl FnOnce(&H) -> Result<u64, String>,
+        terminate: impl FnOnce(&H) -> Result<(), String>) -> Result<(), String> {
+        if self.pid == 0 || self.birth == 0 || !current() { return Err("Process request was superseded".into()); }
+        let handle = open()?;
+        if !self.matches_birth(Some(birth(&handle)?)) || !current() || !claim() || !current() {
+            return Err("Process identity or request changed".into());
+        }
+        terminate(&handle)
     }
 
     /// Find the first visible unowned window for this exact process, as the
@@ -71,10 +120,11 @@ impl ProcessesPlugin {
         snapshot.processes.iter()
             .filter(|process| filter.is_empty() || process.name.to_lowercase().contains(&filter))
             .flat_map(|process| {
-                let identity = process.birth.map(|birth| ProcessIdentity { pid: process.pid, birth });
+                let identity = process.birth.and_then(|birth| ProcessIdentity::from_snapshot(process.pid, birth));
                 let actions = actions_from_processes(mode, "", [(process.name.clone(), process.pid)]);
                 actions.into_iter().map(move |action| {
-                    let identity = action.action.starts_with("process:switch:").then_some(identity).flatten();
+                    let identity = (action.action.starts_with("process:switch:") || action.action.starts_with("process:kill:"))
+                        .then_some(identity).flatten();
                     (action, identity)
                 })
             }).collect()
@@ -245,6 +295,8 @@ mod tests {
         let both = plugin.search("ps alpha");
         assert_eq!(both.len(), 2);
         assert!(both.iter().all(|action| action.desc == "PID 7"));
+        assert_eq!(both.iter().map(|action| action.action.as_str()).collect::<Vec<_>>(),
+            ["process:switch:7", "process:kill:7"]);
 
         let kill = plugin.search("psk beta");
         assert_eq!(kill.len(), 1);
@@ -274,9 +326,32 @@ mod tests {
         }));
         let rows = plugin.search_with_identity("ps ");
         assert_eq!(rows[0].1, Some(ProcessIdentity { pid: 7, birth: 123 }));
-        assert!(rows[1].1.is_none());
+        assert_eq!(rows[1].1, Some(ProcessIdentity { pid: 7, birth: 123 }));
         assert!(rows[2].1.is_none());
         assert!(rows[3].1.is_none());
-        assert!(plugin.search_with_identity("psk alpha").iter().all(|(_, id)| id.is_none()));
+        assert_eq!(plugin.search_with_identity("psk alpha")[0].1, Some(ProcessIdentity { pid: 7, birth: 123 }));
+    }
+
+    #[test]
+    fn terminate_checks_and_closes_the_same_handle() {
+        use std::cell::Cell;
+        struct Handle<'a>(&'a Cell<u32>);
+        impl Drop for Handle<'_> { fn drop(&mut self) { self.0.set(self.0.get() + 1); } }
+        let identity = ProcessIdentity { pid: 42, birth: 123 };
+        let closed = Cell::new(0);
+        let effects = Cell::new(0);
+        for birth in [124, 123] {
+            let result = identity.terminate_with(&|| true, &|| true, || Ok(Handle(&closed)),
+                |_| Ok(birth), |_| { effects.set(effects.get() + 1); Err("termination failed".into()) });
+            assert!(result.is_err());
+        }
+        assert_eq!(closed.get(), 2);
+        assert_eq!(effects.get(), 1);
+        assert!(identity.terminate_with(&|| false, &|| true, || Ok(Handle(&closed)),
+            |_| Ok(123), |_| panic!("revoked" )).is_err());
+        assert_eq!(closed.get(), 2);
+        assert!(identity.terminate_with(&|| true, &|| false, || Ok(Handle(&closed)),
+            |_| Ok(123), |_| panic!("unclaimed")).is_err());
+        assert_eq!(closed.get(), 3);
     }
 }

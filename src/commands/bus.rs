@@ -34,6 +34,32 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Complete one admitted stock System search action.
+    pub fn complete_checked_system_action(&self, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin;
+        let Ok(command @ Command::System(super::SystemCommand::Shutdown | super::SystemCommand::Reboot | super::SystemCommand::Lock | super::SystemCommand::Logoff)) = super::parse_action(action) else {
+            return Err(CommandError::new("system", "Invalid checked System action"));
+        };
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || !crate::plugins::system::SystemPlugin.search("sys").contains(action) {
+            return Err(CommandError::new("system", "Invalid checked System action"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
+    pub fn complete_checked_process_kill(
+        &self, pid: u32, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let command = Command::System(super::SystemCommand::ProcessKill(pid));
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || super::parse_action(action).ok() != Some(command.clone()) {
+            return Err(CommandError::new("processes", "Invalid checked Process Kill action"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
     /// Settle a snapshot-checked Virtual Desktop search action with launcher policy.
     pub fn complete_checked_virtual_desktop_action(
         &self, action: &Action, source: ActivationSource, preferences: LauncherRunPreferences,
@@ -755,6 +781,20 @@ impl CommandBus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_system_action_rejects_forgery_and_failed_effects() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::commands::ActivationSource;
+        use crate::plugin::Plugin;
+        let action = crate::plugins::system::SystemPlugin.search("sys lock").remove(0);
+        let preferences = LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: true };
+        assert!(CommandBus.complete_checked_system_action(&action, ActivationSource::Enter, preferences, Ok(())).is_ok());
+        assert!(CommandBus.complete_checked_system_action(&action, ActivationSource::Enter, preferences, Err(anyhow::anyhow!("fixture failure"))).is_err());
+        assert!(CommandBus.complete_checked_system_action(&action, ActivationSource::Gesture, preferences, Ok(())).is_err());
+        let mut forged = action.clone();
+        forged.label.push('!');
+        assert!(CommandBus.complete_checked_system_action(&forged, ActivationSource::Click, preferences, Ok(())).is_err());
+    }
     #[test]
     fn data_folder_checked_completion_preserves_stock_policies() {
         use super::{CommandBus, LauncherRunPreferences};
