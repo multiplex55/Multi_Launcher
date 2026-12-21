@@ -16,6 +16,9 @@ pub(super) enum Target {
     Mouse(&'static str),
     DashboardEditor,
     LauncherHotkey,
+    QuitHotkey,
+    HelpHotkey,
+    RecordingStopHotkey,
     PasteSequences,
     OmniCategories,
     Autocomplete,
@@ -124,6 +127,9 @@ impl Target {
             "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
+            ids::HOTKEY_QUIT_ENABLED | ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey,
+            ids::HOTKEY_HELP_ENABLED | ids::HOTKEY_HELP_VALUE => Self::HelpHotkey,
+            ids::HOTKEY_RECORDING_STOP_ENABLED | ids::HOTKEY_RECORDING_STOP_VALUE => Self::RecordingStopHotkey,
             ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
             "plugin.omni_search.included_categories" => Self::OmniCategories,
             ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
@@ -251,7 +257,7 @@ impl Target {
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
             | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
             | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
-            Self::LauncherHotkey => Some(MainSection::Hotkeys),
+            Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
             Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
@@ -1020,7 +1026,13 @@ impl NavigationDelivery {
             let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) else { return false; };
             let focused = match section {
                 MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
-                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                    let shortcut = match self.target {
+                        Target::QuitHotkey => Some(multi_launcher::settings::StockShortcut::Quit),
+                        Target::HelpHotkey => Some(multi_launcher::settings::StockShortcut::QuickHelp),
+                        Target::RecordingStopHotkey => Some(multi_launcher::settings::StockShortcut::RecordingStop),
+                        _ => None,
+                    };
+                    view.update(cx, |view, cx| view.select_stock(shortcut, true, cx) && view.focus_control(window, cx))
                 }),
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))

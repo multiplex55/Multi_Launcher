@@ -1145,6 +1145,8 @@ fn route_escape_event(
 
 #[derive(Clone, Debug)]
 pub struct ServiceNotice {
+    /// Configuration generation observed when the native related edge was captured.
+    pub related_generation: Option<u64>,
     pub recovery: Option<crate::screen_draw::ScreenDrawRecoveryAdmission>,
     pub intents: Vec<InvocationIntent>,
     pub error: Option<String>,
@@ -1168,6 +1170,7 @@ impl ServiceNotice {
 impl From<AdapterOutcome> for ServiceNotice {
     fn from(outcome: AdapterOutcome) -> Self {
         Self {
+            related_generation: None,
             recovery: outcome.recovery,
             intents: outcome.intents,
             error: None,
@@ -1526,6 +1529,18 @@ impl LauncherInvocationService {
         routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
         route_generation: u64,
     ) -> Result<Self, InvocationStartError> {
+        Self::start_with_stock_and_playback_checked(config, Vec::new(), owner, wake, None, routes, route_generation)
+    }
+
+    pub fn start_with_stock_and_playback_checked(
+        config: InvocationConfig,
+        related: Vec<RelatedBinding>,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+        recording_stop_bridge: Option<std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>>,
+        routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
+        route_generation: u64,
+    ) -> Result<Self, InvocationStartError> {
         let reducer = playback_shortcuts::PlaybackShortcutReducer::new(routes, |_| false)
             .map_err(|error| InvocationStartError::Unavailable(error.into()))?;
         let bridge = std::sync::Arc::new(playback_shortcuts::PlaybackShortcutBridge::new(
@@ -1540,7 +1555,16 @@ impl LauncherInvocationService {
             },
             replacement: None,
         };
-        Self::start_inner(config, Vec::new(), owner, wake, None, Some(hook))
+        Self::start_inner(config, related, owner, wake, recording_stop_bridge, Some(hook))
+    }
+
+    pub fn start_with_stock_checked(
+        config: InvocationConfig, related: Vec<RelatedBinding>,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+        recording_stop_bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
+    ) -> Result<Self, InvocationStartError> {
+        Self::start_inner(config, related, owner, wake, Some(recording_stop_bridge), None)
     }
 
     pub fn playback_shortcuts(&self) -> Option<std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>> {
@@ -2051,6 +2075,7 @@ mod native_service {
         let Some(state) = guard.as_mut() else { return };
         let intents = cancel_lifecycle(state, reason);
         let _ = state.notices.send(ServiceNotice {
+            related_generation: None,
             recovery: None,
             intents,
             error: None,
@@ -2244,6 +2269,7 @@ mod native_service {
                         .expect("matched direct ownership")
                         .id;
                     let _ = state.notices.send(ServiceNotice {
+                        related_generation: None,
                         recovery: None,
                         intents: vec![InvocationIntent::TriggerReleased { id }],
                         error: None,
@@ -2265,6 +2291,7 @@ mod native_service {
                     let id = state.item_owned.take().expect("matched item ownership").id;
                     let consume = std::mem::take(&mut state.item_primary_suppressed);
                     let _ = state.notices.send(ServiceNotice {
+                        related_generation: None,
                         recovery: None,
                         intents: vec![InvocationIntent::TriggerReleased { id }],
                         error: None,
@@ -2353,6 +2380,7 @@ mod native_service {
                     );
                     if let Some(generation) = recording_stop_generation {
                         let _ = state.notices.send(ServiceNotice {
+                            related_generation: Some(state.adapter.config().generation),
                             recovery: None,
                             intents: Vec::new(),
                             error: None,
@@ -2396,6 +2424,7 @@ mod native_service {
                         }
                         let _ = update_timers(state, &intents);
                         let _ = state.notices.send(ServiceNotice {
+                            related_generation: Some(state.adapter.config().generation),
                             recovery,
                             intents,
                             error: None,
@@ -2451,6 +2480,7 @@ mod native_service {
                     };
                     let consume = matched.consume_current;
                     let _ = state.notices.send(ServiceNotice {
+                        related_generation: None,
                         recovery: None,
                         intents: vec![InvocationIntent::ActivateItem {
                             id,
@@ -2516,6 +2546,7 @@ mod native_service {
                     state.shutdown_requested = true;
                     let cancel = cancel_lifecycle(state, LifecycleCancellation::HookFailure);
                     let _ = state.notices.send(ServiceNotice {
+                        related_generation: None,
                         recovery: None,
                         intents: cancel,
                         error: Some(error),
@@ -2864,6 +2895,7 @@ mod native_service {
                                         );
                                         let _ = update_timers(state, &intents);
                                         let _ = state.notices.send(ServiceNotice {
+                                            related_generation: None,
                                             recovery: None,
                                             intents,
                                             error: None,
@@ -2893,6 +2925,7 @@ mod native_service {
                                                 state.item_recognizer.clear();
                                                 let _ = update_timers(state, &intents);
                                                 let _ = state.notices.send(ServiceNotice {
+                                                    related_generation: None,
                                                     recovery: None,
                                                     intents,
                                                     error: None,
@@ -2914,6 +2947,7 @@ mod native_service {
                                                     policy_acknowledgement.send(Err(error.clone()));
                                                 let _ = acknowledgement.send(Err(error.clone()));
                                                 let _ = state.notices.send(ServiceNotice {
+                                                    related_generation: None,
                                                     recovery: None,
                                                     intents: vec![],
                                                     error: Some(error),
@@ -2927,6 +2961,7 @@ mod native_service {
                                     ServiceCommand::Cancel(reason) => {
                                         let intents = cancel_lifecycle(state, reason);
                                         let _ = state.notices.send(ServiceNotice {
+                                            related_generation: None,
                                             recovery: None,
                                             intents,
                                             error: None,
@@ -2955,6 +2990,7 @@ mod native_service {
                                         let intents = state.adapter.set_exclusive(active);
                                         let _ = update_timers(state, &intents);
                                         let _ = state.notices.send(ServiceNotice {
+                                            related_generation: None,
                                             recovery: None,
                                             intents,
                                             error: None,
@@ -2981,6 +3017,7 @@ mod native_service {
                                             LifecycleCancellation::Shutdown,
                                         );
                                         let _ = state.notices.send(ServiceNotice {
+                                            related_generation: None,
                                             recovery: None,
                                             intents,
                                             error: None,
@@ -3029,6 +3066,7 @@ mod native_service {
                                             LifecycleCancellation::HookFailure,
                                         );
                                         let _ = state.notices.send(ServiceNotice {
+                                            related_generation: None,
                                             recovery: None,
                                             intents,
                                             error: Some(error),
@@ -3076,6 +3114,7 @@ mod native_service {
                                     global_exclusive_owners: super::exclusive_owners(),
                                 });
                                 let _ = state.notices.send(ServiceNotice {
+                                    related_generation: None,
                                     recovery: None,
                                     intents,
                                     error: None,
@@ -3704,6 +3743,7 @@ mod tests {
             crate::screen_draw::ScreenDrawRecoveryKind::Emergency
         );
         let mut queued = ServiceNotice {
+            related_generation: None,
             recovery: Some(admission),
             intents: Vec::new(),
             error: None,

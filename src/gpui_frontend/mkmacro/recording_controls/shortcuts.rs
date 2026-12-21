@@ -204,6 +204,7 @@ impl Manager {
         if !self.open
             || self.busy()
             || self.fenced()
+            || self.playback_hotkey.is_some()
             || self.baseline.is_none()
             || state.capture.is_some()
             || !self.mount.is_current()
@@ -438,7 +439,7 @@ fn edit_binding(draft: &mut diagnostics::Draft, action: Action, value: Option<Mk
     }
 }
 
-fn captured_key(key: &str, modifiers: Modifiers) -> Option<MkHotkey> {
+pub(in crate::gpui_frontend::mkmacro) fn captured_key(key: &str, modifiers: Modifiers) -> Option<MkHotkey> {
     let key = match key {
         "enter" => MkKey::Enter,
         "tab" => MkKey::Tab,
@@ -473,14 +474,14 @@ fn captured_key(key: &str, modifiers: Modifiers) -> Option<MkHotkey> {
 }
 
 #[cfg(windows)]
-fn primary_down(vk: u16) -> Option<bool> {
+pub(in crate::gpui_frontend::mkmacro) fn primary_down(vk: u16) -> Option<bool> {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // One query for the exact captured key when its host regains activation.
     Some(unsafe { GetAsyncKeyState(i32::from(vk)) < 0 })
 }
 
 #[cfg(not(windows))]
-fn primary_down(_: u16) -> Option<bool> {
+pub(in crate::gpui_frontend::mkmacro) fn primary_down(_: u16) -> Option<bool> {
     None
 }
 

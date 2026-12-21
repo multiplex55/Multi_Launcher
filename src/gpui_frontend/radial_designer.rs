@@ -11,6 +11,7 @@ mod gallery;
 pub(super) mod actions;
 mod bulk;
 mod item_inputs;
+mod trigger_inputs;
 mod packages;
 mod preview;
 mod tree;
@@ -50,6 +51,7 @@ pub(super) struct Designer {
     bulk_input_scope: Option<bulk::BulkInputScope>,
     bulk_picker_token: Option<Arc<()>>,
     item_input: Option<item_inputs::Editor>,
+    trigger_input: Option<trigger_inputs::Editor>,
     item_input_text: Entity<InputState>,
     item_input_focus: FocusHandle,
     designer_focus: FocusHandle,
@@ -102,7 +104,7 @@ impl Designer {
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
         let skins = skins || work_area.preferences.show_skins;
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, contextual_targets, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, contextual_targets, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, trigger_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -185,6 +187,10 @@ impl Designer {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.retire_test_authority();
         self.work_area.capture(window);
+        if self.trigger_input.is_some() {
+            self.cancel_trigger_input(window, cx);
+            return;
+        }
         if self.item_input.take().is_some() {
             self.designer_focus.focus(window, cx);
             cx.notify();
@@ -398,6 +404,22 @@ impl Render for Designer {
             self.refresh_property_fields(window, cx);
         }
         self.sync_bulk_input(window, cx);
+        if self.trigger_input.is_some() {
+            let focus = self.item_input_focus.clone();
+            return div().id("radial-trigger-editor").size_full().flex().flex_col().gap_2().p_3()
+                .track_focus(&self.item_input_focus)
+                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if focus.contains_focused(window, cx) && event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default() && !event.is_held {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        view.cancel_trigger_input(window, cx);
+                    }
+                }))
+                .child(self.trigger_input_panel(cx))
+                .when_some(self.status.clone(), |panel, status| panel.child(Label::new(status)))
+                .into_any_element();
+        }
         if self.item_input.is_some() {
             let focus = self.item_input_focus.clone();
             return div().id("radial-designer").size_full().flex().flex_col().gap_2().p_3()
@@ -411,7 +433,8 @@ impl Render for Designer {
                     }
                 }))
                 .child(self.item_input_panel(cx))
-                .when_some(self.status.clone(), |panel, status| panel.child(Label::new(status)));
+                .when_some(self.status.clone(), |panel, status| panel.child(Label::new(status)))
+                .into_any_element();
         }
         let ready = !self.session.is_initial_snapshot_pending() && self.session.pending_request.is_none() && self.style_picker.is_none() && self.action_picker.is_none() && self.item_input.is_none() && !self.admission.is_fenced() && !self.native_preview_active();
         let show_inspector = self.work_area.preferences.inspector_visible
@@ -494,6 +517,7 @@ impl Render for Designer {
             if self.work_area.section_open("Appearance") { panel = panel.child(self.appearance_panel(window, cx)); }
         }
         if ready && !self.skins {
+            panel = panel.child(self.trigger_list(cx));
             let menu_id = match self.session.selection.as_ref() {
                 Some(StableSelection::Menu(id)) => Some(id),
                 Some(StableSelection::Ring { menu_id, .. } | StableSelection::Cell { menu_id, .. }) => Some(menu_id),
@@ -759,7 +783,7 @@ impl Render for Designer {
         if let Some(status) = self.session.last_error.as_ref().or(self.status.as_ref()) {
             panel = panel.child(Label::new(status.clone()));
         }
-        header.child(panel)
+        header.child(panel).into_any_element()
     }
 }
 

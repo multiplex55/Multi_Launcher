@@ -142,7 +142,10 @@ impl HotkeyTrigger {
     /// Observe an edge while holding the exact lock used to publish it.
     /// The callback must not block or stop a listener.
     pub fn with_publication_guard<T>(&self, callback: impl FnOnce(bool) -> T) -> Result<T, String> {
-        if let Some(route) = &self.scoped_route {
+        if let Some(generation) = &self.recording_stop_generation {
+            let pending = generation.lock().map_err(|_| "recording Stop edge lock poisoned".to_owned())?;
+            Ok(callback(pending.is_some()))
+        } else if let Some(route) = &self.scoped_route {
             let pending = route.pending_stamp.lock().map_err(|_| "scoped hotkey edge lock poisoned".to_owned())?;
             Ok(callback(pending.is_some()))
         } else {

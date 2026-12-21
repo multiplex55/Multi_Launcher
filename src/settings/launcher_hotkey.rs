@@ -14,6 +14,167 @@ enum RawDocument {
     Positional(Vec<Box<serde_json::value::RawValue>>),
 }
 
+/// Optional process shortcuts edited independently of the launcher trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockShortcut {
+    Quit,
+    QuickHelp,
+    RecordingStop,
+}
+
+impl StockShortcut {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Quit => "quit_hotkey",
+            Self::QuickHelp => "help_hotkey",
+            Self::RecordingStop => "recording_stop_hotkey",
+        }
+    }
+
+    pub fn value(self, settings: &Settings) -> &Option<String> {
+        match self {
+            Self::Quit => &settings.quit_hotkey,
+            Self::QuickHelp => &settings.help_hotkey,
+            Self::RecordingStop => &settings.recording_stop_hotkey,
+        }
+    }
+
+    pub fn apply(self, settings: &mut Settings, value: Option<String>) {
+        *match self {
+            Self::Quit => &mut settings.quit_hotkey,
+            Self::QuickHelp => &mut settings.help_hotkey,
+            Self::RecordingStop => &mut settings.recording_stop_hotkey,
+        } = value;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StockShortcutSnapshot {
+    pub shortcut: StockShortcut,
+    pub value: Option<String>,
+    raw: Option<String>,
+    positional_len: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutEditSnapshot {
+    Launcher(LauncherHotkeySnapshot),
+    Stock(StockShortcutSnapshot),
+}
+
+impl ShortcutEditSnapshot {
+    pub fn value(&self) -> &Option<String> {
+        match self {
+            Self::Launcher(snapshot) => &snapshot.value,
+            Self::Stock(snapshot) => &snapshot.value,
+        }
+    }
+}
+
+impl StockShortcutSnapshot {
+    pub fn replacement(&self, value: Option<String>) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        if value != self.value {
+            next.raw = Some(serde_json::to_string(&value)?);
+        }
+        next.value = value;
+        Ok(next)
+    }
+}
+
+fn stock_snapshot(settings: &Settings, document: &RawDocument, shortcut: StockShortcut)
+    -> anyhow::Result<StockShortcutSnapshot>
+{
+    let (raw, positional_len) = match document {
+        RawDocument::Object(root) => (root.get(shortcut.key()), None),
+        RawDocument::Positional(values) => {
+            let fields = super::omni_preferences::ordered_fields(settings)?;
+            let index = fields.iter().position(|(key, _)| key == shortcut.key())
+                .context("missing shortcut position")?;
+            (values.get(index), Some(values.len()))
+        }
+    };
+    Ok(StockShortcutSnapshot {
+        shortcut, value: shortcut.value(settings).clone(),
+        raw: raw.map(|raw| raw.get().to_owned()), positional_len,
+    })
+}
+
+impl Settings {
+    pub fn stock_shortcut_snapshot(path: impl AsRef<Path>, shortcut: StockShortcut)
+        -> anyhow::Result<StockShortcutSnapshot>
+    {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        stock_snapshot(&settings, &playback_document(bytes.as_deref())?, shortcut)
+    }
+
+    pub fn with_exact_stock_shortcut<T>(
+        path: impl AsRef<Path>, expected: &StockShortcutSnapshot,
+        claim: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        anyhow::ensure!(stock_snapshot(&settings, &playback_document(bytes.as_deref())?, expected.shortcut)? == *expected,
+            "Saved shortcut changed.");
+        claim()
+    }
+
+    pub fn compare_exchange_stock_shortcut(
+        path: impl AsRef<Path>, expected: &StockShortcutSnapshot, replacement: &StockShortcutSnapshot,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<(StockShortcutSnapshot, Settings)> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        let mut document = playback_document(bytes.as_deref())?;
+        anyhow::ensure!(expected.shortcut == replacement.shortcut
+            && expected.positional_len.is_some() == replacement.positional_len.is_some()
+            && stock_snapshot(&settings, &document, expected.shortcut)? == *expected,
+            "Saved shortcut changed.");
+        let key = expected.shortcut.key();
+        match &mut document {
+            RawDocument::Object(root) => {
+                if let Some(raw) = &replacement.raw {
+                    root.insert(key.into(), serde_json::value::RawValue::from_string(raw.clone())?);
+                } else { root.remove(key); }
+            }
+            RawDocument::Positional(values) => {
+                let fields = super::omni_preferences::ordered_fields(&settings)?;
+                let index = fields.iter().position(|(name, _)| name == key).context("missing shortcut position")?;
+                if let Some(raw) = &replacement.raw {
+                    while values.len() <= index { values.push(fields[values.len()].1.clone()); }
+                    values[index] = serde_json::value::RawValue::from_string(raw.clone())?;
+                }
+                if let Some(len) = replacement.positional_len.filter(|len| *len < expected.positional_len.unwrap_or(0)) {
+                    let defaults = super::omni_preferences::ordered_fields(&Settings::default())?;
+                    for (position, raw) in values.iter().enumerate().skip(len) {
+                        if position != index {
+                            anyhow::ensure!(raw.get() == defaults[position].1.get(), "Positional Settings changed after save.");
+                        }
+                    }
+                    values.truncate(len);
+                }
+            }
+        }
+        let candidate = match &document {
+            RawDocument::Object(root) => serde_json::to_vec(root)?,
+            RawDocument::Positional(values) => serde_json::to_vec(values)?,
+        };
+        let settings = parse_effective_settings(path, &candidate)?;
+        let committed = stock_snapshot(&settings, &document, expected.shortcut)?;
+        anyhow::ensure!(committed.value == replacement.value && committed.raw == replacement.raw,
+            "Invalid shortcut replacement.");
+        write_if_current(path, &bytes, &candidate, current, "Settings changed or shortcut save was cancelled.")?;
+        Ok((committed, settings))
+    }
+}
+
 const JUMP_KEYS: [&str; 3] = [
     "experimental_jump_mode_enabled",
     "jump_mode_activation_chord",
@@ -430,6 +591,37 @@ impl LauncherHotkeySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_shortcut_cas_preserves_raw_siblings_and_refuses_conflicting_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = r#"{"quit_hotkey":"Ctrl+\u00469","help_hotkey":null,"opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let prior = Settings::stock_shortcut_snapshot(&path, StockShortcut::Quit).unwrap();
+        let replacement = prior.replacement(Some("Ctrl+F10".into())).unwrap();
+        let (written, _) = Settings::compare_exchange_stock_shortcut(&path, &prior, &replacement, || true).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("123456789012345678901"));
+        std::fs::write(&path, contents.replace("Ctrl+F10", "Ctrl+F11")).unwrap();
+        assert!(Settings::compare_exchange_stock_shortcut(&path, &written, &prior, || true).is_err());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Ctrl+F11"));
+        std::fs::write(&path, contents).unwrap();
+        Settings::compare_exchange_stock_shortcut(&path, &written, &prior, || true).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r"Ctrl+\u00469"));
+    }
+
+    #[test]
+    fn stock_shortcut_disable_preserves_missing_siblings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, r#"{"opaque":true}"#).unwrap();
+        let prior = Settings::stock_shortcut_snapshot(&path, StockShortcut::QuickHelp).unwrap();
+        let disabled = prior.replacement(None).unwrap();
+        let (written, settings) = Settings::compare_exchange_stock_shortcut(&path, &prior, &disabled, || true).unwrap();
+        assert!(settings.help_hotkey.is_none());
+        Settings::compare_exchange_stock_shortcut(&path, &written, &prior, || true).unwrap();
+        assert_eq!(Settings::stock_shortcut_snapshot(&path, StockShortcut::QuickHelp).unwrap(), prior);
+    }
     #[test]
     fn jump_preferences_cas_preserves_opaque_siblings_and_checks_all_raw_leaves() {
         let dir = tempfile::tempdir().unwrap();

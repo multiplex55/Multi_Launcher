@@ -161,7 +161,7 @@ pub fn project_directory_sources(
             candidate_runtime_state(chord, runtime_generation, route_pending)
         });
         let chord = configured.map(|chord| chord.trim().to_owned());
-        let route = if settings.radial.enabled && settings.radial.shared_tap_hold {
+        let route = if setting != MainSetting::Help && settings.radial.enabled && settings.radial.shared_tap_hold {
             RouteKind::SharedHook
         } else {
             RouteKind::LegacyPolling
@@ -213,7 +213,7 @@ pub fn project_directory_sources(
         if !route_pending
             && let Some(chord) = chord.as_deref()
             && (exact_shared
-                || (!settings.radial.enabled || !settings.radial.shared_tap_hold) && exact_legacy)
+                || (setting == MainSetting::Help || !settings.radial.enabled || !settings.radial.shared_tap_hold) && exact_legacy)
         {
             main_receipts.push(receipt(id, chord, runtime_generation));
         }

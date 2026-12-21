@@ -3477,7 +3477,9 @@ struct RootWindow {
     hash_presentation_error: Option<String>,
     hash_native_geometry_error: Option<String>,
     hash_size_write_error: Option<String>,
-    hotkey_directory: Option<(AnyWindowHandle, Entity<hotkey_directory::DirectoryView>, Subscription)>,
+    hotkey_directory: Option<Entity<hotkey_directory::DirectoryView>>,
+    hotkey_directory_popup: Option<utility_mount::UtilityPopup>,
+    hotkey_directory_retiring: Vec<RetiringHashWindow>,
     hotkey_directory_publication: hotkey_directory::Publisher,
     secondary: SecondaryWindowState,
     secondary_revision: Arc<AtomicU64>,
@@ -4663,15 +4665,22 @@ fn intercept_root_pane_escape(
     let multi_manager = context_stack_has_primary(&event.context_stack, "MultiManagerPane");
     let multi_manager_paths = context_stack_has_primary(&event.context_stack, "MultiManagerPathsPane");
     let paste_sequences = context_stack_has_primary(&event.context_stack, "PasteSequencesPane");
+    let hotkey_directory = context_stack_has_primary(&event.context_stack, "HotkeyDirectoryPane");
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !hotkey_directory && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
     let Some(root) = root.upgrade() else { return false; };
     let state = root.read(cx);
+    if hotkey_directory && checked_native_window(window).ok().flatten().is_some_and(|native|
+        native.identity.hwnd == receipt.hwnd && native_window_is_valid(native)
+            && current_foreground_identity() == Some(native.identity)) {
+        return state.hotkey_directory.clone().is_some_and(|view| view.update(cx, |view, cx|
+            view.handle_escape(window, cx, receipt.held)));
+    }
     if paste_sequences && state.paste_sequences_popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
             && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
@@ -7075,6 +7084,8 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::DashboardEditor => self
                     .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 favorites::KEY => self.result_favorites.current_mount() == Some(mount),
+                hotkey_directory::FLOATING_KEY => self
+                    .hotkey_directory.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 paste_sequences::FLOATING_KEY => self
                     .paste_sequences.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search::FLOATING_KEY => self
@@ -7494,6 +7505,11 @@ impl RootWindow {
                     }
                 }
                 favorites::KEY => self.focus_favorites_frame(window, cx),
+                hotkey_directory::FLOATING_KEY => {
+                    if let Some(view) = &self.hotkey_directory {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 paste_sequences::FLOATING_KEY => {
                     if let Some(view) = &self.paste_sequences {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -7672,6 +7688,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | favorites::KEY
+                | hotkey_directory::FLOATING_KEY
                 | paste_sequences::FLOATING_KEY
                 | file_search::FLOATING_KEY
                 | folder_size::FLOATING_KEY
@@ -7817,6 +7834,11 @@ impl RootWindow {
             favorites::KEY => {
                 panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
                 self.focus_favorites_frame(window, cx);
+            }
+            hotkey_directory::FLOATING_KEY => {
+                if let Some(view) = &self.hotkey_directory {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
             }
             paste_sequences::FLOATING_KEY => {
                 if let Some(view) = &self.paste_sequences {
@@ -8182,6 +8204,11 @@ impl RootWindow {
             favorites::KEY => {
                 panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
                 self.focus_favorites_pointer(payload.capture.kind, window, cx);
+            }
+            hotkey_directory::FLOATING_KEY => {
+                if let Some(view) = &self.hotkey_directory {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
             }
             paste_sequences::FLOATING_KEY => {
                 if let Some(view) = &self.paste_sequences {
@@ -8610,6 +8637,10 @@ impl RootWindow {
                 favorites::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, favorites::DEFAULT_SIZE),
             )),
+            hotkey_directory::FLOATING_KEY => Some((
+                hotkey_directory::MIN_SIZE, hotkey_directory::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, hotkey_directory::DEFAULT_SIZE),
+            )),
             paste_sequences::FLOATING_KEY => Some((
                 paste_sequences::MIN_SIZE,
                 paste_sequences::MAX_SIZE,
@@ -8961,6 +8992,8 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::DashboardEditor => self
                 .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             favorites::KEY => self.favorites_resize_focused(window),
+            hotkey_directory::FLOATING_KEY => self
+                .hotkey_directory.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             paste_sequences::FLOATING_KEY => self
                 .paste_sequences.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search::FLOATING_KEY => self
@@ -9071,6 +9104,7 @@ impl RootWindow {
         if preferred != before {
             match key {
                 favorites::KEY => self.save_favorites_attached_size(preferred, cx),
+                hotkey_directory::FLOATING_KEY => self.save_hotkey_directory_attached_size(preferred, cx),
                 paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
@@ -9162,6 +9196,7 @@ impl RootWindow {
                 if size != capture.starting_size() {
                     match key {
                         favorites::KEY => self.save_favorites_attached_size(size, cx),
+                        hotkey_directory::FLOATING_KEY => self.save_hotkey_directory_attached_size(size, cx),
                         paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
@@ -9239,6 +9274,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | favorites::KEY
+            | hotkey_directory::FLOATING_KEY
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
@@ -9414,6 +9450,11 @@ impl RootWindow {
                 }
             }
             Some(favorites::KEY) => self.focus_favorites_frame(window, cx),
+            Some(hotkey_directory::FLOATING_KEY) => {
+                if let Some(view) = &self.hotkey_directory {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
             Some(paste_sequences::FLOATING_KEY) => {
                 if let Some(view) = &self.paste_sequences {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -10901,16 +10942,16 @@ impl RootWindow {
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Regex Tester window has no checked native handle.".to_owned()); }
         }
-        if let Some((window, _, _)) = &self.hotkey_directory {
-            let native = window.update(cx, |_, window, _| checked_native_window(window))
-                .map_err(|error| format!("Could not inspect Hotkey Directory: {error}"))?
-                .map_err(|error| format!("Could not inspect Hotkey Directory: {error}"))?;
-            child_windows.push(*window);
-            if let Some(native) = native {
-                native_windows.push(native);
-            } else if cfg!(windows) {
-                return Err("Hotkey Directory has no checked Windows handle. Close it before restarting.".into());
-            }
+        if self.hotkey_directory.as_ref().is_some_and(|view| view.read(cx).rehosting) {
+            return Err("Hotkey Directory is changing presentation. Wait before restarting.".into());
+        }
+        if !self.hotkey_directory_retiring.is_empty() {
+            return Err("A previous Hotkey Directory window has not retired.".into());
+        }
+        if let Some(popup) = &self.hotkey_directory_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Hotkey Directory has no checked Windows handle. Close it before restarting.".into()); }
         }
         let utility = match &self.secondary {
             SecondaryWindowState::Closed => None,
@@ -18477,9 +18518,6 @@ impl RootWindow {
     }
 
     fn defer_native_root_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some((window, _, _)) = &self.hotkey_directory {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
-        }
         if self.start_multi_manager_exit_binding_save(cx) {
             return true;
         }
@@ -18529,6 +18567,7 @@ impl RootWindow {
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
             || !self.folder_size_retiring.is_empty()
+            || self.hotkey_directory_popup.is_some() || !self.hotkey_directory_retiring.is_empty()
             || self.paste_sequences_popup.is_some()
             || !self.paste_sequences_retiring.is_empty()
             || self.file_search_popup.is_some()
@@ -18725,6 +18764,11 @@ impl RootWindow {
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
+        if let Some(view) = &self.hotkey_directory { view.update(cx, |view, cx| view.shutdown(cx)); }
+        retiring_search.extend(std::mem::take(&mut self.hotkey_directory_retiring));
+        if let Some(popup) = self.hotkey_directory_popup.take() {
+            retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         retiring_search.extend(std::mem::take(&mut self.paste_sequences_retiring));
         if let Some(popup) = self.paste_sequences_popup.take() {
             retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
@@ -19640,6 +19684,7 @@ impl Render for RootWindow {
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
+        let floating_hotkey_directory_frame = hotkey_directory::render_current_frame(self, cx, metrics, palette);
         let floating_paste_sequences_frame = paste_sequences::render_current_frame(self, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
@@ -20214,7 +20259,7 @@ impl Render for RootWindow {
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_favorites_frame.is_some()
-            || floating_paste_sequences_frame.is_some()
+            || floating_hotkey_directory_frame.is_some() || floating_paste_sequences_frame.is_some()
             || floating_file_search_frame.is_some()
             || floating_folder_size.is_some()
             || floating_markdown_studio.is_some()
@@ -20332,6 +20377,7 @@ impl Render for RootWindow {
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
         let mut floating_favorites_frame = floating_favorites_frame;
+        let mut floating_hotkey_directory_frame = floating_hotkey_directory_frame;
         let mut floating_paste_sequences_frame = floating_paste_sequences_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
         let mut floating_mkmacro_frame = floating_mkmacro_frame;
@@ -20499,6 +20545,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == favorites::KEY
                 && let Some(frame) = floating_favorites_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == hotkey_directory::FLOATING_KEY
+                && let Some(frame) = floating_hotkey_directory_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == paste_sequences::FLOATING_KEY
@@ -22123,6 +22173,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::HotkeyDirectory => self.hotkey_directory.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.mounted(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::PastePlaybackSettings => self.paste_settings_source_mount_current(receipt, cx),
             utility_mount::UtilityKind::PasteSequences => self.paste_sequences.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
@@ -23059,6 +23113,7 @@ pub(crate) fn run_foundation_window(
     let invocation = Arc::new(invocation::Owner::with_playback_candidates(playback_candidates));
     let invocation_for_run = Arc::clone(&invocation);
     let invocation_for_root = Arc::clone(&invocation);
+    let stock_settings_for_run = (*startup_settings).clone();
     #[cfg(windows)]
     let hotkey_coordinator = Arc::new(Mutex::new(None::<invocation_reconfigure::Coordinator>));
     #[cfg(windows)]
@@ -23655,7 +23710,11 @@ pub(crate) fn run_foundation_window(
                 mouse_settings: mouse_settings::Host::default(),
                 cpu_list: cpu_list::Host::new(cpu_list_for_root),
                 data_health: data_health_host::Host::new(data_health_for_root, data_health_settings, data_startup_diagnostics),
-                recording: screen_recorder_controller::Host::default(),
+                recording: {
+                    let host = screen_recorder_controller::Host::default();
+                    host.attach_stop_hotkey_bridge(&invocation_for_root.recording_stop_bridge());
+                    host
+                },
                 table_resources,
                 screenshot_editors: HashMap::new(),
                 image_crop: None,
@@ -23858,6 +23917,8 @@ pub(crate) fn run_foundation_window(
                 hash_native_geometry_error: None,
                 hash_size_write_error: None,
                 hotkey_directory: None,
+                hotkey_directory_popup: None,
+                hotkey_directory_retiring: Vec::new(),
                 hotkey_directory_publication: Default::default(),
                 secondary: SecondaryWindowState::Closed,
                 secondary_revision: Arc::new(AtomicU64::new(0)),
@@ -24663,6 +24724,8 @@ pub(crate) fn run_foundation_window(
             });
             let mut triggers = invocation_for_run.polling_triggers(&trigger);
             triggers.extend(quick_help_trigger.iter().map(Arc::clone));
+            let stock = invocation_for_run.stock_triggers(&stock_settings_for_run);
+            triggers.extend(stock.polling());
             let listener = match HotkeyTrigger::prepare_listener(
                 triggers,
                 "gpui-frontend",
@@ -24677,7 +24740,7 @@ pub(crate) fn run_foundation_window(
                     return;
                 }
             };
-            if invocation_for_run.install(listener, trigger, quick_help_trigger).is_err() {
+            if invocation_for_run.install(listener, trigger, quick_help_trigger, stock).is_err() {
                 *startup_error_sink.borrow_mut() =
                     Some("Could not initialize the GPUI hotkey owner.".to_owned());
                 cx.quit();
@@ -24773,6 +24836,17 @@ pub(crate) fn run_foundation_window(
                         }
                         (changed, root.radial_runtime.has_work())
                     });
+                    if turn.take_quit() {
+                        let _ = root_view.update(&mut *cx, |root, cx| root.request_quit(cx));
+                    }
+                    if let Some(generation) = turn.take_recording_stop() {
+                        let _ = root_view.update(&mut *cx, |root, cx| {
+                            if let Err(error) = root.recording.stop_hotkey_generation(generation) {
+                                root.restart_status = Some(error);
+                                cx.notify();
+                            }
+                        });
+                    }
                     if radial_work {
                         let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                             root.finish_radial_work(&turn, window, cx);
@@ -25462,6 +25536,10 @@ pub(crate) fn run_foundation_window(
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
+                                let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
+                                let directory_view = directory_receipt.and_then(|receipt| {
+                                    root.hotkey_directory.as_ref().filter(|view| receipt.matches(&view.read(cx).receipt())).cloned()
+                                });
                                 let paste_sequences_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasteSequences)
                                     .map(|(receipt, _)| receipt);
                                 let paste_sequences_view = paste_sequences_receipt.and_then(|receipt| {
@@ -25523,7 +25601,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && mouse_settings_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_review_view.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = directory_view.is_none() && dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && mouse_settings_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_receipt.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_review_view.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
@@ -25770,6 +25848,15 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = folder_size_view {
                                     root.raise_folder_size_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
+                                } else if let (Some(view), Some(receipt)) = (directory_view, directory_receipt) {
+                                    let key = hotkey_directory::FLOATING_KEY;
+                                    if let Some(mount) = root.sync_hotkey_directory_workspace_mount(cx) && root.floating_workspace.raise(key) {
+                                        utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_frame(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(key, mount)
+                                            && root.floating_workspace.focused_window() == Some(key)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::HotkeyDirectory, receipt, window.window_handle().window_id(), cx);
+                                        cx.notify();
+                                    }
                                 } else if let (Some(view), Some(receipt)) = (paste_sequences_view, paste_sequences_receipt) {
                                     let kind = utility_mount::UtilityKind::PasteSequences;
                                     let key = paste_sequences::FLOATING_KEY;

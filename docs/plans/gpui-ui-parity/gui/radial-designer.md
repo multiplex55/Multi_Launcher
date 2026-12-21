@@ -107,3 +107,5 @@ Checked ExecuteFirst binds the exact projected file and preserves Clear confirma
 Designer Timer cancel/remove and Stopwatch operations now use checked occurrence authority. Timer list/show exact row selection remains unsupported. Native acceptance is pending. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)
 
 Contextual Designer Test captures pre-open foreground and pointer, including the actual prior radial LastExternal target. Unavailable targets and cursor failures reject admission. Checked switch and close bind native identity including process birth, explicit exact-target confirmation and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)
+
+GPUI checked trigger authoring supports draft save and reveal. Live radial document reconciliation and registration receipts remain pending. [Verification](../VALIDATION_LOG.md#hosted-directory-and-authoring)

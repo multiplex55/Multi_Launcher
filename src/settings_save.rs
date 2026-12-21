@@ -859,6 +859,7 @@ impl<S> LauncherHotkeySaveTicket<S> {
 pub type JumpSaveTicket = LauncherHotkeySaveTicket<crate::settings::JumpPreferencesSnapshot>;
 pub type JumpSaveEvent = LauncherHotkeySaveEvent<crate::settings::JumpPreferencesSnapshot>;
 pub type JumpSaveAcknowledgement = LauncherHotkeySaveAcknowledgement<crate::settings::JumpPreferencesSnapshot>;
+pub type StockShortcutSaveTicket = LauncherHotkeySaveTicket<crate::settings::StockShortcutSnapshot>;
 
 impl Default for SettingsSaveWorkerRegistry {
     fn default() -> Self {
@@ -962,6 +963,62 @@ impl SettingsSaveWorkerRegistry {
             run_launcher_hotkey_save(&path, &baseline, desired, token, reconciliation, events, notify,
                 crate::paste_sequence::admission::physical_paste_bridge(),
                 crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration)
+        })
+    }
+
+    pub fn begin_stock_shortcut_save(
+        &self, path: String, baseline: crate::settings::StockShortcutSnapshot,
+        desired: Option<String>, wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<StockShortcutSaveTicket, String> {
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            let observed = Settings::stock_shortcut_snapshot(&path, baseline.shortcut)
+                .map_err(|error| error.to_string())?;
+            if observed != baseline { return Err("Shortcut changed since this editor was opened.".into()); }
+            let replacement = baseline.replacement(desired.clone()).map_err(|error| error.to_string())?;
+            let mut candidate = Settings::read_current(&path).map_err(|error| error.to_string())?;
+            baseline.shortcut.apply(&mut candidate, desired);
+            run_invocation_save(&path, &baseline, replacement, candidate, token, reconciliation, events, notify,
+                crate::paste_sequence::admission::physical_paste_bridge(),
+                crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration,
+                |path, expected, replacement, current| Settings::compare_exchange_stock_shortcut(path, expected, replacement, current))
+        })
+    }
+
+    pub fn begin_shortcut_edit_save(
+        &self, path: String, baseline: crate::settings::ShortcutEditSnapshot,
+        desired: Option<String>, wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<LauncherHotkeySaveTicket<crate::settings::ShortcutEditSnapshot>, String> {
+        use crate::settings::ShortcutEditSnapshot as Snapshot;
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            let mut candidate = Settings::read_current(&path).map_err(|error| error.to_string())?;
+            let replacement = match &baseline {
+                Snapshot::Launcher(before) => {
+                    if Settings::launcher_hotkey_snapshot(&path).map_err(|e| e.to_string())? != *before {
+                        return Err("Launcher shortcut changed since opening.".into());
+                    }
+                    candidate.hotkey = desired.clone();
+                    Snapshot::Launcher(before.replacement(desired).map_err(|e| e.to_string())?)
+                }
+                Snapshot::Stock(before) => {
+                    if Settings::stock_shortcut_snapshot(&path, before.shortcut).map_err(|e| e.to_string())? != *before {
+                        return Err("Shortcut changed since opening.".into());
+                    }
+                    before.shortcut.apply(&mut candidate, desired.clone());
+                    Snapshot::Stock(before.replacement(desired).map_err(|e| e.to_string())?)
+                }
+            };
+            run_invocation_save(&path, &baseline, replacement, candidate, token, reconciliation, events, notify,
+                crate::paste_sequence::admission::physical_paste_bridge(),
+                crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration,
+                |path, expected, replacement, current| match (expected, replacement) {
+                    (Snapshot::Launcher(before), Snapshot::Launcher(after)) =>
+                        Settings::compare_exchange_launcher_hotkey(path, before, after, current)
+                            .map(|(snapshot, settings)| (Snapshot::Launcher(snapshot), settings)),
+                    (Snapshot::Stock(before), Snapshot::Stock(after)) =>
+                        Settings::compare_exchange_stock_shortcut(path, before, after, current)
+                            .map(|(snapshot, settings)| (Snapshot::Stock(snapshot), settings)),
+                    _ => anyhow::bail!("Shortcut owner changed."),
+                })
         })
     }
 

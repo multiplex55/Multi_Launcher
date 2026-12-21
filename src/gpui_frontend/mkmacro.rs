@@ -24,6 +24,7 @@ mod launcher_command;
 #[cfg(windows)]
 mod runtime_prompt;
 mod playback_properties;
+mod playback_hotkey;
 mod recording_controls;
 #[cfg(windows)]
 pub(super) use recording_controls::drain_recorder_shortcuts;
@@ -290,6 +291,7 @@ pub(super) struct Manager {
     runtime_inspector_scroll: ScrollHandle,
     debug_menu_epoch: Rc<Cell<u64>>,
     playback_properties: playback_properties::Properties,
+    playback_hotkey: Option<playback_hotkey::Editor>,
     child: Child,
     close_prompt: bool,
     authoring_confirmation: Option<Arc<authoring::AuthoringConfirmation>>,
@@ -359,6 +361,7 @@ impl Manager {
         }
         self.select(Some(id), window, cx);
         self.property_presentation.reveal_playback();
+        self.open_playback_hotkey(id, window, cx);
         cx.notify();
         Ok(())
     }
@@ -406,6 +409,7 @@ impl Manager {
             runtime_inspector_scroll: ScrollHandle::new(),
             debug_menu_epoch: Rc::new(Cell::new(0)),
             playback_properties: Default::default(),
+            playback_hotkey: None,
             child: Child::None,
             close_prompt: false,
             authoring_confirmation: None,
@@ -996,6 +1000,7 @@ impl Manager {
                 || self.preserves_numeric_text(cx)
                 || self.authoring_confirmation.is_some()
                 || self.folder_operation.is_some()
+                || self.playback_hotkey.is_some()
                 || matches!(self.child, Child::Editor { .. }))
     }
 
@@ -1112,6 +1117,7 @@ impl Manager {
         self.folder_operation = None;
         self.marker_menu.dismiss();
         self.recording_controls.retire_record_options();
+        self.playback_hotkey = None;
         self.owner.retire();
     }
 
@@ -1165,6 +1171,10 @@ impl Manager {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playback_hotkey.is_some() {
+            self.cancel_playback_hotkey(cx);
+            return;
+        }
         if self.allow_close(cx) {
             self.finish_close(window, cx);
         }
@@ -1815,7 +1825,7 @@ impl Manager {
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy()
+        if self.playback_hotkey.is_some() || self.busy()
             || self.authoring_confirmation.is_some()
             || self.folder_delete_pending()
             || self.close_prompt
@@ -1952,7 +1962,7 @@ impl Manager {
         source: &utility_mount::MountReceipt,
         cx: &App,
     ) -> Result<Option<u64>, String> {
-        if self.child_blocks_manager(cx)
+        if self.playback_hotkey.is_some() || self.child_blocks_manager(cx)
             || self.recording_review_depends_on_manager_host(cx)
             || !source.matches(&self.mount)
             || !source.is_current()
@@ -3029,6 +3039,9 @@ impl Render for Manager {
                 .track_focus(&self.focus)
                 .size_full()
                 .into_any_element();
+        }
+        if self.playback_hotkey.is_some() {
+            return self.playback_hotkey_panel(cx).into_any_element();
         }
         if !self.rehosting {
             self.ensure_playback_host(window, cx);

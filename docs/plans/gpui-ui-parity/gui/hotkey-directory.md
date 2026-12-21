@@ -14,3 +14,5 @@ GPUI source now shares filtering and sorting and retains a standalone directory 
 Shared projection preserves egui evidence and reservations. GPUI broader publication and destination routing remain pending. [Verification](../VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)
 
 GPUI now checks source publication and routes supported destinations with receipt, rehost and asynchronous loading guards. Registration evidence and authoring coverage remain incomplete for the cases recorded in the [verification](../VALIDATION_LOG.md#directory-publications-and-destinations). Docking and native acceptance remain pending.
+
+The directory retains dock and popout lifecycle. Registration receipts and live radial document reconciliation remain open as recorded in the [verification](../VALIDATION_LOG.md#hosted-directory-and-authoring).

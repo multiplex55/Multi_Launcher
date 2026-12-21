@@ -23,6 +23,14 @@ pub(super) struct Host {
 }
 
 impl Host {
+    pub(super) fn attach_stop_hotkey_bridge(&self, bridge: &multi_launcher::recording::RecordingStopHotkeyBridge) {
+        self.owner.borrow().attach_stop_hotkey_bridge(bridge);
+    }
+
+    pub(super) fn stop_hotkey_generation(&self, generation: u64) -> Result<bool, String> {
+        self.owner.borrow().control(generation, Control::Stop)
+    }
+
     pub(super) fn can_start(&self) -> bool {
         !self.exit_requested && self.owner.borrow().can_start()
     }

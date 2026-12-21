@@ -1867,6 +1867,7 @@ fn floating_owner_has_focus(
             .as_ref()
             .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
         floating_workspace::FloatingWindowKey::DashboardEditor => root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        hotkey_directory::FLOATING_KEY => root.hotkey_directory.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         paste_sequences::FLOATING_KEY => root.paste_sequences.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search::FLOATING_KEY => root.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         folder_size::FLOATING_KEY => root.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

@@ -496,3 +496,7 @@ Shared directory projection preserves egui evidence and reservations. GPUI broad
 ## G24 directory publications and destinations
 
 Source now connects checked directory publication and editor routing, including sequence receipt path normalization. Native, visual and formal acceptance remain pending. Macro, radial and Screen Draw registration evidence, missing authoring controls and utility docking remain open. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#directory-publications-and-destinations)
+
+## G06/G24 hosted directory and authoring
+
+Hotkey Directory retains dock and popout lifecycle. Checked authoring covers Main Quit, Help, RecordingStop, macro playback hotkeys and radial triggers. Actual macro, radial and Screen Draw registration receipts and live radial document reconciliation remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#hosted-directory-and-authoring)

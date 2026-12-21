@@ -5893,3 +5893,11 @@ Run 539e0631-935d-4496-aed8-00b31292cf22 passed 2036/2036, with 9732 skipped. Bu
 Focused locked fast-dev Nextest selected hotkey_directory, hotkey::directory, directory_view, launcher_hotkey, invocation, paste_sequences, paste_sequence::, mkmacro, radial_designer, gesture_editor and settings_actions. Earlier compilation retries and a 1944/1945 run preceded the final result. The invalid empty fixture was corrected. Independent review covered source verification, receipt and rehost guards, async loading and sequence path normalization.
 
 Checked routes cover sequences, recorder, properties, radial shortcuts, gesture and Next/Cancel. Actual macro, radial and Screen Draw registration remains unresolved. Macro playback hotkey, radial trigger and Main Quit, Help and RecordingStop authoring controls remain absent. Utility dock/popout and native, visual and formal acceptance remain pending.
+
+## Hosted directory and authoring
+
+Focused locked fast-dev Nextest selected `test(hotkey_directory)|test(directory_projection)|test(directory_view)|test(utility_mount)|test(utility_host)|test(floating_workspace)|test(launcher_hotkey)|test(settings_hotkey)|test(settings_navigation)|test(settings_save)|test(invocation)|test(playback_hotkey)|test(trigger_inputs)|test(radial_designer)|test(screen_recorder_run)|test(screen_recorder_controller)|test(recording_stop)`.
+
+Run 558bb179-5a75-4863-9a3c-767b827ec6ae passed 423/423, 11360 skipped. Build 15m51s, tests 25.352s, exit 0. Log gpui-directory-host-stock-shortcuts-authoring-verification-stamped.log.
+
+Compile retries and review corrections covered generation capture and rollback, host close and reopen, and shared, polling and recording bridge receipts. Checked forms support macro playback hotkeys and radial triggers with draft save and reveal. Actual macro, radial and Screen Draw registration and live radial document reconciliation remain pending. Native, visual and formal acceptance remain pending.

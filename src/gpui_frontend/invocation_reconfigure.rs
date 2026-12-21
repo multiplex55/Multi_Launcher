@@ -31,6 +31,29 @@ fn jump_only_candidate(current: &Settings, candidate: &Settings) -> bool {
     same_other_routes(current, candidate) && current.hotkey == candidate.hotkey
 }
 
+fn shortcut_only_candidate(current: &Settings, candidate: &Settings) -> bool {
+    if launcher_only_candidate(current, candidate) { return true; }
+    use multi_launcher::settings::StockShortcut;
+    if current.hotkey != candidate.hotkey || JumpPreferences::from_settings(current) != JumpPreferences::from_settings(candidate) {
+        return false;
+    }
+    let shortcuts = [StockShortcut::Quit, StockShortcut::QuickHelp, StockShortcut::RecordingStop];
+    let changed: Vec<_> = shortcuts.into_iter()
+        .filter(|shortcut| shortcut.value(current) != shortcut.value(candidate)).collect();
+    if changed.len() != 1 { return false; }
+    let mut normalized = candidate.clone();
+    changed[0].apply(&mut normalized, changed[0].value(current).clone());
+    launcher_only_candidate(current, &normalized)
+}
+
+fn stock_playback_conflict(owner: &invocation::Owner, settings: &Settings) -> bool {
+    [
+        settings.quit_hotkey(),
+        settings.help_hotkey(),
+        settings.recording_stop_hotkey.as_deref().and_then(parse_hotkey),
+    ].into_iter().flatten().any(|hotkey| owner.playback_route_conflicts(hotkey))
+}
+
 fn launcher_changes_active_help(jump_edit: bool, active: Option<Hotkey>, proposed: Option<Hotkey>) -> bool {
     !jump_edit && active.is_some() && proposed != active
 }
@@ -66,6 +89,23 @@ struct Prepared {
     help: QuickHelpShortcutAdmission,
     candidate: Option<invocation::Installed>,
     fallback: Option<invocation::Installed>,
+    stock_handoff: StockHandoff,
+}
+
+enum StockHandoff {
+    None,
+    Applying {
+        receipt: multi_launcher::hotkey::launcher_invocation::RouteHandoff,
+        previous: invocation::ObserverRoutes,
+        next: invocation::ObserverRoutes,
+    },
+    Installed(invocation::ObserverRoutes),
+    Restoring {
+        receipt: multi_launcher::hotkey::launcher_invocation::RouteHandoff,
+        previous: invocation::ObserverRoutes,
+        failure: String,
+        certain: bool,
+    },
 }
 
 struct DirectoryPending {
@@ -749,6 +789,10 @@ impl Coordinator {
             let id = cancellation.request_id();
             if self.pending.as_ref().is_some_and(|message| matches!(message, HotkeyRuntimeMessage::Apply(application) if application.request_id() == id)) {
                 cancellation.defer_terminal();
+                if self.runtime.prepared.as_ref().is_some_and(|prepared|
+                    !matches!(prepared.stock_handoff, StockHandoff::None)) {
+                    return;
+                }
                 if let Some(HotkeyRuntimeMessage::Apply(application)) = self.pending.take() {
                     if self.runtime.prepared.as_ref().is_some_and(|prepared| prepared.id == id) { self.runtime.prepared = None; }
                     let _ = application.complete_restored(Error::TransactionCancelled);
@@ -813,6 +857,7 @@ impl Runtime {
         &self,
         launcher: Hotkey,
         help: Option<Hotkey>,
+        settings: &Settings,
     ) -> Result<invocation::Installed, Error> {
         let launcher = Arc::new(HotkeyTrigger::new(launcher));
         let visibility = self.visibility.clone();
@@ -829,6 +874,8 @@ impl Runtime {
         });
         let mut triggers = self.owner.polling_triggers(&launcher);
         triggers.extend(quick_help.iter().cloned());
+        let stock = self.owner.stock_triggers(settings);
+        triggers.extend(stock.polling());
         let listener =
             HotkeyTrigger::prepare_listener(triggers, "gpui-prepared", self.wake.clone())
                 .map_err(Error::ListenerPreparation)?;
@@ -837,15 +884,30 @@ impl Runtime {
             listener,
             launcher,
             quick_help,
+            stock,
         })
     }
 
+    fn accepted_reservations(&self, settings: &Settings)
+        -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>), Error>
+    {
+        let document = self.owner.accepted_document().ok_or(Error::RuntimeUnavailable)?;
+        let bindings = saved_bindings(self.root.path(), settings)?;
+        let (routes, sequences, _) = validate_route_reservations(&self.root, settings, &document, &bindings)?;
+        Ok((routes, sequences))
+    }
+
     fn reservations(&self, settings: &Settings) -> Result<(Hotkey, RouteDependencies), Error> {
-        let (routes, sequences, _) = read_route_reservations(&self.root, settings)?;
+        let (routes, sequences) = self.accepted_reservations(settings)?;
         if legacy_virtual_key(routes.launcher.key).is_none() {
             return Err(Error::Validation(
                 "launcher key is unsupported by the GPUI polling listener".into(),
             ));
+        }
+        for (name, route) in [("quit", routes.quit), ("Quick Help", routes.help), ("recording Stop", routes.recording_stop)] {
+            if route.is_some_and(|hotkey| legacy_virtual_key(hotkey.key).is_none()) {
+                return Err(Error::Validation(format!("{name} key is unsupported by the GPUI polling listener.")));
+            }
         }
         // The canonical route resolver rejects custom conflicts and omits
         // conflicting optional defaults. The observer is reconciled on Apply.
@@ -881,7 +943,7 @@ impl Runtime {
                     }
                     let in_scope = match request.jump_baseline() {
                         Some(baseline) => baseline == &self.active_jump && jump_only_candidate(&current, &proposed),
-                        None => launcher_only_candidate(&current, &proposed),
+                        None => shortcut_only_candidate(&current, &proposed),
                     };
                     if !in_scope {
                         return Err(Error::Validation("Shortcut settings changed outside the requested scope.".into()));
@@ -898,9 +960,9 @@ impl Runtime {
                     if self.owner.playback_replacement_fenced() || self.owner.playback_edit_blocked() {
                         return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
                     }
-                    if self.owner.playback_route_conflicts(launcher) {
+                    if self.owner.playback_route_conflicts(launcher) || stock_playback_conflict(&self.owner, &proposed) {
                         return Err(Error::Validation(
-                            "launcher shortcut conflicts with an active Paste Sequence shortcut".into(),
+                            "shortcut conflicts with an active Paste Sequence shortcut".into(),
                         ));
                     }
                     let help = admit_quick_help_shortcut(
@@ -910,7 +972,11 @@ impl Runtime {
                         proposed.jump_mode_activation_chord,
                     );
                     let proposed_help = help.shortcut.as_ref().map(|shortcut| shortcut.hotkey);
-                    if launcher_changes_active_help(request.jump_baseline().is_some(), active.2, proposed_help) {
+                    if proposed.help_hotkey.is_some() && proposed_help.is_none()
+                        && proposed.help_hotkey != current.help_hotkey {
+                        return Err(Error::Validation("Quick Help shortcut is invalid or conflicts with another route.".into()));
+                    }
+                    if proposed.help_hotkey == current.help_hotkey && launcher_changes_active_help(request.jump_baseline().is_some(), active.2, proposed_help) {
                         return Err(Error::Validation(
                             "launcher shortcut conflicts with the current Quick Help route".into(),
                         ));
@@ -918,8 +984,8 @@ impl Runtime {
                     let generation = active.0.checked_add(1).ok_or_else(|| {
                         Error::RuntimeTransition("hotkey generation exhausted".into())
                     })?;
-                    let candidate = self.listener(launcher, proposed_help)?;
-                    let fallback = self.listener(active.1, active.2)?;
+                    let candidate = self.listener(launcher, proposed_help, &proposed)?;
+                    let fallback = self.listener(active.1, active.2, &current)?;
                     self.owner.mark_directory_pending(generation);
                     let _ = self.wake.send(());
                     Ok(Prepared {
@@ -935,6 +1001,7 @@ impl Runtime {
                         help,
                         candidate: Some(candidate),
                         fallback: Some(fallback),
+                        stock_handoff: StockHandoff::None,
                     })
                 })();
                 match result {
@@ -966,6 +1033,73 @@ impl Runtime {
                     let _ = request.complete_restored(Error::StaleGeneration);
                     return;
                 }
+                match std::mem::replace(&mut prepared.stock_handoff, StockHandoff::None) {
+                    StockHandoff::Applying { receipt, previous, next } => match receipt.try_complete() {
+                        None => {
+                            prepared.stock_handoff = StockHandoff::Applying { receipt, previous, next };
+                            self.prepared = Some(prepared);
+                            self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
+                            return;
+                        }
+                        Some(Ok(())) => {
+                            self.owner.confirm_related(next);
+                            prepared.stock_handoff = StockHandoff::Installed(previous);
+                        }
+                        Some(Err(error)) => {
+                            let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(error));
+                            return;
+                        }
+                    },
+                    StockHandoff::Restoring { receipt, previous, failure, certain } => {
+                        match receipt.try_complete() {
+                            None => {
+                                prepared.stock_handoff = StockHandoff::Restoring { receipt, previous, failure, certain };
+                                self.prepared = Some(prepared);
+                                self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
+                            }
+                            Some(Ok(())) => {
+                                self.owner.confirm_related(previous);
+                                if certain { let _ = request.complete_restored(Error::RuntimeTransition(failure)); }
+                                else { let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(failure)); }
+                            }
+                            Some(Err(error)) => {
+                                let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(format!("{failure}; shared shortcut restoration failed: {error}")));
+                            }
+                        }
+                        return;
+                    }
+                    other => prepared.stock_handoff = other,
+                }
+                if matches!(prepared.stock_handoff, StockHandoff::None) {
+                    let valid = Settings::with_current(&self.settings_path, |current, _| {
+                        let (launcher, fingerprint) = self.reservations(current).map_err(|e| e.to_string())?;
+                        Ok(current.hotkey == request.settings().hotkey
+                            && same_other_routes(current, request.settings())
+                            && JumpPreferences::from_settings(current) == prepared.fingerprint.jump
+                            && launcher == prepared.launcher && fingerprint == prepared.fingerprint)
+                    }).unwrap_or(false);
+                    if !valid {
+                        let _ = request.complete_restored(Error::StaleGeneration);
+                        return;
+                    }
+                    let sequences = match self.accepted_reservations(request.settings()) {
+                        Ok((_, sequences)) => sequences,
+                        Err(error) => { let _ = request.complete_restored(error); return; }
+                    };
+                    match self.owner.begin_stock_handoff(request.settings(), &sequences) {
+                        Ok(Some((receipt, previous, next))) => {
+                            prepared.stock_handoff = StockHandoff::Applying { receipt, previous, next };
+                            self.prepared = Some(prepared);
+                            self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(error));
+                            return;
+                        }
+                    }
+                }
                 let mut owner_error: Option<(bool, String)> = None;
                 let mut playback_swap = None;
                 let mut playback_fenced = false;
@@ -973,12 +1107,16 @@ impl Runtime {
                     if self.admission.is_fenced() || self.owner.playback_edit_blocked() {
                         return Err("hotkey transaction cancelled".into());
                     }
+                    if stock_playback_conflict(&self.owner, current) {
+                        return Err("A stock shortcut conflicts with an active Paste Sequence shortcut.".into());
+                    }
                     if !exact_launcher_leaf(
                         &prepared.hotkey_value,
                         &request.settings().hotkey,
                         &current.hotkey,
                     ) || current.hotkey() != prepared.launcher
-                        || !launcher_only_candidate(current, request.settings())
+                        || !same_other_routes(current, request.settings())
+                        || JumpPreferences::from_settings(current) != JumpPreferences::from_settings(request.settings())
                     {
                         return Err("hotkey settings changed before Apply".into());
                     }
@@ -994,7 +1132,8 @@ impl Runtime {
                         &request.settings().hotkey,
                         &latest.hotkey,
                     ) || latest.hotkey() != prepared.launcher
-                        || !launcher_only_candidate(&latest, current)
+                        || !same_other_routes(&latest, current)
+                        || JumpPreferences::from_settings(&latest) != JumpPreferences::from_settings(current)
                     {
                         return Err("hotkey settings changed before replacement".into());
                     }
@@ -1064,6 +1203,23 @@ impl Runtime {
                 if playback_fenced && !matches!(claim, Ok(Some(_))) && !matches!(owner_error, Some((false, _))) {
                     physical_paste_bridge().finish_source_publication();
                 }
+                if !matches!(claim, Ok(Some(_)) | Ok(None)) {
+                    if let StockHandoff::Installed(previous) = std::mem::replace(&mut prepared.stock_handoff, StockHandoff::None) {
+                        let failure = claim.as_ref().err().cloned().unwrap_or_else(|| "Shortcut replacement failed.".into());
+                        let certain = owner_error.as_ref().is_none_or(|(restored, _)| *restored);
+                        match self.owner.begin_related_restore(&previous) {
+                            Ok((receipt, restored)) => {
+                                prepared.stock_handoff = StockHandoff::Restoring { receipt, previous: restored, failure, certain };
+                                self.prepared = Some(prepared);
+                                self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
+                            }
+                            Err(error) => {
+                                let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(format!("{failure}; shared shortcut restoration failed: {error}")));
+                            }
+                        }
+                        return;
+                    }
+                }
                 match claim {
                     Ok(None) => {
                         self.prepared = Some(prepared);
@@ -1126,6 +1282,22 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stock_shortcut_scope_allows_one_leaf_only() {
+        use multi_launcher::settings::{Settings, StockShortcut};
+        let current = Settings::default();
+        for shortcut in [StockShortcut::Quit, StockShortcut::QuickHelp, StockShortcut::RecordingStop] {
+            let mut candidate = current.clone();
+            shortcut.apply(&mut candidate, Some("Ctrl+Shift+F10".into()));
+            assert!(super::shortcut_only_candidate(&current, &candidate));
+            candidate.hotkey = Some("F9".into());
+            assert!(!super::shortcut_only_candidate(&current, &candidate));
+        }
+        let mut candidate = current.clone();
+        candidate.quit_hotkey = Some("F8".into());
+        candidate.recording_stop_hotkey = Some("F9".into());
+        assert!(!super::shortcut_only_candidate(&current, &candidate));
+    }
     #[test]
     fn launcher_help_change_preserves_active_route() {
         let active = super::parse_hotkey("F8").unwrap();

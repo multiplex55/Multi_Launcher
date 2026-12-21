@@ -162,7 +162,7 @@ impl Runtime {
             crate::inert_invocation_config(settings, &document, 1)
         };
         let default_menu = config.menu_id.clone();
-        if let Err(error) = owner.start_observer(config, wake.clone()) {
+        if let Err(error) = owner.start_observer(config, settings, document.clone(), available, wake.clone()) {
             tracing::warn!(%error, "GPUI invocation observer unavailable");
             available = false;
         }
@@ -245,12 +245,16 @@ impl Runtime {
             return (false, None);
         }
         let mut hook_failed = false;
+        let mut stock_notices = Vec::new();
         let (changed, mut error) = owner
             .with_service(|service| {
                 let mut changed = false;
                 let mut error = None;
                 while let Some(notice) = service.try_recv() {
                     changed = true;
+                    if let (Some(action), Some(generation)) = (notice.action, notice.related_generation) {
+                        stock_notices.push((generation, action));
+                    }
                     if let Some(message) = notice.error {
                         error = Some(message);
                     }
@@ -296,6 +300,9 @@ impl Runtime {
                 (changed, error)
             })
             .unwrap_or((false, None));
+        for (generation, action) in stock_notices {
+            owner.publish_stock_notice(generation, action);
+        }
         // Never acquire the polling owner while holding the observer lock.
         if hook_failed && let Err(message) = owner.restore_polling(turn, self.wake.clone()) {
             error = Some(format!(

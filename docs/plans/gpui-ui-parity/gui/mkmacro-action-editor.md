@@ -70,3 +70,5 @@ Find Pixel and Check Pixel use typed drafts with stock defaults and edited-field
 Nested visual conditions use the shared region, window, point and color picker paths. Receipts bind the leaf fields, revision, mount and editor. Static review covered typed pixel targets and matcher field slices. Native and visual acceptance remain pending.
 
 Nested image imports and reference capture reuse managed asset persistence and collision handling. Completion checks the exact nested leaf and outer editor receipt before applying the filename.
+
+Checked macro playback hotkey authoring is included in the source checkpoint. Actual registration receipts remain pending. [Verification](../VALIDATION_LOG.md#hosted-directory-and-authoring)

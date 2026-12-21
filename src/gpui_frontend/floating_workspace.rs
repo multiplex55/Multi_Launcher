@@ -70,6 +70,7 @@ pub(super) enum FloatingWindowKey {
     ImageCrop,
     OcrResults,
     PasteSequences,
+    HotkeyDirectory,
     MkMacro,
     MkMacroCatalog,
     MkMacroActionEditor,

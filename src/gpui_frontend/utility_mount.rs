@@ -21,6 +21,7 @@ pub(super) enum UtilityKind {
     DashboardEditor,
     Settings,
     PasteSequences,
+    HotkeyDirectory,
     MkMacro,
     MkMacroCatalog,
     MkMacroActionEditor,

@@ -11,6 +11,7 @@ use multi_launcher::gui::mkmacro_dialog::recorder_controller::{
 mod annotation;
 mod options;
 mod shortcuts;
+pub(super) use shortcuts::{captured_key, primary_down};
 pub(in crate::gpui_frontend::mkmacro) use shortcuts::Shortcuts;
 #[cfg(windows)]
 pub(in crate::gpui_frontend) use shortcuts::drain_recorder_shortcuts;

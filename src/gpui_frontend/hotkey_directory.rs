@@ -10,6 +10,9 @@ use multi_launcher::hotkey::directory_view::{
 };
 use multi_launcher::settings::Settings;
 
+mod floating;
+pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
+
 #[derive(Clone, Copy)]
 struct NavigationOrigin {
     view: EntityId,
@@ -17,6 +20,8 @@ struct NavigationOrigin {
     native: NativeWindow,
     visibility: u64,
     serial: u64,
+    mount_owner: u64,
+    mount_generation: u64,
 }
 
 #[derive(Clone)]
@@ -77,6 +82,7 @@ enum DirectoryTarget {
     Macro(Entity<mkmacro::Manager>, u64, Arc<multi_launcher::mkmacro::MkMacroDocument>),
     Recorder(Entity<mkmacro::Manager>, multi_launcher::hotkey::directory::MacroRecorderSetting, Arc<multi_launcher::mkmacro::MkMacroDocument>),
     Shortcut(Entity<radial_designer::Designer>, u64, String, String, String),
+    Trigger(Entity<radial_designer::Designer>, u64, String, String),
     Gesture(Entity<gesture_editor::GestureEditor>, u64, EntryId, usize, usize),
 }
 
@@ -84,7 +90,7 @@ impl DirectoryTarget {
     fn loaded(&self, cx: &App) -> Result<bool, &'static str> {
         match self {
             Self::Macro(view, ..) | Self::Recorder(view, ..) => view.read(cx).directory_loaded(),
-            Self::Shortcut(view, ..) => view.read(cx).directory_loaded(),
+            Self::Shortcut(view, ..) | Self::Trigger(view, ..) => view.read(cx).directory_loaded(),
             Self::Gesture(view, ..) => view.read(cx).directory_loaded(),
             Self::Settings(_) | Self::Paste(..) => Ok(true),
         }
@@ -95,7 +101,7 @@ impl DirectoryTarget {
             Self::Paste(view, ..) => Some(view.read(cx).receipt()),
             Self::Macro(view, ..) | Self::Recorder(view, ..) => Some(view.read(cx).mount.clone()),
             Self::Gesture(view, ..) => Some(view.read(cx).mount_receipt()),
-            Self::Settings(_) | Self::Shortcut(..) => None,
+            Self::Settings(_) | Self::Shortcut(..) | Self::Trigger(..) => None,
         }
     }
 
@@ -104,7 +110,7 @@ impl DirectoryTarget {
             Self::Settings(_) => root.root_window,
             Self::Paste(view, ..) => Some(view.read(cx).host),
             Self::Macro(view, ..) | Self::Recorder(view, ..) => Some(view.read(cx).host),
-            Self::Shortcut(_, ..) => root.radial_designer.as_ref().map(|(host, _)| *host),
+            Self::Shortcut(_, ..) | Self::Trigger(..) => root.radial_designer.as_ref().map(|(host, _)| *host),
             Self::Gesture(view, ..) => Some(view.read(cx).host),
         }
     }
@@ -114,7 +120,7 @@ impl DirectoryTarget {
             Self::Settings(_) => true,
             Self::Paste(view, ..) => root.paste_sequences.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
             Self::Macro(view, ..) | Self::Recorder(view, ..) => root.mkmacro.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
-            Self::Shortcut(view, ..) => root.radial_designer.as_ref().is_some_and(|(_, v)| v.entity_id() == view.entity_id()),
+            Self::Shortcut(view, ..) | Self::Trigger(view, ..) => root.radial_designer.as_ref().is_some_and(|(_, v)| v.entity_id() == view.entity_id()),
             Self::Gesture(view, ..) => root.gesture_editor.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
         }
     }
@@ -130,6 +136,9 @@ impl DirectoryTarget {
             Self::Recorder(view, setting, document) => view.update(cx, |view, cx| view.reveal_directory_recorder(setting, &document, window, cx)),
             Self::Shortcut(view, revision, menu, cell, shortcut) => view.update(cx, |view, cx| {
                 view.reveal_directory_shortcut(revision, &menu, &cell, &shortcut, window, cx)
+            }),
+            Self::Trigger(view, revision, menu, trigger) => view.update(cx, |view, cx| {
+                view.reveal_directory_trigger(revision, &menu, &trigger, window, cx)
             }),
             Self::Gesture(view, publication, entry, gesture, binding) => view.update(cx, |view, cx| {
                 view.reveal_directory_binding(publication, &entry, gesture, binding, window, cx)
@@ -194,7 +203,7 @@ impl DirectoryDelivery {
         }
         match self.target.loaded(cx) {
             Ok(false) => {
-                let directory = root.read(cx).hotkey_directory.as_ref().map(|(_, view, _)| view.clone());
+                let directory = root.read(cx).hotkey_directory.clone();
                 if let Some(directory) = directory {
                     directory.update(cx, |view, cx| view.watch_destination(self, cx));
                 }
@@ -282,10 +291,16 @@ fn navigation_current(serial: u64, current: u64, same_view: bool, same_window: b
     serial == current && same_view && same_window
 }
 
+fn navigation_mount_current(owner: u64, generation: u64, mount: &utility_mount::MountReceipt) -> bool {
+    mount.is_current() && mount.owner_identity() == owner && mount.generation() == generation
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Evidence {
     radial_revision: u64,
     routes: Option<(u64, Option<Hotkey>, Vec<Hotkey>)>,
+    related: Vec<multi_launcher::hotkey::launcher_invocation::RelatedBinding>,
+    recording_stop: Option<Hotkey>,
     playback: Option<(
         multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutGeneration,
         Vec<multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutRoute>,
@@ -344,11 +359,16 @@ fn evidence(root: &RootWindow) -> Evidence {
     let routes = root.invocation.directory_routes();
     #[cfg(not(windows))]
     let routes = None;
+    #[cfg(windows)]
+    let (related, recording_stop) = (root.invocation.directory_related(), root.invocation.directory_recording_stop());
+    #[cfg(not(windows))]
+    let (related, recording_stop) = (Vec::new(), None);
     let playback = root.invocation.playback_installation().filter(|_| !root.invocation.playback_edit_blocked())
         .map(|(_, installed)| (installed.generation, installed.routes));
     Evidence {
         radial_revision: root.radial_runtime.directory_document().revision.0,
         routes, playback,
+        related, recording_stop,
         gestures: multi_launcher::plugins::mouse_gestures::hotkey_directory_source(),
         playback_pending: root.invocation.playback_edit_blocked(),
         launcher_pending: root.invocation.directory_pending(),
@@ -390,11 +410,7 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
             multi_launcher::hotkey::launcher_invocation::RelatedAction::PasteSequence(route.action.clone())
     )).cloned().collect();
     let mut related = playback.clone();
-    if let Some(help) = settings.help_hotkey.as_deref().and_then(parse_hotkey) && polling.contains(&help) {
-        related.push(multi_launcher::hotkey::launcher_invocation::RelatedBinding {
-            hotkey: help, action: multi_launcher::hotkey::launcher_invocation::RelatedAction::Help,
-        });
-    }
+    related.extend(evidence.related.iter().cloned());
     let mut presentation = crate::paste_sequence_route_presentation(settings, generation, &routes,
         &loaded.omissions, crate::active_physical_paste_policy(settings, document, &routes));
     for route in &routes {
@@ -416,12 +432,12 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
         sequence_snapshot: loaded.sequences.as_ref(), sequence_routes: &routes,
         sequence_presentation: Some(&presentation), sequence_omissions: &loaded.omissions,
         macro_document: loaded.macros.as_deref(), macro_revision: 0,
-        active_legacy_triggers: polling, active_legacy_recording_stop: None,
+        active_legacy_triggers: polling, active_legacy_recording_stop: evidence.recording_stop,
         runtime_route_current: shared.is_some(), applied_launcher_hotkey: shared,
         runtime_related_bindings: &related, playback_bindings: &playback,
         playback_generation: evidence.playback.as_ref().map(|(generation, _)| generation.routes),
         runtime_generation: generation, sequence_runtime_acknowledged: evidence.playback.is_some(),
-        route_pending: false, source_publication_revision: 0, macro_reservations: &reserved,
+        route_pending: evidence.launcher_pending.is_some(), source_publication_revision: 0, macro_reservations: &reserved,
     });
     for source in &mut sources {
         if source.source == Source::MainSettings {
@@ -465,13 +481,23 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
 }
 
 pub(super) struct DirectoryView {
-    root: WeakEntity<RootWindow>,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    pub(super) open: bool,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    pub(super) geometry_error: Option<String>,
+    pub(super) presentation_error: Option<String>,
     input: Entity<InputState>,
     _subscription: Subscription,
     sort: DirectorySort,
     publication: Option<Evidence>,
     snapshot: Option<Snapshot>,
-    revision: u64,
     request: u64,
     refreshing: bool,
     refresh_again: bool,
@@ -481,6 +507,119 @@ pub(super) struct DirectoryView {
 }
 
 impl DirectoryView {
+    pub(super) fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| {
+                    if view.open && !view.rehosting && view.mount.is_current() { view.refresh(None, cx); }
+                });
+            }
+        });
+    }
+
+    pub(super) fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
+    }
+
+    pub(super) fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
+        input.update(cx, |input, cx| input.set_value(query, window, cx));
+        let subscription = cx.subscribe(&input, |_: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { cx.notify(); }
+        });
+        self.input = input;
+        self._subscription = subscription;
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.native = native;
+        self.title_focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.request = self.request.wrapping_add(1);
+        self.pending_watch.take();
+        self.navigation_waiting = false;
+        self.refreshing = false;
+        self.refresh_again = false;
+        cx.notify();
+    }
+
+    pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.owner.retire();
+        self.request = self.request.wrapping_add(1);
+        self.pending_watch.take();
+        self.navigation_waiting = false;
+        cx.notify();
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open && (self.input.focus_handle(cx).is_focused(window)
+            || self.title_focus.is_focused(window) || self.resize_focus.is_focused(window))
+    }
+
+    pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
+        if self.rehosting || !self.mounted(window.window_handle().window_id(), self.popout)
+            || !self.owns_focus(window, cx) || window.has_active_dialog(cx) { return false; }
+        window.prevent_default();
+        if !held {
+            let view = cx.entity().downgrade();
+            let mount = self.mount.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |view, cx| { if view.mount.matches(&mount) && mount.is_current() { view.close(window, cx); } });
+                }
+            });
+        }
+        true
+    }
+
+    pub(super) fn resize_focused(&self, window: &Window) -> bool { self.resize_focus.is_focused(window) }
+
+    pub(super) fn request_rehost(&mut self, popout: bool, activate: bool, cx: &mut Context<Self>) {
+        if self.rehosting || !self.open || self.popout == popout || !self.mount.is_current() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source, foreground_authorized: activate && native_window_is_valid(source)
+                && current_foreground_identity() == Some(source.identity), visibility_revision: revision,
+        });
+        self.rehosting = true;
+        self.pending_watch.take();
+        self.navigation_waiting = false;
+        self.request = self.request.wrapping_add(1);
+        self.refreshing = false;
+        self.refresh_again = false;
+        let source = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hotkey_directory_rehost(popout, gesture, source, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.mounted(window.window_handle().window_id(), self.popout) { return; }
+        if self.popout {
+            let _ = self.root.update(cx, |root, cx| root.drain_hotkey_directory_geometry(cx, true));
+            self.shutdown(cx);
+            window.remove_window();
+        } else {
+            self.shutdown(cx);
+            let _ = self.root.update(cx, |root, cx| {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                root.query.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        }
+    }
+
     fn watch_destination(&mut self, delivery: DirectoryDelivery, cx: &mut Context<Self>) {
         self.navigation_waiting = true;
         macro_rules! watch {
@@ -497,19 +636,24 @@ impl DirectoryView {
         }
         self.pending_watch = Some(match delivery.target.clone() {
             DirectoryTarget::Macro(view, ..) | DirectoryTarget::Recorder(view, ..) => watch!(view),
-            DirectoryTarget::Shortcut(view, ..) => watch!(view),
+            DirectoryTarget::Shortcut(view, ..) | DirectoryTarget::Trigger(view, ..) => watch!(view),
             DirectoryTarget::Gesture(view, ..) => watch!(view),
             DirectoryTarget::Settings(_) | DirectoryTarget::Paste(..) => return,
         });
     }
 
     fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
         let subscription = cx.subscribe(&input, |_: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
-        Self { root, input, _subscription: subscription, sort: DirectorySort::Owner,
-            publication: None, snapshot: None, revision: 0, request: 0, refreshing: false, refresh_again: false, pending_watch: None, navigation_waiting: false, status: None }
+        Self { root, host: window.window_handle(), native: checked_native_window(window).ok().flatten(),
+            owner, mount, open: true, popout: false, rehosting: false,
+            title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), geometry_error: None, presentation_error: None,
+            input, _subscription: subscription, sort: DirectorySort::Owner,
+            publication: None, snapshot: None, request: 0, refreshing: false, refresh_again: false, pending_watch: None, navigation_waiting: false, status: None }
     }
 
     fn refresh(&mut self, edit: Option<(HotkeyDirectoryEditRequest, WindowId, NativeWindow)>, cx: &mut Context<Self>) {
@@ -534,7 +678,7 @@ impl DirectoryView {
         let origin = edit.as_ref().map(|(_, window, native)| NavigationOrigin {
             view: cx.entity_id(), window: *window, native: *native,
             visibility: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire),
-            serial: request,
+            serial: request, mount_owner: self.mount.owner_identity(), mount_generation: self.mount.generation(),
         });
         cx.spawn(async move |view, cx| {
             let loaded = cx.background_executor().spawn(async move {
@@ -600,8 +744,8 @@ impl DirectoryView {
                         Ok(destination) => {
                             root.update(cx, |root, cx| {
                                 if let Some(origin) = origin {
-                                    if destination == EditDestination::MainSettings(MainSetting::Launcher) {
-                                        root.directory_reveal_launcher(edit, origin, cx);
+                                    if let EditDestination::MainSettings(setting) = destination {
+                                        root.directory_reveal_main(edit, setting, origin, cx);
                                     } else {
                                         view.navigation_waiting = true;
                                         root.directory_reveal_destination(edit, destination, loaded.sequences, loaded.macros, loaded.playback_chords, origin, cx);
@@ -621,9 +765,11 @@ impl DirectoryView {
 impl Render for DirectoryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.input.read(cx).value().to_string();
-        let mut body = div().id("hotkey-directory").flex().flex_col().gap_2().p_4()
+        let mut body = div().id("hotkey-directory").key_context("HotkeyDirectoryPane").flex().flex_col().gap_2().p_4()
             .child(Label::new("Hotkey Directory"))
             .child(Label::new("Browse shortcuts and runtime status. Editing opens the owning settings."))
+            .child(Button::new("directory-presentation").label(if self.popout { "Dock" } else { "Pop Out" })
+                .on_click(cx.listener(|view, _, _, cx| view.request_rehost(!view.popout, true, cx))))
             .child(Input::new(&self.input).aria_label("Search shortcuts"))
             .child(div().flex().gap_2()
                 .child(Button::new("directory-owner").label("Owner").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Owner; cx.notify(); })))
@@ -632,6 +778,9 @@ impl Render for DirectoryView {
                 .child(Button::new("directory-refresh").label("Refresh").on_click(cx.listener(|view, _, _, cx| view.refresh(None, cx)))))
             ;
         if let Some(status) = &self.status { body = body.child(Label::new(status.clone())); }
+        if let Some(status) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) {
+            body = body.child(Label::new(status.clone()));
+        }
         if let Some(snapshot) = &self.snapshot {
             let mut rows = snapshot.entries().iter().filter(|entry| matches_filter(entry, snapshot, &query)).collect::<Vec<_>>();
             rows.sort_by(|left, right| compare_entries(left, right, self.sort));
@@ -659,7 +808,14 @@ impl Render for DirectoryView {
             }
             body = body.child(list);
         }
-        body
+        body.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default()
+                && view.handle_escape(window, cx, event.is_held)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
     }
 }
 
@@ -674,8 +830,8 @@ impl RootWindow {
     }
 
     fn complete_directory_navigation(&mut self, origin: NavigationOrigin, cx: &mut Context<Self>) {
-        let Some((window, view, _)) = self.hotkey_directory.as_ref() else { return; };
-        if window.window_id() != origin.window || view.entity_id() != origin.view { return; }
+        let Some(view) = self.hotkey_directory.as_ref() else { return; };
+        if view.entity_id() != origin.view { return; }
         view.update(cx, |view, cx| {
             if view.request != origin.serial { return; }
             view.navigation_waiting = false;
@@ -684,7 +840,7 @@ impl RootWindow {
                 let view = view.root.clone();
                 cx.defer(move |cx| {
                     let Some(root) = view.upgrade() else { return; };
-                    let directory = root.read(cx).hotkey_directory.as_ref().map(|(_, view, _)| view.clone());
+                    let directory = root.read(cx).hotkey_directory.clone();
                     if let Some(directory) = directory {
                         directory.update(cx, |view, cx| {
                             if view.request == origin.serial { view.refresh(None, cx); }
@@ -701,10 +857,13 @@ impl RootWindow {
         let current = evidence(self);
         !self.restart_admission.is_fenced()
             && self.root_visibility.request_revision.load(Ordering::Acquire) == origin.visibility
-            && self.hotkey_directory.as_ref().is_some_and(|(window, view, _)| {
+            && self.hotkey_directory.as_ref().is_some_and(|view| {
                 let same_view = view.entity_id() == origin.view;
                 let view = view.read(cx);
-                navigation_current(origin.serial, view.request, same_view, window.window_id() == origin.window)
+                navigation_current(origin.serial, view.request, same_view, view.host.window_id() == origin.window)
+                    && view.open && !view.rehosting
+                    && navigation_mount_current(origin.mount_owner, origin.mount_generation, &view.mount)
+                    && view.native == Some(origin.native)
                     && view.publication.as_ref() == Some(&current)
                     && self.hotkey_directory_publication.evidence.as_ref() == Some(&current)
                     && validate_edit_request(request, view.snapshot.as_ref()).is_ok()
@@ -803,6 +962,11 @@ impl RootWindow {
                             root.radial_designer.as_ref().map(|(_, v)| DirectoryTarget::Shortcut(
                                 v.clone(), request.source_revision, menu_id, cell_id, shortcut_id))
                         }
+                        EditDestination::RadialTrigger { menu_id, trigger_id } => {
+                            if root.radial_designer.is_none() { root.open_radial_designer(false, cx); }
+                            root.radial_designer.as_ref().map(|(_, view)| DirectoryTarget::Trigger(
+                                view.clone(), request.source_revision, menu_id, trigger_id))
+                        }
                         EditDestination::GestureBinding { publication, gesture_index, binding_index } => {
                             if !root.gesture_editor.as_ref().is_some_and(|v| v.read(cx).open) {
                                 root.open_gesture_editor(false, window, cx);
@@ -866,7 +1030,7 @@ impl RootWindow {
             let Some(root) = root.upgrade() else { return; };
             let (current, directory) = {
                 let root = root.read(cx);
-                (evidence(root), root.hotkey_directory.as_ref().map(|(_, view, _)| view.clone()))
+                (evidence(root), root.hotkey_directory.clone())
             };
             if let Some(directory) = directory {
                 directory.update(cx, |view, cx| {
@@ -881,52 +1045,36 @@ impl RootWindow {
             }
         });
     }
-    pub(super) fn open_hotkey_directory(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_hotkey_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
-        if let Some((window, view, _)) = self.hotkey_directory.as_ref() {
-            let revealed = window.update(cx, |_, window, cx| {
-                if let Ok(Some(native)) = checked_native_window(window) {
-                    let _ = activate_native_window(native);
-                }
-                view.update(cx, |view, cx| view.input.focus_handle(cx).focus(window, cx));
-            }).is_ok();
-            if revealed { return; }
-            self.hotkey_directory = None;
+        if let Some(view) = self.hotkey_directory.clone().filter(|view| view.read(cx).open) {
+            if view.read(cx).popout {
+                self.reveal_hosted_popup::<DirectoryView>(window, cx);
+            } else if let Some(mount) = self.sync_hotkey_directory_workspace_mount(cx) {
+                self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+            }
+            return;
         }
-        let root = cx.entity().downgrade();
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("Hotkey Directory".into()), ..Default::default() }),
-            ..Default::default()
-        };
-        let (window, view) = match gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| DirectoryView::new(root, window, cx))
-        }) {
-            Ok(opened) => opened,
-            Err(error) => {
-                self.restart_status = Some(format!("Could not open Hotkey Directory: {error}"));
-                cx.notify();
-                return;
-            }
-        };
-        let id = window.window_id();
-        let root = cx.entity().downgrade();
-        let subscription = cx.on_window_closed(move |cx, closed| {
-            if closed == id {
-                let _ = root.update(cx, |root, cx| {
-                    if root.hotkey_directory.as_ref().is_some_and(|(window, _, _)| window.window_id() == id) {
-                        root.hotkey_directory = None;
-                        cx.notify();
-                    }
-                });
-            }
+        if self.hotkey_directory_popup.is_some() || !self.hotkey_directory_retiring.is_empty() { return; }
+        let root = cx.weak_entity();
+        let view = cx.new(|cx| DirectoryView::new(root, window, cx));
+        self.hotkey_directory = Some(view.clone());
+        if let Some(mount) = self.sync_hotkey_directory_workspace_mount(cx) {
+            self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        }
+        let remember_popout = UtilityToolKey::parse("hotkey-directory").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        cx.defer(move |cx| {
+            view.update(cx, |view, cx| {
+                if !view.open { return; }
+                view.refresh(None, cx);
+                if remember_popout { view.request_rehost(true, true, cx); }
+            });
         });
-        view.update(cx, |view, cx| view.refresh(None, cx));
-        self.hotkey_directory = Some((window, view, subscription));
         cx.notify();
     }
-
-    fn directory_reveal_launcher(
-        &mut self, request: HotkeyDirectoryEditRequest,
+    fn directory_reveal_main(
+        &mut self, request: HotkeyDirectoryEditRequest, setting: MainSetting,
         origin: NavigationOrigin, cx: &mut Context<Self>
     ) {
         let Some(host) = self.root_window else { return; };
@@ -941,20 +1089,14 @@ impl RootWindow {
                         || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
                     { return; }
                     let current = evidence(root);
-                    let valid = root.hotkey_directory.as_ref().is_some_and(|(window, view, _)| {
-                        let same_view = view.entity_id() == origin.view;
+                    let valid = root.directory_request_current(&request, origin, cx)
+                        && root.hotkey_directory.as_ref().is_some_and(|view| {
                         let view = view.read(cx);
-                        navigation_current(origin.serial, view.request,
-                            same_view, window.window_id() == origin.window)
-                            && view.publication.as_ref() == Some(&current)
+                        view.publication.as_ref() == Some(&current)
                             && validate_edit_request(&request, view.snapshot.as_ref())
-                                == Ok(EditDestination::MainSettings(MainSetting::Launcher))
+                                == Ok(EditDestination::MainSettings(setting))
                     });
                     if !valid { return; }
-                    let native_current = root.hotkey_directory.as_ref().is_some_and(|(source, _, _)|
-                        source.update(cx, |_, window, _| window.is_window_active()
-                            && checked_native_window(window).ok().flatten() == Some(origin.native)).unwrap_or(false));
-                    if !native_current { return; }
                     if root.settings_editor.shell_receipt().is_some_and(|shell|
                         shell.presentation == settings_editor::SettingsPresentation::Popout) {
                         root.restart_status = Some("Settings is open in its own window. Use its Hotkeys section to edit the launcher shortcut.".into());
@@ -967,9 +1109,17 @@ impl RootWindow {
                     if let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) {
                         root.settings_panel_scroll.scroll_to_top_of_item(item);
                     }
+                    let shortcut = match setting {
+                        MainSetting::Launcher => None,
+                        MainSetting::Quit => Some(multi_launcher::settings::StockShortcut::Quit),
+                        MainSetting::Help => Some(multi_launcher::settings::StockShortcut::QuickHelp),
+                        MainSetting::RecordingStop => Some(multi_launcher::settings::StockShortcut::RecordingStop),
+                    };
                     if let Some(view) = root.settings_hotkey.clone() {
                         window.on_next_frame(move |window, cx| {
-                            view.update(cx, |view, cx| { view.focus_control(window, cx); });
+                            view.update(cx, |view, cx| {
+                                if view.select_stock(shortcut, true, cx) { view.focus_control(window, cx); }
+                            });
                         });
                     }
                     if let Some(native) = root.native_window {
@@ -985,7 +1135,8 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{directory_activation_allowed, navigation_current, preserve_directory_navigation, project, DirectorySourceCheck, Evidence, ForegroundIdentity, Loaded, Publisher};
+    use super::{directory_activation_allowed, navigation_current, navigation_mount_current, preserve_directory_navigation, project, DirectorySourceCheck, Evidence, ForegroundIdentity, Loaded, Publisher};
+    use super::super::utility_mount::MountOwner;
     use multi_launcher::hotkey::{parse_hotkey, directory::{Source, SourceSnapshot, Status}};
     use multi_launcher::settings::Settings;
 
@@ -1039,6 +1190,25 @@ mod tests {
     }
 
     #[test]
+    fn directory_rehost_and_rollback_revoke_each_previous_navigation() {
+        let owner = MountOwner::default();
+        let other = MountOwner::default();
+        let docked = owner.attach();
+        let id = docked.owner_identity();
+        let generation = docked.generation();
+        assert!(navigation_mount_current(id, generation, &docked));
+        assert!(!navigation_mount_current(id, generation, &other.attach()));
+        let popout = owner.attach();
+        assert!(!navigation_mount_current(id, generation, &docked));
+        assert!(!navigation_mount_current(id, generation, &popout));
+        let restored = owner.attach();
+        assert!(!navigation_mount_current(id, popout.generation(), &popout));
+        assert!(navigation_mount_current(id, restored.generation(), &restored));
+        owner.retire();
+        assert!(!navigation_mount_current(id, restored.generation(), &restored));
+    }
+
+    #[test]
     fn publication_requires_exact_live_launcher_and_replaces_stale_evidence() {
         let hotkey = parse_hotkey("F2").unwrap();
         let mut settings = Settings::default();
@@ -1049,6 +1219,8 @@ mod tests {
         let mut evidence = Evidence {
             radial_revision: document.revision.0,
             routes: Some((7, None, vec![hotkey])),
+            related: Vec::new(),
+            recording_stop: None,
             playback: None,
             gestures,
             playback_pending: false,

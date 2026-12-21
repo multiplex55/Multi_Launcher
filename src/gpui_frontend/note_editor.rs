@@ -4887,6 +4887,7 @@ impl Render for NoteEditor {
             | image_crop::KEY
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | floating_workspace::FloatingWindowKey::Favorites
+            | hotkey_directory::FLOATING_KEY
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
@@ -6459,6 +6460,7 @@ impl RootWindow {
             | image_crop::KEY
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | floating_workspace::FloatingWindowKey::Favorites
+            | hotkey_directory::FLOATING_KEY
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY

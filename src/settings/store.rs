@@ -7,7 +7,7 @@ pub use scoped_preferences::{
 };
 #[path = "launcher_hotkey.rs"]
 mod launcher_hotkey;
-pub use launcher_hotkey::{JumpPreferencesSnapshot, LauncherHotkeySnapshot, PlaybackChordSnapshot};
+pub use launcher_hotkey::{JumpPreferencesSnapshot, LauncherHotkeySnapshot, PlaybackChordSnapshot, StockShortcut, StockShortcutSnapshot, ShortcutEditSnapshot};
 #[path = "omni_preferences.rs"]
 mod omni_preferences;
 pub use omni_preferences::{OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified};

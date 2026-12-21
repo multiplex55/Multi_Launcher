@@ -1,5 +1,6 @@
 //! One owned generation for launcher and scoped Quick Help polling edges.
 use super::*;
+use multi_launcher::settings::Settings;
 pub(super) use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut;
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
     PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutInstallation,
@@ -8,6 +9,7 @@ use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
 #[cfg(windows)]
 use multi_launcher::hotkey::launcher_invocation::{
     InvocationConfig, InvocationRetirement, InvocationStartError, LauncherInvocationService,
+    RelatedAction, RelatedBinding,
     PriorityOwner, exclusive_owners,
 };
 #[cfg(windows)]
@@ -17,6 +19,11 @@ use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
 
 #[derive(Default)]
 pub(super) struct Owner {
+    recording_stop_bridge: Arc<multi_launcher::recording::RecordingStopHotkeyBridge>,
+    #[cfg(windows)]
+    observer_routes: Mutex<Option<ObserverRoutes>>,
+    #[cfg(windows)]
+    stock_notice: Mutex<StockNotices>,
     revision: AtomicU64,
     directory_pending: AtomicU64,
     installed: Mutex<Option<Installed>>,
@@ -30,7 +37,95 @@ pub(super) struct Owner {
     shared_hotkey: Mutex<Option<Hotkey>>,
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct ObserverRoutes {
+    config: InvocationConfig,
+    related: Vec<RelatedBinding>,
+    document: Arc<crate::RadialDocument>,
+    radial_ready: bool,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct StockNotices {
+    quit: Option<u64>,
+    stop: Option<(u64, u64)>,
+}
+
+#[cfg(windows)]
+impl StockNotices {
+    fn publish_checked(&mut self, captured: u64, confirmed: Option<u64>, pending: bool, revision: u64, action: RelatedAction) {
+        if !pending && confirmed == Some(captured) {
+            self.publish(revision, action);
+        }
+    }
+
+    fn publish(&mut self, revision: u64, action: RelatedAction) {
+        match action {
+            RelatedAction::Quit => self.quit = Some(revision),
+            RelatedAction::RecordingStopGeneration(generation) => {
+                if self.stop.is_none_or(|(old_revision, old_generation)|
+                    old_revision != revision || generation >= old_generation) {
+                    self.stop = Some((revision, generation));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn take(&mut self, revision: u64, quit: bool) -> Option<RelatedAction> {
+        if quit {
+            self.quit.take().filter(|generation| *generation == revision).map(|_| RelatedAction::Quit)
+        } else {
+            self.stop.take().filter(|(generation, _)| *generation == revision)
+                .map(|(_, recording)| RelatedAction::RecordingStopGeneration(recording))
+        }
+    }
+}
+
 pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
+
+#[cfg(windows)]
+fn stock_related(settings: &Settings, shared: bool) -> Vec<RelatedBinding> {
+    if !shared { return Vec::new(); }
+    let mut related = Vec::new();
+    if let Some(hotkey) = settings.quit_hotkey() {
+        related.push(RelatedBinding { hotkey, action: RelatedAction::Quit });
+    }
+    if let Some(hotkey) = settings.recording_stop_hotkey.as_deref().and_then(parse_hotkey) {
+        related.push(RelatedBinding { hotkey, action: RelatedAction::RecordingStop });
+    }
+    related
+}
+
+#[cfg(windows)]
+fn candidate_observer_routes(
+    previous: &ObserverRoutes, settings: &Settings, sequences: &[crate::PasteSequenceHotkeyRoute],
+    installed: &[multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutRoute],
+    shared: bool,
+) -> Result<ObserverRoutes, String> {
+    let mut next = previous.clone();
+    next.related = stock_related(settings, shared);
+    next.config.hotkey = settings.hotkey();
+    // The accepted document owns radial identities. Only installed playback
+    // routes reserve keys in the new hook policy.
+    let active_sequences = sequences.iter().filter(|route| {
+        use multi_launcher::hotkey::launcher_invocation::PasteSequenceHotkeyAction as A;
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut as S;
+        let shortcut = match &route.action {
+            A::Next => S::Next,
+            A::Cancel => S::Cancel,
+            A::Start(id) => S::Start(*id),
+        };
+        installed.iter().any(|installed| installed.shortcut == shortcut && installed.hotkey == route.hotkey)
+    }).cloned().collect::<Vec<_>>();
+    next.config.item_inputs = if next.radial_ready {
+        crate::radial_item_inputs(settings, &next.document, &active_sequences)
+    } else { Vec::new() };
+    next.config.generation = previous.config.generation.checked_add(1).ok_or("Observer configuration generation exhausted.")?;
+    Ok(next)
+}
 
 #[cfg(windows)]
 pub(super) struct PlaybackRouteEdit {
@@ -67,6 +162,40 @@ pub(super) struct Installed {
     pub listener: HotkeyListener,
     pub launcher: Arc<HotkeyTrigger>,
     pub quick_help: Option<Arc<HotkeyTrigger>>,
+    pub stock: StockTriggers,
+}
+
+#[derive(Default)]
+pub(super) struct StockTriggers {
+    pub quit: Option<Arc<HotkeyTrigger>>,
+    pub recording_stop: Option<Arc<HotkeyTrigger>>,
+    shared: bool,
+}
+
+impl StockTriggers {
+    pub(super) fn polling(&self) -> Vec<Arc<HotkeyTrigger>> {
+        if self.shared { return Vec::new(); }
+        self.all()
+    }
+    fn all(&self) -> Vec<Arc<HotkeyTrigger>> {
+        self.quit.iter().chain(self.recording_stop.iter()).cloned().collect()
+    }
+    fn claim_if_idle(&self, claim: impl FnOnce() -> Option<u64>) -> Result<Option<u64>, String> {
+        let quit = |claim: &mut dyn FnMut() -> Option<u64>| -> Result<Option<u64>, String> {
+            match &self.quit {
+                Some(trigger) => trigger.with_publication_guard(|pending| if pending { None } else { claim() }),
+                None => Ok(claim()),
+            }
+        };
+        let mut claim = Some(claim);
+        let mut run = || claim.take().and_then(|claim| claim());
+        match &self.recording_stop {
+            Some(trigger) => trigger.with_publication_guard(|pending| {
+                if pending { Ok(None) } else { quit(&mut run) }
+            })?,
+            None => quit(&mut run),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -75,9 +204,109 @@ pub(super) struct Turn {
     revision: u64,
     launcher: Arc<HotkeyTrigger>,
     quick_help: Option<Arc<HotkeyTrigger>>,
+    stock_quit: Option<Arc<HotkeyTrigger>>,
+    recording_stop: Option<Arc<HotkeyTrigger>>,
 }
 
 impl Owner {
+    pub(super) fn matches_shortcut_at(&self, generation: u64, snapshot: &multi_launcher::settings::ShortcutEditSnapshot) -> bool {
+        use multi_launcher::settings::{ShortcutEditSnapshot, StockShortcut};
+        let Ok(installed) = self.installed.lock() else { return false; };
+        let Some(active) = installed.as_ref() else { return false; };
+        if active.revision != generation || self.revision.load(Ordering::Acquire) != generation { return false; }
+        match snapshot {
+            ShortcutEditSnapshot::Launcher(snapshot) =>
+                parse_hotkey(snapshot.value.as_deref().unwrap_or("F2")) == Some(active.launcher.hotkey()),
+            ShortcutEditSnapshot::Stock(snapshot) => {
+                let trigger = match snapshot.shortcut {
+                    StockShortcut::Quit => active.stock.quit.as_ref(),
+                    StockShortcut::QuickHelp => active.quick_help.as_ref(),
+                    StockShortcut::RecordingStop => active.stock.recording_stop.as_ref(),
+                };
+                match snapshot.value.as_deref() {
+                    Some(value) => parse_hotkey(value).is_some_and(|key| trigger.is_some_and(|trigger| trigger.hotkey() == key)),
+                    None => trigger.is_none(),
+                }
+            }
+        }
+    }
+    pub(super) fn recording_stop_bridge(&self) -> Arc<multi_launcher::recording::RecordingStopHotkeyBridge> {
+        self.recording_stop_bridge.clone()
+    }
+
+    pub(super) fn stock_triggers(&self, settings: &Settings) -> StockTriggers {
+        #[cfg(windows)]
+        let shared = self.shared_launcher();
+        #[cfg(not(windows))]
+        let shared = false;
+        StockTriggers {
+            quit: settings.quit_hotkey().map(|hotkey| Arc::new(HotkeyTrigger::new(hotkey))),
+            recording_stop: settings.recording_stop_hotkey.as_deref().and_then(parse_hotkey).map(|hotkey|
+                Arc::new(HotkeyTrigger::new_recording_stop(hotkey, self.recording_stop_bridge()))),
+            shared,
+        }
+    }
+
+    #[cfg(windows)]
+    #[cfg(windows)]
+    pub(super) fn accepted_document(&self) -> Option<Arc<crate::RadialDocument>> {
+        self.observer_routes.lock().ok()?.as_ref().map(|routes| routes.document.clone())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn begin_stock_handoff(
+        &self, settings: &Settings, sequences: &[crate::PasteSequenceHotkeyRoute],
+    ) -> Result<Option<(multi_launcher::hotkey::launcher_invocation::RouteHandoff, ObserverRoutes, ObserverRoutes)>, String> {
+        let routes = self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")?;
+        let previous = routes.as_ref().ok_or("Observer routes unavailable.")?;
+        let installed = self.playback_installation().map(|(_, installation)| installation.routes).unwrap_or_default();
+        let next = candidate_observer_routes(previous, settings, sequences, &installed, self.shared_launcher())?;
+        let handoff = self.with_service(|service| service.begin_route_handoff(
+            next.config.clone(), next.related.clone(), multi_launcher::radial::invocation::LifecycleCancellation::SettingsReload,
+        )).ok_or("Observer unavailable.")??;
+        Ok(Some((handoff, previous.clone(), next)))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn begin_related_restore(&self, routes: &ObserverRoutes)
+        -> Result<(multi_launcher::hotkey::launcher_invocation::RouteHandoff, ObserverRoutes), String>
+    {
+        let generation = self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")?
+            .as_ref().ok_or("Observer routes unavailable.")?.config.generation;
+        let mut restored = routes.clone();
+        restored.config.generation = generation.checked_add(1).ok_or("Observer configuration generation exhausted.")?;
+        let receipt = self.with_service(|service| service.begin_route_handoff(
+            restored.config.clone(), restored.related.clone(), multi_launcher::radial::invocation::LifecycleCancellation::SettingsReload,
+        )).ok_or("Observer unavailable.")??;
+        Ok((receipt, restored))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn confirm_related(&self, confirmed: ObserverRoutes) {
+        if let Ok(mut routes) = self.observer_routes.lock() {
+            *routes = Some(confirmed);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn publish_stock_notice(&self, generation: u64, action: RelatedAction) {
+        if !matches!(action, RelatedAction::Quit | RelatedAction::RecordingStopGeneration(_)) { return; }
+        let Ok(installed) = self.installed.lock() else { return; };
+        let Some(active) = installed.as_ref() else { return; };
+        let confirmed = self.observer_routes.lock().ok()
+            .and_then(|routes| routes.as_ref().map(|routes| routes.config.generation));
+        let pending = self.directory_pending().is_some();
+        if let Ok(mut notice) = self.stock_notice.lock() {
+            notice.publish_checked(generation, confirmed, pending, active.revision, action);
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_stock_notice(&self, revision: u64, quit: bool) -> Option<RelatedAction> {
+        let mut notice = self.stock_notice.lock().ok()?;
+        if self.revision.load(Ordering::Acquire) != revision { return None; }
+        notice.take(revision, quit)
+    }
     pub(super) fn directory_pending(&self) -> Option<u64> {
         match self.directory_pending.load(Ordering::Acquire) {
             0 => None,
@@ -212,7 +441,10 @@ impl Owner {
     }
 
     #[cfg(windows)]
-    pub(super) fn start_observer(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
+    pub(super) fn start_observer(
+        &self, config: InvocationConfig, settings: &Settings, document: Arc<crate::RadialDocument>,
+        radial_ready: bool, wake: Sender<()>,
+    ) -> Result<(), String> {
         let shared_launcher = config.launcher_enabled;
         let shared_hotkey = config.hotkey;
         let mut passive = self.passive.lock().map_err(|_| "Passive invocation owner lock poisoned.".to_owned())?;
@@ -234,12 +466,15 @@ impl Owner {
         }).collect();
         // If the optional route set cannot be prepared, no worker was started
         // and ordinary passive observation is still safe to install.
+        let related = stock_related(settings, shared_launcher);
+        let saved = ObserverRoutes { config: config.clone(), related: related.clone(), document, radial_ready };
         let result = if PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok() {
-            LauncherInvocationService::start_with_playback_checked(
-                config, owner, wake, routes, STARTUP_PLAYBACK_ROUTES,
+            LauncherInvocationService::start_with_stock_and_playback_checked(
+                config, related, owner, wake, Some(self.recording_stop_bridge()), routes, STARTUP_PLAYBACK_ROUTES,
             )
         } else {
-            LauncherInvocationService::start_checked(config, Vec::new(), owner, wake)
+            LauncherInvocationService::start_with_stock_checked(
+                config, related, owner, wake, self.recording_stop_bridge())
         };
         match result {
             Ok(service) => *passive = PassiveObserver::Live(service),
@@ -250,6 +485,7 @@ impl Owner {
             }
         }
         self.shared_launcher.store(shared_launcher, Ordering::Release);
+        *self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")? = Some(saved);
         if let Ok(mut installed) = self.shared_hotkey.lock() {
             *installed = shared_launcher.then_some(shared_hotkey);
         }
@@ -275,9 +511,11 @@ impl Owner {
             .ok_or("Launcher shortcut generation changed during hook retirement.")?;
         let mut triggers = vec![active.launcher.clone()];
         triggers.extend(active.quick_help.iter().cloned());
+        triggers.extend(active.stock.all());
         let fallback = HotkeyTrigger::prepare_listener(triggers, "gpui-hook-fallback", wake)?;
         active.listener.stop_checked()?;
         active.listener = fallback;
+        active.stock.shared = false;
         self.shared_launcher.store(false, Ordering::Release);
         active.listener.activate();
         Ok(())
@@ -296,19 +534,20 @@ impl Owner {
         if active.revision != generation || self.revision.load(Ordering::Acquire) != generation { return None; }
         Some(claim(active.launcher.hotkey()))
     }
-    pub fn install(&self, listener: HotkeyListener, launcher: Arc<HotkeyTrigger>, quick_help: Option<Arc<HotkeyTrigger>>) -> Result<(), String> {
+    pub fn install(&self, listener: HotkeyListener, launcher: Arc<HotkeyTrigger>, quick_help: Option<Arc<HotkeyTrigger>>, stock: StockTriggers) -> Result<(), String> {
         let mut installed = self.installed.lock().map_err(|_| "hotkey owner lock poisoned".to_owned())?;
         if installed.is_some() { return Err("hotkey owner already installed".into()); }
         let revision = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         listener.activate();
-        *installed = Some(Installed { revision, listener, launcher, quick_help });
+        *installed = Some(Installed { revision, listener, launcher, quick_help, stock });
         Ok(())
     }
 
     pub fn turn(self: &Arc<Self>) -> Option<Turn> {
         let installed = self.installed.lock().ok()?;
         let state = installed.as_ref()?;
-        Some(Turn { owner: self.clone(), revision: state.revision, launcher: state.launcher.clone(), quick_help: state.quick_help.clone() })
+        Some(Turn { owner: self.clone(), revision: state.revision, launcher: state.launcher.clone(), quick_help: state.quick_help.clone(),
+            stock_quit: state.stock.quit.clone(), recording_stop: state.stock.recording_stop.clone() })
     }
 
     pub fn stop_checked(&self) -> Result<(), String> {
@@ -386,6 +625,7 @@ impl Owner {
         }
         let mut polling = Vec::new();
         polling.extend(active.quick_help.as_ref().map(|trigger| trigger.hotkey()));
+        polling.extend(active.stock.polling().iter().map(|trigger| trigger.hotkey()));
         let shared = if self.shared_launcher() {
             self.with_service(|_| self.shared_hotkey.lock().ok().and_then(|value| *value)).flatten()
         } else {
@@ -393,6 +633,24 @@ impl Owner {
             None
         };
         Some((active.revision, shared, polling))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn directory_related(&self) -> Vec<RelatedBinding> {
+        let Ok(installed) = self.installed.lock() else { return Vec::new(); };
+        if installed.as_ref().is_none_or(|active| self.revision.load(Ordering::Acquire) != active.revision)
+            || !self.shared_launcher() || self.directory_pending().is_some() { return Vec::new(); }
+        self.observer_routes.lock().ok().and_then(|routes| routes.as_ref().map(|routes| routes.related.clone()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn directory_recording_stop(&self) -> Option<Hotkey> {
+        let installed = self.installed.lock().ok()?;
+        let active = installed.as_ref()?;
+        if self.shared_launcher() || self.revision.load(Ordering::Acquire) != active.revision
+            || !active.listener.is_active() { return None; }
+        active.stock.recording_stop.as_ref().map(|trigger| trigger.hotkey())
     }
 
     #[cfg(windows)]
@@ -413,11 +671,14 @@ impl Owner {
         let claim = active.launcher.with_publication_guard(|launcher_pending| {
             if let Some(help) = &active.quick_help {
                 help.with_publication_guard(|help_pending| {
-                    if launcher_pending || help_pending { None } else { claim_current(&replace_generation) }
+                    if launcher_pending || help_pending { Ok(None) }
+                    else { active.stock.claim_if_idle(|| claim_current(&replace_generation)) }
                 })
-            } else if launcher_pending { Ok(None) }
-            else { Ok(claim_current(&replace_generation)) }
-        }).map_err(|error| (false, error))?.map_err(|error| (false, error))?;
+            } else if launcher_pending { Ok(Ok(None)) }
+            else { Ok(active.stock.claim_if_idle(|| claim_current(&replace_generation))) }
+        }).map_err(|error| (false, error))?
+            .map_err(|error| (false, error))?
+            .map_err(|error| (false, error))?;
         let Some(next) = claim else { return Ok(None); };
         let mut previous = installed.take().ok_or_else(|| (false, "hotkey owner unavailable".to_owned()))?;
         let mut candidate = candidate.take().ok_or_else(|| (false, "prepared hotkey listener unavailable".to_owned()))?;
@@ -460,6 +721,26 @@ fn retire_workers(
 }
 
 impl Turn {
+    pub(super) fn matches_shortcut(&self, snapshot: &multi_launcher::settings::ShortcutEditSnapshot) -> bool {
+        self.owner.matches_shortcut_at(self.revision, snapshot) && self.current()
+    }
+    pub(super) fn take_quit(&self) -> bool {
+        #[cfg(windows)]
+        if self.current() && matches!(self.owner.take_stock_notice(self.revision, true), Some(RelatedAction::Quit)) {
+            return self.current();
+        }
+        self.current() && self.stock_quit.as_ref().is_some_and(|trigger| trigger.take()) && self.current()
+    }
+
+    pub(super) fn take_recording_stop(&self) -> Option<u64> {
+        if !self.current() { return None; }
+        #[cfg(windows)]
+        if let Some(RelatedAction::RecordingStopGeneration(generation)) = self.owner.take_stock_notice(self.revision, false) {
+            return self.current().then_some(generation);
+        }
+        let generation = self.recording_stop.as_ref()?.take_recording_stop_generation()?;
+        self.current().then_some(generation)
+    }
     #[cfg(windows)]
     pub(super) fn publish_tap(&self) {
         if let Ok(mut pending) = self.launcher.open.lock() && self.current() {
@@ -503,7 +784,8 @@ pub(super) fn test_turn() -> (Turn, Arc<HotkeyTrigger>) {
     let owner = Arc::new(Owner::default());
     owner.revision.store(1, Ordering::Release);
     let trigger = Arc::new(HotkeyTrigger::new(multi_launcher::hotkey::parse_hotkey("F2").unwrap()));
-    (Turn { owner, revision: 1, launcher: trigger.clone(), quick_help: None }, trigger)
+    (Turn { owner, revision: 1, launcher: trigger.clone(), quick_help: None,
+        stock_quit: None, recording_stop: None }, trigger)
 }
 
 #[cfg(test)]
@@ -554,7 +836,8 @@ mod tests {
         let owner = Arc::new(Owner::default());
         owner.revision.store(1, Ordering::Release);
         let launcher = Arc::new(HotkeyTrigger::new(parse_hotkey("F2").unwrap()));
-        let turn = Turn { owner: owner.clone(), revision: 1, launcher: launcher.clone(), quick_help: None };
+        let turn = Turn { owner: owner.clone(), revision: 1, launcher: launcher.clone(), quick_help: None,
+            stock_quit: None, recording_stop: None };
         assert!(!turn.pending());
         *launcher.open.lock().unwrap() = true;
         assert!(turn.pending());
@@ -564,5 +847,77 @@ mod tests {
         owner.revision.fetch_add(1, Ordering::AcqRel);
         assert!(!turn.take());
         assert!(*launcher.open.lock().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_stock_notices_preserve_quit_and_latest_recording_generation() {
+        use multi_launcher::hotkey::launcher_invocation::RelatedAction;
+        let mut notices = super::StockNotices::default();
+        notices.publish(4, RelatedAction::RecordingStopGeneration(10));
+        notices.publish(4, RelatedAction::Quit);
+        notices.publish(4, RelatedAction::RecordingStopGeneration(12));
+        notices.publish(4, RelatedAction::RecordingStopGeneration(11));
+        assert_eq!(notices.take(4, true), Some(RelatedAction::Quit));
+        assert_eq!(notices.take(4, false), Some(RelatedAction::RecordingStopGeneration(12)));
+        notices.publish(4, RelatedAction::Quit);
+        notices.publish(4, RelatedAction::RecordingStopGeneration(13));
+        assert_eq!(notices.take(5, false), None);
+        assert_eq!(notices.take(5, true), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_stock_notice_cannot_cross_update_or_rollback_generation() {
+        use multi_launcher::hotkey::launcher_invocation::RelatedAction;
+        let mut notices = super::StockNotices::default();
+        // Generation 1 was captured before an update, 2 during the update,
+        // and 3 is the restored configuration with a fresh generation.
+        notices.publish_checked(1, Some(2), false, 8, RelatedAction::Quit);
+        notices.publish_checked(2, Some(3), false, 8, RelatedAction::RecordingStopGeneration(14));
+        notices.publish_checked(3, Some(3), true, 8, RelatedAction::Quit);
+        assert_eq!(notices.take(8, true), None);
+        assert_eq!(notices.take(8, false), None);
+        notices.publish_checked(3, Some(3), false, 8, RelatedAction::RecordingStopGeneration(15));
+        assert_eq!(notices.take(8, false), Some(RelatedAction::RecordingStopGeneration(15)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observer_candidate_recompiles_accepted_radial_inputs_against_installed_routes() {
+        use multi_launcher::radial::{item_input::ItemInputTrigger, model::{
+            ClickGesture, ItemShortcut, ShortcutId, TriggerScope,
+        }};
+        use multi_launcher::hotkey::launcher_invocation::{
+            PasteSequenceHotkeyAction as Action,
+            playback_shortcuts::{PlaybackShortcut, PlaybackShortcutRoute},
+        };
+        let mut document = crate::RadialDocument::starter();
+        let cell = &mut document.menus[0].rings[0].cells[0];
+        for (id, chord) in [("quit-fixture", "Ctrl+K"), ("playback-fixture", "Ctrl+L"), ("inactive-fixture", "Ctrl+J")] {
+            cell.shortcuts.push(ItemShortcut { id: ShortcutId::new(id), chord: chord.into(),
+                gesture: ClickGesture::Primary, scope: TriggerScope::Global });
+        }
+        let mut settings = multi_launcher::settings::Settings::default();
+        settings.radial.enabled = true;
+        settings.radial.global_item_inputs = true;
+        let document = Arc::new(document);
+        let config = crate::radial_invocation_config(&settings, &document, false, 1, &[]);
+        let previous = super::ObserverRoutes { config, related: Vec::new(), document, radial_ready: true };
+        settings.quit_hotkey = Some("Ctrl+K".into());
+        let sequences = [
+            crate::PasteSequenceHotkeyRoute { hotkey: parse_hotkey("Ctrl+L").unwrap(), chord: "Ctrl+L".into(), action: Action::Next },
+            crate::PasteSequenceHotkeyRoute { hotkey: parse_hotkey("Ctrl+J").unwrap(), chord: "Ctrl+J".into(), action: Action::Cancel },
+        ];
+        let installed = [PlaybackShortcutRoute { shortcut: PlaybackShortcut::Next, hotkey: sequences[0].hotkey }];
+        let next = super::candidate_observer_routes(&previous, &settings, &sequences, &installed, false).unwrap();
+        let has = |routes: &super::ObserverRoutes, chord: &str| routes.config.item_inputs.iter()
+            .any(|binding| binding.trigger == ItemInputTrigger::Shortcut(parse_hotkey(chord).unwrap()));
+        assert!(has(&previous, "Ctrl+K"));
+        assert!(!has(&next, "Ctrl+K"));
+        assert!(!has(&next, "Ctrl+L"));
+        assert!(has(&next, "Ctrl+J"));
+        assert_eq!(previous.config.generation, 1);
+        assert_eq!(next.config.generation, 2);
     }
 }

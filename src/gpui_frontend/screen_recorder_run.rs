@@ -62,6 +62,10 @@ impl Default for RunOwner {
 }
 
 impl RunOwner {
+    pub(super) fn attach_stop_hotkey_bridge(&self, bridge: &multi_launcher::recording::RecordingStopHotkeyBridge) {
+        self.controller.attach_stop_hotkey_bridge(bridge);
+    }
+
     pub(super) fn with_backend(backend: Arc<dyn RecordingBackend>) -> Self {
         let wake = Arc::new(HashWakeSignal::default());
         let notify = wake.clone();

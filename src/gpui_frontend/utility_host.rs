@@ -1,5 +1,6 @@
 //! Checked native shell and Dock/Pop Out transitions for JSON.
 use super::json_utility::JsonWorkspace;
+use super::hotkey_directory::DirectoryView;
 use super::markdown_studio::{FLOATING_KEY as STUDIO_FLOATING_KEY, Studio};
 use super::diagram_studio::{FLOATING_KEY as DIAGRAM_FLOATING_KEY, DiagramStudio};
 use super::utility_mount::UtilityPopup;
@@ -842,6 +843,69 @@ impl HostedUtility for super::snippets::SnippetsView {
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.after_host(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn shutdown(&mut self, cx: &mut Context<Self>) { self.shutdown_host(cx); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
+impl HostedUtility for super::hotkey_directory::DirectoryView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::HotkeyDirectory;
+    const PANEL: Option<Panel> = Some(Panel::HotkeyDirectoryDialog);
+    const KEY: &'static str = "hotkey-directory";
+    const TITLE: &'static str = "Hotkey Directory";
+    const INITIAL: (f32, f32) = (760., 600.);
+    const MINIMUM: (f32, f32) = (480., 320.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.hotkey_directory.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.hotkey_directory_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.hotkey_directory_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.hotkey_directory_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.hotkey_directory.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(super::hotkey_directory::FLOATING_KEY),
+            RememberedPresentation::Docked => if root.sync_hotkey_directory_workspace_mount(cx).is_some() {
+                root.floating_workspace.raise(super::hotkey_directory::FLOATING_KEY);
+            },
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(super::hotkey_directory::FLOATING_KEY); cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_hotkey_directory_workspace_mount(cx); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.hotkey_directory.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
+        root.floating_workspace.unmount(super::hotkey_directory::FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.hotkey_directory_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.hotkey_directory.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { false }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.receipt() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace(host, native, window, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.schedule_refresh(cx); }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { DirectoryView::focus(self, window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { DirectoryView::focus(self, window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { DirectoryView::focus(self, window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { DirectoryView::shutdown(self, cx); }
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
@@ -2852,7 +2916,7 @@ fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 // Native reveal bypasses GPUI's deferred placement of a hidden window.
@@ -3189,6 +3253,7 @@ fn retiring_utilities(
     kind: utility_mount::UtilityKind,
 ) -> &mut Vec<RetiringHashWindow> {
     match kind {
+        utility_mount::UtilityKind::HotkeyDirectory => &mut root.hotkey_directory_retiring,
         utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::PastePlaybackSettings => &mut root.paste_sequences_retiring,
         utility_mount::UtilityKind::FileSearch => &mut root.file_search_retiring,
         utility_mount::UtilityKind::MkMacro => &mut root.mkmacro_retiring,
@@ -3819,6 +3884,10 @@ impl RootWindow {
     }
     pub(super) fn start_mkmacro_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::mkmacro::Manager>(popout, gesture, source, None, None, cx);
+    }
+    pub(super) fn drain_hotkey_directory_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::hotkey_directory::DirectoryView>(cx, detach); }
+    pub(super) fn start_hotkey_directory_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::hotkey_directory::DirectoryView>(popout, gesture, source, None, None, cx);
     }
     pub(super) fn drain_paste_sequences_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::paste_sequences::PasteSequencesView>(cx, detach); }
     pub(super) fn start_paste_sequences_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {

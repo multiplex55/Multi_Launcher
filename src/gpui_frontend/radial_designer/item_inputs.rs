@@ -83,7 +83,7 @@ impl Designer {
         Ok(())
     }
 
-    fn item_input_available(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn item_input_available(&self, cx: &Context<Self>) -> bool {
         !self.retired && !self.session.is_closed() && !self.prompt_close
             && self.delete_target.is_none() && self.session.conflict.is_none()
             && self.session.pending_request.is_none() && self.session.pending_native_preview.is_none()

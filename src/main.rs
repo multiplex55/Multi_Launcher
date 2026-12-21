@@ -6200,6 +6200,7 @@ fn main() -> anyhow::Result<()> {
         ) {
             match request {
                 RadialControlRequest::Close => radial_notices.push(ServiceNotice {
+                    related_generation: None,
                     recovery: None,
                     intents: vec![InvocationIntent::CloseRadial { session_id: None }],
                     error: None,
@@ -6395,6 +6396,7 @@ fn main() -> anyhow::Result<()> {
                             radial_command_invocation_id =
                                 radial_command_invocation_id.checked_add(1).unwrap_or(1);
                             radial_notices.push(ServiceNotice {
+                                related_generation: None,
                                 recovery: None,
                                 intents: vec![InvocationIntent::OpenExternalRadial {
                                     id: invocation_id,
@@ -9449,6 +9451,7 @@ mod tests {
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let _registration = multi_launcher::gui::register_event_sender(event_tx);
         let mut notice = ServiceNotice {
+            related_generation: None,
             recovery: None,
             intents: Vec::new(),
             error: None,
@@ -11098,6 +11101,7 @@ mod tests {
         assert!(notices.is_empty());
 
         let make_notice = || ServiceNotice {
+            related_generation: None,
             recovery: None,
             intents: vec![
                 multi_launcher::radial::invocation::InvocationIntent::ToggleLegacyLauncher {
@@ -11304,6 +11308,7 @@ mod tests {
     #[test]
     fn queued_radial_opens_are_rejected_for_an_exclusive_cycle() {
         let mut notices = vec![multi_launcher::hotkey::launcher_invocation::ServiceNotice {
+            related_generation: None,
             recovery: None,
             intents: vec![
                 multi_launcher::radial::invocation::InvocationIntent::OpenRadial {

@@ -406,11 +406,20 @@ impl Manager {
             && let Some(slider) = &self.playback_properties.slider
             && let Some(focus) = &self.playback_properties.slider_focus
         {
+            let id = item.id;
             let palette = appearance::current(cx).palette;
             let track = appearance::to_hsla(palette.control_border);
             let progress = gpui::relative(slider.read(cx).percentage().end);
             let thumb = appearance::to_hsla(palette.accent);
             section = section
+                .child(Button::new("mkmacro-playback-hotkey")
+                    .label(format!("Hotkey: {}", item.hotkey.as_ref()
+                        .map(multi_launcher::mkmacro::hotkeys::canonical_hotkey)
+                        .unwrap_or_else(|| "None".into())))
+                    .disabled(locked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_playback_hotkey(id, window, cx);
+                    })))
                 .child(
                     div()
                         .flex()
