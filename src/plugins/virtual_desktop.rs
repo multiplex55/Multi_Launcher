@@ -203,7 +203,15 @@ impl VirtualDesktopPlugin {
                 || rest.eq_ignore_ascii_case("close")
                 || rest.eq_ignore_ascii_case("close current")
                 || strip_command(rest, "rename").is_some()
+                || strip_command(rest, "launch").is_some()
         })
+    }
+
+    pub fn search_launch_snapshot(query: &str, snapshot: &VirtualDesktopSnapshot, actions: &[Action], timeout_ms: u64) -> Option<Vec<Action>> {
+        let rest = strip_command(query.trim(), "vd")?;
+        let input = strip_command(rest, "launch")?;
+        if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return Some(vec![row]); }
+        Some(Self::launch_rows(snapshot, input, actions, timeout_ms))
     }
 
     /// Project stock window rows on the background search lane.
@@ -632,6 +640,10 @@ impl VirtualDesktopPlugin {
     }
 
     fn launch_actions(&self, snapshot: &VirtualDesktopSnapshot, input: &str) -> Vec<Action> {
+        Self::launch_rows(snapshot, input, &self.actions, self.settings.launch_timeout_ms)
+    }
+
+    fn launch_rows(snapshot: &VirtualDesktopSnapshot, input: &str, actions: &[Action], timeout_ms: u64) -> Vec<Action> {
         let input = input.trim();
         if input.is_empty() {
             return snapshot
@@ -654,7 +666,7 @@ impl VirtualDesktopPlugin {
             return Vec::new();
         };
         let filter = filter.trim().to_lowercase();
-        self.actions
+        actions
             .iter()
             .filter_map(|action| {
                 let Command::External(ExternalCommand {
@@ -676,7 +688,7 @@ impl VirtualDesktopPlugin {
                     application,
                     args,
                     follow: false,
-                    timeout_ms: self.settings.launch_timeout_ms,
+                    timeout_ms,
                 };
                 let mut follow = base.clone();
                 follow.follow = true;

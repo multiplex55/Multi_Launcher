@@ -77,7 +77,24 @@ pub fn launch_association_if_current(target: impl AsRef<OsStr>, is_current: impl
 pub struct LaunchIdentity {
     pub pid: Option<u32>,
     pub target: String,
+    pub birth: Option<u64>,
 }
+
+#[cfg(windows)]
+fn child_creation_filetime(child: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut created, mut exited, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // The child owns this handle throughout the query.
+    unsafe { GetProcessTimes(HANDLE(child.as_raw_handle()), &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (birth != 0).then_some(birth)
+}
+
+#[cfg(not(windows))]
+fn child_creation_filetime(_: &std::process::Child) -> Option<u64> { None }
 
 /// Launch an external target while retaining process identity when the platform launcher exposes it.
 pub fn launch_with_identity(path: &str, args: Option<&str>) -> anyhow::Result<LaunchIdentity> {
@@ -110,6 +127,7 @@ pub fn launch_with_identity_if_current(path: &str, args: Option<&str>, is_curren
             .spawn()
             .map(|child| LaunchIdentity {
                 pid: Some(child.id()),
+                birth: child_creation_filetime(&child),
                 target: path.to_string_lossy().into_owned(),
             })
             .map_err(|e| e.into())
@@ -118,6 +136,7 @@ pub fn launch_with_identity_if_current(path: &str, args: Option<&str>, is_curren
         open::that(path)
             .map(|_| LaunchIdentity {
                 pid: None,
+                birth: None,
                 target: path.to_string_lossy().into_owned(),
             })
             .map_err(Into::into)

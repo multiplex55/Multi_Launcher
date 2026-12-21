@@ -600,3 +600,7 @@ Inspector labels use checked JSON import/export. Virtual Desktop supports checke
 ## G12/G24 Graph settings and Virtual Desktop mutations
 
 Graph settings use shared layout and persistence. Virtual Desktop adds checked create, close and rename. Launch and bind remain open. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)
+
+## G20/G24 Timer sound and Virtual Desktop launch
+
+Timer sound preview and Virtual Desktop launch use checked ownership and receipts. Bind/unbind remains open pending a retained workspace draft owner. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#timer-sound-and-virtual-desktop-launch)

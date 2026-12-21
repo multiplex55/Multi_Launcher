@@ -6147,3 +6147,13 @@ Run 4d2e11b9-dbd6-4c8f-8448-07fa9e6c5463 passed 199/199, 11767 skipped. Build 11
 Graph settings cover maximum nodes, label threshold, iterations, repulsion, distance and label visibility. Atomic parsing and clamping use shared configuration, persistence and layout. Tests cover bounds, pinned nodes and projection.
 
 Virtual Desktop create, close and rename use exact typed rows, stable GUIDs, ordered current IDs and names, with final guards in the same COM session. Close selects next or previous fallback. Final desktop, duplicate and name constraints are checked. Fake effects cover one-shot execution. Success retires the eligible query and refreshes visible results even when the query changed, preserving matching navigation. Launch and bind remain open. Native and formal acceptance remain pending.
+
+## Timer sound and Virtual Desktop launch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(virtual_desktop) | test(external_launch) | test(sound_chooser) | test(timer_sound) | test(actions::exec)'`
+
+Run 14c3befa-4ba7-41af-ba12-386613b054fe passed 185/185, 11788 skipped. Build 10m32s, tests 11.713s, exit 0. Log gpui-virtual-desktop-sound-exec-verification-fixture-fix.log. E0063 test fixture timeout was corrected to default.
+
+Timer preview checks current selection, mount, host, modal and admission. None provides feedback, and success preserves unrelated errors. Shared fake effects cover the path.
+
+Virtual Desktop launch uses stock executable rows, arguments, follow and timeouts with canonical saved revision and live settings reconciliation. Shared launch claims immediately before spawn, obtains child birth from the actual handle, and bounds discovery with lazy candidate enrichment and canonical path matching. Cached identity and birth receive fresh checks before move/follow and exact foreground receipt. Partial errors remain explicit without killing the child. Legacy matching remains compatible. Bind/unbind needs a retained workspace draft owner. Native and formal acceptance remain pending.

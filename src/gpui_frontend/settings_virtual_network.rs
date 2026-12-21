@@ -32,6 +32,13 @@ fn virtual_save_may_have_changed_rules(kind: Kind, result: &Result<Draft, Scoped
 }
 
 impl RootWindow {
+    fn refresh_virtual_desktop_launch_after_settings(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.read(cx).value().to_string();
+        if query.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("launch"))
+            && self.project_virtual_desktop(&query) {
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+    }
     pub(super) fn watch_virtual_desktop_rules(&self, completed: std::sync::mpsc::Receiver<()>, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             loop {
@@ -48,6 +55,7 @@ impl RootWindow {
     }
 
     pub(super) fn fence_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
+        self.search_catalog.providers.virtual_desktop.fence_launch();
         self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
         if let Some(owner) = &self.virtual_desktop_rules {
             let completed = owner.configure(false, None);
@@ -56,6 +64,7 @@ impl RootWindow {
     }
 
     fn invalidate_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
+        self.search_catalog.providers.virtual_desktop.fence_launch();
         self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
         if let Some(owner) = &self.virtual_desktop_rules {
             let completed = owner.unavailable();
@@ -71,11 +80,14 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         use multi_launcher::virtual_desktop::rules::RuleRuntimeStatus;
-        let Some(owner) = &self.virtual_desktop_rules else { return; };
         if self.virtual_desktop_rules_generation != generation || self.settings_path != path
             || self.plugin_membership_pending.is_some() || self.plugin_membership_uncertain
-            || self.enabled_plugins != settings.enabled_plugins || owner.status() != RuleRuntimeStatus::Unavailable
+            || self.enabled_plugins != settings.enabled_plugins
         { return; }
+        self.search_catalog.providers.virtual_desktop.configure_launch(settings.plugin_settings.get("virtual_desktop"));
+        self.refresh_virtual_desktop_launch_after_settings(cx);
+        let Some(owner) = &self.virtual_desktop_rules else { return; };
+        if owner.status() != RuleRuntimeStatus::Unavailable { return; }
         self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
         let enabled = settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop"));
         let completed = owner.configure(enabled, settings.plugin_settings.get("virtual_desktop"));
@@ -85,22 +97,27 @@ impl RootWindow {
     pub(super) fn reconcile_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
         self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
         let generation = self.virtual_desktop_rules_generation;
-        let Some(owner) = self.virtual_desktop_rules.clone() else { return; };
+        self.search_catalog.providers.virtual_desktop.fence_launch();
+        let owner = self.virtual_desktop_rules.clone();
         let enabled = !self.plugin_membership_uncertain
             && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop"));
         if !enabled {
-            let completed = owner.configure(false, None);
-            self.watch_virtual_desktop_rules(completed, cx);
+            if let Some(owner) = owner {
+                let completed = owner.configure(false, None);
+                self.watch_virtual_desktop_rules(completed, cx);
+            }
             return;
         }
-        owner.suspend();
+        if let Some(owner) = &owner { owner.suspend(); }
         let path = self.settings_path.clone();
         let receiver = match self.settings_save_workers.begin_scoped_preferences_read(path.clone()) {
             Ok(receiver) => receiver,
             Err(error) => {
                 tracing::warn!(%error, "Could not read Virtual Desktop rules");
-                let completed = owner.unavailable();
-                self.watch_virtual_desktop_rules(completed, cx);
+                if let Some(owner) = &owner {
+                    let completed = owner.unavailable();
+                    self.watch_virtual_desktop_rules(completed, cx);
+                }
                 return;
             }
         };
@@ -117,14 +134,18 @@ impl RootWindow {
                     || root.plugin_membership_uncertain
                     || root.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("virtual_desktop")) { return; }
                 let completed = match result {
-                    Ok(settings) if settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop")) => owner.configure(true, settings.plugin_settings.get("virtual_desktop")),
-                    Ok(_) => owner.configure(false, None),
+                    Ok(settings) if settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop")) => {
+                        root.search_catalog.providers.virtual_desktop.configure_launch(settings.plugin_settings.get("virtual_desktop"));
+                        root.refresh_virtual_desktop_launch_after_settings(cx);
+                        owner.as_ref().map(|owner| owner.configure(true, settings.plugin_settings.get("virtual_desktop")))
+                    }
+                    Ok(_) => owner.as_ref().map(|owner| owner.configure(false, None)),
                     Err(error) => {
                         tracing::warn!(%error, "Could not read committed Virtual Desktop rules");
-                        owner.unavailable()
+                        owner.as_ref().map(|owner| owner.unavailable())
                     }
                 };
-                root.watch_virtual_desktop_rules(completed, cx);
+                if let Some(completed) = completed { root.watch_virtual_desktop_rules(completed, cx); }
             });
         }).detach();
     }

@@ -136,6 +136,9 @@ impl WindowSwitchCatalog {
     pub fn window_catalog(&self) -> &WindowCatalog {
         &self.catalog
     }
+    pub fn shared_window_catalog(&self) -> Arc<WindowCatalog> {
+        self.catalog.clone()
+    }
 
     /// Request an asynchronous refresh and enrich matching rows off the UI thread.
     pub fn search_switches(&self, query: &str) -> Vec<WindowSwitchRow> {

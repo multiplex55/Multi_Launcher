@@ -23332,6 +23332,7 @@ pub(crate) fn run_foundation_window(
     let processes_for_quit = launcher_search_catalog.providers.processes.shutdown_handle();
     let ip_for_quit = launcher_search_catalog.providers.ip.shutdown_handle();
     let mut virtual_desktop_rules_startup = None;
+    launcher_search_catalog.providers.virtual_desktop.configure_launch(startup_settings.plugin_settings.get("virtual_desktop"));
     let virtual_desktop_rules = match multi_launcher::plugins::virtual_desktop::RuleRuntimeOwner::start() {
         Ok(owner) => {
             virtual_desktop_rules_startup = Some(owner.configure(startup_settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop")), startup_settings.plugin_settings.get("virtual_desktop")));

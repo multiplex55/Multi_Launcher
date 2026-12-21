@@ -1973,7 +1973,15 @@ fn execute_request(
             if !authority.matches_action(&request.action) {
                 return Err(CommandError::new("virtual_desktop", "Invalid Virtual Desktop action"));
             }
-            let effect = if authority.window_hosted() {
+            let effect = if authority.is_launch() {
+                let root = guard.native.identity;
+                let initiating = multi_launcher::window_catalog::WindowNativeIdentity {
+                    hwnd: root.hwnd, pid: root.process_id, tid: root.thread_id,
+                };
+                let receipt_guard = guard.clone();
+                authority.execute_launch(initiating, &|| guard.current(),
+                    Arc::new(move || receipt_guard.receipt_current()), &|| guard.effect_current())
+            } else if authority.window_hosted() {
                 let root = guard.native.identity;
                 let initiating = multi_launcher::window_catalog::WindowNativeIdentity {
                     hwnd: root.hwnd, pid: root.process_id, tid: root.thread_id,
@@ -2732,7 +2740,7 @@ static NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
 impl RootWindow {
     #[cfg(windows)]
     pub(super) fn start_virtual_desktop_action(
-        &mut self, action: Action, authority: super::virtual_desktop_search::Authority,
+        &mut self, action: Action, mut authority: super::virtual_desktop_search::Authority,
         query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
@@ -2746,6 +2754,9 @@ impl RootWindow {
             self.search_catalog.providers.virtual_desktop.bind_navigation(&authority);
             self.set_launcher_query_and_local_focus(text.to_owned(), true, window, cx);
             return;
+        }
+        if authority.is_launch() {
+            authority.attach_launch_catalog(self.shared_window_catalog().shared_window_catalog());
         }
         let guard = OmniGuard {
             catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
@@ -4676,7 +4687,7 @@ impl RootWindow {
             RunCommand::VirtualDesktop { authority, guard, switched }
                 if receipt.result.outcome.is_ok() && switched.load(Ordering::Acquire)
                     && guard.effect_gate.is_entered() && guard.receipt_current() && authority.live()
-                    && (if authority.window_hosted() { authority.foreground_target_current() }
+                    && (if authority.exact_foreground_handoff() { authority.foreground_target_current() }
                         else { current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity) })
                     && !window.has_active_dialog(cx) && !window.has_active_prompt());
         let switch_current = match &receipt.request.command {
@@ -4692,7 +4703,7 @@ impl RootWindow {
                     && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::VirtualDesktop { authority, guard, switched } => authority.live()
                 && (desktop_handoff || virtual_desktop_local_receipt_current(
-                    receipt.result.outcome.is_ok(), guard.effect_gate.is_entered(), authority.window_hosted(),
+                    receipt.result.outcome.is_ok(), guard.effect_gate.is_entered(), authority.exact_foreground_handoff(),
                     guard.current() && window.is_window_active(),
                 ))
                 && (receipt.result.outcome.is_err() || !guard.effect_gate.is_entered()

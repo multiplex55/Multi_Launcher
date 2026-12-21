@@ -18,3 +18,5 @@ Checked search covers list, current, next, previous and switch with ordered GUID
 Window list, details and move use checked catalog and native identity receipts. Create, close, rename, launch and bind remain open. [Verification](../VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)
 
 Create, close and rename use checked same-session desktop identities. Launch and bind remain open. [Verification](../VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)
+
+Launch uses checked child identity, bounded discovery and move/follow receipts. Bind/unbind awaits a retained workspace draft owner. [Verification](../VALIDATION_LOG.md#timer-sound-and-virtual-desktop-launch)

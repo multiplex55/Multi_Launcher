@@ -104,6 +104,7 @@ enum Target {
     Query { text: String, window: Option<WindowReceipt> },
     Mutation(VirtualDesktopMutation),
     InvalidMutation(String),
+    Launch(multi_launcher::commands::VirtualDesktopLaunchPayload),
 }
 
 fn validate_mutation(mutation: &VirtualDesktopMutation, snapshot: &VirtualDesktopSnapshot) -> Result<(), String> {
@@ -135,6 +136,7 @@ struct Projection {
     rows: Vec<(Action, Target)>,
     diagnostics: Vec<Action>,
     catalog_generation: Option<u64>,
+    launch_source: Option<(Arc<AtomicU64>, u64)>,
 }
 
 fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
@@ -199,6 +201,7 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
         rows,
         diagnostics,
         catalog_generation: None,
+        launch_source: None,
     }
 }
 
@@ -236,7 +239,26 @@ fn project_windows(
         else { diagnostics.push(action); }
     }
     Projection { query: query.to_owned(), snapshot: Some(snapshot), rows, diagnostics,
-        catalog_generation: Some(catalog.generation) }
+        catalog_generation: Some(catalog.generation), launch_source: None }
+}
+
+fn project_launch(query: &str, snapshot: VirtualDesktopSnapshot, actions: &[Action], timeout: u64,
+    source: (Arc<AtomicU64>, u64)) -> Projection {
+    let actions = VirtualDesktopPlugin::search_launch_snapshot(query, &snapshot, actions, timeout).unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut diagnostics = Vec::new();
+    for action in actions {
+        match parse_action(&action) {
+            Ok(Command::VirtualDesktop(VirtualDesktopCommand::Launch(payload)))
+                if snapshot.desktops.iter().any(|d| d.id.as_str() == payload.target) =>
+                rows.push((action, Target::Launch(payload))),
+            _ if action.action.starts_with("query:vd launch ") =>
+                rows.push((action.clone(), Target::Query { text: action.action[6..].to_owned(), window: None })),
+            _ => diagnostics.push(action),
+        }
+    }
+    Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics,
+        catalog_generation: None, launch_source: Some(source) }
 }
 
 #[derive(Clone)]
@@ -248,9 +270,30 @@ pub(super) struct Authority {
     epoch: Arc<AtomicU64>,
     revision: u64,
     claimed: Arc<AtomicBool>,
+    launch_source: Option<(Arc<AtomicU64>, u64)>,
+    launch_catalog: Option<Arc<multi_launcher::window_catalog::WindowCatalog>>,
+    launched: Arc<Mutex<Option<multi_launcher::virtual_desktop::launch::LaunchWindowIdentity>>>,
 }
 
 impl Authority {
+    pub(super) fn is_launch(&self) -> bool { matches!(self.target, Target::Launch(_)) }
+    pub(super) fn attach_launch_catalog(&mut self, catalog: Arc<multi_launcher::window_catalog::WindowCatalog>) {
+        self.launch_catalog = Some(catalog);
+    }
+    pub(super) fn execute_launch(&self, initiating: multi_launcher::window_catalog::WindowNativeIdentity,
+        before: &dyn Fn() -> bool, after: Arc<dyn Fn() -> bool + Send + Sync>, claim: &dyn Fn() -> bool) -> Result<(), String> {
+        let Target::Launch(payload) = &self.target else { return Err("Invalid launch".into()); };
+        let catalog = self.launch_catalog.clone().ok_or("Window catalog unavailable")?;
+        if !self.live() || !before() || self.claimed.swap(true, Ordering::AcqRel)
+            || self.backend.snapshot()? != self.snapshot { return Err("Launch was superseded".into()); }
+        let authority = self.clone();
+        let before_authority = self.clone();
+        let window = multi_launcher::virtual_desktop::launch::launch_on_desktop_guarded(payload, catalog, &self.snapshot, initiating,
+            &|| before_authority.live() && before(), claim, Arc::new(move || authority.live() && after()))
+            .map_err(|e| e.to_string())?;
+        *self.launched.lock().map_err(|_| "Launch receipt unavailable")? = Some(window);
+        Ok(())
+    }
     pub(super) fn is_mutation(&self) -> bool {
         matches!(self.target, Target::Mutation(_))
     }
@@ -259,6 +302,13 @@ impl Authority {
     }
 
     pub(super) fn foreground_target_current(&self) -> bool {
+        if let Target::Launch(payload) = &self.target {
+            if !payload.follow { return false; }
+            return self.launched.lock().ok().and_then(|w| w.clone()).is_some_and(|w|
+                super::current_foreground_identity().is_some_and(|f| f.hwnd == w.window.native.hwnd
+                    && f.process_id == w.window.native.pid && f.thread_id == w.window.native.tid)
+                    && multi_launcher::virtual_desktop::launch::launch_window_current(&w));
+        }
         let window = match &self.target {
             Target::Activate(window) | Target::Move { window, follow: true, .. } => window,
             _ => return false,
@@ -275,7 +325,11 @@ impl Authority {
     }
 
     pub(super) fn requires_foreground_handoff(&self) -> bool {
-        self.window_hosted() || matches!(self.target, Target::Switch(Some(_)) | Target::Mutation(VirtualDesktopMutation::Close { .. }))
+        self.window_hosted() || matches!(self.target, Target::Switch(Some(_)) | Target::Mutation(VirtualDesktopMutation::Close { .. }) | Target::Launch(multi_launcher::commands::VirtualDesktopLaunchPayload { follow: true, .. }))
+    }
+
+    pub(super) fn exact_foreground_handoff(&self) -> bool {
+        self.window_hosted() || matches!(self.target, Target::Launch(multi_launcher::commands::VirtualDesktopLaunchPayload { follow: true, .. }))
     }
 
     pub(super) fn execute_window_hosted(
@@ -328,6 +382,7 @@ impl Authority {
     }
     pub(super) fn live(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.revision
+            && self.launch_source.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)
     }
 
     pub(super) fn destination_current(&self) -> bool {
@@ -396,6 +451,7 @@ impl Authority {
                 self.backend.mutate(mutation, &snapshot, &valid)
             }
             Target::InvalidMutation(error) => Err(error.clone()),
+            Target::Launch(_) => Err("Virtual Desktop launch requires its checked host".into()),
             Target::Query { .. } | Target::Activate(_) =>
                 Err("Virtual Desktop action requires its dedicated host".into()),
             Target::Move { window, desktop, follow } => {
@@ -417,6 +473,7 @@ pub(super) struct Owner {
     projected: Mutex<Option<Projection>>,
     pending: Mutex<Option<(String, u64)>>,
     navigation: Mutex<Option<WindowReceipt>>,
+    launch_timeout: AtomicU64,
 }
 
 impl Default for Owner {
@@ -427,6 +484,7 @@ impl Default for Owner {
             projected: Mutex::new(None),
             pending: Mutex::new(None),
             navigation: Mutex::new(None),
+            launch_timeout: AtomicU64::new(10_000),
         }
     }
 }
@@ -442,6 +500,14 @@ fn eligible(
 }
 
 impl Owner {
+    pub(super) fn fence_launch(&self) {
+        self.launch_timeout.store(0, Ordering::Release);
+        self.retire();
+    }
+    pub(super) fn configure_launch(&self, settings: Option<&serde_json::Value>) {
+        let settings = settings.and_then(|v| serde_json::from_value::<multi_launcher::plugins::virtual_desktop::VirtualDesktopPluginSettings>(v.clone()).ok()).unwrap_or_default();
+        self.launch_timeout.store(settings.launch_timeout_ms.max(1), Ordering::Release);
+    }
     pub(super) fn bind_navigation(&self, authority: &Authority) {
         if let Target::Query { window: Some(window), .. } = &authority.target {
             *self.navigation.lock().unwrap_or_else(|e| e.into_inner()) = Some(window.clone());
@@ -485,7 +551,8 @@ impl Owner {
     fn has_projection(&self, query: &str) -> bool {
         self.projected
             .lock()
-            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.query == query))
+            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.query == query
+                && p.launch_source.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)))
     }
 
     pub(super) fn identity(
@@ -501,7 +568,8 @@ impl Owner {
         }
         let projection = self.projected.lock().ok()?;
         let projection = projection.as_ref()?;
-        if projection.query != effective {
+        if projection.query != effective || projection.launch_source.as_ref()
+            .is_some_and(|(epoch, revision)| epoch.load(Ordering::Acquire) != *revision) {
             return None;
         }
         let mut matches = projection.rows.iter().filter(|(action, _)| action == row);
@@ -517,6 +585,9 @@ impl Owner {
             epoch: self.epoch.clone(),
             revision: self.epoch.load(Ordering::Acquire),
             claimed: Arc::new(AtomicBool::new(false)),
+            launch_source: projection.launch_source.clone(),
+            launch_catalog: None,
+            launched: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -626,6 +697,8 @@ impl RootWindow {
     }
 
     pub(super) fn virtual_desktop_query_eligible(&self, query: &str) -> bool {
+        if split_action_filters(query).0.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("launch"))
+            && self.search_catalog.providers.virtual_desktop.launch_timeout.load(Ordering::Acquire) == 0 { return false; }
         let enabled = plugin_editor::effective_membership(
             self.enabled_plugins.as_ref(),
             self.plugin_membership_pending,
@@ -673,6 +746,11 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let backend = owner.backend.clone();
         let query_for_worker = effective.clone();
+        let launch = effective.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("launch"));
+        let launch_data = if launch {
+            Some((self.search_catalog.canonical_saved.clone(), owner.launch_timeout.load(Ordering::Acquire),
+                self.search_catalog.canonical_epoch.clone(), self.search_catalog.canonical_revision))
+        } else { None };
         let window_catalog = if effective.split_whitespace().nth(1)
             .is_some_and(|word| word.eq_ignore_ascii_case("windows")) {
             Some(self.shared_window_catalog())
@@ -723,10 +801,13 @@ impl RootWindow {
                                     Err(error) => Projection {
                                         query: query_for_worker, snapshot: None, rows: Vec::new(),
                                         catalog_generation: None,
+                                        launch_source: None,
                                         diagnostics: vec![Action { label: "Windows are unavailable".into(),
                                             desc: error.into(), action: "query:vd ".into(), args: None }],
                                     },
                                 }
+                            } else if let Some((actions, timeout, source, revision)) = launch_data {
+                                project_launch(&query_for_worker, snapshot, &actions, timeout, (source, revision))
                             } else { project(&query_for_worker, snapshot) }
                         }
                         Err(error) => Projection {
@@ -734,6 +815,7 @@ impl RootWindow {
                             snapshot: None,
                             rows: Vec::new(),
                             catalog_generation: None,
+                            launch_source: None,
                             diagnostics: vec![Action {
                                 label: "Virtual desktops are unavailable".into(),
                                 desc: format!(
@@ -868,6 +950,7 @@ mod tests {
             projected: Mutex::new(Some(project(query, snapshot()))),
             pending: Mutex::new(None),
             navigation: Mutex::new(None),
+            launch_timeout: AtomicU64::new(10_000),
         };
         (owner, backend)
     }
@@ -1074,7 +1157,8 @@ mod tests {
             &|_, _| Some(test_receipt()), &|_| None);
         let (action, target) = projection.rows.into_iter().next().unwrap();
         (Authority { action, target, snapshot: snapshot(), backend: backend.clone(),
-            epoch: Arc::new(AtomicU64::new(0)), revision: 0, claimed: Arc::new(AtomicBool::new(false)) }, backend)
+            epoch: Arc::new(AtomicU64::new(0)), revision: 0, claimed: Arc::new(AtomicBool::new(false)),
+            launch_source: None, launch_catalog: None, launched: Arc::new(Mutex::new(None)) }, backend)
     }
 
     #[::core::prelude::v1::test]
