@@ -1096,6 +1096,7 @@ pub(super) struct InstalledLauncherProviders {
     activity: multi_launcher::plugins::activity::ActivityPlugin,
     media: multi_launcher::plugins::media::MediaPlugin,
     timestamp: multi_launcher::plugins::timestamp::TimestampPlugin,
+    task_manager: multi_launcher::plugins::task_manager::TaskManagerPlugin,
     notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1227,7 +1228,7 @@ impl InstalledLauncherProviders {
             )*};
         }
         stateless!(
-            hash_generator, settings, help, activity, media, timestamp, notification_inbox,
+            hash_generator, settings, help, activity, media, timestamp, task_manager, notification_inbox,
             json_utility, xml_toolkit, regex_tester, markdown_studio,
             diagram_studio, qr, table_utility, csv, image_crop, color_picker,
             screenshot, pinboard, screen_draw, timer, calendar, todo_view,
@@ -1552,6 +1553,7 @@ impl InstalledLauncherProviders {
             activity: multi_launcher::plugins::activity::ActivityPlugin,
             media: multi_launcher::plugins::media::MediaPlugin,
             timestamp: multi_launcher::plugins::timestamp::TimestampPlugin,
+            task_manager: multi_launcher::plugins::task_manager::TaskManagerPlugin,
             notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1695,6 +1697,7 @@ impl InstalledLauncherProviders {
             Some(&self.activity as &dyn multi_launcher::plugin::Plugin),
             Some(&self.media as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timestamp as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.task_manager as &dyn multi_launcher::plugin::Plugin),
             Some(&self.ip as &dyn multi_launcher::plugin::Plugin),
             Some(&self.notification_inbox as &dyn multi_launcher::plugin::Plugin),
             Some(&self.json_utility as &dyn multi_launcher::plugin::Plugin),

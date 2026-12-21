@@ -750,6 +750,7 @@ pub fn parse_action(action: &Action) -> Result<Command, CommandError> {
         "timer:dialog:timer" => Command::Timer(TimerCommand::TimerDialog),
         "timer:dialog:alarm" => Command::Timer(TimerCommand::AlarmDialog),
         "shell:dialog" => Command::Shell(ShellCommand::Dialog),
+        "shell:taskmgr" => Command::Shell(ShellCommand::TaskManager),
         "note:dialog" => Command::Note(NoteCommand::Dialog),
         "note:graph_dialog" => Command::Note(NoteCommand::GraphDialog {
             args: action.args.clone(),

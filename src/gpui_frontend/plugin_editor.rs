@@ -812,6 +812,7 @@ impl PluginEditorView {
             root.search_catalog.providers.processes.retire();
             root.search_catalog.providers.ip.retire();
             root.external_launch.retire_media();
+            root.external_launch.retire_task_manager();
             root.external_launch.retire_provider_copy();
             // Serialize the transition with mutation admission. The slot lock
             // also prevents replacing the owner while authority is revoked.
@@ -961,6 +962,7 @@ impl PluginEditorView {
                             root.search_catalog.providers.processes.retire();
                             root.search_catalog.providers.ip.retire();
                             root.external_launch.retire_media();
+                            root.external_launch.retire_task_manager();
                             root.external_launch.retire_provider_copy();
                             root.radial_runtime.invalidate_query_configuration();
                             let hotfolder_committed = disposition.is_ok();
@@ -1140,6 +1142,9 @@ impl PluginEditorView {
             if name == "media" {
                 root.external_launch.retire_media();
             }
+            if name == "task_manager" {
+                root.external_launch.retire_task_manager();
+            }
             if matches!(name.as_str(), "timestamp" | "ip") {
                 root.external_launch.retire_provider_copy();
             }
@@ -1277,6 +1282,7 @@ impl PluginEditorView {
                         root.search_catalog.providers.processes.retire();
                         root.search_catalog.providers.ip.retire();
                         root.external_launch.retire_media();
+                        root.external_launch.retire_task_manager();
                         root.external_launch.retire_provider_copy();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }

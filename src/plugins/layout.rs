@@ -246,6 +246,93 @@ pub struct LayoutPreviewRow {
     pub action: Action,
     /// Suggestions only change the query and carry no viewing authority.
     pub receipt: Option<LayoutPreviewReceipt>,
+    pub command: Option<LayoutCommandReceipt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutOperation {
+    Save,
+    Load,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutCommandReceipt {
+    query: String,
+    row: Action,
+    path: PathBuf,
+    resolved: Option<PathBuf>,
+    name: String,
+    flags: Option<String>,
+    operation: LayoutOperation,
+    snapshot: Option<Layout>,
+}
+
+impl LayoutCommandReceipt {
+    pub fn matches(&self, query: &str, row: &Action) -> bool {
+        self.query == query && self.row == *row
+    }
+
+    pub fn operation(&self) -> LayoutOperation { self.operation }
+    pub(crate) fn name(&self) -> &str { &self.name }
+    pub(crate) fn flags(&self) -> Option<&str> { self.flags.as_deref() }
+    pub(crate) fn snapshot(&self) -> Option<&Layout> { self.snapshot.as_ref() }
+
+    pub(crate) fn check_path(&self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(path == self.path, "The saved layouts location changed. Search again.");
+        if let Some(resolved) = &self.resolved {
+            anyhow::ensure!(std::fs::canonicalize(path)? == *resolved, "The saved layouts location changed. Search again.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_store(&self, store: &LayoutStore) -> anyhow::Result<()> {
+        anyhow::ensure!(get_layout(store, &self.name) == self.snapshot.as_ref(), "The saved layout changed. Search again.");
+        Ok(())
+    }
+}
+
+fn command_query(query: &str) -> Option<(LayoutOperation, String, LayoutFlags)> {
+    if query.contains(['|', '\r', '\n', '\0']) { return None; }
+    let tail = crate::common::strip_prefix_ci(query.trim(), "layout")?;
+    if !tail.starts_with(char::is_whitespace) { return None; }
+    let tail = tail.trim_start();
+    let (operation, rest) = if let Some(rest) = crate::common::strip_prefix_ci(tail, "save") {
+        (LayoutOperation::Save, rest)
+    } else {
+        (LayoutOperation::Load, crate::common::strip_prefix_ci(tail, "load")?)
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) { return None; }
+    let (name, flags) = parse_name_and_flags(rest.trim());
+    if name.is_empty() || name.chars().any(char::is_control) { return None; }
+    Some((operation, name, flags))
+}
+
+pub fn is_layout_command_query(query: &str) -> bool { command_query(query).is_some() }
+
+/// Construct a reviewed stock action from the exact effective query on a worker.
+pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<LayoutPreviewRow>> {
+    let Some((operation, name, flags)) = command_query(query) else { return Ok(Vec::new()); };
+    let store = load_layouts(path)?;
+    let snapshot = get_layout(&store, &name).cloned();
+    if operation == LayoutOperation::Load && snapshot.is_none() { return Ok(Vec::new()); }
+    let verb = match operation { LayoutOperation::Save => "save", LayoutOperation::Load => "load" };
+    let label = match operation { LayoutOperation::Save => "Save", LayoutOperation::Load => "Load" };
+    let action = Action {
+        label: format!("{label} layout {name}"),
+        desc: "Layout".into(),
+        action: build_action(format!("layout:{verb}:{name}"), &flags),
+        args: None,
+    };
+    let receipt = LayoutCommandReceipt {
+        query: query.to_owned(), row: action.clone(), path: path.to_owned(),
+        resolved: if path.exists() { Some(std::fs::canonicalize(path)?) } else { None },
+        name, flags: (!flags.is_empty()).then(|| flags.serialize()), operation, snapshot,
+    };
+    Ok(vec![LayoutPreviewRow { action, receipt: None, command: Some(receipt) }])
+}
+
+pub fn load_layout_command(query: &str) -> anyhow::Result<Vec<LayoutPreviewRow>> {
+    load_layout_command_in(query, &layouts_config_path())
 }
 
 #[derive(Debug)]
@@ -321,6 +408,7 @@ pub fn load_layout_preview_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
             .map(|action| LayoutPreviewRow {
                 action,
                 receipt: None,
+                command: None,
             })
             .collect());
     };
@@ -339,6 +427,7 @@ pub fn load_layout_preview_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
                 row: action.clone(),
             }),
             action,
+            command: None,
         })
         .collect())
 }

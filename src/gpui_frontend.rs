@@ -65,6 +65,7 @@ mod settings_shell;
 mod theme_settings;
 mod media_search;
 mod timestamp_search;
+mod task_manager_search;
 mod ip_search;
 mod settings_browser_tabs;
 mod settings_virtual_network;
@@ -2354,6 +2355,8 @@ fn provider_action_is_publishable(
         media_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "timestamp" {
         timestamp_search::is_current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "task_manager" {
+        task_manager_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "ip" {
         providers.ip.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "network" {
@@ -15025,6 +15028,12 @@ impl RootWindow {
                 let source_action = result.action.clone();
                 let authority = Arc::new(move || timestamp_search::is_current(&source_query, &source_action, None, None));
                 self.start_checked_provider_copy(result.action, text, query, source, "timestamp", authority, window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "task_manager") {
+            if task_manager_search::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.start_task_manager_search(result.action, query, source, window, cx);
             }
             return;
         }

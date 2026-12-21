@@ -809,10 +809,16 @@ fn execute_shell(command: ShellCommand) -> anyhow::Result<()> {
     use crate::actions::shell;
     match command {
         ShellCommand::Dialog => shell::run("dialog", false),
+        ShellCommand::TaskManager => execute_task_manager(),
         ShellCommand::Run { command, keep_open } => shell::run(&command, keep_open),
         ShellCommand::Add { name, args } => shell::add(&name, &args),
         ShellCommand::Remove { name } => shell::remove(&name),
     }
+}
+
+/// Launch only the stock Task Manager command using the configured terminal.
+pub fn execute_task_manager() -> anyhow::Result<()> {
+    crate::actions::shell::run("taskmgr", false)
 }
 
 fn execute_clipboard(command: ClipboardCommand) -> anyhow::Result<()> {

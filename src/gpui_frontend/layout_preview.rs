@@ -1,22 +1,25 @@
-//! Saved Layout Preview Search. Only Show and group-filtered Show can
-//! acquire a viewer receipt. Suggestions remain ordinary Query Set actions.
+//! Saved Layout search and checked Show, Save and Load actions.
+#[path = "layout_commands.rs"]
+mod layout_commands;
 use super::*;
 use multi_launcher::{
     actions::{
-        layout::show_layout_checked,
         tempfiles::{CreateAndOpenOutcome, PublishedReason},
     },
-    commands::LayoutCommand,
     common::query::{apply_action_filters, split_action_filters},
     plugin::Plugin,
     plugins::layout::{
-        LayoutPlugin, LayoutPreviewReceipt, LayoutPreviewRow, is_layout_show_query,
-        load_layout_preview,
+        LayoutPlugin, LayoutPreviewRow, is_layout_show_query, is_layout_command_query,
+        load_layout_preview, load_layout_command,
     },
 };
 use utility_mount::{MountOwner, MountReceipt};
 
 const ID: &str = "layout";
+
+fn layout_query(query: &str) -> bool {
+    is_layout_show_query(query) || is_layout_command_query(query)
+}
 
 fn enabled(
     membership: Option<&HashSet<String>>,
@@ -85,7 +88,7 @@ impl Owner {
         }
         self.retire();
         let effective = split_action_filters(raw).0;
-        if !is_layout_show_query(&effective) {
+        if !layout_query(&effective) {
             return;
         }
         self.query = Some(Query {
@@ -115,7 +118,7 @@ impl Owner {
         }
         // A saved name can itself contain a global filter. A completion must
         // round-trip literally or it could target a different saved layout.
-        rows.retain(|row| row.receipt.is_some() || literal_suggestion(&row.action));
+        rows.retain(|row| row.receipt.is_some() || row.command.is_some() || literal_suggestion(&row.action));
         self.rows = rows;
         true
     }
@@ -129,15 +132,10 @@ impl Owner {
             return None;
         }
         let row = self.rows.iter().find(|row| row.action == *action)?;
-        match (&row.receipt, parse_action(action).ok()?) {
-            (Some(receipt), Command::Layout(LayoutCommand::Show { .. }))
-                if receipt.matches(&query.effective, action) =>
-            {
-                Some(row)
-            }
-            (None, _) if literal_suggestion(action) => Some(row),
-            _ => None,
-        }
+        if layout_commands::Receipt::from_row(row, &query.effective).is_some()
+            || (row.receipt.is_none() && row.command.is_none() && literal_suggestion(action)) {
+            Some(row)
+        } else { None }
     }
     pub(super) fn current(
         &self,
@@ -161,7 +159,7 @@ impl Plugin for Owner {
         ID
     }
     fn description(&self) -> &str {
-        "Show saved window layouts (prefix: `layout show`)"
+        "Show, save and load window layouts"
     }
     fn query_prefixes(&self) -> &[&str] {
         &["layout"]
@@ -224,7 +222,7 @@ impl RootWindow {
                 self.enabled_capabilities.as_ref(),
             )
             || self.query.read(cx).value().as_str() != raw
-            || !is_layout_show_query(&split_action_filters(raw).0)
+            || !layout_query(&split_action_filters(raw).0)
         {
             return None;
         }
@@ -337,7 +335,7 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
-        let Some(receipt) = row.receipt.clone() else {
+        let Some(receipt) = layout_commands::Receipt::from_row(row, &scope.effective) else {
             if let Ok(InstalledSearchInvocation {
                 route: InstalledSearchRoute::QuerySet(outcome),
                 ..
@@ -394,6 +392,8 @@ impl RootWindow {
             host: window.window_handle(),
             receipt,
             action,
+            source,
+            settings: self.external_launch_preferences.clone(),
             index,
             authority,
             _permit: permit,
@@ -434,8 +434,10 @@ pub(super) struct Pending {
     scope: Query,
     focus: FocusHandle,
     host: AnyWindowHandle,
-    receipt: LayoutPreviewReceipt,
+    receipt: layout_commands::Receipt,
     action: Action,
+    source: ActivationSource,
+    settings: ExternalLaunchPreferences,
     index: usize,
     authority: Authority,
     _permit: EffectPermit,
@@ -510,13 +512,17 @@ impl RootWindow {
                     let result = if valid {
                         let receipt = pending.receipt.clone();
                         let authority = pending.authority.clone();
+                        let action = pending.action.clone();
+                        let query = pending.scope.raw.clone();
+                        let effective = pending.scope.effective.clone();
+                        let source = pending.source;
+                        let settings = pending.settings.clone();
                         let signal = Arc::new(HashWakeSignal::default());
                         let request = signal.clone();
                         let (reply, answer) = std::sync::mpsc::sync_channel(1);
                         let worker = cx.background_executor().spawn(async move {
                             let asked = AtomicBool::new(false);
-                            show_layout_checked(
-                                &receipt,
+                            receipt.execute(
                                 || authority.current(),
                                 || {
                                     if asked.swap(true, Ordering::AcqRel) || !authority.current() {
@@ -527,6 +533,13 @@ impl RootWindow {
                                         && authority.guard.effect_gate.is_entered()
                                         && authority.current()
                                 },
+                                &query, &effective, &action, source,
+                                multi_launcher::commands::LauncherRunPreferences {
+                                    clear_query_after_run: settings.clear_query_after_run,
+                                    hide_after_run: settings.hide_after_run,
+                                    refocus: true,
+                                },
+                                settings.history_limit,
                             )
                         });
                         // The worker never touches GPUI. The final association
@@ -564,11 +577,39 @@ impl RootWindow {
                     } else {
                         None
                     };
-                    let _ = root.update(cx, |root, cx| {
-                        root.external_launch
-                            .finish_auxiliary_effect(&pending.authority.guard.lease);
+                    let _ = root.update(cx, |root, _| {
+                        root.external_launch.finish_auxiliary_effect(&pending.authority.guard.lease);
+                    });
+                    let Some(entity) = root.upgrade() else { break };
+                    let _ = update_kit_window_content(pending.host, &entity, cx, |root, window, cx| {
                         if let Some(result) = result {
-                            let message = outcome_message(result);
+                            let message = match result {
+                                Ok(layout_commands::Outcome::Preview(outcome)) => outcome_message(Ok(outcome)),
+                                Ok(layout_commands::Outcome::Command(outcome)) => {
+                                    if root.layout_request_current(&pending.scope, cx)
+                                        && same_published(&root.launcher_results, pending.authority.generation,
+                                            pending.index, &pending.scope.raw, &pending.action)
+                                    {
+                                        let mut replaced = false;
+                                        if let QueryPolicy::Set(query) = &outcome.query {
+                                            if root.query.read(cx).value().as_str() != query {
+                                                root.set_launcher_query_and_local_focus(query.clone(), outcome.focus, window, cx);
+                                                replaced = true;
+                                            }
+                                        }
+                                        if !replaced && (outcome.search || outcome.invalidate_results) {
+                                            let query = root.query.read(cx).value().to_string();
+                                            root.refresh_launcher_results_with_viewport(query, false, cx);
+                                        }
+                                        if outcome.visibility == VisibilityPolicy::Hide {
+                                            root.root_visibility.request_external_hide(pending.scope.revision);
+                                        }
+                                        if outcome.focus && !replaced { root.query.focus_handle(cx).focus(window, cx); }
+                                    }
+                                    None
+                                },
+                                Err(error) => Some(format!("Could not complete the layout action: {error}")),
+                            };
                             if root.layout_request_current(&pending.scope, cx)
                                 && same_published(
                                     &root.launcher_results,
@@ -613,7 +654,11 @@ impl RootWindow {
                         {
                             return None;
                         }
-                        Some(load_layout_preview(&read.effective))
+                        Some(if is_layout_command_query(&read.effective) {
+                            load_layout_command(&read.effective)
+                        } else {
+                            load_layout_preview(&read.effective)
+                        })
                     })
                     .await;
                 if let Some(rows) = rows {
@@ -771,8 +816,8 @@ mod tests {
             None
         ));
         for invalid in [
-            "layout save Work",
-            "layout load Work",
+            "layout save",
+            "layout load --no-launch",
             "layout rm Work",
             "layout edit",
             "layout show Work --dry-run",
@@ -780,6 +825,25 @@ mod tests {
         ] {
             owner.admit(invalid, 2, None);
             assert!(owner.take_query().is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn named_save_and_load_publish_only_their_checked_command_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        std::fs::write(&path, br#"{"version":1,"layouts":[{"name":"Work"}]}"#).unwrap();
+        let mut owner = Owner::default();
+        for query in ["layout save Work --only-active-monitor", "layout load Work --no-launch"] {
+            owner.admit(query, 1, None);
+            let request = owner.take_query().unwrap();
+            let rows = multi_launcher::plugins::layout::load_layout_command_in(&request.effective, &path).unwrap();
+            assert!(owner.publish(&request, rows));
+            let action = &owner.rows[0].action;
+            let row = owner.row(query, action).unwrap();
+            assert!(row.receipt.is_none());
+            assert!(row.command.as_ref().unwrap().matches(query, action));
+            assert!(owner.row("layout show Work", action).is_none());
         }
     }
 

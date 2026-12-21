@@ -694,11 +694,12 @@ kinds!(PinboardCommand, Self::Capture => "capture", Self::List => "list", Self::
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellCommand {
     Dialog,
+    TaskManager,
     Run { command: String, keep_open: bool },
     Add { name: String, args: String },
     Remove { name: String },
 }
-kinds!(ShellCommand, Self::Dialog => "dialog", Self::Run { .. } => "run", Self::Add { .. } => "add", Self::Remove { .. } => "remove");
+kinds!(ShellCommand, Self::Dialog => "dialog", Self::TaskManager => "task_manager", Self::Run { .. } => "run", Self::Add { .. } => "add", Self::Remove { .. } => "remove");
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardCommand {
     Dialog,

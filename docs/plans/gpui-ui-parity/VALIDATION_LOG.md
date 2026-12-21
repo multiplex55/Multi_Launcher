@@ -6081,3 +6081,13 @@ Run 56785db3-96ec-4ad6-85e2-deae14a7c62f passed 105/105, 11813 skipped. Build 6m
 Timestamp preserves stock ts/tsm local, Unix and midnight conversions with signed-min overflow handling and exact current row and payload. IP uses shared public cache and background local sampling, bounded wake and lifetime, and exact query and runtime epoch. Workers recheck native, restart and visibility before sampling. Hide, disable and quit retire work.
 
 One-shot provider copy checks acquisition, native focus, modal, generation, membership and restart with stock outcome and history. Prior clipboard helper preflight compatibility remains covered. New tests use fake network and clipboard behavior. Native Windows, public fetch, live clipboard, visual and formal acceptance remain pending.
+
+## Task Manager and Layout Save/Load
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(task_manager_search) | test(task_manager_effect) | test(task_manager) | test(layout_preview) | test(layout_commands) | test(plugins::layout) | test(actions::layout) | test(external_launch)'`
+
+Run cc713616-e734-4a1d-9603-ce1f26a07f46 passed 82/82, 11845 skipped. Build 1m57s, tests 4.789s, exit 0. Log gpui-task-manager-layout-verification-layout-fixture.log. E0507 borrowed command was corrected. The 80/81 fixture retained Show and added exact temporary-store projection for named Save/Load. Review corrections cleared.
+
+Task Manager stock tm uses typed shell:taskmgr and the stock terminal route honoring WezTerm. Provider, native, source, restart, membership, focus and modal checks guard one effect, with intended external foreground handoff. Injected tests do not launch a process.
+
+Layout supports stock named Save/Load, flags and dry run with checked storage and restore, bounded worker and one-shot effect. Effective query receipts remain separate from raw history. Normal outcome, clearing, hiding and focus settlement are covered. Show remains unchanged. Remove, List and Edit remain pending. Native launch, window placement, visual and formal acceptance remain pending.

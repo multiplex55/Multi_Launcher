@@ -11,7 +11,7 @@ mod parser;
 pub mod handlers;
 
 pub use bus::{CommandBus, LauncherRunPreferences, normalize_outcome_for_root_policy};
-pub use headless::execute_media;
+pub use headless::{execute_media, execute_task_manager};
 pub use error::CommandError;
 pub use host::{
     BatchRenameCommandHost, CalendarCommandHost, ClipboardModifyCommandHost,

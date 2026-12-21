@@ -9,3 +9,5 @@ G23 owns `dashboard-widget-layouts`. The `LayoutsWidget::settings_ui` callback o
 Select `active_layout_is_selected_from_worker_snapshot`, `mutation_merges_external_edit_and_stale_refresh_cannot_replace_it` and `cancelled_export_is_not_queued`. Disable health and use a synthetic layout for passive review.
 
 Native and GPUI remain pending.
+
+Named Save/Load and dry run use checked reviewed snapshots. Remove, List and Edit remain pending. [Verification](../VALIDATION_LOG.md#task-manager-and-layout-save-load)

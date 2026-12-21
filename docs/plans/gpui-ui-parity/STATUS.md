@@ -572,3 +572,7 @@ Theme Settings supports checked preview and persistence in the attached section.
 ## G05 Timestamp and IP Search
 
 Timestamp conversions and IP search use checked current provider results and one-shot copy. Native Windows, public fetch, live clipboard, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#timestamp-and-ip-search)
+
+## G05/G24 Task Manager and Layout Save/Load
+
+Task Manager uses checked stock launch. Layout named Save/Load and dry run use checked reviewed snapshots. Remove, List and Edit remain pending. Native launch, window placement, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#task-manager-and-layout-save-load)

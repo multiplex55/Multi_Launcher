@@ -12,7 +12,7 @@
 //! `layout:load:Work|dry_run,only_active_monitor,filter=chrome`.
 use super::tempfiles::{CreateAndOpenOutcome, PublishedReason, open_created_with};
 use crate::common::config_files::{ConfigFileResult, ensure_config_file};
-use crate::plugins::layout::{LayoutPreviewReceipt, matches_group_filter};
+use crate::plugins::layout::{LayoutCommandReceipt, LayoutOperation, LayoutPreviewReceipt, matches_group_filter};
 use crate::plugins::layouts_storage::{
     self, LAYOUTS_CONFIG, Layout, LayoutCoordMode, LayoutOptions, LayoutWindowLaunch,
     layouts_config_path, list_layouts as list_saved_layouts, remove_layout as remove_saved_layout,
@@ -548,12 +548,21 @@ pub fn save_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let layout = capture_layout(name, &flags)?;
+    layouts_storage::update_layouts(layouts_config_path(), move |store| {
+        layouts_storage::upsert_layout(store, layout);
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn capture_layout(name: &str, flags: &LayoutFlags) -> anyhow::Result<Layout> {
     let windows = collect_layout_windows(LayoutWindowOptions {
         only_active_monitor: flags.only_active_monitor,
         include_minimized: flags.include_minimized,
         exclude_minimized: flags.exclude_minimized,
     })?;
-    let layout = Layout {
+    Ok(Layout {
         name: name.to_string(),
         windows,
         launches: Vec::new(),
@@ -561,12 +570,158 @@ pub fn save_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
         notes: String::new(),
         options: LayoutOptions::default(),
         ignore: Vec::new(),
-    };
-    layouts_storage::update_layouts(layouts_config_path(), move |store| {
+    })
+}
+
+/// Execute exactly the reviewed Save or Load. The caller supplies a revocable
+/// authority and a one-shot effect claim. Call only from a worker.
+pub fn layout_command_checked(
+    receipt: &LayoutCommandReceipt,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    match receipt.operation() {
+        LayoutOperation::Save => save_layout_checked_with(
+            receipt, layouts_config_path, &current, &claim, capture_layout,
+        ),
+        LayoutOperation::Load => {
+            let path = layouts_config_path();
+            receipt.check_path(&path)?;
+            let store = layouts_storage::load_layouts(&path)?;
+            receipt.check_store(&store)?;
+            let layout = receipt.snapshot().ok_or_else(|| anyhow::anyhow!("Layout not found"))?;
+            let flags = parse_flags(receipt.flags());
+            anyhow::ensure!(current(), "Layout request was superseded");
+            restore_layout(receipt.name(), &flags, layout, || {
+                let path = layouts_config_path();
+                receipt.check_path(&path)?;
+                receipt.check_store(&layouts_storage::load_layouts(path)?)?;
+                anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
+                Ok(())
+            })
+        }
+    }
+}
+
+fn save_layout_checked_with(
+    receipt: &LayoutCommandReceipt,
+    config_path: impl Fn() -> PathBuf,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    capture: impl FnOnce(&str, &LayoutFlags) -> anyhow::Result<Layout>,
+) -> anyhow::Result<()> {
+    let path = config_path();
+    receipt.check_path(&path)?;
+    receipt.check_store(&layouts_storage::load_layouts(&path)?)?;
+    anyhow::ensure!(current(), "Layout request was superseded");
+    let flags = parse_flags(receipt.flags());
+    if flags.dry_run {
+        anyhow::ensure!(claim() && current(), "Layout request was superseded");
+        return Ok(());
+    }
+    let layout = capture(receipt.name(), &flags)?;
+    layouts_storage::update_layouts(&path, |store| {
+        receipt.check_path(&config_path())?;
+        receipt.check_store(store)?;
+        anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
         layouts_storage::upsert_layout(store, layout);
         Ok(true)
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod checked_command_tests {
+    use super::*;
+    use crate::plugins::layout::load_layout_command_in;
+    use std::cell::Cell;
+
+    fn receipt(query: &str, path: &Path) -> LayoutCommandReceipt {
+        load_layout_command_in(query, path).unwrap().remove(0).command.unwrap()
+    }
+
+    fn layout(name: &str) -> Layout {
+        Layout { name: name.into(), windows: vec![], launches: vec![], created_at: None,
+            notes: String::new(), options: LayoutOptions::default(), ignore: vec![] }
+    }
+
+    #[test]
+    fn checked_save_preserves_other_layouts_and_rejects_stale_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let save = receipt("layout save Desk --only-active-monitor --include-minimized", &path);
+        let claims = Cell::new(0);
+        save_layout_checked_with(&save, || path.clone(), || true, || { claims.set(claims.get()+1); true },
+            |name, flags| {
+                assert!(flags.only_active_monitor && flags.include_minimized);
+                Ok(layout(name))
+            }).unwrap();
+        assert_eq!(claims.get(), 1);
+        assert!(save_layout_checked_with(&save, || path.clone(), || true, || panic!("stale claim"),
+            |_, _| panic!("stale capture")).is_err());
+        let next = receipt("layout save Desk", &path);
+        layouts_storage::update_layouts(&path, |store| {
+            layouts_storage::upsert_layout(store, layout("Other")); Ok(true)
+        }).unwrap();
+        save_layout_checked_with(&next, || path.clone(), || true, || true, |name, _| Ok(layout(name))).unwrap();
+        assert!(layouts_storage::get_layout(&layouts_storage::load_layouts(&path).unwrap(), "Other").is_some());
+    }
+
+    #[test]
+    fn checked_save_failure_and_dry_run_never_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let dry = receipt("layout save Desk --dry-run", &path);
+        save_layout_checked_with(&dry, || path.clone(), || true, || true, |_, _| panic!("dry capture")).unwrap();
+        assert!(!path.exists());
+        let save = receipt("layout save Desk", &path);
+        let claims = Cell::new(0);
+        assert!(save_layout_checked_with(&save, || path.clone(), || true,
+            || { claims.set(claims.get()+1); false }, |name, _| Ok(layout(name))).is_err());
+        assert_eq!(claims.get(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn checked_load_binds_flags_action_and_full_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        layouts_storage::update_layouts(&path, |store| {
+            layouts_storage::upsert_layout(store, layout("Desk")); Ok(true)
+        }).unwrap();
+        let rows = load_layout_command_in("layout load Desk --only Main --no-launch --dry-run", &path).unwrap();
+        let command = rows[0].command.as_ref().unwrap();
+        assert!(command.matches("layout load Desk --only Main --no-launch --dry-run", &rows[0].action));
+        let flags = parse_flags(command.flags());
+        assert!(flags.dry_run && flags.no_launch && flags.only_groups == ["Main"]);
+        let mut store = layouts_storage::load_layouts(&path).unwrap();
+        assert!(command.check_store(&store).is_ok());
+        store.layouts[0].notes = "changed".into();
+        assert!(command.check_store(&store).is_err());
+        assert!(load_layout_command_in("layout load Missing", &path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn filtered_queries_finalize_with_effective_query_and_preserve_policy() {
+        use crate::commands::{ActivationSource, CommandBus, HistoryPolicy, LauncherRunPreferences, QueryPolicy, VisibilityPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        layouts_storage::update_layouts(&path, |store| {
+            layouts_storage::upsert_layout(store, layout("Desk")); Ok(true)
+        }).unwrap();
+        for effective in ["layout save Desk --only-active-monitor", "layout load Desk --no-launch"] {
+            let row = load_layout_command_in(effective, &path).unwrap().remove(0);
+            let receipt = row.command.unwrap();
+            let prefs = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+            let outcome = CommandBus.complete_checked_layout_search_action(&receipt, effective, &row.action,
+                ActivationSource::Enter, prefs, Ok(())).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.query, QueryPolicy::Set(String::new()));
+            assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+            assert!(CommandBus.complete_checked_layout_search_action(&receipt, &format!("{effective} !id:foo"),
+                &row.action, ActivationSource::Enter, prefs, Ok(())).is_err());
+        }
+    }
 }
 
 pub fn load_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
@@ -575,6 +730,15 @@ pub fn load_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
     let store = layouts_storage::load_layouts(layouts_config_path())?;
     let layout = layouts_storage::get_layout(&store, name)
         .ok_or_else(|| anyhow::anyhow!("layout '{name}' not found"))?;
+    restore_layout(name, &flags, layout, || Ok(()))
+}
+
+fn restore_layout(
+    name: &str,
+    flags: &LayoutFlags,
+    layout: &Layout,
+    before_effect: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let layout = filter_layout_by_groups(layout, &flags.only_groups);
     let plan = plan_layout_restore(
         &layout,
@@ -589,6 +753,7 @@ pub fn load_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
     let should_launch_global = plan.missing_windows > 0 && !flags.no_launch;
     let will_launch =
         should_launch_missing || (should_launch_global && !layout.launches.is_empty());
+    before_effect()?;
     if flags.dry_run {
         let window_launches = if layout.options.launch_missing {
             collect_window_launches(&layout, &plan.summary, true)
