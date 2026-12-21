@@ -9,6 +9,7 @@ use multi_launcher::diagram::{
     VisualConnectorRoute, VisualColor, VisualOwnedLabel, TITLE_OBJECT_ID,
 };
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
+mod assets;
 
 pub(super) struct CanvasState {
     selected: BTreeSet<VisualObjectId>,
@@ -17,13 +18,14 @@ pub(super) struct CanvasState {
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     properties: Option<Properties>,
+    assets: assets::Cache,
 }
 
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
             selected: BTreeSet::new(), drag: None, center: ScenePoint::default(), zoom: 1.0,
-            bounds: Rc::new(Cell::new(None)), properties: None,
+            bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
 }
@@ -95,6 +97,13 @@ struct Drag {
 }
 
 impl CanvasState {
+    pub(super) fn reset_for_document(&mut self) {
+        // The retired cache still owns any outstanding hydration receipt.
+        // Keep it until that worker completes, even when the document changes.
+        let assets = std::mem::take(&mut self.assets);
+        *self = Self { assets, ..Self::default() };
+    }
+
     pub(super) fn cancel_drag(&mut self) {
         self.drag = None;
     }
@@ -144,7 +153,7 @@ fn drag_objects(drag: &Drag) -> Option<Vec<VisualObject>> {
     preview_visual_transforms(&drag.objects, VisualTransformMode::Translate, drag.start, drag.current)
 }
 
-fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, bounds: gpui::Bounds<Pixels>, map: CanvasMapping, window: &mut Window, app: &mut App) {
+fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, images: &assets::Images, bounds: gpui::Bounds<Pixels>, map: CanvasMapping, window: &mut Window, app: &mut App) {
     window.paint_quad(gpui::fill(bounds, gpui::rgb(0xffffff)));
     let Ok(projection) = project_visual_scene(scene) else { return; };
     let at = |p: ScenePoint| {
@@ -156,7 +165,17 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, bounds:
         gpui::rgba(u32::from_be_bytes([c.red, c.green, c.blue, alpha]))
     };
     for item in projection.items {
-        if item.outline.len() >= 3 {
+        let mut image_painted = false;
+        if let Some(asset) = item.image_asset.as_ref() {
+            if let Some(image) = images.get(&assets::image_key(asset.id(), item.transform, item.style.opacity)) {
+                let transform = item.transform;
+                let (width, height) = assets::image_extent(transform);
+                let min = at(ScenePoint { x: transform.x - width / 2.0, y: transform.y - height / 2.0 });
+                let max = at(ScenePoint { x: transform.x + width / 2.0, y: transform.y + height / 2.0 });
+                image_painted = window.paint_image(bounds, gpui::Bounds::from_corners(min, max), gpui::Corners::default(), image.clone(), 0, false).is_ok();
+            }
+        }
+        if !image_painted && item.outline.len() >= 3 {
             let mut fill = gpui::PathBuilder::fill();
             fill.move_to(at(item.outline[0]));
             for p in &item.outline[1..] { fill.line_to(at(*p)); }
@@ -193,6 +212,10 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, bounds:
 }
 
 impl DiagramStudio {
+    pub(super) fn visual_asset_importing(&self) -> bool {
+        self.visual.assets.importing.is_some()
+    }
+
     pub(super) fn set_visual_properties_readonly(&self, readonly: bool, cx: &mut Context<Self>) {
         if let Some(properties) = &self.visual.properties {
             for field in &properties.fields {
@@ -433,6 +456,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn visual_canvas_view(&mut self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hydrate_visual_assets(cx);
         let mount = self.mount.clone();
         let identity = self.identity.clone();
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
@@ -456,9 +480,10 @@ impl DiagramStudio {
         let token = self.visual.drag.as_ref().map(|drag| drag.token.clone());
         let paint_bounds = bounds.clone();
         let painted = scene.clone();
+        let images = self.visual.assets.images.clone();
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
             paint_bounds.set(Some(bounds));
-            if let Some(scene) = painted.as_ref() { paint_scene(scene, &selected, bounds, mapping(bounds, center, zoom), window, app); }
+            if let Some(scene) = painted.as_ref() { paint_scene(scene, &selected, &images, bounds, mapping(bounds, center, zoom), window, app); }
         }).w_full().h_full();
         let down_mount = mount.clone();
         let down_identity = identity.clone();
@@ -551,6 +576,14 @@ impl DiagramStudio {
             }
         }));
         let mut tools = div().flex().flex_wrap().gap_1();
+        let image_mount = mount.clone();
+        let image_identity = identity.clone();
+        tools = tools.child(Button::new("diagram-visual-import-image").label("Import image…").disabled(locked)
+            .on_click(cx.listener(move |studio, _, window, cx| {
+                if !studio.visual_current(&image_mount, &image_identity, revision, window, cx)
+                    || !studio.settle_visual_properties(cx) { return; }
+                studio.import_visual_asset(window, cx);
+            })));
         for (label, dx, dy, factor) in [
             ("←", -80.0, 0.0, 1.0), ("→", 80.0, 0.0, 1.0),
             ("↑", 0.0, -80.0, 1.0), ("↓", 0.0, 80.0, 1.0),

@@ -141,6 +141,14 @@ impl std::error::Error for RejectedSecretCopy {}
 pub fn copy_secret(secret: &SecretResult) -> Result<CopyStatus, ClipboardError> {
     platform::copy(secret)
 }
+
+/// Recheck the caller's authority immediately before publishing the package.
+pub fn copy_secret_if(
+    secret: &SecretResult,
+    current: &dyn Fn() -> bool,
+) -> Result<CopyStatus, ClipboardError> {
+    platform::copy_if(secret, current)
+}
 /// Read one clipboard snapshot. Call from a worker when possible: cross-process
 /// clipboard providers may take time even though the async wait is bounded.
 pub fn read_clipboard() -> Result<ClipboardRead, ClipboardError> {
@@ -563,10 +571,18 @@ mod platform {
         })
     }
     pub(super) fn copy(secret: &SecretResult) -> Result<CopyStatus, ClipboardError> {
+        copy_if(secret, &|| true)
+    }
+
+    pub(super) fn copy_if(secret: &SecretResult, current: &dyn Fn() -> bool) -> Result<CopyStatus, ClipboardError> {
+        if !current() { return Err(ClipboardError::NotAccepted); }
         let _apartment = Apartment::enter()?;
         let (content, options) = package(secret.expose())?;
         publish(
-            || Clipboard::SetContentWithOptions(&content, &options).map_err(map_error),
+            || {
+                if !current() { return Err(ClipboardError::NotAccepted); }
+                Clipboard::SetContentWithOptions(&content, &options).map_err(map_error)
+            },
             || Clipboard::Flush().map_err(map_error),
         )
     }
@@ -1193,6 +1209,9 @@ mod platform {
         Err(ClipboardError::Unsupported)
     }
     pub(super) fn copy(_: &SecretResult) -> Result<CopyStatus, ClipboardError> {
+        Err(ClipboardError::Unsupported)
+    }
+    pub(super) fn copy_if(_: &SecretResult, _: &dyn Fn() -> bool) -> Result<CopyStatus, ClipboardError> {
         Err(ClipboardError::Unsupported)
     }
     pub(super) fn read(_: Duration) -> Result<ClipboardRead, ClipboardError> {

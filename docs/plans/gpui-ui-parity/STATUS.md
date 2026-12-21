@@ -544,3 +544,7 @@ Image Compare supports guarded Paste A/B and original-pixel Wipe. Hot Folder tes
 ## G22 Clipboard History and Table Utility Jump
 
 Scoped Jump covers clipboard browsing and Table Utility navigation with ownership and held-key retirement. Native keyboard, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#clipboard-history-and-table-utility-jump)
+
+## G18/G17 password policy and visual image import
+
+Password policy, reveal and protected copy use checked ownership. Diagram Visual imports bounded images with guarded document publication and hydration. Manual connector routes, layers and presets remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#password-policy-and-visual-image-import)

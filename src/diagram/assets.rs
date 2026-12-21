@@ -12,22 +12,22 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedVisualAsset {
-    pub(crate) asset: VisualAsset,
-    pub(crate) rgba: Arc<[u8]>,
+pub struct PreparedVisualAsset {
+    pub asset: VisualAsset,
+    pub rgba: Arc<[u8]>,
 }
 
 #[derive(Clone)]
-pub(crate) struct DecodedVisualAsset {
-    pub(crate) id: VisualAssetId,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Arc<[u8]>,
+pub struct DecodedVisualAsset {
+    pub id: VisualAssetId,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
 }
 
 /// Read and decode one local regular file. The file path is used only during
 /// intake; only its verified content and metadata leave this function.
-pub(crate) fn prepare_visual_asset_file(
+pub fn prepare_visual_asset_file(
     path: &Path,
     renderer_max_side: usize,
 ) -> Result<PreparedVisualAsset, String> {
@@ -187,7 +187,7 @@ pub(crate) fn prepare_visual_asset_bytes(
     })
 }
 
-pub(crate) fn decode_visual_asset_payload(
+pub fn decode_visual_asset_payload(
     asset: &VisualAsset,
     renderer_max_side: usize,
 ) -> Result<DecodedVisualAsset, String> {

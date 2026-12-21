@@ -363,7 +363,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.document.is_none() || self.rehosting
+        self.document.is_none() || self.rehosting || self.visual_asset_importing()
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,6 +471,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.retire_visual_assets(cx);
         self.retire_viewer(cx);
         self.mount_owner.retire();
         self.preview.clear(true);
@@ -513,7 +514,8 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
-            self.visual = visual_canvas::CanvasState::default();
+            self.retire_visual_assets(cx);
+            self.visual.reset_for_document();
             self.identity = RenderDocumentIdentity::fresh();
             self.preview.clear(true);
         }

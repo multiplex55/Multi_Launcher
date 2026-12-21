@@ -22,3 +22,5 @@ The same G17 owner still delivers the Note caller, native Visual editing, viewer
 Visual authoring supports basic creation, guarded drag, file operations, undo/redo and Fit view. Advanced editing, pan/zoom and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)
 
 Visual editing adds multiselection, connectors, grouping, properties and viewport controls with guarded rehost. Manual routing, layers, presets, images and full properties remain pending. [Verification](../VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)
+
+Bounded PNG/JPEG import uses checked document publication and off-thread hydration. [Verification](../VALIDATION_LOG.md#password-policy-and-visual-image-import)

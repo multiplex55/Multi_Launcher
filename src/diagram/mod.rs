@@ -24,8 +24,10 @@ pub(crate) use visual_scene::seed_manual_route;
 mod visual_templates;
 
 pub(crate) use assets::{
-    DecodedVisualAsset, PreparedVisualAsset, decode_visual_asset_payload,
-    prepare_visual_asset_bytes, prepare_visual_asset_file,
+    prepare_visual_asset_bytes,
+};
+pub use assets::{
+    DecodedVisualAsset, PreparedVisualAsset, decode_visual_asset_payload, prepare_visual_asset_file,
 };
 
 pub use codec::{

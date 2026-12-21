@@ -6011,3 +6011,13 @@ Run 2f7681ec-3a64-45b4-bc0d-5eab99900149 passed 91/91, 11766 skipped. Build 1m56
 Clipboard browse selects exact rows by EditReceipt version and occurrence. Copy, Remove, scoped edit and confirmation use existing effects. Presentation controls and mount, focus, activation and close retire held-key transfer.
 
 Table Jump scopes source, filter, parse, export, settings, sort, columns, virtual rows, page and overwrite state. Basis, mount, source and page are checked with stale geometry and held-repeat retirement. Root native dispatch occurs outside root update. Native keyboard, visual and formal acceptance remain pending.
+
+## Password policy and visual image import
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(password_generator) | test(protected_clipboard) | test(diagram_studio) | test(visual_canvas) | test(visual_asset) | test(diagram::document)'`
+
+Run e3c210d9-e830-4647-869f-594d9b506501 passed 262/262, 11603 skipped. Build 14m20s, tests 22.296s, exit 0. Log gpui-password-protected-visual-import-verification.log. Review corrected stale tickets.
+
+Password policy and mode editing preserve invalid drafts and debounce valid canonical persistence. Reveal and copy check exact rendered result ID, revision and mount. Protected asynchronous copy checks real publication. Tests use fake secrets.
+
+Diagram import uses bounded PNG/JPEG selection and off-thread preparation with mount, document, revision, native and restart checks. One checked AddImageReference publishes. Cache and hydration share a single off-thread lane across replacement, with a 4,194,304 aggregate output pixel budget. Rotation, layer opacity, selected outline, save/open and undo/redo are covered. Manual connector routes, layers and presets remain open. Native, visual and formal acceptance remain pending.

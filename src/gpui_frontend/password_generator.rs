@@ -9,10 +9,15 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::prelude::FluentBuilder as _;
 use multi_launcher::password_generator::{
-    self, Capitalization, GeneratorMode, GeneratorPreferences, SecretResult, Separator,
+    self, Capitalization, GeneratorMode, GeneratorPreferences, SecretResult, SecretResultId,
+    Separator,
 };
+use multi_launcher::platform::protected_clipboard::{self, ClipboardError, CopyStatus};
 use multi_launcher::plugin::Plugin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use utility_mount::MountReceipt;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::PasswordGenerator;
@@ -110,6 +115,7 @@ pub(super) struct Host {
     owner: utility_mount::MountOwner,
     preferences: GeneratorPreferences,
     active: Option<(Arc<Mutex<PasswordSession>>, MountReceipt)>,
+    save_revision: Arc<AtomicU64>,
     pub(super) view: Option<Entity<PasswordGeneratorPresenter>>,
 }
 
@@ -119,6 +125,7 @@ impl Host {
             owner: utility_mount::MountOwner::default(),
             preferences,
             active: None,
+            save_revision: Arc::new(AtomicU64::new(0)),
             view: None,
         }
     }
@@ -154,6 +161,63 @@ impl Drop for Host {
 }
 
 impl RootWindow {
+    // Persist the latest valid policy after typing settles. The transaction
+    // checks the revision while holding the settings lock.
+    fn save_password_generator_preferences(
+        &mut self,
+        mut preferences: GeneratorPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        // Keep an inactive invalid draft out of the profile while allowing the
+        // valid active policy and mode to be saved.
+        if password_generator::password_entropy_bits(&preferences.password).is_err() {
+            preferences.password = self.password_generator.preferences.password.clone();
+        }
+        if password_generator::passphrase_entropy_bits(&preferences.passphrase).is_err() {
+            preferences.passphrase = self.password_generator.preferences.passphrase.clone();
+        }
+        self.password_generator.preferences = preferences.clone();
+        let revision = self.password_generator.save_revision.clone();
+        let current = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let path = self.settings_path.clone();
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let worker_revision = revision.clone();
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    multi_launcher::settings::Settings::update(&path, |settings| {
+                        anyhow::ensure!(
+                            worker_revision.load(Ordering::Acquire) == current,
+                            "Superseded"
+                        );
+                        settings.password_generator = preferences;
+                        Ok(())
+                    })
+                    .is_ok()
+                })
+                .await;
+            if !saved && revision.load(Ordering::Acquire) == current {
+                let _ = root.update(cx, |root, cx| {
+                    if let Some(view) = root.password_generator.view.as_ref() {
+                        view.update(cx, |view, cx| {
+                            if let Ok(mut session) = view.session.lock() {
+                                session.notice = Some("Could not save generator preferences.");
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     pub(super) fn shutdown_password_generator(&mut self) {
         self.password_generator.retire();
         self.floating_workspace.unmount(KEY);
@@ -306,9 +370,19 @@ pub(super) struct PasswordSession {
     preferences: GeneratorPreferences,
     policy_revision: u64,
     validation: Result<u64, String>,
-    result: Option<SecretResult>,
+    result: Option<Arc<SecretResult>>,
+    revealed: bool,
+    copy_authority: Option<Arc<AtomicBool>>,
     notice: Option<&'static str>,
     mount: Option<MountReceipt>,
+}
+
+// Bind painted controls to their result, including same-policy regenerations.
+#[derive(Clone)]
+struct ResultTicket {
+    mount: MountReceipt,
+    result_id: SecretResultId,
+    policy_revision: u64,
 }
 
 impl PasswordSession {
@@ -319,6 +393,8 @@ impl PasswordSession {
             policy_revision: 0,
             validation,
             result: None,
+            revealed: false,
+            copy_authority: None,
             notice: None,
             mount: None,
         }
@@ -328,6 +404,10 @@ impl PasswordSession {
         if mount.is_current() {
             // A live focus or warm rehost keeps the result. A new receipt only
             // replaces action authority; true close retires it explicitly.
+            if self.mount.as_ref().is_some_and(|old| !old.matches(&mount)) {
+                self.revoke_copy();
+                self.revealed = false;
+            }
             self.mount = Some(mount);
         }
     }
@@ -341,24 +421,35 @@ impl PasswordSession {
     }
 
     fn generate(&mut self, mount: &MountReceipt) -> bool {
+        self.generate_with(mount, |preferences, revision| match preferences.mode {
+            GeneratorMode::Password => {
+                password_generator::generate_password(&preferences.password, revision)
+            }
+            GeneratorMode::Passphrase => {
+                password_generator::generate_passphrase(&preferences.passphrase, revision)
+            }
+        })
+    }
+
+    fn generate_with(
+        &mut self,
+        mount: &MountReceipt,
+        generate: impl FnOnce(
+            &GeneratorPreferences,
+            u64,
+        ) -> Result<SecretResult, password_generator::GeneratorError>,
+    ) -> bool {
         if !self.accepts_mount(mount) || self.validation.is_err() {
             return false;
         }
 
         self.notice = None;
-        let generated = match self.preferences.mode {
-            GeneratorMode::Password => password_generator::generate_password(
-                &self.preferences.password,
-                self.policy_revision,
-            ),
-            GeneratorMode::Passphrase => password_generator::generate_passphrase(
-                &self.preferences.passphrase,
-                self.policy_revision,
-            ),
-        };
+        self.revoke_copy();
+        self.revealed = false;
+        let generated = generate(&self.preferences, self.policy_revision);
         match generated {
             Ok(result) => {
-                self.result = Some(result);
+                self.result = Some(Arc::new(result));
                 true
             }
             Err(_) => {
@@ -370,6 +461,78 @@ impl PasswordSession {
         }
     }
 
+    fn revoke_copy(&mut self) {
+        if let Some(authority) = self.copy_authority.take() {
+            authority.store(false, Ordering::Release);
+        }
+    }
+
+    fn result_ticket(&self) -> Option<ResultTicket> {
+        let mount = self.mount.as_ref()?;
+        let result = self.result.as_ref()?;
+        if !self.accepts_mount(mount) || result.policy_revision() != self.policy_revision {
+            return None;
+        }
+        Some(ResultTicket {
+            mount: mount.clone(),
+            result_id: result.id(),
+            policy_revision: self.policy_revision,
+        })
+    }
+
+    fn accepts_ticket(&self, ticket: &ResultTicket) -> bool {
+        self.accepts_mount(&ticket.mount)
+            && self.policy_revision == ticket.policy_revision
+            && self.result.as_ref().is_some_and(|result| {
+                result.id() == ticket.result_id
+                    && result.policy_revision() == ticket.policy_revision
+            })
+    }
+
+    fn begin_copy(
+        &mut self,
+        ticket: &ResultTicket,
+    ) -> Option<(Arc<SecretResult>, Arc<AtomicBool>)> {
+        if !self.accepts_ticket(ticket) || self.copy_authority.is_some() {
+            return None;
+        }
+        let result = self
+            .result
+            .as_ref()
+            .filter(|result| result.policy_revision() == self.policy_revision)?
+            .clone();
+        let authority = Arc::new(AtomicBool::new(true));
+        self.copy_authority = Some(authority.clone());
+        self.notice = None;
+        Some((result, authority))
+    }
+
+    fn edit(
+        &mut self,
+        mount: &MountReceipt,
+        preferences: GeneratorPreferences,
+        numeric_valid: bool,
+    ) -> bool {
+        if !self.accepts_mount(mount) {
+            return false;
+        }
+        self.revoke_copy();
+        self.policy_revision = self
+            .policy_revision
+            .checked_add(1)
+            .expect("policy revision exhausted");
+        self.preferences = preferences;
+        self.validation = if numeric_valid {
+            validate_preferences(&self.preferences)
+        } else {
+            Err("Enter a valid number.".into())
+        };
+        self.result = None;
+        self.revealed = false;
+        self.notice = None;
+        true
+    }
+
     fn retire_mount(&mut self, mount: &MountReceipt) -> bool {
         if !mount.is_current()
             || !self
@@ -379,7 +542,9 @@ impl PasswordSession {
         {
             return false;
         }
+        self.revoke_copy();
         self.result = None;
+        self.revealed = false;
         self.notice = None;
         self.mount = None;
         true
@@ -394,7 +559,13 @@ impl PasswordSession {
             preferences: self.preferences.clone(),
             validation_error: self.validation.as_ref().err().cloned(),
             can_generate: self.validation.is_ok(),
-            result_entropy_bits: result.map(SecretResult::entropy_bits),
+            result_entropy_bits: result.map(|result| result.entropy_bits()),
+            revealed: self.revealed && result.is_some(),
+            revealed_len: result
+                .filter(|_| self.revealed)
+                .map(|result| result.expose().len()),
+            copying: self.copy_authority.is_some(),
+            ticket: self.result_ticket(),
             notice: self.notice,
         }
     }
@@ -406,6 +577,10 @@ struct PasswordSnapshot {
     validation_error: Option<String>,
     can_generate: bool,
     result_entropy_bits: Option<u64>,
+    revealed: bool,
+    revealed_len: Option<usize>,
+    copying: bool,
+    ticket: Option<ResultTicket>,
     notice: Option<&'static str>,
 }
 
@@ -458,6 +633,10 @@ pub(super) struct PasswordGeneratorPresenter {
     mount: MountReceipt,
     length: Entity<InputState>,
     word_count: Entity<InputState>,
+    _input_subscriptions: Vec<Subscription>,
+    copy_focus_guard: Option<Subscription>,
+    copy_activation_guard: Option<Subscription>,
+    copy_workspace_guard: Option<Subscription>,
 }
 
 impl PasswordGeneratorPresenter {
@@ -479,6 +658,16 @@ impl PasswordGeneratorPresenter {
         let word_count = cx.new(|cx| {
             InputState::new(window, cx).default_value(preferences.passphrase.words.to_string())
         });
+        let length_subscription = cx.subscribe(&length, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.edit_preferences(|_| {}, cx);
+            }
+        });
+        let words_subscription = cx.subscribe(&word_count, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.edit_preferences(|_| {}, cx);
+            }
+        });
         Self {
             root,
             host: window.window_handle().window_id(),
@@ -489,6 +678,187 @@ impl PasswordGeneratorPresenter {
             mount,
             length,
             word_count,
+            _input_subscriptions: vec![length_subscription, words_subscription],
+            copy_focus_guard: None,
+            copy_activation_guard: None,
+            copy_workspace_guard: None,
+        }
+    }
+
+    fn edit_preferences(
+        &mut self,
+        edit: impl FnOnce(&mut GeneratorPreferences),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_entity) = self.root.upgrade() else {
+            return;
+        };
+        let root = root_entity.read(cx);
+        if root.restart_admission.is_fenced()
+            || root.floating_workspace.focused_window() != Some(KEY)
+            || !root
+                .password_generator
+                .view
+                .as_ref()
+                .is_some_and(|view| view.entity_id() == cx.entity_id())
+            || !root.floating_workspace_host_is_current()
+        {
+            return;
+        }
+        let Some(_permit) = root.restart_admission.admit() else {
+            return;
+        };
+        let Ok(mut session) = self.session.lock() else {
+            return;
+        };
+        if !session.accepts_mount(&self.mount) {
+            return;
+        }
+        let mut preferences = session.preferences.clone();
+        let length = self.length.read(cx).value().parse::<usize>().ok();
+        let words = self.word_count.read(cx).value().parse::<usize>().ok();
+        if let Some(length) = length {
+            preferences.password.length = length;
+        }
+        if let Some(words) = words {
+            preferences.passphrase.words = words;
+        }
+        edit(&mut preferences);
+        let numeric_valid = match preferences.mode {
+            GeneratorMode::Password => length.is_some(),
+            GeneratorMode::Passphrase => words.is_some(),
+        };
+        if !session.edit(&self.mount, preferences.clone(), numeric_valid) {
+            return;
+        }
+        let save = session.validation.is_ok();
+        drop(session);
+        self.clear_copy_guards();
+        if save && let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| {
+                root.save_password_generator_preferences(preferences, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn clear_copy_guards(&mut self) {
+        self.copy_focus_guard = None;
+        self.copy_activation_guard = None;
+        self.copy_workspace_guard = None;
+    }
+
+    fn start_copy(&mut self, ticket: &ResultTicket, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current_host(window, cx) {
+            return;
+        }
+        let Some(root_entity) = self.root.upgrade() else {
+            return;
+        };
+        let root = root_entity.read(cx);
+        let Some(permit) = root.restart_admission.admit() else {
+            return;
+        };
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let native = root.native_window;
+        if !window.is_window_active()
+            || checked_native_window(window).ok().flatten() != native
+            || !native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+        {
+            return;
+        }
+        let admission = root.restart_admission.clone();
+        let Some((result, authority)) = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|mut session| session.begin_copy(ticket))
+        else {
+            return;
+        };
+        let blur = authority.clone();
+        self.copy_focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+            blur.store(false, Ordering::Release);
+        }));
+        let activation = authority.clone();
+        self.copy_activation_guard =
+            Some(cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    activation.store(false, Ordering::Release);
+                }
+            }));
+        let workspace = authority.clone();
+        let mount = self.mount.clone();
+        let workspace_window = window.window_handle();
+        self.copy_workspace_guard = Some(cx.observe(&root_entity, move |view, root, cx| {
+            let root = root.read(cx);
+            if root.floating_workspace.focused_window() != Some(KEY)
+                || !view.mount.matches(&mount)
+                || !view.mount.is_current()
+                || root.restart_admission.is_fenced()
+                || workspace_window
+                    .update(cx, |_, window, cx| {
+                        window.has_active_dialog(cx) || window.has_active_prompt()
+                    })
+                    .unwrap_or(true)
+            {
+                workspace.store(false, Ordering::Release);
+            }
+        }));
+        let worker_authority = authority.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let current = || {
+                worker_authority.load(Ordering::Acquire)
+                    && !admission.is_fenced()
+                    && json_utility::native_host_current(&visibility, revision, native, false)
+                    && native.is_some_and(|native| {
+                        current_foreground_identity() == Some(native.identity)
+                    })
+            };
+            perform_copy(&result, &current, protected_clipboard::copy_secret_if)
+        });
+        let host = window.window_handle();
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let copied = task.await;
+            if let Some(view) = view.upgrade() {
+                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    let current_host = view.current_host(window, cx);
+                    if let Ok(mut session) = view.session.lock() {
+                        if !session
+                            .copy_authority
+                            .as_ref()
+                            .is_some_and(|live| Arc::ptr_eq(live, &authority))
+                        {
+                            return;
+                        }
+                        let current = authority.load(Ordering::Acquire)
+                            && current_host
+                            && session.accepts_mount(&view.mount);
+                        session.revoke_copy();
+                        if current && let Some(copied) = copied {
+                            session.notice = Some(copy_notice(copied));
+                        }
+                    }
+                    view.clear_copy_guards();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn edit_current(
+        &mut self,
+        edit: impl FnOnce(&mut GeneratorPreferences),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_host(window, cx) {
+            self.edit_preferences(edit, cx);
         }
     }
 
@@ -583,7 +953,14 @@ impl Render for PasswordGeneratorPresenter {
                 Radio::from("Password").gap(px(4.0)),
                 Radio::from("Passphrase").gap(px(4.0)),
             ])
-            .disabled(true);
+            .on_change(cx.listener(|view, index, window, cx| {
+                let mode = if *index == 0 {
+                    GeneratorMode::Password
+                } else {
+                    GeneratorMode::Passphrase
+                };
+                view.edit_current(|preferences| preferences.mode = mode, window, cx);
+            }));
 
         let mut body = div()
             .id(BODY_ID)
@@ -604,34 +981,39 @@ impl Render for PasswordGeneratorPresenter {
         if password_mode {
             body = body
                 .child(policy_input_row(PASSWORD_LENGTH_ID, "Length", &self.length))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSWORD_UPPERCASE_ID,
                     "Uppercase",
                     snapshot.preferences.password.uppercase,
+                    |p, value| p.password.uppercase = value,
                     cx,
                 ))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSWORD_LOWERCASE_ID,
                     "Lowercase",
                     snapshot.preferences.password.lowercase,
+                    |p, value| p.password.lowercase = value,
                     cx,
                 ))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSWORD_DIGITS_ID,
                     "Digits",
                     snapshot.preferences.password.digits,
+                    |p, value| p.password.digits = value,
                     cx,
                 ))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSWORD_SYMBOLS_ID,
                     "Symbols",
                     snapshot.preferences.password.symbols,
+                    |p, value| p.password.symbols = value,
                     cx,
                 ))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSWORD_EXCLUDE_AMBIGUOUS_ID,
                     "Exclude ambiguous characters",
                     snapshot.preferences.password.exclude_ambiguous,
+                    |p, value| p.password.exclude_ambiguous = value,
                     cx,
                 ));
         } else {
@@ -654,7 +1036,21 @@ impl Render for PasswordGeneratorPresenter {
                             Radio::from("Underscore").gap(px(4.0)),
                             Radio::from("Dot").gap(px(4.0)),
                         ])
-                        .disabled(true),
+                        .on_change(cx.listener(|view, index, window, cx| {
+                            let choices = [
+                                Separator::Hyphen,
+                                Separator::Space,
+                                Separator::Underscore,
+                                Separator::Dot,
+                            ];
+                            if let Some(&separator) = choices.get(*index) {
+                                view.edit_current(
+                                    |p| p.passphrase.separator = separator,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
                 )
                 .child(Label::new("Capitalization"))
                 .child(
@@ -665,18 +1061,33 @@ impl Render for PasswordGeneratorPresenter {
                             Radio::from("Initial capitals").gap(px(4.0)),
                             Radio::from("Uppercase").gap(px(4.0)),
                         ])
-                        .disabled(true),
+                        .on_change(cx.listener(|view, index, window, cx| {
+                            let choices = [
+                                Capitalization::Lowercase,
+                                Capitalization::InitialUppercase,
+                                Capitalization::Uppercase,
+                            ];
+                            if let Some(&capitalization) = choices.get(*index) {
+                                view.edit_current(
+                                    |p| p.passphrase.capitalization = capitalization,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
                 )
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSPHRASE_SUFFIX_DIGIT_ID,
                     "Add random digit",
                     snapshot.preferences.passphrase.suffix_digit,
+                    |p, value| p.passphrase.suffix_digit = value,
                     cx,
                 ))
-                .child(readonly_checkbox(
+                .child(policy_checkbox(
                     PASSPHRASE_SUFFIX_SYMBOL_ID,
                     "Add random symbol",
                     snapshot.preferences.passphrase.suffix_symbol,
+                    |p, value| p.passphrase.suffix_symbol = value,
                     cx,
                 ))
                 .child(
@@ -728,6 +1139,7 @@ impl Render for PasswordGeneratorPresenter {
                 if let Ok(mut session) = view.session.lock() {
                     session.generate(&mount);
                 }
+                view.clear_copy_guards();
                 cx.notify();
             }));
 
@@ -738,27 +1150,58 @@ impl Render for PasswordGeneratorPresenter {
             .bg(appearance::to_hsla(
                 appearance::current(cx).palette.control_border,
             ));
+        let reveal_ticket = snapshot.ticket.clone();
+        let copy_ticket = snapshot.ticket.clone();
+        let reveal = !snapshot.revealed;
         let action_row = div()
             .id("password-generator-actions")
             .flex()
             .items_center()
             .gap_1()
             .child(generate)
-            // Reveal and Copy remain deferred in this bounded body. No callback
-            // or secret-bearing label exists for either action.
             .child(
                 Button::new(REVEAL_ID)
-                    .label("Reveal")
+                    .label(if snapshot.revealed {
+                        "Conceal"
+                    } else {
+                        "Reveal"
+                    })
                     .small()
                     .compact()
-                    .disabled(true),
+                    .disabled(display.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let Some(ticket) = reveal_ticket.as_ref() else {
+                            return;
+                        };
+                        if !view.current_host(window, cx) {
+                            return;
+                        }
+                        let Some(_permit) = view
+                            .root
+                            .upgrade()
+                            .and_then(|root| root.read(cx).restart_admission.admit())
+                        else {
+                            return;
+                        };
+                        if let Ok(mut session) = view.session.lock()
+                            && session.accepts_ticket(ticket)
+                        {
+                            session.revealed = reveal;
+                        }
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new(COPY_ID)
                     .label("Copy")
                     .small()
                     .compact()
-                    .disabled(true),
+                    .disabled(display.is_none() || snapshot.copying)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(ticket) = copy_ticket.as_ref() {
+                            view.start_copy(ticket, window, cx);
+                        }
+                    })),
             );
         body = body.child(separator).child(action_row);
 
@@ -770,7 +1213,81 @@ impl Render for PasswordGeneratorPresenter {
             );
         }
         if let Some(display) = display {
-            body = body.child(Label::new(display.mask).id(MASK_ID)).child(
+            let result = if snapshot.revealed {
+                let session = self.session.clone();
+                let ticket = snapshot.ticket.clone();
+                let color = appearance::to_hsla(appearance::current(cx).palette.primary_text);
+                div()
+                    .id(MASK_ID)
+                    .w_full()
+                    .h(px(20.0
+                        * snapshot.revealed_len.unwrap_or(0).div_ceil(32) as f32
+                        + 4.0))
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, app| {
+                                let Ok(session) = session.lock() else {
+                                    return;
+                                };
+                                if !ticket
+                                    .as_ref()
+                                    .is_some_and(|ticket| session.accepts_ticket(ticket))
+                                    || !session.revealed
+                                {
+                                    return;
+                                }
+                                let Some(result) = session.result.as_ref().filter(|result| {
+                                    result.policy_revision() == session.policy_revision
+                                }) else {
+                                    return;
+                                };
+                                let text = result.expose();
+                                let size = px(14.0);
+                                // The generator emits ASCII. Wrap long results without
+                                // placing the secret in a label or accessibility tree.
+                                for (index, start) in (0..text.len()).step_by(32).enumerate() {
+                                    let Some(line) = text.get(start..(start + 32).min(text.len()))
+                                    else {
+                                        break;
+                                    };
+                                    let run = gpui::TextRun {
+                                        len: line.len(),
+                                        font: gpui::font("Consolas"),
+                                        color: color.into(),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        line.to_owned().into(),
+                                        size,
+                                        &[run],
+                                        None,
+                                    );
+                                    let origin = gpui::point(
+                                        bounds.origin.x,
+                                        bounds.origin.y + px(20.0 * index as f32),
+                                    );
+                                    let _ = shaped.paint(
+                                        origin,
+                                        size,
+                                        gpui::TextAlign::Left,
+                                        None,
+                                        window,
+                                        app,
+                                    );
+                                }
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    )
+                    .into_any_element()
+            } else {
+                Label::new(display.mask).id(MASK_ID).into_any_element()
+            };
+            body = body.child(result).child(
                 Label::new(format!("Estimated entropy {} bits", display.entropy_bits))
                     .id(ENTROPY_ID),
             );
@@ -784,6 +1301,29 @@ impl Render for PasswordGeneratorPresenter {
         }
         body.into_any_element()
     }
+}
+
+fn copy_notice(result: Result<CopyStatus, ClipboardError>) -> &'static str {
+    match result {
+        Ok(CopyStatus::AcceptedAndPersisted) => "Copied privately.",
+        Ok(CopyStatus::AcceptedButNotPersisted) => {
+            "Windows accepted the copy. Clipboard persistence could not be confirmed."
+        }
+        Err(error) if error.is_busy() => "The clipboard is busy. Try copying again.",
+        Err(_) => "Copy failed. The result remains available.",
+    }
+}
+
+fn perform_copy(
+    result: &SecretResult,
+    current: &dyn Fn() -> bool,
+    writer: impl FnOnce(&SecretResult, &dyn Fn() -> bool) -> Result<CopyStatus, ClipboardError>,
+) -> Option<Result<CopyStatus, ClipboardError>> {
+    if !current() {
+        return None;
+    }
+    let copied = writer(result, current);
+    current().then_some(copied)
 }
 
 fn validate_preferences(preferences: &GeneratorPreferences) -> Result<u64, String> {
@@ -812,21 +1352,33 @@ fn policy_input_row(
                 .child(Label::new(label).id(format!("{id}-label"))),
         )
         .child(
-            div().w(px(120.0)).max_w_full().child(
-                Input::new(input)
-                    .small()
-                    .h(px(24.0))
-                    .readonly(true)
-                    .aria_label(label),
-            ),
+            div()
+                .w(px(120.0))
+                .max_w_full()
+                .child(Input::new(input).small().h(px(24.0)).aria_label(label)),
         )
 }
 
-fn readonly_checkbox(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Checkbox {
+fn policy_checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    edit: impl Fn(&mut GeneratorPreferences, bool) + 'static,
+    cx: &Context<PasswordGeneratorPresenter>,
+) -> Checkbox {
     let palette = appearance::current(cx).palette;
+    let owner = cx.weak_entity();
     Checkbox::new(id)
         .checked(checked)
-        .disabled(true)
+        .on_change(move |state, _, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                view.edit_current(
+                    |preferences| edit(preferences, state == CheckboxState::Checked),
+                    window,
+                    cx,
+                );
+            });
+        })
         .accessibility_label(label)
         .child(
             div()
@@ -1030,6 +1582,8 @@ mod tests {
         Capitalization, GeneratorMode, GeneratorPreferences, PassphraseSettings, PasswordSettings,
         Separator,
     };
+    use multi_launcher::platform::protected_clipboard::{ClipboardError, CopyStatus};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn attached_password_generator_focus_preserves_and_close_revokes_the_secret() {
@@ -1172,6 +1726,87 @@ mod tests {
         assert_eq!(
             session.snapshot().validation_error.as_deref(),
             Some("Select at least one character class.")
+        );
+    }
+
+    #[test]
+    fn editing_and_regenerating_revoke_copy_and_conceal() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut session = PasswordSession::new(GeneratorPreferences::default());
+        session.bind_mount(mount.clone());
+        assert!(session.generate(&mount));
+        session.revealed = true;
+        let first_ticket = session.result_ticket().unwrap();
+        let (_, first) = session.begin_copy(&first_ticket).unwrap();
+        assert!(session.begin_copy(&first_ticket).is_none());
+        assert!(session.generate(&mount));
+        assert!(!first.load(Ordering::Acquire));
+        assert!(!session.snapshot().revealed);
+        assert!(!session.accepts_ticket(&first_ticket));
+        assert!(session.begin_copy(&first_ticket).is_none());
+        let second_ticket = session.result_ticket().unwrap();
+        let (_, second) = session.begin_copy(&second_ticket).unwrap();
+        session.revealed = true;
+        assert!(session.edit(&mount, GeneratorPreferences::default(), false));
+        assert!(!second.load(Ordering::Acquire));
+        assert!(!session.snapshot().can_generate);
+        assert!(!session.snapshot().revealed);
+        assert!(session.result.is_none());
+        assert!(!session.generate(&mount));
+    }
+
+    #[test]
+    fn failed_regeneration_retains_result_and_reports_generic_failure() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut session = PasswordSession::new(GeneratorPreferences::default());
+        session.bind_mount(mount.clone());
+        assert!(session.generate(&mount));
+        let id = session.result.as_ref().map(|result| result.id());
+        session.revealed = true;
+        let ticket = session.result_ticket().unwrap();
+        let (_, authority) = session.begin_copy(&ticket).unwrap();
+        assert!(!session.generate_with(&mount, |_, _| Err(
+            multi_launcher::password_generator::GeneratorError::RandomUnavailable
+        )));
+        assert_eq!(session.result.as_ref().map(|result| result.id()), id);
+        assert!(!authority.load(Ordering::Acquire));
+        assert!(!session.snapshot().revealed);
+        assert_eq!(session.notice, Some(super::GENERATION_FAILURE));
+    }
+
+    #[test]
+    fn acquired_writer_rechecks_authority_and_preserves_copy_feedback() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut session = PasswordSession::new(GeneratorPreferences::default());
+        session.bind_mount(mount.clone());
+        assert!(session.generate(&mount));
+        let ticket = session.result_ticket().unwrap();
+        let (result, authority) = session.begin_copy(&ticket).unwrap();
+        let current = || authority.load(Ordering::Acquire);
+        let mut published = false;
+        let outcome = super::perform_copy(&result, &current, |_, current| {
+            authority.store(false, Ordering::Release);
+            if current() {
+                published = true;
+            }
+            Err(ClipboardError::NotAccepted)
+        });
+        assert!(outcome.is_none());
+        assert!(!published);
+        assert_eq!(
+            super::copy_notice(Err(ClipboardError::Busy)),
+            "The clipboard is busy. Try copying again."
+        );
+        assert_eq!(
+            super::copy_notice(Err(ClipboardError::Unavailable)),
+            "Copy failed. The result remains available."
+        );
+        assert_eq!(
+            super::copy_notice(Ok(CopyStatus::AcceptedButNotPersisted)),
+            "Windows accepted the copy. Clipboard persistence could not be confirmed."
         );
     }
 }
