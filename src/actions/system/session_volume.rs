@@ -22,6 +22,7 @@ pub enum SessionAction { Level(u8), Mute(bool) }
 pub struct SessionRequest { basis: SessionSnapshot, action: SessionAction, claimed: Arc<AtomicBool> }
 
 trait Session {
+    fn active_pid(&self) -> Result<Option<u32>, String>;
     fn instance(&self) -> Result<Vec<u16>, String>;
     fn snapshot(&self) -> Result<SessionSnapshot, String>;
     fn write(&self, action: SessionAction) -> Result<(), String>;
@@ -39,6 +40,45 @@ fn exact_instance<'a, S: Session>(sessions: &'a [S], instance: &[u16]) -> Result
     let selected = matches.next().ok_or("Audio session disappeared")?;
     if matches.next().is_some() { return Err("Ambiguous audio session".into()); }
     Ok(selected)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForegroundTarget { hwnd: usize, pid: u32, tid: u32, birth: u64 }
+
+impl ForegroundTarget {
+    #[cfg(windows)]
+    pub fn capture(hwnd: usize, pid: u32, tid: u32) -> Result<Self, String> {
+        let target = platform::foreground_target()?;
+        if (target.hwnd, target.pid, target.tid) != (hwnd, pid, tid) { return Err("Foreground changed".into()); }
+        Ok(target)
+    }
+}
+
+fn active_basis(sessions: &[impl Session], target: ForegroundTarget, basis: &SessionSnapshot) -> Result<(), String> {
+    if target.pid != basis.identity.pid || target.birth != basis.identity.birth { return Err("Foreground process identity changed".into()); }
+    let mut matched = 0;
+    for session in sessions {
+        if session.active_pid()? == Some(target.pid) { matched += 1; }
+    }
+    if matched != 1 { return Err("Foreground process does not own exactly one live audio session".into()); }
+    let live = exact_instance(sessions, &basis.identity.instance)?.snapshot()?;
+    if live.identity != basis.identity { return Err("Foreground audio session changed".into()); }
+    Ok(())
+}
+
+fn mute_active_with(request: &SessionRequest, target: ForegroundTarget, sessions: &[impl Session], foreground: impl Fn() -> Result<ForegroundTarget, String>, endpoint_current: impl Fn() -> Result<bool, String>, claim: impl FnOnce() -> bool) -> Result<SessionSnapshot, String> {
+    if request.action != SessionAction::Mute(true) { return Err("Mute Active only sets mute".into()); }
+    if foreground()? != target { return Err("Foreground changed".into()); }
+    active_basis(sessions, target, &request.basis)?;
+    write_checked(request, sessions, endpoint_current, || foreground().is_ok_and(|live| live == target) && claim())
+}
+
+#[cfg(windows)]
+pub fn mute_active_checked(request: &SessionRequest, target: ForegroundTarget, claim: impl FnOnce() -> bool) -> Result<SessionSnapshot, String> {
+    if request.claimed.swap(true, Ordering::AcqRel) { return Err("Session request already handled".into()); }
+    let owner = platform::Owner::open()?;
+    if owner.unavailable != 0 { return Err("Foreground audio session uniqueness unavailable".into()); }
+    mute_active_with(request, target, &owner.sessions, platform::foreground_target, || owner.current(), claim)
 }
 
 #[derive(Default)]
@@ -114,6 +154,20 @@ mod platform {
         if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 { return Err("Session process exited".into()); }
         Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
+    pub(super) fn foreground_target() -> Result<ForegroundTarget, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() { return Err("Foreground unavailable".into()); }
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || tid == 0 { return Err("Foreground process unavailable".into()); }
+        let birth = birth(pid)?;
+        let mut current_pid = 0;
+        if unsafe { GetForegroundWindow() } != hwnd || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) } != tid || current_pid != pid {
+            return Err("Foreground changed".into());
+        }
+        Ok(ForegroundTarget { hwnd: hwnd.0 as usize, pid, tid, birth })
+    }
     fn pid(control: &IAudioSessionControl2) -> Result<u32, String> {
         let mut pid = 0;
         // The high-level wrapper discards successful nonzero HRESULTs, including AUDCLNT_S_NO_SINGLE_PROCESS.
@@ -123,6 +177,10 @@ mod platform {
     }
     pub(super) struct Live { control: IAudioSessionControl2, volume: Option<ISimpleAudioVolume>, endpoint: Vec<u16>, name: String }
     impl Session for Live {
+        fn active_pid(&self) -> Result<Option<u32>, String> {
+            if unsafe { self.control.GetState() }.map_err(|e| e.to_string())? == AudioSessionStateExpired { return Ok(None); }
+            pid(&self.control).map(Some)
+        }
         fn instance(&self) -> Result<Vec<u16>, String> {
             units(unsafe { self.control.GetSessionInstanceIdentifier() }.map_err(|e| e.to_string())?)
         }
@@ -188,6 +246,7 @@ mod tests {
     struct Fake { state: RefCell<SessionSnapshot>, writes: Cell<u32>, write_failed: bool, readback_failed: bool, unavailable: bool }
     impl Fake { fn new(state: SessionSnapshot) -> Self { Self { state: RefCell::new(state), writes: Cell::new(0), write_failed: false, readback_failed: false, unavailable: false } } }
     impl Session for Fake {
+        fn active_pid(&self) -> Result<Option<u32>, String> { if self.unavailable { return Err("session unavailable".into()); } Ok(Some(self.state.borrow().identity.pid)) }
         fn instance(&self) -> Result<Vec<u16>, String> { Ok(self.state.borrow().identity.instance.clone()) }
         fn snapshot(&self) -> Result<SessionSnapshot, String> {
             if self.unavailable { return Err("expired or inaccessible".into()); }
@@ -202,6 +261,31 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn mute_active_requires_same_foreground_birth_single_session_and_never_toggles() {
+        let mut basis = row();
+        basis.muted = Some(true);
+        let target = ForegroundTarget { hwnd: 11, pid: basis.pid(), tid: 12, birth: basis.identity.birth };
+        let mut wrong = target;
+        wrong.birth += 1;
+        let request = basis.request(SessionAction::Mute(true)).unwrap();
+        let live = [Fake::new(basis.clone())];
+        assert!(mute_active_with(&request, target, &live, || Ok(wrong), || Ok(true), || panic!("changed foreground admitted")).is_err());
+        assert!(mute_active_with(&request, wrong, &live, || Ok(wrong), || Ok(true), || panic!("reused PID admitted")).is_err());
+        let calls = Cell::new(0);
+        assert!(mute_active_with(&request, target, &live, || { let call = calls.get(); calls.set(call + 1); Ok(if call == 0 { target } else { wrong }) }, || Ok(true), || panic!("late foreground change admitted")).is_err());
+        assert_eq!(live[0].writes.get(), 0);
+        let mut duplicate = basis.clone(); duplicate.identity.instance.push(3);
+        let duplicate_live = [Fake::new(basis.clone()), Fake::new(duplicate)];
+        assert!(mute_active_with(&request, target, &duplicate_live, || Ok(target), || Ok(true), || panic!("ambiguous process admitted")).is_err());
+        let observed = mute_active_with(&request, target, &live, || Ok(target), || Ok(true), || true).unwrap();
+        assert_eq!(observed.muted, Some(true));
+        assert_eq!(live[0].writes.get(), 1);
+        request.claimed.store(true, Ordering::Release);
+        #[cfg(windows)]
+        assert!(mute_active_checked(&request, target, || panic!("replay admitted")).unwrap_err().contains("already handled"));
+    }
+
     #[test]
     fn unrelated_unavailable_session_does_not_block_exact_target() {
         let target = row();

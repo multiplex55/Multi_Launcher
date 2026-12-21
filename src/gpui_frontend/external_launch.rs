@@ -841,6 +841,7 @@ pub(super) struct GestureSavedReceipt {
     pub canonical: Arc<[Action]>,
     pub canonical_revision: u64,
     pub canonical_epoch: Arc<AtomicU64>,
+    pub indexed: Option<super::indexed_applications::LaunchAuthority>,
 }
 
 impl GestureSavedReceipt {
@@ -849,7 +850,10 @@ impl GestureSavedReceipt {
         {
             guard.current() && self.generation_signal.load(Ordering::Acquire) == self.generation
                 && self.activation_signal.load(Ordering::Acquire) == self.activation_epoch
-                && self.canonical_epoch.load(Ordering::Acquire) == self.canonical_revision
+                && self.indexed.as_ref().map_or_else(
+                    || self.canonical_epoch.load(Ordering::Acquire) == self.canonical_revision,
+                    |authority| authority.is_current(),
+                )
                 && self.request.owner.is_current(&self.request.release)
                 && !guard.visibility.has_current_visibility_request()
                 && !self.turn.pending() && !self.turn.help_pending()
@@ -1514,6 +1518,12 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
 
 impl ExternalCommandHost for SavedGestureHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        if let Some(authority) = &self.receipt.indexed {
+            anyhow::ensure!(command.namespace.is_none() && command.target == action.action
+                && command.args == action.args, "Invalid indexed gesture target");
+            return checked_indexed_effect(action, authority, || self.receipt.current(self.guard),
+                || self.guard.effect_current() && self.receipt.current(self.guard));
+        }
         anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid saved gesture target");
         let current = || self.receipt.current(self.guard);
         anyhow::ensure!(current(), "Gesture Search result is no longer current");

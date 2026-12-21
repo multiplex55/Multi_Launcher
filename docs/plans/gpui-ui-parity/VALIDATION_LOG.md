@@ -5794,3 +5794,7 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 Run 3a0cca73-72b5-405d-8b31-13bc240ff8a7 passed 259/259 across three binaries, with 11,436 skipped. Build 16m55s, tests 16.954s, VERIFY_EXIT=0. Log gpui-radial-tempfiles-dashboard-session-volume-verification-retry.log. Initial compilation exited 101 with E0618 from a shadowed local scan binding, corrected before retry after the earlier build drained.
 
 Source review cleared strict matching-entry uncertainty, checked Clear confirmation and session duplicate, expired and unavailable handling. Native, visual and formal acceptance remain pending.
+
+## Indexed gesture and Mute Active
+
+Nextest e7016cf6-9a7f-4bf4-8d31-cb15184056bd passed 87, skipped 11610 across three binaries. Build 20m01s, tests 5.144s, exit 0. Log gpui-gesture-indexed-dashboard-mute-active-verification.log. Extended paths use the indexed Command::External classifier and current authority. Mute Active checks foreground HWND, PID, TID and birth, resolves the unique session and sets mute true with one-shot admission and readback. Ordinary clicks focus the launcher. Physical gesture, native audio and slider evidence remain pending.

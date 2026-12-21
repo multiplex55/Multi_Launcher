@@ -133,6 +133,25 @@ fn admitted_query_outcome(action: Action) -> Option<QueryOutcome> {
 enum FirstRoute {
     Utility,
     Saved(ExternalCommand),
+    Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
+}
+
+#[cfg(windows)]
+fn indexed_first_route(
+    row: &LauncherSearchResult,
+    identity: Option<&super::indexed_applications::Identity>,
+    indexed: &[Action],
+) -> Option<FirstRoute> {
+    let authority = super::indexed_applications::admitted_result(row, identity, indexed)?;
+    if !super::indexed_applications::supported_shape(&row.action) {
+        return None;
+    }
+    let multi_launcher::commands::Command::External(command) =
+        multi_launcher::commands::parse_action(&row.action).ok()? else { return None; };
+    if command.namespace.is_some() || command.target != row.action.action || command.args != row.action.args {
+        return None;
+    }
+    Some(FirstRoute::Indexed(command, authority))
 }
 
 #[cfg(any(test, windows))]
@@ -321,6 +340,44 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn indexed_gesture_requires_current_exact_first_index_row() {
+        use super::{indexed_first_route, FirstRoute, LauncherResultOrigin};
+        use crate::gpui_frontend::indexed_applications::Identity;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let action = Action {
+            label: "App".into(), desc: r"\\?\C:\Apps\example.exe".into(),
+            action: r"\\?\C:\Apps\example.exe".into(), args: None,
+        };
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("app".into(), vec![action.clone(), action.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Indexed { generation: 7, index: 0 };
+        let row = results.resolve_result(results.generation, 0, "app").unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let identity = Identity {
+            generation: 7, roots: vec![r"C:\Apps".into()],
+            raw_actions: Arc::new(vec![action.clone(), action.clone()]), authority: live.clone(),
+        };
+        let indexed = vec![action.clone(), action.clone()];
+        let Some(FirstRoute::Indexed(command, authority)) = indexed_first_route(&row, Some(&identity), &indexed) else {
+            panic!("expected exact indexed row");
+        };
+        assert_eq!(command.target, action.action);
+        assert!(authority.is_current());
+        let mut changed = row.clone();
+        changed.action.label = "changed".into();
+        assert!(indexed_first_route(&changed, Some(&identity), &indexed).is_none());
+        changed = row.clone();
+        changed.origin = LauncherResultOrigin::Indexed { generation: 8, index: 0 };
+        assert!(indexed_first_route(&changed, Some(&identity), &indexed).is_none());
+        assert!(indexed_first_route(&row, Some(&identity), &[]).is_none());
+        live.store(false, Ordering::Release);
+        assert!(!authority.is_current());
+        assert!(indexed_first_route(&row, Some(&identity), &indexed).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn gesture_query_execute_admits_only_exact_saved_executable_row() {
         use super::{FirstRoute, LauncherResultOrigin};
 
@@ -435,7 +492,14 @@ impl RootWindow {
 
     #[cfg(windows)]
     pub(super) fn schedule_gesture_query_execution(&self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
-        let Some((row, route)) = first_live_result(&self.launcher_results, terminal, &execution.query) else { return; };
+        let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
+            if !terminal { return None; }
+            let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            let indexed = self.search_catalog.actions.get(self.search_catalog.saved_count..)?;
+            let route = indexed_first_route(&row, self.indexed_applications.snapshot.as_ref(), indexed)?;
+            Some((row, route))
+        });
+        let Some((row, route)) = first else { return; };
         let Some(window) = self.root_window else { return; };
         let result = FirstResult { execution, generation: self.launcher_results.generation, row, route };
         let root = cx.entity();
@@ -475,8 +539,17 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
-            FirstRoute::Saved(command) => {
-                if !self.search_catalog.canonical_saved.contains(&row.action) { return; }
+            route => {
+                let (command, indexed) = match route {
+                    FirstRoute::Saved(command) => (command, None),
+                    FirstRoute::Indexed(command, authority) => (command, Some(authority)),
+                    FirstRoute::Utility => return,
+                };
+                if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
+                if let Some(authority) = indexed.as_ref() {
+                    let Some(actions) = self.search_catalog.actions.get(self.search_catalog.saved_count..) else { return; };
+                    if !authority.is_current() || indexed_first_route(&row, self.indexed_applications.snapshot.as_ref(), actions).is_none() { return; }
+                }
                 let activation_epoch = self.claim_search_command_epoch();
                 let receipt = external_launch::GestureSavedReceipt {
                     request, turn, generation, activation_epoch,
@@ -485,6 +558,7 @@ impl RootWindow {
                     canonical: self.search_catalog.canonical_saved.clone(),
                     canonical_revision: self.search_catalog.canonical_revision,
                     canonical_epoch: self.search_catalog.canonical_epoch.clone(),
+                    indexed,
                 };
                 let guard = external_launch::OmniGuard {
                     catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),

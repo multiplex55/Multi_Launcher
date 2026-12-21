@@ -427,3 +427,7 @@ G23 Todo Focus preserves stock normalized selection and legacy configuration, ch
 G20 checks Temporary Files through isolated projection and exact checked dispatch, preserving Clear confirmation. Strict scans reject uncertain matching entries while legacy scans retain their behavior. Creation, removal and alias changes remain pending.
 
 G23 adds checked per-session level and mute controls using endpoint, session instance and process birth identity. Unavailable rows are isolated, duplicate and expired identities reject writes, and one-shot writes verify readback. Mute-active, slider interaction, native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
+
+## Indexed gesture and Mute Active checkpoint
+
+P0.18 indexed Query+Execute and G23 Mute Active passed 87 focused tests. Indexed execution binds the first actual external command to current index authority. Mute Active checks the actual foreground process and unique audio session. Ordinary clicks focus the launcher, so the action is unavailable without a unique launcher session. Physical gesture, native audio and slider acceptance remain pending. [Verification](VALIDATION_LOG.md#indexed-gesture-and-mute-active)

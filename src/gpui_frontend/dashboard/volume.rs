@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::actions::system::master_volume::{self, MasterSnapshot};
 use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode};
-use multi_launcher::actions::system::session_volume::{self, SessionSnapshot, SessionAction, SessionScan};
+use multi_launcher::actions::system::session_volume::{self, SessionSnapshot, SessionAction, SessionScan, ForegroundTarget};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -158,6 +158,26 @@ impl RootWindow {
                     .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_volume(&id, generation, epoch, revision, &master, value, window, cx))));
             }
         }
+        // The stock action targets the actual foreground at click time. A launcher click normally owns that foreground.
+        let foreground_basis = self.native_window.and_then(|native| {
+            (current_foreground_identity() == Some(native.identity)).then_some(native.identity.process_id)
+        }).and_then(|pid| card.processes.as_ref().ok().filter(|scan| scan.unavailable == 0).and_then(|scan| {
+            let mut matches = scan.rows.iter().filter(|row| row.pid() == pid);
+            let row = matches.next()?;
+            if matches.next().is_some() || row.muted.is_none() { return None; }
+            Some(row.clone())
+        }));
+        let active_id = id.clone();
+        tile = tile.child(Button::new(SharedString::from(format!("{widget_id}-mute-active"))).small().label("Mute active")
+            .disabled(card.busy || foreground_basis.is_none())
+            .on_click(cx.listener(move |root, _, window, cx| {
+                if window.has_active_dialog(cx) || !root.dashboard_action_current(generation, &active_id, epoch, revision, window, cx) { return; }
+                let Some(basis) = foreground_basis.as_ref() else { return; };
+                let Some(native) = root.native_window else { return; };
+                let identity = native.identity;
+                let Ok(target) = ForegroundTarget::capture(identity.hwnd, identity.process_id, identity.thread_id) else { return; };
+                root.set_dashboard_session(&active_id, generation, epoch, revision, basis, SessionAction::Mute(true), Some(target), window, cx);
+            })));
         tile = tile.child(Label::new("Audio sessions"));
         for label in process_labels(&card.processes) { tile = tile.child(Label::new(label)); }
         if let Ok(rows) = &card.processes {
@@ -168,7 +188,7 @@ impl RootWindow {
                     let id = id.clone();
                     let basis = row.clone();
                     controls = controls.child(Button::new(SharedString::from(format!("{widget_id}-session-{index}-{label}"))).small().label(label).disabled(card.busy || matches!(action, SessionAction::Level(value) if value == row.value))
-                        .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_session(&id, generation, epoch, revision, &basis, action, window, cx))));
+                        .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_session(&id, generation, epoch, revision, &basis, action, None, window, cx))));
                 }
                 tile = tile.child(controls);
             }
@@ -226,7 +246,7 @@ impl RootWindow {
         }).detach();
     }
 
-    fn set_dashboard_session(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, basis: &SessionSnapshot, action: SessionAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_dashboard_session(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, basis: &SessionSnapshot, action: SessionAction, active: Option<ForegroundTarget>, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) || !self.dashboard_volume_enabled() || !self.dashboard_action_current(generation, id, epoch, revision, window, cx) { return; }
         let Some(native) = self.native_window else { return; };
         let Some(focus) = window.focused(cx) else { return; };
@@ -252,13 +272,17 @@ impl RootWindow {
         let selected_basis = basis.clone();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
-            session_volume::set_checked(&request, || operation.swap(false, Ordering::AcqRel)
+            let claim = || operation.swap(false, Ordering::AcqRel)
                 && lease.load(Ordering::Acquire) && !admission.is_fenced()
                 && command_epoch.load(Ordering::Acquire) == expected_epoch
                 && json_utility::native_host_current(&visibility, revision, Some(native), false)
                 && native_window_is_valid(native)
                 && current_foreground_identity() == Some(native.identity)
-                && source.claim(|snapshot| current_slot(snapshot, generation, &target)))
+                && source.claim(|snapshot| current_slot(snapshot, generation, &target));
+            match active {
+                Some(target) => session_volume::mute_active_checked(&request, target, claim),
+                None => session_volume::set_checked(&request, claim),
+            }
         });
         cx.spawn(async move |root, cx| {
             let outcome = task.await;
