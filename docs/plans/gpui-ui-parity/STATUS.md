@@ -616,3 +616,7 @@ Image Comparison adds a shared viewport camera. WorkspaceDraft owns checked save
 ## G15/G24 Programmer Inspector comparison and retained workspace
 
 Root retains a single workspace draft shared with the attached editor. Hidden load, save, autosave and bind/unbind remain pending. Inspector comparison uses frozen shared context and checked current selection. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#programmer-inspector-comparison-and-retained-workspace)
+
+## G14/G24 Batch Rename tree and workspace scheduler
+
+Batch Rename supports checked directory tree roots. Retained workspace ownership adds background load/save and autosave with guarded exit decisions. Virtual Desktop bind/unbind remains pending. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#batch-rename-tree-and-workspace-scheduler)

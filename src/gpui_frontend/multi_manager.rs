@@ -1785,6 +1785,8 @@ impl MultiManagerView {
         if self.pending || !self.open {
             return;
         }
+        let Some(load_epoch) = self.workspace_draft.begin_load() else { return; };
+        let draft_for_completion = self.workspace_draft.clone();
         self.overlays.clear();
         self.geometry_binding = None;
         self.binding_source = None;
@@ -1813,6 +1815,7 @@ impl MultiManagerView {
         let host = self.host;
         cx.spawn(async move |weak, cx| {
             let (workspace, bindings, restored) = task.await;
+            if !draft_for_completion.finish_load(load_epoch) { return; }
             let delivered = host.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     if !attempt_current(&receipt, &view.mount, attempt, view.attempt) {
@@ -3804,12 +3807,82 @@ impl RootWindow {
     }
 
     pub(super) fn multi_manager_restart_draft(&self, cx: &App) -> Option<(EntityId, u64)> {
-        let entity = self.multi_manager_view.as_ref()?;
-        let view = entity.read(cx);
-        (self.search_catalog.multi_manager_settings.save_on_exit
-            && view.open && view.mount.is_current() && view.dirty()
-            && !view.pending && !view.editing() && view.review.is_none())
-            .then_some((entity.entity_id(), view.workspace_draft.revision()))
+        if !self.search_catalog.multi_manager_settings.save_on_exit { return None; }
+        if let Some(entity) = self.multi_manager_view.as_ref().filter(|entity| entity.read(cx).open) {
+            let view = entity.read(cx);
+            return (view.mount.is_current() && view.dirty() && !view.pending && !view.editing() && view.review.is_none())
+                .then_some((entity.entity_id(), view.workspace_draft.revision()));
+        }
+        let owner = self.multi_manager_workspace_draft.as_ref()?;
+        let draft = owner.read(cx);
+        (draft.dirty() && !draft.busy()).then_some((owner.entity_id(), draft.revision()))
+    }
+
+    pub(super) fn hidden_multi_manager_discard_draft(&self, cx: &App) -> Option<(EntityId, u64)> {
+        if self.search_catalog.multi_manager_settings.save_on_exit || !self.hidden_multi_manager_draft_allowed(cx) { return None; }
+        let owner = self.multi_manager_workspace_draft.as_ref()?;
+        let draft = owner.read(cx);
+        (draft.dirty() && !draft.busy()).then_some((owner.entity_id(), draft.revision()))
+    }
+
+    pub(super) fn discard_hidden_multi_manager_for_exit(&mut self, expected: (EntityId, u64), cx: &mut Context<Self>) -> bool {
+        if self.hidden_multi_manager_discard_draft(cx) != Some(expected) { return false; }
+        let Some(owner) = &self.multi_manager_workspace_draft else { return false; };
+        owner.update(cx, |owner, cx| {
+            let discarded = owner.discard_if_current(expected.1);
+            if discarded { cx.notify(); }
+            discarded
+        })
+    }
+
+    pub(super) fn confirm_hidden_multi_manager_quit_discard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(expected) = self.hidden_multi_manager_discard_draft(cx) else { return false; };
+        let Some(host) = self.root_window else { return false; };
+        if !self.restart_admission.begin_confirmation() { return true; }
+        let root = cx.entity().downgrade();
+        cx.defer(move |app| {
+            let cancelled = root.clone();
+            let delivered = host.update(app, |_, window, app| {
+                if window.has_active_dialog(app) { return false; }
+                window.activate_window();
+                let confirm = root.clone();
+                let cancel = root.clone();
+                let close = root.clone();
+                window.open_alert_dialog(app, move |alert, _, _| {
+                    let confirm = confirm.clone();
+                    let cancel = cancel.clone();
+                    let close = close.clone();
+                    alert.title(Label::new("Discard MultiManager workspace changes?"))
+                        .description(Label::new("Unsaved workspace changes will be discarded before closing Multi Launcher."))
+                        .confirm().ok_text("Discard and close").cancel_text("Cancel")
+                        .on_ok(move |_, _, app| {
+                            let _ = confirm.update(app, |root, cx| {
+                                let discarded = root.discard_hidden_multi_manager_for_exit(expected, cx);
+                                root.restart_admission.cancel_confirmation();
+                                if discarded { root.request_quit(cx); }
+                                else { root.restart_status = Some("The MultiManager workspace changed. Confirm again before closing.".into()); cx.notify(); }
+                            });
+                            true
+                        })
+                        .on_cancel(move |_, _, app| {
+                            let _ = cancel.update(app, |root, cx| { root.restart_admission.cancel_confirmation(); cx.notify(); });
+                            true
+                        })
+                        .on_close(move |_, _, app| {
+                            let _ = close.update(app, |root, cx| { root.restart_admission.cancel_confirmation(); cx.notify(); });
+                        })
+                });
+                true
+            });
+            if !matches!(delivered, Ok(true)) {
+                let _ = cancelled.update(app, |root, cx| {
+                    root.restart_admission.cancel_confirmation();
+                    root.restart_status = Some("Close the active dialog and retry closing Multi Launcher.".into());
+                    cx.notify();
+                });
+            }
+        });
+        true
     }
 
     pub(super) fn defer_restart_for_multi_manager_workspace(
@@ -3821,11 +3894,13 @@ impl RootWindow {
     ) {
         self.restart_admission.cancel_confirmation();
         let failure_request = settings.clone();
-        let started = self.multi_manager_view.as_ref().is_some_and(|view| {
+        let started = if let Some(view) = self.multi_manager_view.as_ref().filter(|view| view.read(cx).open) {
             view.update(cx, |view, cx| {
                 view.save_workspace(WorkspaceSave::Restart { context, expected_drafts, settings }, cx)
             })
-        });
+        } else {
+            self.start_hidden_multi_manager_save(MultiManagerSaveContinuation::Restart { context, expected_drafts, settings }, cx)
+        };
         if started {
             if failure_request.is_none() {
                 self.restart_status = Some("Saving MultiManager workspaces before restarting…".into());
@@ -3924,14 +3999,56 @@ impl RootWindow {
         if !self.search_catalog.multi_manager_settings.save_on_exit {
             return false;
         }
-        let started = self.multi_manager_view.as_ref().is_some_and(|view| {
+        let started = if let Some(view) = self.multi_manager_view.as_ref().filter(|view| view.read(cx).open) {
             view.update(cx, |view, cx| view.save_workspace(WorkspaceSave::Quit, cx))
-        });
+        } else {
+            self.start_hidden_multi_manager_save(MultiManagerSaveContinuation::Quit, cx)
+        };
         if started {
             self.restart_status = Some("Saving MultiManager workspaces before closing…".into());
             cx.notify();
         }
         started
+    }
+
+    fn start_hidden_multi_manager_save(&mut self, continuation: MultiManagerSaveContinuation, cx: &mut Context<Self>) -> bool {
+        if !self.hidden_multi_manager_draft_allowed(cx) { return false; }
+        let Some(owner) = self.multi_manager_workspace_draft.clone() else { return false; };
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        owner.update(cx, |owner, cx| owner.start_background_save(root, admission, continuation, cx))
+    }
+
+    fn hidden_multi_manager_draft_allowed(&self, cx: &App) -> bool {
+        if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+            || self.plugin_membership_uncertain || self.multi_manager_paths_uncertain
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("MultiManager"))
+            || self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).pending)
+            || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close(cx))
+        { return false; }
+        let base = self.search_catalog.multi_manager_settings_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let path = state::resolve_relative_to(base, &self.search_catalog.multi_manager_settings.workspaces_path);
+        self.multi_manager_workspace_draft.as_ref().is_none_or(|owner| owner.read(cx).handle().path() == path)
+    }
+
+    /// Acquire the retained draft without presenting the workspace editor.
+    /// A caller can observe the owner while its checked initial read settles.
+    pub(super) fn prepare_hidden_multi_manager_draft(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkspaceDraftOwner>> {
+        if !self.hidden_multi_manager_draft_allowed(cx) || self.restart_admission.is_fenced() { return None; }
+        let owner = self.ensure_multi_manager_workspace_draft(cx)?;
+        if !owner.read(cx).handle().has_snapshot() && !owner.read(cx).busy() {
+            let admission = self.restart_admission.clone();
+            if !owner.update(cx, |owner, cx| owner.start_background_load(admission, cx)) { return None; }
+        }
+        Some(owner)
+    }
+
+    pub(super) fn schedule_hidden_multi_manager_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden_multi_manager_draft_allowed(cx) || !self.search_catalog.multi_manager_settings.auto_save { return; }
+        let Some(owner) = self.multi_manager_workspace_draft.clone() else { return; };
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        owner.update(cx, |owner, cx| owner.schedule_background_autosave(root, admission, cx));
     }
 
     pub(super) fn start_auto_multi_manager(&mut self, cx: &mut Context<Self>) {
@@ -3999,6 +4116,7 @@ impl RootWindow {
             return;
         }
         if !self.retire_clean_multi_manager_paths(cx) { return; }
+        if self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).busy()) { return; }
         if let Some(view) = &self.multi_manager_view {
             let view_state = view.read(cx);
             if restore_busy(
@@ -4053,6 +4171,11 @@ impl RootWindow {
             return;
         }
         if !self.retire_clean_multi_manager_paths(cx) { return; }
+        if self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).busy()) {
+            self.launcher_search_error = Some("Wait for the MultiManager workspaces to finish loading or saving.".into());
+            cx.notify();
+            return;
+        }
         let auto_save = self.search_catalog.multi_manager_settings.auto_save;
         let view = if let Some(view) = &self.multi_manager_view {
             let view = view.clone();

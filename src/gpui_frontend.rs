@@ -11219,7 +11219,8 @@ impl RootWindow {
         self.radial_runtime.invalidate_saved_invocation();
 
         let workspace_draft = self.multi_manager_restart_draft(cx);
-        let snapshot = match self.capture_restart_snapshot(workspace_draft.is_some(), cx) {
+        let workspace_discard = self.hidden_multi_manager_discard_draft(cx);
+        let snapshot = match self.capture_restart_snapshot(workspace_draft.is_some() || workspace_discard.is_some(), cx) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.restart_admission.cancel_confirmation();
@@ -11249,6 +11250,9 @@ impl RootWindow {
         let mut description = describe_restart_drafts(&snapshot.drafts);
         if workspace_draft.is_some() {
             description.push_str(" MultiManager workspace changes will be saved before restarting.");
+        }
+        if workspace_discard.is_some() {
+            description.push_str(" Unsaved MultiManager workspace changes will be discarded before restarting.");
         }
         let expected_drafts = snapshot.drafts;
         let settings = settings.map(|shell| self.settings_host.begin_restart_request(shell));
@@ -11320,6 +11324,17 @@ impl RootWindow {
                                     cx,
                                 );
                             }
+                            return;
+                        }
+                        if let Some(draft) = workspace_discard
+                            && !root.discard_hidden_multi_manager_for_exit(draft, cx)
+                        {
+                            root.restart_admission.cancel_confirmation();
+                            root.finish_multi_manager_restart_save_failure(
+                                accept_request.as_ref(),
+                                Some("The MultiManager workspace changed after confirmation opened. Review it and confirm restart again.".into()),
+                                cx,
+                            );
                             return;
                         }
                         if !root.defer_restart_for_multi_manager_bindings(
@@ -18666,7 +18681,7 @@ impl RootWindow {
             Some(RootCloseBlocker::NoteEditor) => { self.restart_status = Some(note_editor::WAIT.to_owned()); }
             Some(RootCloseBlocker::NoteEditorRetiring) => { self.restart_status = Some("Wait for the Note Editor native window to finish closing before quitting Multi Launcher.".to_owned()); }
             Some(RootCloseBlocker::MultiManager) => {
-                if self.start_multi_manager_exit_save(cx) {
+                if self.start_multi_manager_exit_save(cx) || self.confirm_hidden_multi_manager_quit_discard(cx) {
                     return;
                 }
                 self.restart_status = Some(multi_manager::WAIT.to_owned());
@@ -24853,7 +24868,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::NoteEditorRetiring) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Note Editor native window to finish closing before closing Multi Launcher.".to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::MultiManager) => {
                         let _ = root_for_window_close.update(app, |root, cx| {
-                            if !root.start_multi_manager_exit_save(cx) {
+                            if !root.start_multi_manager_exit_save(cx) && !root.confirm_hidden_multi_manager_quit_discard(cx) {
                                 root.restart_status = Some(multi_manager::WAIT.to_owned());
                                 cx.notify();
                             }

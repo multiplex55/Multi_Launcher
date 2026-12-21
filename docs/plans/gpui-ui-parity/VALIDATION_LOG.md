@@ -6187,3 +6187,13 @@ Run 931bc00c-2276-4d96-8fd1-82f51a17f50f passed 365/365, 11619 skipped. Build 2m
 Root retains one UI-thread WorkspaceDraft with immutable Arc row projections. The attached editor receives the same handle. Path, dirty and in-flight fencing check exact source on dirty reopen. Hidden dirty or in-flight state blocks close. Mount-independent load/save/autosave and hidden save/discard quit/restart continuation remain pending before bind/unbind.
 
 Inspector comparison shares frozen context and request. Live result and caret selection determine priority, with typed and base rendering, explicit refresh and stale banner, bounded UTF-8 and canonical copy rechecking source and selection. Caret changes revoke the lease. Original insertion source is retained. Native, visual and formal acceptance remain pending.
+
+## Batch Rename tree and workspace scheduler
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(multi_manager) | test(workspace_draft) | test(batch_rename)'`
+
+Run 52587b52-a63b-4d3e-bf25-2c0caed491d7 passed 421/421, 11569 skipped. Build 2m05s, tests 31.990s, exit 0. Log gpui-workspace-batch-rename-verification-dialog-fix.log. E0308 was corrected with mutable Window and App dialog checks.
+
+Workspace uses a shared background load/save lane with visible, revocable permits and exact CAS/rebase. Autosave waits 500ms and checks setting, path, membership and epoch. Busy open is guarded. Hidden save-on-exit uses checked save; otherwise quit, native close and restart require exact entity/revision idle discard confirmation. Cancel preserves state. View-independent APIs are ready for Virtual Desktop bind/unbind.
+
+Batch Rename tree uses accepted directory rows without reparse or fabricated entries. Depth-first preorder uses ordinal sibling order and checks generation, native and mount authority. Use as root retires proof and confirmation and rescans with rules and recursion retained. No rename effect occurs. Native and formal acceptance remain pending.

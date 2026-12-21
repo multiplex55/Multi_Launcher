@@ -1,6 +1,7 @@
 //! Attached, read-only Batch Renamer. Only the shared scanner can issue a
 //! verified snapshot, and only the shared rule engine computes proposed paths.
 use super::*;
+mod folder_tree;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     batch_rename::{
@@ -187,6 +188,7 @@ struct Review {
     selected: Arc<HashSet<SnapshotEntryRef>>,
     projection: Option<Arc<Projection>>,
     visible: Arc<Vec<usize>>,
+    folders: folder_tree::FolderTree,
 }
 
 struct Projection {
@@ -255,6 +257,7 @@ impl Projection {
 
 impl Review {
     fn accept(result: RenameScanResult, generation: RenameScanGeneration) -> Result<Self, String> {
+        let folders = folder_tree::FolderTree::from_scan(&result);
         let files = result
             .rows()
             .iter()
@@ -283,6 +286,7 @@ impl Review {
             selected: Arc::default(),
             projection: None,
             visible: Arc::default(),
+            folders,
         })
     }
 
@@ -391,6 +395,8 @@ pub(super) struct BatchRenameView {
     review: Option<Review>,
     revision: u64,
     preview_running: bool,
+    folders_open: bool,
+    expanded_folders: HashSet<usize>,
 }
 
 enum Confirmation {
@@ -463,6 +469,8 @@ impl BatchRenameView {
             review: None,
             revision: 0,
             preview_running: false,
+            folders_open: false,
+            expanded_folders: HashSet::new(),
         }
     }
 
@@ -517,6 +525,7 @@ impl BatchRenameView {
     }
 
     fn clear_scan(&mut self) {
+        self.expanded_folders.clear();
         self.confirmation = None;
         if let Some(pending) = self.pending.take() {
             pending.cancel();
@@ -1072,6 +1081,73 @@ fn checkbox(id: &'static str, label: &'static str, checked: bool, cx: &App) -> C
 }
 
 impl BatchRenameView {
+    fn folder_current(&self, mount: MountIdentity, generation: RenameScanGeneration,
+        window: &mut Window, cx: &mut App) -> bool {
+        self.current(mount) && self.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active() && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && self.owns_focus(window, cx) && self.picker.is_none() && self.confirmation.is_none()
+            && self.pending.is_none() && !self.preview_running
+            && self.native.is_some_and(|native| checked_active_dialog_owner(window).ok().flatten() == Some(native))
+            && folder_tree::generation_current(generation, self.review.as_ref().map(|review| review.snapshot.generation()),
+                self.pending.is_some() || self.preview_running, self.admission.is_fenced())
+    }
+
+    fn select_scan_folder(&mut self, mount: MountIdentity, generation: RenameScanGeneration,
+        index: usize, relative: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.folder_current(mount, generation, window, cx) { return; }
+        let Some(_permit) = self.admission.admit() else { return; };
+        let Some(review) = &self.review else { return; };
+        let Some(path) = review.folders.target(review.snapshot.canonical_root(), index, relative) else { return; };
+        let Ok(root) = ExplicitDirectoryRoot::new(&path) else { return; };
+        // Retire the old proof and confirmation before issuing the new scan.
+        self.clear_scan();
+        self.root_path = Some(root);
+        self.scan(cx);
+        cx.notify();
+    }
+
+    fn folder_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(review) = &self.review else { return div().into_any_element(); };
+        let generation = review.snapshot.generation();
+        let mount = self.mount;
+        let mut body = div().flex().flex_col().gap_1().child(
+            Button::new("rename-folders-toggle").label(if self.folders_open { "▾ Folders in this scan" } else { "▸ Folders in this scan" })
+                .small().on_click(cx.listener(move |view, _, window, cx| {
+                    if view.folder_current(mount, generation, window, cx) {
+                        view.folders_open = !view.folders_open;
+                        cx.notify();
+                    }
+                })));
+        if self.folders_open {
+            if review.folders.nodes.is_empty() { body = body.child(Label::new("No subfolders were found.")); }
+            let mut visible = Vec::<bool>::with_capacity(review.folders.nodes.len());
+            for (index, node) in review.folders.nodes.iter().enumerate() {
+                let shown = node.parent.is_none_or(|parent| visible[parent] && self.expanded_folders.contains(&parent));
+                visible.push(shown);
+                if !shown { continue; }
+                let expanded = self.expanded_folders.contains(&index);
+                let relative = node.relative.clone();
+                let name = relative.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let row = div().id(("rename-folder-row", index)).flex().items_center().gap_1()
+                    .pl(px((node.depth.min(100) * 16) as f32))
+                    .child(Button::new(("rename-folder-expand", index)).small()
+                        .label(if expanded { "▾" } else { "▸" }).disabled(!node.has_children)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.folder_current(mount, generation, window, cx) { return; }
+                            if !view.expanded_folders.remove(&index) { view.expanded_folders.insert(index); }
+                            cx.notify();
+                        })))
+                    .child(Label::new(name))
+                    .child(Button::new(("rename-folder-root", index)).label("Use as root").small()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.select_scan_folder(mount, generation, index, &relative, window, cx);
+                        })));
+                body = body.child(row);
+            }
+        }
+        body.into_any_element()
+    }
+
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount;
@@ -1538,6 +1614,7 @@ impl Render for BatchRenameView {
                     .gap_2()
                     .overflow_y_scroll()
                     .child(self.toolbar(cx))
+                    .child(self.folder_tree(cx))
                     .child(self.rules(cx))
                     .child(self.results(cx))
                     .child(self.operations(cx)),

@@ -775,6 +775,7 @@ impl PluginEditorView {
                     .is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::MultiManager => root.multi_manager_view.as_ref()
                     .is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close())
+                    || root.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close())
                     || root.multi_manager_paths_uncertain
                     || root.multi_manager_paths.as_ref().is_some_and(|view| {
                         view.read(cx).open || view.read(cx).blocks_close(cx)

@@ -8,6 +8,8 @@ pub(super) struct WorkspaceDraft {
     rows: Arc<Vec<MmWorkspace>>,
     revision: u64,
     save_in_flight: Option<u64>,
+    load_in_flight: Option<u64>,
+    load_epoch: u64,
 }
 
 /// Immutable source and rows for an admitted save. The UI may continue editing
@@ -28,7 +30,7 @@ impl WorkspaceSaveRequest {
 
 impl WorkspaceDraft {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { path, snapshot: None, rows: Arc::new(Vec::new()), revision: 0, save_in_flight: None }
+        Self { path, snapshot: None, rows: Arc::new(Vec::new()), revision: 0, save_in_flight: None, load_in_flight: None, load_epoch: 0 }
     }
     pub(super) fn path(&self) -> &std::path::Path { &self.path }
     pub(super) fn snapshot(&self) -> Option<&CheckedWorkspaceSnapshot> { self.snapshot.as_ref() }
@@ -51,7 +53,7 @@ impl WorkspaceDraft {
         self.bump();
     }
     pub(super) fn begin_save(&mut self) -> Option<WorkspaceSaveRequest> {
-        if self.save_in_flight.is_some() || !self.dirty() { return None; }
+        if self.busy() || !self.dirty() { return None; }
         let request = WorkspaceSaveRequest {
             snapshot: self.snapshot.clone()?,
             rows: self.rows.as_ref().clone(),
@@ -69,6 +71,18 @@ impl WorkspaceDraft {
     pub(super) fn save_current(&self, revision: u64) -> bool {
         self.save_in_flight == Some(revision)
     }
+    fn busy(&self) -> bool { self.load_in_flight.is_some() || self.save_in_flight.is_some() }
+    fn begin_load(&mut self) -> Option<u64> {
+        if self.busy() { return None; }
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        self.load_in_flight = Some(self.load_epoch);
+        Some(self.load_epoch)
+    }
+    fn finish_load(&mut self, epoch: u64) -> bool {
+        if self.load_in_flight != Some(epoch) { return false; }
+        self.load_in_flight = None;
+        true
+    }
     /// Rebase the source after a successful CAS while preserving newer edits.
     fn saved(&mut self, snapshot: CheckedWorkspaceSnapshot, revision: u64) -> bool {
         let unchanged = self.revision == revision;
@@ -82,17 +96,140 @@ impl WorkspaceDraft {
 /// handle is confined to the UI thread; workers receive immutable requests.
 pub(in crate::gpui_frontend) struct WorkspaceDraftOwner {
     draft: WorkspaceDraftHandle,
+    background_lease: Option<Arc<AtomicBool>>,
+    autosave_epoch: u64,
+    error: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutosaveDecision { Stop, Wait, Save }
 
 impl WorkspaceDraftOwner {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { draft: WorkspaceDraftHandle(Rc::new(RefCell::new(WorkspaceDraft::new(path)))) }
+        Self { draft: WorkspaceDraftHandle(Rc::new(RefCell::new(WorkspaceDraft::new(path)))), background_lease: None, autosave_epoch: 0, error: None }
     }
 
     pub(super) fn handle(&self) -> WorkspaceDraftHandle { self.draft.clone() }
     pub(in crate::gpui_frontend) fn blocks_close(&self) -> bool {
         let draft = self.draft.0.borrow();
-        draft.dirty() || draft.save_in_flight.is_some()
+        draft.dirty() || draft.busy()
+    }
+
+    pub(super) fn busy(&self) -> bool { self.draft.busy() }
+    pub(super) fn dirty(&self) -> bool { self.draft.dirty() }
+    pub(super) fn revision(&self) -> u64 { self.draft.revision() }
+    pub(super) fn discard_if_current(&mut self, revision: u64) -> bool {
+        if self.draft.revision() != revision || !self.draft.dirty() || self.draft.busy() { return false; }
+        self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
+        self.draft.discard();
+        true
+    }
+    fn autosave_decision(&self, epoch: u64, enabled: bool) -> AutosaveDecision {
+        if !enabled || self.autosave_epoch != epoch || !self.draft.dirty() { AutosaveDecision::Stop }
+        else if self.draft.busy() { AutosaveDecision::Wait }
+        else { AutosaveDecision::Save }
+    }
+
+    pub(super) fn start_background_load(&mut self, admission: Arc<RestartAdmission>, cx: &mut Context<Self>) -> bool {
+        if self.draft.dirty() { return false; }
+        let Some(permit) = admission.admit() else { return false; };
+        let Some(epoch) = self.draft.begin_load() else { return false; };
+        let path = self.draft.path();
+        let lease = Arc::new(AtomicBool::new(true));
+        self.background_lease = Some(lease.clone());
+        let task = cx.background_executor().spawn(async move {
+            let result = store::load_checked_workspaces(&path, || lease.load(Ordering::Acquire) && !admission.is_fenced());
+            (permit, result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (permit, result) = task.await;
+            let _ = weak.update(cx, |owner, cx| {
+                if !owner.draft.finish_load(epoch) { return; }
+                owner.background_lease = None;
+                match result {
+                    Ok(snapshot) => { owner.draft.loaded(snapshot); owner.error = None; }
+                    Err(error) => owner.error = Some(format!("Could not load workspaces: {error:#}")),
+                }
+                cx.notify();
+            });
+            drop(permit);
+        }).detach();
+        true
+    }
+
+    pub(super) fn start_background_save(&mut self, root: WeakEntity<RootWindow>, admission: Arc<RestartAdmission>, continuation: MultiManagerSaveContinuation, cx: &mut Context<Self>) -> bool {
+        let Some(permit) = admission.admit() else { return false; };
+        let Some(request) = self.draft.begin_save() else { return false; };
+        let revision = request.revision();
+        let lease = Arc::new(AtomicBool::new(true));
+        self.background_lease = Some(lease.clone());
+        let task = cx.background_executor().spawn(async move {
+            let result = request.execute(|| lease.load(Ordering::Acquire) && !admission.is_fenced());
+            (permit, result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (permit, result) = task.await;
+            let outcome = weak.update(cx, |owner, cx| {
+                owner.background_lease = None;
+                let outcome = match result {
+                    Ok(snapshot) => { owner.draft.finish_save(revision, Some(snapshot))?; owner.error = None; Ok(()) }
+                    Err(error) => {
+                        owner.draft.finish_save(revision, None)?;
+                        let message = format!("Could not save workspaces: {error:#}");
+                        owner.error = Some(message.clone());
+                        Err(message)
+                    }
+                };
+                cx.notify();
+                Some(outcome)
+            });
+            drop(permit);
+            if let Ok(Some(outcome)) = outcome {
+                let _ = root.update(cx, |root, cx| match outcome {
+                    Ok(()) => match continuation {
+                        MultiManagerSaveContinuation::Quit => root.request_quit(cx),
+                        MultiManagerSaveContinuation::Restart { context, expected_drafts, settings } => root.resume_restart_after_multi_manager_save(context, expected_drafts, settings, cx),
+                        MultiManagerSaveContinuation::Automatic => {},
+                    },
+                    Err(message) => {
+                        let settings = match &continuation { MultiManagerSaveContinuation::Restart { settings, .. } => settings.as_ref(), _ => None };
+                        root.finish_multi_manager_restart_save_failure(settings, Some(message), cx);
+                    }
+                });
+            }
+        }).detach();
+        true
+    }
+
+    pub(super) fn schedule_background_autosave(&mut self, root: WeakEntity<RootWindow>, admission: Arc<RestartAdmission>, cx: &mut Context<Self>) {
+        self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
+        let epoch = self.autosave_epoch;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let current = root.update(cx, |root, cx| {
+                    root.search_catalog.multi_manager_settings.auto_save && root.hidden_multi_manager_draft_allowed(cx)
+                }).unwrap_or(false);
+                if !current || admission.is_fenced() { break; }
+                let retry = weak.update(cx, |owner, cx| {
+                    match owner.autosave_decision(epoch, current) {
+                        AutosaveDecision::Stop => false,
+                        AutosaveDecision::Wait => true,
+                        AutosaveDecision::Save => {
+                            owner.start_background_save(root.clone(), admission.clone(), MultiManagerSaveContinuation::Automatic, cx);
+                            false
+                        }
+                    }
+                }).unwrap_or(false);
+                if !retry { break; }
+            }
+        }).detach();
+    }
+}
+
+impl Drop for WorkspaceDraftOwner {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.background_lease { lease.store(false, Ordering::Release); }
     }
 }
 
@@ -100,6 +237,9 @@ impl WorkspaceDraftOwner {
 pub(super) struct WorkspaceDraftHandle(Rc<RefCell<WorkspaceDraft>>);
 
 impl WorkspaceDraftHandle {
+    pub(super) fn busy(&self) -> bool { self.0.borrow().busy() }
+    pub(super) fn begin_load(&self) -> Option<u64> { self.0.borrow_mut().begin_load() }
+    pub(super) fn finish_load(&self, epoch: u64) -> bool { self.0.borrow_mut().finish_load(epoch) }
     pub(super) fn path(&self) -> PathBuf { self.0.borrow().path.clone() }
     pub(super) fn has_snapshot(&self) -> bool { self.0.borrow().snapshot.is_some() }
     pub(super) fn snapshot(&self) -> Option<CheckedWorkspaceSnapshot> { self.0.borrow().snapshot.clone() }
@@ -212,5 +352,73 @@ mod tests {
         later_editor.discard();
         assert!(!owner.blocks_close());
         assert_eq!(owner.handle().rows()[0].name, "One");
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_background_load_and_save_share_the_visible_slot() {
+        let (_dir, source) = fixture();
+        let owner = WorkspaceDraftOwner::new(source.path().to_owned());
+        let hidden = owner.handle();
+        let load = hidden.begin_load().unwrap();
+        let editor = owner.handle();
+        assert!(owner.blocks_close());
+        assert!(editor.begin_load().is_none());
+        assert!(editor.begin_save().is_none());
+        assert!(hidden.finish_load(load));
+        hidden.loaded(store::load_checked_workspaces(&hidden.path(), || true).unwrap());
+        assert!(!owner.blocks_close());
+        hidden.rows_mut()[0].name = "Background".into();
+        hidden.bump();
+        let save = hidden.begin_save().unwrap();
+        assert!(owner.blocks_close());
+        assert!(editor.begin_load().is_none());
+        let revision = save.revision();
+        let result = save.execute(|| true).unwrap();
+        assert_eq!(hidden.finish_save(revision, Some(result)), Some(true));
+        assert!(!owner.blocks_close());
+        assert_eq!(editor.rows()[0].name, "Background");
+        assert!(!editor.finish_load(load));
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_autosave_checks_setting_epoch_and_pending_lane() {
+        let (_dir, source) = fixture();
+        let mut owner = WorkspaceDraftOwner::new(source.path().to_owned());
+        let draft = owner.handle();
+        draft.loaded(source);
+        draft.rows_mut()[0].name = "Dirty".into();
+        draft.bump();
+        assert_eq!(owner.autosave_decision(0, false), AutosaveDecision::Stop);
+        assert_eq!(owner.autosave_decision(0, true), AutosaveDecision::Save);
+        owner.autosave_epoch = 1;
+        assert_eq!(owner.autosave_decision(0, true), AutosaveDecision::Stop);
+        let request = draft.begin_save().unwrap();
+        assert_eq!(owner.autosave_decision(1, true), AutosaveDecision::Wait);
+        let revision = request.revision();
+        assert!(request.execute(|| false).is_err());
+        draft.finish_save(revision, None);
+        assert_eq!(owner.autosave_decision(1, true), AutosaveDecision::Save);
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_discard_requires_exact_dirty_revision_and_idle_lane() {
+        let (_dir, source) = fixture();
+        let mut owner = WorkspaceDraftOwner::new(source.path().to_owned());
+        let handle = owner.handle();
+        handle.loaded(source);
+        handle.rows_mut()[0].name = "Changed".into();
+        handle.bump();
+        let observed = handle.revision();
+        handle.rows_mut()[0].name = "Newer".into();
+        handle.bump();
+        assert!(!owner.discard_if_current(observed));
+        let revision = handle.revision();
+        let save = handle.begin_save().unwrap();
+        assert!(!owner.discard_if_current(revision));
+        assert!(save.execute(|| false).is_err());
+        handle.finish_save(revision, None);
+        assert!(owner.discard_if_current(revision));
+        assert_eq!(handle.rows()[0].name, "One");
+        assert!(!owner.blocks_close());
     }
 }
