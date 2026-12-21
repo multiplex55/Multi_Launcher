@@ -1317,6 +1317,11 @@ impl Manager {
     }
 
     fn start_run_mode(&mut self, debug: bool, subset: MkInvocationSubset, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run_mode_with_arguments(debug, subset, None, window, cx);
+    }
+
+    pub(super) fn start_run_mode_with_arguments(&mut self, debug: bool, subset: MkInvocationSubset,
+        arguments: Option<multi_launcher::mkmacro::MkInvocationValues>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
@@ -1360,6 +1365,19 @@ impl Manager {
             Ok(kind) => kind,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
         };
+        let parameters = &self.selected().expect("selected macro checked above").signature.parameters;
+        let outputs = &self.selected().expect("selected macro checked above").signature.outputs;
+        let prepared_values = match multi_launcher::mkmacro::prepare_parameters(
+            parameters, outputs, &arguments.clone().unwrap_or_default(),
+        ) {
+            Ok(values) => values,
+            Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
+        };
+        if !prepared_values.missing.is_empty() {
+            self.open_invocation_parameters(debug, subset, window, cx);
+            return;
+        }
+        let arguments = prepared_values.values;
         let keyboard = if kind == ExplicitRunKind::Keyboard {
             if !self.live(&self.mount, window) || !window.is_window_active()
                 || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
@@ -1418,11 +1436,9 @@ impl Manager {
                     let canonical_subset = remap_step_subset_positions(
                         baseline.document(), id, &subset_positions,
                     ).map_err(anyhow::Error::msg)?;
-                    let prepared = if debug {
-                        PreparedExplicitRun::compile_debug_subset(&baseline, id, &canonical_subset)?
-                    } else {
-                        PreparedExplicitRun::compile(&baseline, id)?
-                    };
+                    let prepared = PreparedExplicitRun::compile_with_arguments(
+                        &baseline, id, debug, &canonical_subset, arguments,
+                    )?;
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
                     runtime_for_store(&lifetime, store.clone());
                     Ok(prepared)

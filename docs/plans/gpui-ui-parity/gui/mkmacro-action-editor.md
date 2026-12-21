@@ -74,3 +74,5 @@ Nested image imports and reference capture reuse managed asset persistence and c
 Checked macro playback hotkey authoring is included in the source checkpoint. Actual registration receipts remain pending. [Verification](../VALIDATION_LOG.md#hosted-directory-and-authoring)
 
 GPUI instance-owned playback and recorder receipts check context, target, held state and membership. Parameter and output prompts remain unavailable through the explicit runner. Keyboard capabilities remain conditional. [Verification](../VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)
+
+Owned Run and Debug support typed parameter binding and checked render tokens and target. Outputs require nested Call Macro. Global and hotkey prompting remain pending. [Verification](../VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)

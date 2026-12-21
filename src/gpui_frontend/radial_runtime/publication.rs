@@ -1,7 +1,7 @@
 //! Single GPUI owner for radial persistence, filesystem changes and input handoffs.
 use super::*;
 use multi_launcher::radial::{
-    authoring::{self, AuthoringMainEndpoint, AuthoringReply, AuthoringRequest},
+    authoring::{self, AuthoringMainEndpoint, AuthoringReply, AuthoringRequest, AuthoringResourceDemand, AuthoringSessionId},
     store::{ExternalReloadOutcome, RadialStore},
     watch::RadialConfigWatcher,
 };
@@ -40,6 +40,8 @@ pub(super) struct Publication {
     watcher: Option<RadialConfigWatcher>,
     endpoint: AuthoringMainEndpoint,
     preview: authoring::native_preview::NativePreviewCoordinator,
+    audition: Option<(AuthoringSessionId, String, u64)>,
+    authoring_sessions: std::collections::BTreeSet<AuthoringSessionId>,
     queue: VecDeque<Job>,
     pending: Option<Pending>,
     fence: Option<invocation::RadialFence>,
@@ -52,13 +54,56 @@ fn failed(request: &AuthoringRequest, message: String) -> AuthoringReply {
     }
 }
 
+fn preview_stopped(lease: authoring::NativePreviewLease) -> AuthoringReply {
+    AuthoringReply::NativePreviewStopped {
+        id: lease.request_id, generation: lease.generation, editor_session: lease.editor_session,
+    }
+}
+
 impl Publication {
     pub(super) fn finish_publication_turn(&mut self) {
         if self.pending.is_none() { self.fence.take(); }
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), String> {
+        self.stop_audition();
         self.preview.shutdown_checked()
+    }
+
+    fn stop_audition(&mut self) {
+        if let Some((_, session, generation)) = self.audition.take() {
+            let _ = multi_launcher::sound::stop(multi_launcher::sound::PlaybackScope::Radial { session, generation });
+        }
+    }
+
+    fn retire_preview(&mut self) {
+        let lease = self.preview.active_lease();
+        self.preview.cancel_all();
+        if let Some(lease) = lease {
+            let _ = self.endpoint.reply_tx.send(preview_stopped(lease));
+        }
+    }
+
+    fn collect_resource_demands(&mut self) {
+        while let Ok(demand) = self.endpoint.resource_rx.try_recv() {
+            match demand {
+                AuthoringResourceDemand::Acquire(session) => { self.authoring_sessions.insert(session); }
+                AuthoringResourceDemand::Release(session) => {
+                    self.authoring_sessions.remove(&session);
+                    if self.audition.as_ref().is_some_and(|(owner, _, _)| *owner == session) {
+                        self.stop_audition();
+                    }
+                    if self.preview.active_lease().is_some_and(|lease| lease.editor_session == session) {
+                        self.retire_preview();
+                    }
+                }
+            }
+        }
+    }
+
+    fn authoring_authorized(&mut self, session: AuthoringSessionId) -> bool {
+        self.collect_resource_demands();
+        self.authoring_sessions.contains(&session)
     }
 
     pub(super) fn start(root: &AppDataRoot, settings_path: PathBuf, active_settings: Settings, wake: Sender<()>) -> Result<Self, String> {
@@ -74,7 +119,7 @@ impl Publication {
             tracing::warn!(%error, "Radial external changes cannot be watched");
             error
         }).ok();
-        Ok(Self { root: root.clone(), settings_path, active_settings, store, watcher, endpoint, preview, queue: VecDeque::new(), pending: None, fence: None })
+        Ok(Self { root: root.clone(), settings_path, active_settings, store, watcher, endpoint, preview, audition: None, authoring_sessions: Default::default(), queue: VecDeque::new(), pending: None, fence: None })
     }
 
     fn reply(&self, job: &Job, error: String) -> Option<String> {
@@ -86,15 +131,14 @@ impl Publication {
 
     fn collect(&mut self) {
         use multi_launcher::radial::authoring::native_preview::NativePreviewNotice;
+        self.collect_resource_demands();
         for notice in self.preview.poll() {
             let reply = match notice {
                 NativePreviewNotice::Diagnostics { lease, diagnostics } =>
                     AuthoringReply::NativePreviewDiagnostics { editor_session: lease.editor_session, lease, diagnostics },
                 NativePreviewNotice::Failed { lease, message } =>
                     AuthoringReply::NativePreviewFailed { editor_session: lease.editor_session, lease, message },
-                NativePreviewNotice::Stopped(lease) => AuthoringReply::NativePreviewStopped {
-                    id: lease.request_id, generation: lease.generation, editor_session: lease.editor_session,
-                },
+                NativePreviewNotice::Stopped(lease) => preview_stopped(lease),
             };
             let _ = self.endpoint.reply_tx.send(reply);
         }
@@ -107,7 +151,7 @@ impl Publication {
         }
     }
 
-    fn immediate(&mut self, request: &AuthoringRequest, controller: &RadialController) -> Option<AuthoringReply> {
+    fn immediate(&mut self, request: &AuthoringRequest, controller: &mut RadialController) -> Option<AuthoringReply> {
         let id = request.id();
         let generation = request.generation();
         let editor_session = request.editor_session();
@@ -123,11 +167,36 @@ impl Publication {
                 self.store.export_skin_bundle(skin_id, *expected_revision, &expected_disk_sha256.0)
                     .map(|bytes| AuthoringReply::PackageExported { id, generation, editor_session, bytes: bytes.into() })
                     .unwrap_or_else(|error| failed(request, error.to_string())),
+            AuthoringRequest::AuditionManagedAsset { asset_id, .. } => {
+                use multi_launcher::radial::{assets::PreparedMedia, assets::PrepareVariant, model::{MediaKind, MediaReference, RenderingQuality, SessionId}};
+                if !self.authoring_authorized(editor_session) {
+                    return Some(failed(request, "The Radial editor has closed.".into()));
+                }
+                self.stop_audition();
+                let session = SessionId::new(format!("radial-editor-audition-{}", id.0));
+                let result = self.store.snapshot().map_err(|error| error.to_string()).and_then(|document| {
+                    let reference = MediaReference::Managed { asset_id: asset_id.clone() };
+                    let prepared = controller.prepare_authoring_asset(&reference, MediaKind::Sound, &document.assets, PrepareVariant {
+                        effective_style: 0, dpi_milli: 1_000, logical_width_milli: 1_000,
+                        logical_height_milli: 1_000, quality: RenderingQuality::Balanced,
+                    }).map_err(|error| error.to_string())?;
+                    match &*prepared.media {
+                        PreparedMedia::Sound(sound) if multi_launcher::radial::audio::audition_wav(session.clone(), generation.0, Arc::clone(&sound.wav)) => Ok(()),
+                        _ => Err("Managed sound audition failed.".into()),
+                    }
+                });
+                if result.is_ok() { self.audition = Some((editor_session, session.as_str().to_owned(), generation.0)); }
+                result.map(|()| AuthoringReply::AssetAuditioned { id, generation, editor_session })
+                    .unwrap_or_else(|error| failed(request, error))
+            }
             AuthoringRequest::PrepareEmbeddedPreview { candidate, menu_id, selected, anchor, work_area, scale, token, projection, .. } =>
                 self.preview.prepare_frame(candidate, menu_id, *anchor, *work_area, *scale, generation.0, selected.as_ref(), projection)
                     .map(|input| AuthoringReply::EmbeddedPreviewPrepared { id, generation, editor_session, token: token.clone(), input: Arc::new(input) })
                     .unwrap_or_else(|error| failed(request, error)),
             AuthoringRequest::StartNativePreview { candidate, menu_id, expected_revision, expected_disk_sha256, sample_external_context, projection, .. } => {
+                if !self.authoring_authorized(editor_session) {
+                    return Some(failed(request, "The Radial editor has closed.".into()));
+                }
                 let result = self.store.authoring_snapshot().map_err(|error| error.to_string()).and_then(|snapshot| {
                     if snapshot.revision != *expected_revision || snapshot.disk_sha256 != *expected_disk_sha256 {
                         return Err("Native preview draft baseline is stale.".into());
@@ -139,6 +208,9 @@ impl Publication {
                     .unwrap_or_else(|error| failed(request, error))
             }
             AuthoringRequest::UpdateNativePreview { candidate, menu_id, previous, expected_revision, expected_disk_sha256, sample_external_context, projection, .. } => {
+                if !self.authoring_authorized(editor_session) {
+                    return Some(failed(request, "The Radial editor has closed.".into()));
+                }
                 let result = self.store.authoring_snapshot().map_err(|error| error.to_string()).and_then(|snapshot| {
                     if snapshot.revision != *expected_revision || snapshot.disk_sha256 != *expected_disk_sha256 {
                         return Err("Native preview draft baseline is stale.".into());
@@ -158,7 +230,7 @@ impl Publication {
             AuthoringRequest::FontCatalog { .. } => AuthoringReply::FontCatalog {
                 id, generation, editor_session, families: controller.font_families().into(),
             },
-            AuthoringRequest::Commit { .. } => return None,
+            AuthoringRequest::Commit { .. } | AuthoringRequest::ReplacePackage { .. } => return None,
             _ => failed(request, "This Radial authoring operation is unavailable in GPUI.".into()),
         })
     }
@@ -171,6 +243,14 @@ impl Publication {
                     return Err("The Radial document changed before publication.".into());
                 }
                 candidate.clone()
+            }
+            Job::Author(AuthoringRequest::ReplacePackage { plan, expected_revision, expected_disk_sha256, confirmed, .. }) => {
+                if !confirmed { return Err("A confirmed backup is required for replacement.".into()); }
+                let snapshot = self.store.authoring_snapshot().map_err(|error| error.to_string())?;
+                if snapshot.revision != *expected_revision || snapshot.disk_sha256 != *expected_disk_sha256 {
+                    return Err("The Radial document changed before replacement.".into());
+                }
+                plan.document.clone()
             }
             Job::External => {
                 let probe = RadialStore::new(&self.root).map_err(|error| error.to_string())?;
@@ -190,24 +270,42 @@ impl Publication {
         Ok(Arc::new(document))
     }
 
-    fn commit(&self, job: &Job, document: &Arc<RadialDocument>) -> Result<(), String> {
+    fn commit(&self, job: &Job, document: &Arc<RadialDocument>) -> Result<Arc<RadialDocument>, String> {
         match job {
             Job::Author(request @ AuthoringRequest::Commit { disposition, expected_revision, expected_disk_sha256, assets, .. }) => {
                 let result = self.store.commit_authoring(*expected_revision, expected_disk_sha256, (**document).clone(), assets.clone())
                     .map_err(|error| error.to_string())?;
+                let published = result.snapshot.document.clone();
                 let _ = self.endpoint.reply_tx.send(AuthoringReply::Published {
                     id: request.id(), generation: request.generation(), editor_session: request.editor_session(),
                     disposition: *disposition, snapshot: result.snapshot, rollback_assets: result.rollback_assets,
                 });
-                Ok(())
+                Ok(published)
+            }
+            Job::Author(request @ AuthoringRequest::ReplacePackage { plan, expected_revision, expected_disk_sha256, backup_path, confirmed, .. }) => {
+                if !confirmed { return Err("A confirmed backup is required for replacement.".into()); }
+                let published = self.store.replace_package_with_backup(plan.clone(), *expected_revision, expected_disk_sha256.0.clone(), backup_path.clone())
+                    .map_err(|error| error.to_string())?;
+                // The store has already committed. A subsequent external edit can
+                // invalidate the snapshot, but the accepted runtime must still
+                // install the document returned by the transaction.
+                let reply = match self.store.authoring_snapshot() {
+                    Ok(snapshot) => AuthoringReply::PackageReplaced {
+                        id: request.id(), generation: request.generation(), editor_session: request.editor_session(),
+                        snapshot, backup_path: backup_path.clone(),
+                    },
+                    Err(error) => failed(request, format!("Package replaced. Refresh the editor: {error}")),
+                };
+                let _ = self.endpoint.reply_tx.send(reply);
+                Ok(published)
             }
             Job::External => match self.store.reload_external_with(|candidate| {
                 if candidate == document.as_ref() { Ok(()) } else { Err("External Radial document changed again.".into()) }
             }).map_err(|error| error.to_string())? {
-                ExternalReloadOutcome::Published(_) => Ok(()),
+                ExternalReloadOutcome::Published(published) => Ok(published),
                 ExternalReloadOutcome::Unchanged => Err("External Radial document changed during handoff.".into()),
             },
-            Job::Settings => Ok(()),
+            Job::Settings => Ok(document.clone()),
             _ => Err("Unexpected Radial publication request.".into()),
         }
     }
@@ -231,9 +329,34 @@ mod tests {
         let preview = authoring::native_preview::NativePreviewCoordinator::new(wake, root.path().to_path_buf());
         let publication = Publication {
             root, settings_path: path, active_settings: Settings::default(), store, watcher: None,
-            endpoint, preview, queue: VecDeque::new(), pending: None, fence: None,
+            endpoint, preview, audition: None, authoring_sessions: Default::default(), queue: VecDeque::new(), pending: None, fence: None,
         };
         (dir, publication)
+    }
+
+    #[test]
+    fn release_revokes_queued_audition_without_revoking_other_editor() {
+        let (_dir, mut publication) = fixture();
+        let (client, endpoint) = authoring::authoring_control_service_with_wake(None);
+        publication.endpoint = endpoint;
+        let first = AuthoringSessionId(1);
+        let second = AuthoringSessionId(2);
+        client.acquire_resources(first);
+        client.acquire_resources(second);
+        assert!(publication.authoring_authorized(first));
+        client.release_resources(first);
+        assert!(!publication.authoring_authorized(first));
+        assert!(publication.authoring_authorized(second));
+    }
+
+    #[test]
+    fn stopped_preview_receipt_preserves_the_exact_lease() {
+        let lease = authoring::NativePreviewLease {
+            editor_session: AuthoringSessionId(7), generation: DraftGeneration(3), request_id: AuthoringRequestId(9),
+        };
+        assert!(matches!(preview_stopped(lease), AuthoringReply::NativePreviewStopped {
+            editor_session: AuthoringSessionId(7), generation: DraftGeneration(3), id: AuthoringRequestId(9),
+        }));
     }
 
     #[test]
@@ -268,6 +391,31 @@ mod tests {
         assert_eq!(publication.store.snapshot().unwrap().revision, candidate.revision);
         assert!(publication.commit(&job, &candidate).is_err());
         assert_eq!(publication.store.snapshot().unwrap().menus[0].name, "Edited menu");
+    }
+
+    #[test]
+    fn replacement_requires_current_confirmed_backup_and_publishes_store_document() {
+        let (dir, publication) = fixture();
+        let snapshot = publication.store.authoring_snapshot().unwrap();
+        let exported = multi_launcher::radial::package::plan_export(
+            &snapshot.document, std::slice::from_ref(&snapshot.document.default_menu_id), &BTreeMap::new(), Vec::new(),
+        ).unwrap();
+        let plan = multi_launcher::radial::package::plan_import(exported.files, &snapshot.document).unwrap();
+        let backup = dir.path().join("backup.json");
+        let make_job = |confirmed, revision| Job::Author(AuthoringRequest::ReplacePackage {
+            id: AuthoringRequestId(2), generation: DraftGeneration(1), editor_session: AuthoringSessionId(1),
+            expected_revision: revision, expected_disk_sha256: snapshot.disk_sha256.clone(),
+            plan: plan.clone(), backup_path: backup.clone(), confirmed,
+        });
+        assert!(publication.candidate(&make_job(false, snapshot.revision), &snapshot.document).is_err());
+        assert!(publication.candidate(&make_job(true, ConfigRevision(snapshot.revision.0 + 1)), &snapshot.document).is_err());
+        assert!(!backup.exists());
+        let job = make_job(true, snapshot.revision);
+        let candidate = publication.candidate(&job, &snapshot.document).unwrap();
+        let published = publication.commit(&job, &candidate).unwrap();
+        assert_eq!(published, publication.store.snapshot().unwrap());
+        assert!(backup.exists());
+        assert!(publication.commit(&job, &candidate).is_err());
     }
 
     #[test]
@@ -365,7 +513,9 @@ impl Publication {
                     let shared = settings.radial.enabled && settings.radial.shared_tap_hold;
                     let result = owner.switch_radial_listener(&settings, shared, runtime.wake.clone())
                         .and_then(|()| self.commit(&job, &document));
-                    if let Err(error) = result {
+                    let document = match result {
+                        Ok(published) => published,
+                        Err(error) => {
                         match owner.begin_related_restore(&previous) {
                             Ok((receipt, restored)) => {
                                 let mut restored_settings = *settings;
@@ -383,6 +533,11 @@ impl Publication {
                                     .or(Some("Radial input is unavailable. Restart to recover.".into()));
                             }
                         }
+                        }
+                    };
+                    if matches!(job, Job::Author(_)) || matches!(job, Job::External) {
+                        self.retire_preview();
+                        self.stop_audition();
                     }
                     runtime.install_publication(document, &settings, &self.root);
                     self.active_settings = *settings;
@@ -425,7 +580,7 @@ impl Publication {
         self.fence = Some(fence);
         let job = self.queue.pop_front()?;
         if let Job::Author(request) = &job {
-            if let Some(reply) = self.immediate(request, &runtime.controller) {
+            if let Some(reply) = self.immediate(request, &mut runtime.controller) {
                 let _ = self.endpoint.reply_tx.send(reply);
                 if !self.queue.is_empty() { let _ = runtime.wake.send(()); }
                 return None;

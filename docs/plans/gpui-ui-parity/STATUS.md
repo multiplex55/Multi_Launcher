@@ -504,3 +504,7 @@ Hotkey Directory retains dock and popout lifecycle. Checked authoring covers Mai
 ## G24 live radial, macro and Screen Draw receipts
 
 GPUI retains radial store and observer handoff, instance-owned macro playback and recorder receipts, and Screen Draw global route lifecycle. Directory acceptance checks live observer health and exact document, action, chord and generation. Package replacement, audition, gallery and live preview transport remain pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)
+
+## G20/G18 radial package and explicit macro parameters
+
+Radial package publication uses fenced replacement and managed audition. Explicit macro Run and Debug support typed parameter binding. Live preview transport for the legacy GPUI action and global macro prompting remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)

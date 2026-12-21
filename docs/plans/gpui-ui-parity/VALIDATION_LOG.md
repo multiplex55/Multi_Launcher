@@ -5911,3 +5911,13 @@ Run 4e5119be-2ed7-45ba-9c1e-c7ac54c78a29 passed 719/719, 11090 skipped. Build 14
 Coverage includes radial store/client publication, watcher and native observer handoff rollback and fencing, direct item and trigger receipts, macro instance-owned playback and recorder receipts, checked context, target, held state, membership and reservations. Screen Draw covers global startup, reconfiguration and recovery, and local toolbar receipts. Directory acceptance checks exact document, action, chord, generation and live observer health.
 
 Radial package replacement, audition, gallery and live-runtime preview transport remain pending. Macro parameter and output prompts lack an available path in the explicit runner, and keyboard capabilities remain conditional. Screen Draw local entries do not establish global receipts. Native, visual and formal acceptance remain pending.
+
+## Radial package and explicit macro parameters
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(radial_designer) | test(radial::store) | test(radial::controller) | test(explicit_parameter_binding) | test(invocation_prompt) | test(explicit_debug_run) | test(mkmacro::playback) | test(mkmacro::hotkeys) | test(invocation_parameters)'`
+
+Run f4d7da26-db1a-4f3e-8aba-9d67be67a4d8 passed 285/285, 11529 skipped. Build 10m49s, tests 19.218s, exit 0. Log gpui-radial-macro-parameter-verification.log. Reviewed corrections cleared.
+
+Radial replacement uses a fenced backup and normalized persisted source. Managed audition checks the exact preview stop receipt and releases resources to prevent delayed effects. Native preview Start/Update/Stop and embedded gallery transports exist. Legacy LivePreview mutates the production controller in egui and has no GPUI caller, so explicit rejection remains.
+
+Owned macro Run and Debug bind typed defaults and check exact render tokens and target. Outputs require nested Call Macro. Global broker and hotkey prompting remain open. Native, visual and formal acceptance remain pending.

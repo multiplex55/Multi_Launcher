@@ -116,7 +116,7 @@ impl Owner {
         // macros. Keep unsupported routes visible without claiming admission.
         let mut supported = self.supported.lock().map_err(|_| "Macro hotkey classification is unavailable".to_owned())?;
         if !supported.as_ref().is_some_and(|(document, _)| Arc::ptr_eq(document, &receipt.document)) {
-            let ids = receipt.document.macros.iter().filter_map(|item|
+            let ids = receipt.document.macros.iter().filter(|item| item.signature.parameters.is_empty()).filter_map(|item|
                 PreparedExplicitRun::required_kind(&receipt.document, item.id).ok().map(|kind| (item.id, kind))
             ).collect();
             *supported = Some((receipt.document.clone(), ids));

@@ -18,6 +18,7 @@ pub(super) mod recording_review;
 mod floating;
 mod folders;
 pub(super) mod playback;
+mod invocation_parameters;
 pub(super) mod named;
 #[cfg(windows)]
 mod launcher_command;
@@ -292,6 +293,7 @@ pub(super) struct Manager {
     debug_menu_epoch: Rc<Cell<u64>>,
     playback_properties: playback_properties::Properties,
     playback_hotkey: Option<playback_hotkey::Editor>,
+    invocation_parameters: Option<invocation_parameters::Prompt>,
     child: Child,
     close_prompt: bool,
     authoring_confirmation: Option<Arc<authoring::AuthoringConfirmation>>,
@@ -410,6 +412,7 @@ impl Manager {
             debug_menu_epoch: Rc::new(Cell::new(0)),
             playback_properties: Default::default(),
             playback_hotkey: None,
+            invocation_parameters: None,
             child: Child::None,
             close_prompt: false,
             authoring_confirmation: None,
@@ -550,6 +553,7 @@ impl Manager {
 
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some() || self.rehosting || self.recording_controls.busy()
+            || self.invocation_parameters.is_some()
     }
 
     pub(super) fn has_recording_review(&self) -> bool {
@@ -1171,6 +1175,10 @@ impl Manager {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.invocation_parameters.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.playback_hotkey.is_some() {
             self.cancel_playback_hotkey(cx);
             return;
@@ -3042,6 +3050,9 @@ impl Render for Manager {
         }
         if self.playback_hotkey.is_some() {
             return self.playback_hotkey_panel(cx).into_any_element();
+        }
+        if self.invocation_parameters.is_some() {
+            return self.invocation_parameters_panel(window, cx).into_any_element();
         }
         if !self.rehosting {
             self.ensure_playback_host(window, cx);

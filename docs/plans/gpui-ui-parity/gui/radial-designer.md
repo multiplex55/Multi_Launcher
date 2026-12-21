@@ -111,3 +111,5 @@ Contextual Designer Test captures pre-open foreground and pointer, including the
 GPUI checked trigger authoring supports draft save and reveal. Live radial document reconciliation and registration receipts remain pending. [Verification](../VALIDATION_LOG.md#hosted-directory-and-authoring)
 
 GPUI retains radial publication and observer handoff with rollback and fencing. Package replacement, audition, gallery and live-runtime preview transport remain pending. [Verification](../VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)
+
+Package replacement and managed audition use checked publication and preview stop receipts. Legacy LivePreview remains unavailable in GPUI. [Verification](../VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)

@@ -489,6 +489,7 @@ pub struct PreparedExplicitRun {
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
+    arguments: MkInvocationValues,
 }
 
 impl PreparedExplicitRun {
@@ -527,10 +528,12 @@ impl PreparedExplicitRun {
         let Some(item) = matches.next().filter(|item| item.enabled) else {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "Select an enabled macro."));
         };
-        if matches.next().is_some() || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
-            || !item.steps.iter().any(|step| step.enabled)
-        {
-            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
+        if !item.signature.outputs.is_empty() {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Direct runs cannot receive macro outputs. Use a Call Macro step to bind outputs."));
+        }
+        if matches.next().is_some() || !item.steps.iter().any(|step| step.enabled) {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an unambiguous enabled macro with an enabled step."));
         }
         let subset = match subset {
             MkInvocationSubset::Whole => MkInvocationSubset::Whole,
@@ -579,7 +582,7 @@ impl PreparedExplicitRun {
             }
         };
         if !relevant_steps.iter().any(|step| step.enabled) {
-            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step in the selected subset."));
         }
         if mode == ExplicitRunMode::Run {
             check_adjacent_key_pairs(relevant_steps.iter().copied(), item.playback.random_delay_ms)?;
@@ -708,22 +711,47 @@ impl PreparedExplicitRun {
         Self::compile_for_mode(baseline, id, ExplicitRunMode::Debug, subset)
     }
 
+    /// Bind transient editor input to the exact saved authoring baseline.
+    pub fn compile_with_arguments(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        subset: &MkInvocationSubset,
+        arguments: MkInvocationValues,
+    ) -> ExecResult<Self> {
+        let mode = if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run };
+        Self::compile_for_mode_with_arguments(baseline, id, mode, subset.clone(), arguments)
+    }
+
     fn compile_for_mode(
         baseline: &super::MkMacroAuthoringBaseline,
         id: u64,
         mode: ExplicitRunMode,
         subset: MkInvocationSubset,
     ) -> ExecResult<Self> {
+        Self::compile_for_mode_with_arguments(baseline, id, mode, subset, MkInvocationValues::new())
+    }
+
+    fn compile_for_mode_with_arguments(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        mode: ExplicitRunMode,
+        subset: MkInvocationSubset,
+        arguments: MkInvocationValues,
+    ) -> ExecResult<Self> {
         let document = baseline.document();
         let (expected, kind, subset) = Self::classify_subset(document, id, mode, &subset)?;
+        let prepared = super::prepare_parameters(&expected.signature.parameters, &expected.signature.outputs, &arguments)?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
         let mut invocation = MkInvocation::new(id);
+        invocation.arguments = prepared.values.clone();
         invocation.mode = match mode {
             ExplicitRunMode::Run => ExecutionMode::Normal,
             ExplicitRunMode::Debug => ExecutionMode::Debug,
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode, subset })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -1009,14 +1037,21 @@ impl MacroRuntime {
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
-        let command = match (prepared.mode, &prepared.subset) {
+        let command = if !prepared.arguments.is_empty() {
+            RuntimeCommand::Invoke(MkInvocation {
+                macro_id: prepared.expected.id,
+                arguments: prepared.arguments.clone(),
+                mode: match prepared.mode { ExplicitRunMode::Run => ExecutionMode::Normal, ExplicitRunMode::Debug => ExecutionMode::Debug },
+                subset: prepared.subset.clone(),
+            })
+        } else { match (prepared.mode, &prepared.subset) {
             (ExplicitRunMode::Run, MkInvocationSubset::Whole) => RuntimeCommand::Run(prepared.expected.id),
             (ExplicitRunMode::Run, MkInvocationSubset::From(step_id)) => RuntimeCommand::RunFrom(prepared.expected.id, *step_id),
             (ExplicitRunMode::Run, MkInvocationSubset::Selected(ids)) => RuntimeCommand::RunSelection(prepared.expected.id, ids.clone()),
             (ExplicitRunMode::Debug, MkInvocationSubset::Whole) => RuntimeCommand::DebugRun(prepared.expected.id),
             (ExplicitRunMode::Debug, MkInvocationSubset::From(step_id)) => RuntimeCommand::DebugRunFrom(prepared.expected.id, *step_id),
             (ExplicitRunMode::Debug, MkInvocationSubset::Selected(ids)) => RuntimeCommand::DebugRunSelection(prepared.expected.id, ids.clone()),
-        };
+        }};
         let (result, run_id) = self.submit_command_with_owner(
             command, Some(prepared.program), Some(vec![prepared.expected]),
             Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), keyboard, Some(current), source,
@@ -8190,6 +8225,51 @@ mod run_mode_tests {
         assert_eq!(second.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Stopped);
         assert!(backend.events().is_empty());
         assert!(!second.stop());
+    }
+
+    #[test]
+    fn explicit_parameter_binding_keeps_owned_run_and_rejects_invalid_values() {
+        use crate::mkmacro::{MkMacroParameter, MkSignatureId, MkValueType};
+
+        let mut first = step(1, MkAction::SetVariable {
+            name: "result".into(), value: MkValue::Boolean(true),
+        });
+        first.breakpoint = true;
+        let mut target = test_macro(701, true, vec![first]);
+        target.signature.parameters = vec![
+            MkMacroParameter {
+                id: MkSignatureId(1), name: "input".into(), value_type: MkValueType::String,
+                input_kind: Default::default(), description: String::new(), default_value: None,
+            },
+            MkMacroParameter {
+                id: MkSignatureId(2), name: "fallback".into(), value_type: MkValueType::String,
+                input_kind: Default::default(), description: String::new(),
+                default_value: Some(MkValue::String("default".into())),
+            },
+        ];
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let compile = |values| PreparedExplicitRun::compile_with_arguments(
+            &baseline, 701, true, &MkInvocationSubset::Whole, values,
+        );
+        assert!(compile(MkInvocationValues::new()).is_err());
+        assert!(compile([(MkSignatureId(1), MkValue::Number(3.))].into_iter().collect()).is_err());
+        let prepared = compile([(MkSignatureId(1), MkValue::String("answer".into()))].into_iter().collect()).unwrap();
+        let run = runtime.start_explicit(prepared, None, || true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let paused = loop {
+            let snapshot = runtime.snapshot();
+            if snapshot.state == RuntimeState::Paused { break snapshot; }
+            assert!(Instant::now() < deadline, "run did not pause: {snapshot:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(paused.debug_variables.get("input"), Some(&MkValue::String("answer".into())));
+        assert_eq!(paused.debug_variables.get("fallback"), Some(&MkValue::String("default".into())));
+        assert!(run.resume());
+        assert_eq!(run.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+        assert!(backend.events().is_empty());
+        assert!(!run.stop());
     }
 
     #[test]
