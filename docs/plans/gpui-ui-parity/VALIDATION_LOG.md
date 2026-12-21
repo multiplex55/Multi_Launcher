@@ -6157,3 +6157,13 @@ Run 14c3befa-4ba7-41af-ba12-386613b054fe passed 185/185, 11788 skipped. Build 10
 Timer preview checks current selection, mount, host, modal and admission. None provides feedback, and success preserves unrelated errors. Shared fake effects cover the path.
 
 Virtual Desktop launch uses stock executable rows, arguments, follow and timeouts with canonical saved revision and live settings reconciliation. Shared launch claims immediately before spawn, obtains child birth from the actual handle, and bounds discovery with lazy candidate enrichment and canonical path matching. Cached identity and birth receive fresh checks before move/follow and exact foreground receipt. Partial errors remain explicit without killing the child. Legacy matching remains compatible. Bind/unbind needs a retained workspace draft owner. Native and formal acceptance remain pending.
+
+## Workspace Draft and session volume
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(multi_manager) | test(workspace_draft) | test(volume_host) | test(gpui_frontend::volume) | test(session_volume) | test(master_volume)'`
+
+Run f610c0f4-d1c2-470d-a31d-58b3ae7b572f passed 369/369, 11608 skipped. Build 1m41s, tests 26.104s, exit 0. Log gpui-workspace-volume-verification.log.
+
+WorkspaceDraft owns path, snapshot, rows and revision. Callers use checked load, discard, dirty, wrapping and rebase operations that preserve newer rows. Existing pending, mount, autosave and CAS behavior remains. Hidden retained owner and Virtual Desktop bind/unbind remain pending.
+
+Volume uses exact session identity, immediate slider updates and coalesced latest Set, Mute and readback. One shared lane includes master volume. Revocable mount, native, visibility, provider and modal leases check COM claims. Cancellation rollback has priority, refresh disables stale controls, and quit drains work. Tests use fake effects and temporary data. Native and formal acceptance remain pending.

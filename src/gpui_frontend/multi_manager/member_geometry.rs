@@ -28,27 +28,27 @@ impl GeometryBinding {
 
 impl MultiManagerView {
     fn member_placement_overlay(&self, index: usize, row: &MmWorkspace, member: usize) -> Option<&PlacementOverlay> {
-        if let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) {
+        if let Some(overlay) = select_overlay(&self.overlays, index, row, self.workspace_draft.revision()) {
             return overlay.member_native(member).map(|_| overlay);
         }
         self.retained_geometry_overlay(index, member)
     }
 
     pub(super) fn retained_geometry_overlay(&self, index: usize, member: usize) -> Option<&PlacementOverlay> {
-        let committed = self.snapshot.as_ref()?.workspaces().get(index)?;
-        self.geometry_binding.as_ref()?.placement(index, member, self.revision, committed)
+        let committed = self.workspace_draft.snapshot()?.workspaces().get(index)?;
+        self.geometry_binding.as_ref()?.placement(index, member, self.workspace_draft.revision(), committed)
     }
 
     // Callers advance the draft revision immediately after staging. Other
     // authoring commands invalidate the binding rather than rebasing it.
     pub(super) fn stage_member_update(&mut self, index: usize, member: usize, updated: MmWindow) {
-        let row = &self.rows[index];
+        let row = &self.workspace_draft.rows()[index];
         let previous = &row.windows[member];
         let geometry_only = MmWindow {
             home_rect: updated.home_rect, target_rect: updated.target_rect, ..previous.clone()
         } == updated;
         let next = self.geometry_binding(index, row, member).filter(|_| geometry_only).map(|native| {
-            let revision = self.revision.wrapping_add(1);
+            let revision = self.workspace_draft.revision().wrapping_add(1);
             let placement = self.member_placement_overlay(index, row, member).map(|overlay| {
                 PlacementOverlay { revision, ..overlay.clone() }
             });
@@ -66,7 +66,7 @@ impl MultiManagerView {
         }
         self.overlays.clear();
         self.geometry_binding = next;
-        self.rows[index].windows[member] = updated;
+        self.workspace_draft.rows_mut()[index].windows[member] = updated;
     }
 
     fn geometry_binding(
@@ -78,7 +78,7 @@ impl MultiManagerView {
         // Reconnect can replace the HWND from an earlier immediate capture.
         // Keep using that exact proof across subsequent edits and captures.
         if let Some(binding) = self.geometry_binding.as_ref()
-            .filter(|binding| binding.matches(index, member, self.revision))
+            .filter(|binding| binding.matches(index, member, self.workspace_draft.revision()))
         {
             if binding.placement.is_some() {
                 return self.retained_geometry_overlay(index, member)?.member_native(member);
@@ -101,7 +101,7 @@ impl MultiManagerView {
         for (label, home) in [("Capture Home", true), ("Capture Target", false)] {
             let expected = row.clone();
             let mount = self.mount.clone();
-            let revision = self.revision;
+            let revision = self.workspace_draft.revision();
             actions = actions.child(
                 Button::new(SharedString::from(format!(
                     "mm-geometry-{index}-{member}-{home}"
@@ -116,7 +116,7 @@ impl MultiManagerView {
                         && !view.editing()
                         && view.review.is_none()
                         && view.current(window, cx)
-                        && row_current(&view.rows, index, &expected, revision, view.revision)
+                        && row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     {
                         view.capture_member_geometry(index, expected.clone(), member, home, cx);
                     }
@@ -156,7 +156,7 @@ impl MultiManagerView {
             let ready = available && rect.is_some_and(|rect| rect.w > 0 && rect.h > 0);
             let expected = row.clone();
             let mount = self.mount.clone();
-            let revision = self.revision;
+            let revision = self.workspace_draft.revision();
             let attempt = self.attempt;
             let overlay_revision = self.overlay_revision;
             actions = actions.child(
@@ -180,7 +180,7 @@ impl MultiManagerView {
                         && !view.editing()
                         && view.review.is_none()
                         && view.current(window, cx)
-                        && row_current(&view.rows, index, &expected, revision, view.revision)
+                        && row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     {
                         view.move_member(index, &expected, member, destination, window, cx);
                     }
@@ -199,7 +199,7 @@ impl MultiManagerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(snapshot) = &self.snapshot else {
+        let Some(snapshot) = self.workspace_draft.snapshot() else {
             return;
         };
         let Some(overlay) = self.member_placement_overlay(index, row, member) else {
@@ -253,7 +253,7 @@ impl MultiManagerView {
             return;
         };
         let mount = self.mount.clone();
-        let revision = self.revision;
+        let revision = self.workspace_draft.revision();
         let attempt = self.attempt;
         let task = cx.background_executor().spawn(async move {
             if native_window_identity(native.hwnd) != Some(native) {
@@ -272,7 +272,7 @@ impl MultiManagerView {
                     || !mount.is_current()
                     || !mount.matches(&view.mount)
                     || view.admission.is_fenced()
-                    || !row_current(&view.rows, index, &expected, revision, view.revision)
+                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     || view.geometry_binding(index, &expected, member) != Some(native)
                 {
                     return;
@@ -299,7 +299,7 @@ impl MultiManagerView {
                         entry.target_rect = Some(rect);
                     }
                     view.stage_member_update(index, member, entry);
-                    view.revision = view.revision.wrapping_add(1);
+                    view.workspace_draft.bump();
                 }
                 let destination = if home { "Home" } else { "Target" };
                 view.message = Some(format!("Captured {destination} rectangle."));

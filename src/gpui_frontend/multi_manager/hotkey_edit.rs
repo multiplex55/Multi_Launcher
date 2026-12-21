@@ -65,7 +65,7 @@ impl MultiManagerView {
     ) -> Button {
         let mount = self.mount.clone();
         let expected = row.clone();
-        let revision = self.revision;
+        let revision = self.workspace_draft.revision();
         Button::new(SharedString::from(format!("mm-hotkey-edit-{index}")))
             .label("Edit hotkey")
             .small()
@@ -77,7 +77,7 @@ impl MultiManagerView {
                     || !mount.is_current()
                     || !mount.matches(&view.mount)
                     || !view.current(window, cx)
-                    || !row_current(&view.rows, index, &expected, revision, view.revision)
+                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                 {
                     return;
                 }
@@ -165,11 +165,11 @@ impl MultiManagerView {
             && self.current(window, cx)
             && self.hotkey_edit.as_ref().is_some_and(|draft| {
                 row_current(
-                    &self.rows,
+                    self.workspace_draft.rows(),
                     draft.index,
                     &draft.expected,
                     draft.revision,
-                    self.revision,
+                    self.workspace_draft.revision(),
                 )
             })
     }
@@ -199,11 +199,11 @@ impl MultiManagerView {
         }
         let index = draft.index;
         let hotkey = (!reset).then_some(candidate);
-        if self.rows[index].hotkey != hotkey {
+        if self.workspace_draft.rows()[index].hotkey != hotkey {
             self.retire_auto_reconnect();
             self.overlays.clear();
-            self.rows[index].hotkey = hotkey;
-            self.revision = self.revision.wrapping_add(1);
+            self.workspace_draft.rows_mut()[index].hotkey = hotkey;
+            self.workspace_draft.bump();
         }
         self.finish_hotkey_edit(window, cx);
     }

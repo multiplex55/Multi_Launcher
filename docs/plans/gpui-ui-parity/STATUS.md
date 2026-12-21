@@ -604,3 +604,7 @@ Graph settings use shared layout and persistence. Virtual Desktop adds checked c
 ## G20/G24 Timer sound and Virtual Desktop launch
 
 Timer sound preview and Virtual Desktop launch use checked ownership and receipts. Bind/unbind remains open pending a retained workspace draft owner. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#timer-sound-and-virtual-desktop-launch)
+
+## G24 WorkspaceDraft and G23 session volume
+
+WorkspaceDraft consolidates checked draft operations. Hidden retained ownership and Virtual Desktop bind/unbind remain pending. Volume session UI uses checked shared audio ownership. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#workspace-draft-and-session-volume)

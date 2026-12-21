@@ -10,6 +10,8 @@ use std::{
 pub(super) enum Outcome {
     Read(Result<MasterSnapshot, VolumeError>),
     Set(Result<MasterAck, VolumeError>),
+    Sessions(Result<multi_launcher::actions::system::session_volume::SessionScan, String>),
+    Session(Result<multi_launcher::actions::system::session_volume::SessionSnapshot, String>),
 }
 
 pub(super) struct Approval {
@@ -147,6 +149,8 @@ impl Job {
                 VolumePanelEvent::SetMaster { .. } => {
                     Outcome::Set(Err(VolumeError::Unavailable(message)))
                 }
+                VolumePanelEvent::ReadSessions { .. } => Outcome::Sessions(Err(message)),
+                VolumePanelEvent::Session { .. } => Outcome::Session(Err(message)),
                 _ => Outcome::Read(Err(VolumeError::Unavailable(message))),
             }
         });

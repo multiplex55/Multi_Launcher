@@ -23,14 +23,14 @@ impl MultiManagerView {
     #[inline(never)]
     pub(super) fn render_recapture_all(&self, cx: &mut Context<Self>) -> Button {
         let mount = self.mount.clone();
-        let revision = self.revision;
+        let revision = self.workspace_draft.revision();
         Button::new("mm-recapture-all")
             .label("Recapture All")
             .small()
             .h(px(28.0))
-            .disabled(self.pending || self.snapshot.is_none() || !self.capture_available(cx))
+            .disabled(self.pending || self.workspace_draft.snapshot().is_none() || !self.capture_available(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
-                if mount.is_current() && mount.matches(&view.mount) && revision == view.revision {
+                if mount.is_current() && mount.matches(&view.mount) && revision == view.workspace_draft.revision() {
                     view.start_recapture_queue(window, cx);
                 }
             }))
@@ -41,11 +41,11 @@ impl MultiManagerView {
             return;
         }
         let mut queue = VecDeque::new();
-        for (index, row) in self.rows.iter().enumerate() {
+        for (index, row) in self.workspace_draft.rows().iter().enumerate() {
             if row.disabled
                 || !row.valid
                 || row.id.is_empty()
-                || self.rows.iter().filter(|other| other.id == row.id).count() != 1
+                || self.workspace_draft.rows().iter().filter(|other| other.id == row.id).count() != 1
             {
                 continue;
             }
@@ -78,12 +78,12 @@ impl MultiManagerView {
             .as_mut()
             .and_then(|queue| queue.remaining.pop_front());
         if let Some((index, member)) = next
-            && let Some(row) = self.rows.get(index).cloned()
+            && let Some(row) = self.workspace_draft.rows().get(index).cloned()
         {
             self.capture_window(
                 index,
                 &row,
-                self.revision,
+                self.workspace_draft.revision(),
                 CaptureTarget::Member(member),
                 true,
                 window,

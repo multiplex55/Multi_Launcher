@@ -16,7 +16,7 @@ impl MultiManagerView {
         row: &MmWorkspace,
         member: usize,
     ) -> Option<WindowNativeIdentity> {
-        if let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) {
+        if let Some(overlay) = select_overlay(&self.overlays, index, row, self.workspace_draft.revision()) {
             let native = overlay.member_native(member);
             if native.is_some() {
                 return native;
@@ -78,7 +78,7 @@ impl MultiManagerView {
             return;
         }
         let mut targets = HashMap::new();
-        for (index, row) in self.rows.iter().enumerate() {
+        for (index, row) in self.workspace_draft.rows().iter().enumerate() {
             for member in 0..row.windows.len() {
                 if let Some(native) = self.member_display_native(index, row, member) {
                     targets.insert(native.hwnd, native);
@@ -93,7 +93,7 @@ impl MultiManagerView {
         }
         self.titles.refreshing = true;
         let mount = self.mount.clone();
-        let revision = self.revision;
+        let revision = self.workspace_draft.revision();
         let overlay_revision = self.overlay_revision;
         let task = cx.background_executor().spawn(async move {
             targets
@@ -107,7 +107,7 @@ impl MultiManagerView {
                 view.titles.refreshing = false;
                 if mount.is_current()
                     && mount.matches(&view.mount)
-                    && revision == view.revision
+                    && revision == view.workspace_draft.revision()
                     && overlay_revision == view.overlay_revision
                 {
                     view.message = Some(format!(

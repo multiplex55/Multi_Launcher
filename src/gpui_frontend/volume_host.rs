@@ -4,6 +4,7 @@ use floating_workspace::{FloatingWindowKey, PointerKind};
 use gpui_kit::component::notification::{Notification, NotificationDelivery};
 use multi_launcher::{
     actions::system::master_volume::{self, MasterAck, MasterSnapshot, VolumeError},
+    actions::system::session_volume::{self, SessionAction, SessionRequest, SessionScan, SessionSnapshot},
     commands::SystemCommand,
     plugin::Plugin,
     plugins::volume::VolumeDialogPlugin,
@@ -87,6 +88,9 @@ pub(super) struct Host {
     endpoint: Option<MasterSnapshot>,
     publication: u64,
     diagnostic: Option<String>,
+    sessions: Vec<SessionSnapshot>,
+    session_generation: u64,
+    session_lease: Option<Arc<AtomicBool>>,
 }
 
 impl Host {
@@ -101,12 +105,16 @@ impl Host {
             endpoint: None,
             publication: 0,
             diagnostic: None,
+            sessions: Vec::new(),
+            session_generation: 0,
+            session_lease: None,
         }
     }
     pub(super) fn active(&self) -> bool {
         self.lifetime.active()
     }
     pub(super) fn retire(&mut self) {
+        self.revoke_session_effects();
         self.lifetime.request_shutdown();
         self.owner.retire();
         self.subscription = None;
@@ -114,6 +122,13 @@ impl Host {
         self.view = None;
         self.endpoint = None;
         self.diagnostic = None;
+        self.sessions.clear();
+        self.session_generation = 0;
+    }
+    /// Revokes a session write even after the UI admission decision, until
+    /// the service claims the exact live session immediately before writing.
+    pub(super) fn revoke_session_effects(&self) {
+        if let Some(lease) = &self.session_lease { lease.store(false, Ordering::Release); }
     }
     fn publish(&mut self, result: Result<MasterSnapshot, VolumeError>) -> MasterReadout {
         self.publication = self.publication.wrapping_add(1).max(1);
@@ -147,8 +162,24 @@ fn receipt(event: &VolumePanelEvent) -> &VolumeActionReceipt {
     match event {
         VolumePanelEvent::ReadMaster { receipt, .. }
         | VolumePanelEvent::SetMaster { receipt, .. }
+        | VolumePanelEvent::ReadSessions { receipt, .. }
+        | VolumePanelEvent::Session { receipt, .. }
         | VolumePanelEvent::Cancel { receipt } => receipt,
     }
+}
+
+fn read_sessions() -> Result<SessionScan, String> {
+    #[cfg(windows)]
+    { session_volume::read_default() }
+    #[cfg(not(windows))]
+    { Err("Application volume is unavailable on this platform.".into()) }
+}
+
+fn set_session(request: &SessionRequest, claim: impl FnOnce() -> bool) -> Result<SessionSnapshot, String> {
+    #[cfg(windows)]
+    { session_volume::set_checked(request, claim) }
+    #[cfg(not(windows))]
+    { let _ = (request, claim); Err("Application volume is unavailable on this platform.".into()) }
 }
 
 fn allowed_set(
@@ -162,6 +193,15 @@ fn allowed_set(
         && publication != 0
         && percent == draft_at_submit
         && percent <= 100
+}
+
+fn current_session_row<T: PartialEq>(generation: u64, published: u64, rows: &[T], row: &T) -> bool {
+    generation != 0 && generation == published && rows.iter().any(|current| current == row)
+}
+
+fn session_write_current(lease: &AtomicBool, mount: &MountReceipt, host_current: impl FnOnce() -> bool) -> bool {
+    lease.load(Ordering::Acquire) && mount.is_current() && host_current()
+        && mount.is_current() && lease.load(Ordering::Acquire)
 }
 
 impl RootWindow {
@@ -242,7 +282,7 @@ impl RootWindow {
             return false;
         }
         match event {
-            VolumePanelEvent::ReadMaster { .. } => return true,
+            VolumePanelEvent::ReadMaster { .. } | VolumePanelEvent::ReadSessions { .. } => return true,
             VolumePanelEvent::SetMaster {
                 percent,
                 draft_at_submit,
@@ -252,6 +292,12 @@ impl RootWindow {
                     || panel.draft().level != *draft_at_submit
                     || !allowed_set(ticket, self.volume.publication, *percent, *draft_at_submit)
                 {
+                    return false;
+                }
+            }
+            VolumePanelEvent::Session { generation, row, action, .. } => {
+                if !current_session_row(*generation, self.volume.session_generation, &self.volume.sessions, row)
+                    || row.request(*action).is_err() {
                     return false;
                 }
             }
@@ -363,6 +409,47 @@ impl RootWindow {
                 });
                 self.volume.focus_guard = Some(Subscription::join(blur, inactive));
             }
+            VolumePanelEvent::ReadSessions { .. } => {
+                lifetime.start(event.clone(), permit, move |_| Outcome::Sessions(if mount.is_current() {
+                    read_sessions()
+                } else { Err("Volume closed.".into()) }))?;
+            }
+            VolumePanelEvent::Session { row, action, .. } => {
+                let request = row.request(*action)?;
+                let native = self.native_window.ok_or("The launcher is no longer available.")?;
+                let focus = window.focused(cx).ok_or("Activate Volume and try again.")?;
+                let visibility = self.root_visibility.clone();
+                let revision = visibility.request_revision.load(Ordering::Acquire);
+                let lease = Arc::new(AtomicBool::new(true));
+                let worker_lease = lease.clone();
+                let session_mount = mount.clone();
+                let gate = lifetime.start(event.clone(), permit, move |approval| {
+                    if !approval.await_admission() {
+                        return Outcome::Session(Err("Volume request cancelled.".into()));
+                    }
+                    Outcome::Session(set_session(&request, || {
+                        session_write_current(&worker_lease, &session_mount, || {
+                            json_utility::native_host_current(&visibility, revision, Some(native), false)
+                                && native_window_is_valid(native)
+                                && current_foreground_identity() == Some(native.identity)
+                        })
+                    }))
+                })?;
+                self.volume.session_lease = Some(lease.clone());
+                let blur = gate.clone();
+                let blur = cx.on_blur(&focus, window, move |_, _, _| {
+                    lease.store(false, Ordering::Release);
+                    blur.revoke_pending();
+                });
+                let inactive_lease = self.volume.session_lease.as_ref().unwrap().clone();
+                let inactive = cx.observe_window_activation(window, move |_, window, _| {
+                    if !window.is_window_active() {
+                        inactive_lease.store(false, Ordering::Release);
+                        gate.revoke_pending();
+                    }
+                });
+                self.volume.focus_guard = Some(Subscription::join(blur, inactive));
+            }
             VolumePanelEvent::Cancel { .. } => {
                 return Err("The volume request was cancelled.".into());
             }
@@ -378,6 +465,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.volume.focus_guard = None;
+        self.volume.session_lease = None;
         let ticket = receipt(&event);
         let view = self.volume.view.clone();
         let current = view.as_ref().is_some_and(|view| {
@@ -414,7 +502,27 @@ impl RootWindow {
         match outcome {
             Outcome::Read(result) => {
                 let readout = self.volume.publish(result);
-                view.update(cx, |panel, cx| panel.apply_readout(ticket, readout, cx));
+                view.update(cx, |panel, cx| {
+                    if panel.apply_readout(ticket, readout, cx) { panel.request_sessions(cx); }
+                });
+            }
+            Outcome::Sessions(result) => {
+                self.volume.session_generation = match &event {
+                    VolumePanelEvent::ReadSessions { generation, .. } => *generation,
+                    _ => 0,
+                };
+                self.volume.sessions = result.as_ref().map(|scan| scan.rows.clone()).unwrap_or_default();
+                view.update(cx, |panel, cx| panel.apply_sessions(&event, result, cx));
+            }
+            Outcome::Session(result) => {
+                if let (VolumePanelEvent::Session { row, .. }, Ok(observed)) = (&event, &result) {
+                    if let Some(current) = self.volume.sessions.iter_mut().find(|r| **r == *row) {
+                        if current.same_session(observed) { *current = observed.clone(); }
+                    }
+                } else {
+                    self.volume.sessions.clear();
+                }
+                view.update(cx, |panel, cx| panel.apply_session(&event, result, cx));
             }
             Outcome::Set(Ok(ack)) => {
                 let readout = self.volume.publish(Ok(ack.observed));
@@ -718,4 +826,56 @@ pub(super) fn render_current_frame(
         ))
         .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{current_session_row, session_write_current, MountOwner, SessionAction};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct FakeRow {
+        endpoint: u64,
+        instance: u64,
+        pid: u32,
+        birth: u64,
+        level: u8,
+        muted: Option<bool>,
+    }
+
+    #[::core::prelude::v1::test]
+    fn publication_requires_exact_session_and_basis() {
+        let row = FakeRow { endpoint: 1, instance: 2, pid: 3, birth: 4, level: 50, muted: Some(false) };
+        let mut other = row.clone();
+        other.instance = 5;
+        let rows = vec![row.clone(), other.clone()];
+        assert!(current_session_row(7, 7, &rows, &row));
+        assert!(current_session_row(7, 7, &rows, &other));
+        assert!(!current_session_row(6, 7, &rows, &row));
+        assert!(!current_session_row(0, 0, &rows, &row));
+        for changed in [
+            FakeRow { endpoint: 9, ..row.clone() },
+            FakeRow { birth: 9, ..row.clone() },
+            FakeRow { level: 9, ..row.clone() },
+            FakeRow { muted: None, ..row.clone() },
+        ] {
+            assert!(!current_session_row(7, 7, &rows, &changed));
+        }
+        assert_ne!(SessionAction::Mute(true), SessionAction::Level(50));
+    }
+
+    #[::core::prelude::v1::test]
+    fn write_claim_rechecks_lease_and_mount_after_host_check() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let lease = AtomicBool::new(true);
+        assert!(session_write_current(&lease, &mount, || true));
+        assert!(!session_write_current(&lease, &mount, || false));
+        assert!(!session_write_current(&lease, &mount, || {
+            lease.store(false, Ordering::Release);
+            true
+        }));
+        lease.store(true, Ordering::Release);
+        assert!(!session_write_current(&lease, &mount, || { owner.retire(); true }));
+    }
 }

@@ -5,6 +5,7 @@
 //! admission, effects, and cleanup.
 
 use super::*;
+use multi_launcher::actions::system::session_volume::{SessionAction, SessionScan, SessionSnapshot};
 use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
@@ -79,6 +80,24 @@ pub(super) enum VolumePanelEvent {
     Cancel {
         receipt: VolumeActionReceipt,
     },
+    ReadSessions {
+        receipt: VolumeActionReceipt,
+        generation: u64,
+    },
+    Session {
+        receipt: VolumeActionReceipt,
+        generation: u64,
+        row: SessionSnapshot,
+        action: SessionAction,
+    },
+}
+
+struct SessionControl {
+    snapshot: SessionSnapshot,
+    draft: u8,
+    slider: Option<(Entity<SliderState>, FocusHandle, Subscription)>,
+    set_focus: FocusHandle,
+    mute_focus: FocusHandle,
 }
 
 #[derive(Clone)]
@@ -148,6 +167,12 @@ pub(super) struct VolumePanel {
     revision: u64,
     message: Option<String>,
     level_slider: Option<LevelSlider>,
+    sessions: Vec<SessionControl>,
+    session_generation: u64,
+    session_pending: Option<VolumePanelEvent>,
+    session_queue: Vec<(SessionSnapshot, SessionAction)>,
+    session_message: Option<String>,
+    session_refresh_focus: FocusHandle,
 }
 
 impl EventEmitter<VolumePanelEvent> for VolumePanel {}
@@ -188,6 +213,12 @@ impl VolumePanel {
             revision: 0,
             message: None,
             level_slider: None,
+            sessions: Vec::new(),
+            session_generation: 0,
+            session_pending: None,
+            session_queue: Vec::new(),
+            session_message: None,
+            session_refresh_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -256,6 +287,17 @@ impl VolumePanel {
                         .as_ref()
                         .is_some_and(|pending| pending.receipt.matches(receipt))
             }
+            VolumePanelEvent::ReadSessions { receipt, generation } => {
+                self.accepts(receipt) && matches!(self.session_pending.as_ref(),
+                    Some(VolumePanelEvent::ReadSessions { receipt: pending, generation: g })
+                    if pending.matches(receipt) && g == generation)
+            }
+            VolumePanelEvent::Session { receipt, generation, row, action } => {
+                self.accepts(receipt) && *generation == self.session_generation
+                    && matches!(self.session_pending.as_ref(),
+                    Some(VolumePanelEvent::Session { receipt: pending, generation: g, row: r, action: a })
+                    if pending.matches(receipt) && g == generation && r == row && a == action)
+            }
         }
     }
 
@@ -277,7 +319,11 @@ impl VolumePanel {
                 || self.decrease_focus.is_focused(window)
                 || self.increase_focus.is_focused(window)
                 || self.set_focus.is_focused(window)
-                || self.cancel_focus.is_focused(window))
+                || self.cancel_focus.is_focused(window)
+                || self.session_refresh_focus.is_focused(window)
+                || self.sessions.iter().any(|row| row.set_focus.is_focused(window)
+                    || row.mute_focus.is_focused(window) || row.slider.as_ref()
+                    .is_some_and(|(_, focus, _)| focus.is_focused(window))))
     }
 
     pub(super) fn focus_start(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,6 +468,13 @@ impl VolumePanel {
             cx.notify();
             return true;
         }
+        if self.session_pending.take().is_some() {
+            self.session_queue.clear();
+            self.sessions.clear();
+            self.session_message = Some(diagnostic);
+            cx.notify();
+            return true;
+        }
         self.pending = None;
         self.message = Some(diagnostic);
         self.advance_revision();
@@ -458,7 +511,94 @@ impl VolumePanel {
     }
 
     fn busy(&self) -> bool {
-        self.pending.is_some() || self.cancel_pending.is_some()
+        self.pending.is_some() || self.cancel_pending.is_some() || self.session_pending.is_some()
+    }
+
+    pub(super) fn request_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.mount.is_current() || self.busy() { return; }
+        self.session_generation = self.session_generation.wrapping_add(1).max(1);
+        let event = VolumePanelEvent::ReadSessions {
+            receipt: self.ticket(), generation: self.session_generation,
+        };
+        self.session_pending = Some(event.clone());
+        self.session_message = Some("Reading application volumes…".into());
+        cx.emit(event);
+        cx.notify();
+    }
+
+    pub(super) fn apply_sessions(&mut self, event: &VolumePanelEvent,
+        result: Result<SessionScan, String>, cx: &mut Context<Self>) {
+        if !self.accepts_event(event) { return; }
+        self.session_pending = None;
+        self.session_queue.clear();
+        self.sessions.clear();
+        match result {
+            Ok(scan) => {
+                self.session_message = (scan.unavailable != 0).then(||
+                    format!("{} audio sessions unavailable.", scan.unavailable));
+                self.sessions = scan.rows.into_iter().map(|snapshot| SessionControl {
+                    draft: snapshot.value, snapshot, slider: None,
+                    set_focus: cx.focus_handle().tab_stop(true),
+                    mute_focus: cx.focus_handle().tab_stop(true),
+                }).collect();
+            }
+            Err(error) => self.session_message = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn dispatch_session(&mut self, row: SessionSnapshot, action: SessionAction, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.cancel_pending.is_some() || !self.mount.is_current() { return; }
+        if self.session_pending.is_some() {
+            // Keep the latest slider value for each exact session while the
+            // shared worker drains. Button actions retain their ordering.
+            if matches!(action, SessionAction::Level(_)) {
+                if let Some((_, queued)) = self.session_queue.iter_mut().find(|(r, a)|
+                    r.same_session(&row) && matches!(a, SessionAction::Level(_))) {
+                    *queued = action;
+                    return;
+                }
+            }
+            self.session_queue.push((row, action));
+            return;
+        }
+        let Some(current) = self.sessions.iter().find(|r| r.snapshot.same_session(&row)) else { return; };
+        if current.snapshot.request(action).is_err() { return; }
+        let event = VolumePanelEvent::Session {
+            receipt: self.ticket(), generation: self.session_generation,
+            row: current.snapshot.clone(), action,
+        };
+        self.session_pending = Some(event.clone());
+        cx.emit(event);
+        cx.notify();
+    }
+
+    pub(super) fn apply_session(&mut self, event: &VolumePanelEvent,
+        result: Result<SessionSnapshot, String>, cx: &mut Context<Self>) {
+        if !self.accepts_event(event) { return; }
+        let VolumePanelEvent::Session { row, action, .. } = event else { return; };
+        self.session_pending = None;
+        match result {
+            Ok(observed) if row.same_session(&observed) => {
+                if let Some(control) = self.sessions.iter_mut().find(|r| r.snapshot.same_session(row)) {
+                    if matches!(action, SessionAction::Level(value) if control.draft == *value) {
+                        control.draft = observed.value;
+                    }
+                    control.snapshot = observed;
+                }
+                self.session_message = None;
+                if !self.session_queue.is_empty() {
+                    let (next, action) = self.session_queue.remove(0);
+                    self.dispatch_session(next, action, cx);
+                }
+            }
+            result => {
+                self.session_queue.clear();
+                self.sessions.clear();
+                self.session_message = Some(result.err().unwrap_or_else(|| "Audio session changed. Refresh applications.".into()));
+            }
+        }
+        cx.notify();
     }
 
     fn edits_locked(&self) -> bool {
@@ -651,6 +791,48 @@ impl VolumePanel {
         });
         slider
     }
+
+    fn session_slider(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>)
+        -> (Entity<SliderState>, FocusHandle) {
+        if self.sessions[index].slider.is_none() {
+            let value = self.sessions[index].draft;
+            let generation = self.session_generation;
+            let state = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0)
+                .default_value(f32::from(value)));
+            let focus = cx.focus_handle().tab_stop(true);
+            let subscription = cx.subscribe_in(&state, window,
+                move |panel, state, event: &SliderEvent, window, cx| {
+                    let SliderEvent::Change(SliderValue::Single(value)) = event else { return; };
+                    if !value.is_finite() || generation != panel.session_generation
+                        || !panel.current(window, cx) || panel.pending.is_some()
+                        || panel.cancel_pending.is_some()
+                        || matches!(panel.session_pending.as_ref(), Some(VolumePanelEvent::ReadSessions { .. })) { return; }
+                    let Some(control) = panel.sessions.get_mut(index) else { return; };
+                    if control.slider.as_ref().is_none_or(|(s, _, _)| s != state) { return; }
+                    let value = value.round().clamp(0.0, 100.0) as u8;
+                    if control.draft == value { return; }
+                    control.draft = value;
+                    let row = control.snapshot.clone();
+                    panel.dispatch_session(row, SessionAction::Level(value), cx);
+                    cx.notify();
+                });
+            self.sessions[index].slider = Some((state, focus, subscription));
+        }
+        let (state, focus, _) = self.sessions[index].slider.as_ref().unwrap();
+        if state.read(cx).value().end() != f32::from(self.sessions[index].draft) {
+            let value = f32::from(self.sessions[index].draft);
+            state.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        (state.clone(), focus.clone())
+    }
+
+    fn session_button(&mut self, generation: u64, row: SessionSnapshot, action: SessionAction,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if generation != self.session_generation || !self.current(window, cx)
+            || self.session_pending.is_some() || self.pending.is_some() || self.cancel_pending.is_some()
+            || !self.sessions.iter().any(|r| r.snapshot == row) { return; }
+        self.dispatch_session(row, action, cx);
+    }
 }
 
 impl Render for VolumePanel {
@@ -675,6 +857,7 @@ impl Render for VolumePanel {
             &slider.state,
             &level_focus,
             !editing_disabled,
+            "Master output level slider",
             cx,
         ));
 
@@ -789,6 +972,54 @@ impl Render for VolumePanel {
                 "Set is unavailable until the endpoint is verified again.",
             ));
         }
+        body = body.child(Label::new("Applications").text_size(px(16.0)));
+        if let Some(message) = self.session_message.as_ref() {
+            body = body.child(Label::new(message.clone()));
+        }
+        for index in 0..self.sessions.len() {
+            let row = self.sessions[index].snapshot.clone();
+            let draft = self.sessions[index].draft;
+            let generation = self.session_generation;
+            let (state, focus) = self.session_slider(index, window, cx);
+            let slider = render_master_slider(&state, &focus,
+                self.pending.is_none() && self.cancel_pending.is_none()
+                    && !matches!(self.session_pending.as_ref(), Some(VolumePanelEvent::ReadSessions { .. })),
+                "Application level slider", cx);
+            let set_row = row.clone();
+            let mute_row = row.clone();
+            let set_focus = self.sessions[index].set_focus.clone();
+            let mute_focus = self.sessions[index].mute_focus.clone();
+            let button_busy = self.session_pending.is_some() || self.pending.is_some() || self.cancel_pending.is_some();
+            let controls = div().id(("volume-session", index)).flex().flex_col().gap_1()
+                .child(Label::new(format!("{} (PID {})", row.name, row.pid())))
+                .child(div().flex().flex_wrap().items_center().gap_2()
+                    .child(slider)
+                    .child(Label::new(format!("{draft}%")))
+                    .child(Button::new(("volume-session-set", index)).label("Set").small().compact()
+                        .track_focus(&set_focus)
+                        .disabled(button_busy)
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            panel.session_button(generation, set_row.clone(), SessionAction::Level(draft), window, cx);
+                        })))
+                    .child(Button::new(("volume-session-mute", index)).label("Mute").small().compact()
+                        .track_focus(&mute_focus)
+                        .disabled(button_busy || row.muted.is_none())
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            if let Some(muted) = mute_row.muted {
+                                panel.session_button(generation, mute_row.clone(), SessionAction::Mute(!muted), window, cx);
+                            }
+                        }))));
+            body = body.child(if row.muted == Some(true) { controls.child(Label::new("Muted")) } else { controls });
+        }
+        let refresh_receipt = self.ticket();
+        body = body.child(Button::new("volume-session-refresh").label("Refresh applications").small().compact()
+            .track_focus(&self.session_refresh_focus)
+            .disabled(self.busy())
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                if panel.accepts(&refresh_receipt) && panel.current(window, cx) {
+                    panel.request_sessions(cx);
+                }
+            })));
         body.into_any_element()
     }
 }
@@ -797,6 +1028,7 @@ fn render_master_slider(
     state: &Entity<SliderState>,
     focus: &FocusHandle,
     enabled: bool,
+    label: &'static str,
     cx: &mut Context<VolumePanel>,
 ) -> AnyElement {
     let progress = gpui::relative(state.read(cx).percentage().end);
@@ -806,7 +1038,7 @@ fn render_master_slider(
     let outline = appearance::to_hsla(palette.primary_text);
     Slider::new(state)
         .track_focus(focus)
-        .accessibility_label("Master output level slider")
+        .accessibility_label(label)
         .disabled(!enabled)
         .w(px(216.0))
         .h(px(24.0))

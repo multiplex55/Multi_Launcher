@@ -83,7 +83,7 @@ impl MultiManagerView {
             }
         };
         let mount = self.mount.clone();
-        let revision = self.revision;
+        let revision = self.workspace_draft.revision();
         let expected = Arc::new(row.clone());
         let disabled = self.pending || self.capture_slot.is_some();
         let mut section = div()
@@ -181,15 +181,15 @@ impl MultiManagerView {
             || self.review.is_some()
             || self.editing()
             || !self.current(window, cx)
-            || !row_current(&self.rows, index, expected, revision, self.revision)
+            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
             || expected.virtual_desktop == binding
         {
             return;
         }
         self.retire_auto_reconnect();
         self.overlays.clear();
-        self.rows[index].virtual_desktop = binding;
-        self.revision = self.revision.wrapping_add(1);
+        self.workspace_draft.rows_mut()[index].virtual_desktop = binding;
+        self.workspace_draft.bump();
         cx.notify();
     }
 }

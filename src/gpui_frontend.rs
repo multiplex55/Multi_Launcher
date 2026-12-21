@@ -19252,6 +19252,7 @@ impl Render for RootWindow {
         self.external_launch.retire_process_if_blocked(command_blocked);
         if command_blocked {
             self.revoke_data_folder();
+            self.volume.revoke_session_effects();
             if let Some(pad) = &self.calculation_pad_view
                 && pad.read(cx).presentation() == calculation_pad_host::Presentation::Attached
             {
