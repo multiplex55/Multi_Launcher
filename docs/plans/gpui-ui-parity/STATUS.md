@@ -488,3 +488,7 @@ Focused elevated Nextest passed 701 tests. Shared live pin ownership, frame leas
 ## G06/G24 Hotkey Directory and specialized settings
 
 The source checkpoint adds a shared directory view and a standalone GPUI directory with checked Main Settings launcher navigation. Other owner publications, editor destinations and docking remain pending. Virtual Desktop settings preserve legacy rule identity and opaque fields. The live rule runtime remains pending. Network settings adopt the complete canonical effective pair after checked save. Native acceptance remains pending, with stable executable PID 28184 still present. Coordinator acceptance remains pending. [Verification](VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)
+
+## G24 directory projection and Virtual Desktop runtime
+
+Shared directory projection preserves egui evidence and reservations. GPUI broader publication and destination routing remain pending. The retained Virtual Desktop runtime reconciles canonical settings on startup, membership changes, saves and reloads, and retires on disable and shutdown. Native acceptance remains pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)

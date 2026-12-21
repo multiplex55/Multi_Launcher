@@ -5879,3 +5879,9 @@ Run e96053f6-074e-4feb-ad45-2e070027e9fc passed 288/288, with 11470 skipped. Bui
 Prior run 58a2cc19-1c7f-4844-9594-a22d3441b630 passed 287/287, build 8m08s, tests 21.566s. Compile corrections addressed import visibility, callback signatures and owner receiver types. The failed run exposed alias collisions and the expanded transfer inventory. Review also identified positional ownership of legacy raw rules. Stable baseline IDs now preserve opaque fields through deletion and addition, with regression coverage.
 
 Directory source coverage currently includes Main Settings and checked launcher navigation. Other source publications, editor destinations and hosting remain pending. Virtual Desktop runtime reconciliation remains pending. Network adopts the canonical effective refresh and unit pair. Native, visual and formal acceptance remain pending.
+
+## Directory projection and Virtual Desktop runtime
+
+Focused Nextest run 30dd731f-f4a4-404c-ad5f-9a7ce0fa6a0e passed 217/217, with 11545 skipped. Build 17m56s, tests 14.874s, exit 0. Log gpui-directory-projection-virtual-desktop-runtime-verification.log.
+
+Shared directory projection retains egui exact evidence and reservation behavior. GPUI broader source publication and destination routing remain pending. The retained Virtual Desktop runtime uses canonical settings for startup, membership, save and reload, with disable and shutdown retirement. Review corrections cover coalesced effects, revocation and unavailable or failed runtime status. Native, visual and formal acceptance remain pending.

@@ -10,3 +10,5 @@ G24 owns `hotkey-directory`. Settings → Hotkeys opens the retained directory. 
 Select `hotkey_directory_ui_opens_from_settings_and_edits_only_after_fresh_activation`, `hotkey_directory_ui_revalidates_owner_revision_and_current_edit_target`, `hotkey_directory_accepted_source_updates_without_retargeting_selection` and `hosted_directory_native_sort_popup_keeps_owned_input_after_discard`. Native and GPUI remain pending.
 
 GPUI source now shares filtering and sorting and retains a standalone directory with checked Main Settings launcher navigation. Other owner publications, editor destinations and hosted presentation remain pending. [Verification](../VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)
+
+Shared projection preserves egui evidence and reservations. GPUI broader publication and destination routing remain pending. [Verification](../VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)

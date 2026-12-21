@@ -12,6 +12,111 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Serializes rule changes and native worker retirement away from the UI thread.
+pub struct RuleRuntimeOwner {
+    sender: std::sync::mpsc::Sender<Option<RuleUpdate>>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    state: Arc<std::sync::Mutex<(u64, RuleRuntimeStatus)>>,
+    allowed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RuleUpdate {
+    generation: u64,
+    rules: Vec<VirtualDesktopRule>,
+    unavailable: bool,
+    completed: std::sync::mpsc::Sender<()>,
+}
+
+impl RuleRuntimeOwner {
+    pub fn start() -> std::io::Result<Self> {
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let controller = RuleRuntimeController::new(Arc::new(crate::virtual_desktop::rules::GuardedNativeRuleRuntimeFactory(Arc::clone(&allowed))));
+        Self::start_with_controller(controller, allowed)
+    }
+
+    fn start_with_controller(mut controller: RuleRuntimeController, allowed: Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel::<Option<RuleUpdate>>();
+        let state = Arc::new(std::sync::Mutex::new((0u64, RuleRuntimeStatus::Disabled)));
+        let worker_state = Arc::clone(&state);
+        let worker_allowed = Arc::clone(&allowed);
+        let worker = std::thread::Builder::new().name("virtual-desktop-rules".into()).spawn(move || {
+            while let Ok(Some(update)) = receiver.recv() {
+                let current = || worker_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0 == update.generation;
+                if current() {
+                    controller.reconcile(&update.rules);
+                    let mut state = worker_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.0 == update.generation {
+                        state.1 = if update.unavailable { RuleRuntimeStatus::Unavailable } else { controller.status() };
+                        worker_allowed.store(state.1 == RuleRuntimeStatus::Running, std::sync::atomic::Ordering::Release);
+                    } else {
+                        drop(state);
+                        controller.reconcile(&[]);
+                    }
+                }
+                let _ = update.completed.send(());
+            }
+            drop(controller);
+            worker_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = RuleRuntimeStatus::Disabled;
+        })?;
+        Ok(Self { sender, worker: std::sync::Mutex::new(Some(worker)), state, allowed })
+    }
+
+    pub fn configure(&self, enabled: bool, settings: Option<&serde_json::Value>) -> std::sync::mpsc::Receiver<()> {
+        let parsed = if enabled {
+            settings.map(|value| serde_json::from_value::<VirtualDesktopPluginSettings>(value.clone())).transpose()
+        } else { Ok(None) };
+        let unavailable = parsed.is_err();
+        let rules = parsed.ok().flatten().map(|settings| settings.auto_switch_rules).unwrap_or_default();
+        self.update(rules, unavailable)
+    }
+
+    pub fn unavailable(&self) -> std::sync::mpsc::Receiver<()> {
+        self.update(Vec::new(), true)
+    }
+
+    pub fn suspend(&self) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 == u64::MAX { return; }
+        self.allowed.store(false, std::sync::atomic::Ordering::Release);
+        state.0 = state.0.wrapping_add(1);
+        state.1 = RuleRuntimeStatus::Unavailable;
+    }
+
+    fn update(&self, rules: Vec<VirtualDesktopRule>, unavailable: bool) -> std::sync::mpsc::Receiver<()> {
+        let (completed, receiver) = std::sync::mpsc::channel();
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 == u64::MAX { return receiver; }
+        self.allowed.store(false, std::sync::atomic::Ordering::Release);
+        state.0 = state.0.wrapping_add(1);
+        state.1 = RuleRuntimeStatus::Unavailable;
+        let _ = self.sender.send(Some(RuleUpdate { generation: state.0, rules, unavailable, completed }));
+        receiver
+    }
+
+    pub fn status(&self) -> RuleRuntimeStatus {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
+    }
+
+    pub fn shutdown(&self) -> Result<(), String> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.allowed.store(false, std::sync::atomic::Ordering::Release);
+            state.0 = u64::MAX;
+        }
+        let _ = self.sender.send(None);
+        if let Some(worker) = self.worker.lock().map_err(|_| "Virtual Desktop owner unavailable".to_owned())?.take() {
+            worker.join().map_err(|_| "Virtual Desktop rule owner panicked".to_owned())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RuleRuntimeOwner {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
 #[derive(Default)]
 struct WindowDetailCache {
     generation: u64,
@@ -1143,6 +1248,77 @@ mod tests {
         fn shutdown(self: Box<Self>) {
             self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn retained_rule_owner_serializes_changes_and_drains_on_shutdown() {
+        let counts = Arc::new(RuleRuntimeCounts::default());
+        let controller = RuleRuntimeController::new(Arc::new(FakeRuleRuntimeFactory(Arc::clone(&counts))));
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner = RuleRuntimeOwner::start_with_controller(controller, Arc::clone(&allowed)).unwrap();
+        let mut settings = VirtualDesktopPluginSettings {
+            auto_switch_rules: vec![VirtualDesktopRule {
+                id: "editor".into(),
+                enabled: true,
+                executable: "editor.exe".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let committed = serde_json::to_value(&settings).unwrap();
+        owner.configure(false, Some(&committed)).recv().unwrap();
+        owner.configure(true, Some(&committed)).recv().unwrap();
+        assert!(allowed.load(Ordering::Acquire));
+        owner.configure(true, Some(&committed)).recv().unwrap();
+        settings.auto_switch_rules[0].executable = "other.exe".into();
+        owner.configure(true, Some(&serde_json::to_value(settings).unwrap())).recv().unwrap();
+        owner.unavailable().recv().unwrap();
+        assert!(!allowed.load(Ordering::Acquire));
+        assert_eq!(owner.status(), RuleRuntimeStatus::Unavailable);
+        owner.configure(false, Some(&committed)).recv().unwrap();
+        owner.configure(true, Some(&committed)).recv().unwrap();
+        owner.shutdown().unwrap();
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(counts.shutdowns.load(Ordering::SeqCst), 3);
+        assert_eq!(owner.status(), RuleRuntimeStatus::Disabled);
+    }
+
+    #[test]
+    fn revoked_rule_owner_never_authorizes_a_superseded_start() {
+        struct SlowFactory {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            counts: Arc<RuleRuntimeCounts>,
+        }
+        impl RuleRuntimeFactory for SlowFactory {
+            fn start(&self, _: Arc<Vec<VirtualDesktopRule>>) -> Option<Box<dyn RuleRuntimeHandle>> {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Some(Box::new(FakeRuleRuntime(Arc::clone(&self.counts))))
+            }
+        }
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let counts = Arc::new(RuleRuntimeCounts::default());
+        let controller = RuleRuntimeController::new(Arc::new(SlowFactory {
+            started, release: std::sync::Mutex::new(released), counts: Arc::clone(&counts),
+        }));
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner = RuleRuntimeOwner::start_with_controller(controller, Arc::clone(&allowed)).unwrap();
+        let settings = serde_json::to_value(VirtualDesktopPluginSettings {
+            auto_switch_rules: vec![VirtualDesktopRule { enabled: true, ..Default::default() }],
+            ..Default::default()
+        }).unwrap();
+        let start = owner.configure(true, Some(&settings));
+        waiting.recv().unwrap();
+        let disable = owner.configure(false, None);
+        release.send(()).unwrap();
+        start.recv().unwrap();
+        disable.recv().unwrap();
+        assert!(!allowed.load(Ordering::Acquire));
+        assert_eq!(owner.status(), RuleRuntimeStatus::Disabled);
+        owner.shutdown().unwrap();
+        assert_eq!(counts.shutdowns.load(Ordering::SeqCst), 1);
     }
     impl WorkspaceSource for FakeWorkspaces {
         fn snapshot(&self) -> Vec<crate::multi_manager::workspace_catalog::WorkspaceDescriptor> {

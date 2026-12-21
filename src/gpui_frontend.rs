@@ -3101,6 +3101,8 @@ fn toggle_coordinate_hud_probe(
 }
 
 struct RootWindow {
+    virtual_desktop_rules: Option<Arc<multi_launcher::plugins::virtual_desktop::RuleRuntimeOwner>>,
+    virtual_desktop_rules_generation: u64,
     root_window: Option<AnyWindowHandle>,
     invocation: Arc<invocation::Owner>,
     #[cfg(windows)]
@@ -22961,6 +22963,15 @@ pub(crate) fn run_foundation_window(
         launcher_search_catalog.refresh_commands(enabled_plugins.as_ref(), enabled_capabilities.as_ref());
     }
     let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
+    let mut virtual_desktop_rules_startup = None;
+    let virtual_desktop_rules = match multi_launcher::plugins::virtual_desktop::RuleRuntimeOwner::start() {
+        Ok(owner) => {
+            virtual_desktop_rules_startup = Some(owner.configure(startup_settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop")), startup_settings.plugin_settings.get("virtual_desktop")));
+            Some(Arc::new(owner))
+        }
+        Err(error) => { tracing::error!(%error, "Could not start Virtual Desktop rule owner"); None }
+    };
+    let virtual_desktop_rules_for_root = virtual_desktop_rules.clone();
     launcher_search_catalog.providers.network.configure(startup_settings.net_unit, startup_settings.plugin_settings.get("network"));
     let network_for_quit = launcher_search_catalog.providers.network.shutdown_handle();
     let network_driver = Rc::new(RefCell::new(None::<gpui::Task<()>>));
@@ -23531,6 +23542,8 @@ pub(crate) fn run_foundation_window(
                 settings_color_picker: None,
                 settings_calculator: None,
                 settings_browser_tabs: None,
+                virtual_desktop_rules: virtual_desktop_rules_for_root.clone(),
+                virtual_desktop_rules_generation: 0,
                 settings_virtual_desktop: None,
                 settings_network: None,
                 settings_radial: None,
@@ -23873,6 +23886,9 @@ pub(crate) fn run_foundation_window(
             });
             appearance_subscription_sink.borrow_mut().push(sheet_subscription);
             root.update(cx, |root, cx| root.start_saved_actions_watch(cx));
+            if let Some(completed) = virtual_desktop_rules_startup.take() {
+                root.update(cx, |root, cx| root.watch_virtual_desktop_rules(completed, cx));
+            }
             *network_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_network_watch(cx)));
             *layout_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_layout_watch(cx)));
             root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
@@ -26550,6 +26566,9 @@ pub(crate) fn run_foundation_window(
     batch_rename::shutdown_coordinator(&batch_rename_coordinator);
     search_replace::shutdown_replace_runtime(&replace_runtime);
     invocation.publish_playback_scope(None);
+    if let Some(owner) = virtual_desktop_rules {
+        if let Err(error) = owner.shutdown() { tracing::error!(%error, "Virtual Desktop rule shutdown failed"); }
+    }
     multi_manager_hotkeys.shutdown();
     multi_manager_auto.shutdown();
     dashboard_source.shutdown();

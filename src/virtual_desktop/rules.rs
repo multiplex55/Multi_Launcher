@@ -274,11 +274,20 @@ fn process_foreground_event(
 struct ProductionRuleBackend {
     started: std::time::Instant,
     signal: LatestForegroundSignal,
+    allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(windows)]
+impl ProductionRuleBackend {
+    fn authorized(&self) -> bool {
+        self.allowed.as_ref().is_none_or(|allowed| allowed.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 #[cfg(windows)]
 impl RuleBackend for ProductionRuleBackend {
     fn current_foreground(&mut self) -> Option<usize> {
+        if !self.authorized() { return None; }
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         (!hwnd.0.is_null()).then_some(hwnd.0 as usize)
     }
@@ -300,18 +309,21 @@ impl RuleBackend for ProductionRuleBackend {
     }
 
     fn move_window(&mut self, hwnd: usize, target: &VirtualDesktopId) -> Result<(), String> {
+        if !self.authorized() { return Err("Virtual Desktop rules were revoked".into()); }
         VirtualDesktopService
             .move_window_to_desktop(windows::Win32::Foundation::HWND(hwnd as *mut _), target)
             .map_err(|error| error.to_string())
     }
 
     fn switch_desktop(&mut self, target: &VirtualDesktopId) -> Result<(), String> {
+        if !self.authorized() { return Err("Virtual Desktop rules were revoked".into()); }
         VirtualDesktopService
             .switch_to_id(target)
             .map_err(|error| error.to_string())
     }
 
     fn activate(&mut self, hwnd: usize) -> Result<(), String> {
+        if !self.authorized() { return Err("Virtual Desktop rules were revoked".into()); }
         activate_window(WindowActivationRequest::follow_window(hwnd))
             .map_err(|error| error.to_string())
     }
@@ -497,13 +509,22 @@ pub(crate) struct NativeRuleRuntimeFactory;
 
 impl RuleRuntimeFactory for NativeRuleRuntimeFactory {
     fn start(&self, rules: Arc<Vec<VirtualDesktopRule>>) -> Option<Box<dyn RuleRuntimeHandle>> {
-        NativeRuleRuntime::start(rules)
+        NativeRuleRuntime::start(rules, None)
+            .map(|runtime| Box::new(runtime) as Box<dyn RuleRuntimeHandle>)
+    }
+}
+
+pub(crate) struct GuardedNativeRuleRuntimeFactory(pub Arc<std::sync::atomic::AtomicBool>);
+
+impl RuleRuntimeFactory for GuardedNativeRuleRuntimeFactory {
+    fn start(&self, rules: Arc<Vec<VirtualDesktopRule>>) -> Option<Box<dyn RuleRuntimeHandle>> {
+        NativeRuleRuntime::start(rules, Some(Arc::clone(&self.0)))
             .map(|runtime| Box::new(runtime) as Box<dyn RuleRuntimeHandle>)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RuleRuntimeStatus {
+pub enum RuleRuntimeStatus {
     Disabled,
     Running,
     Unavailable,
@@ -538,7 +559,7 @@ impl RuleRuntimeController {
             .filter(|rule| rule.enabled)
             .cloned()
             .collect::<Vec<_>>();
-        if enabled == self.enabled_rules {
+        if enabled == self.enabled_rules && self.status != RuleRuntimeStatus::Unavailable {
             return;
         }
         self.stop();
@@ -589,7 +610,7 @@ struct NativeRuleRuntime {
 }
 
 impl NativeRuleRuntime {
-    fn start(rules: Arc<Vec<VirtualDesktopRule>>) -> Option<Self> {
+    fn start(rules: Arc<Vec<VirtualDesktopRule>>, allowed: Option<Arc<std::sync::atomic::AtomicBool>>) -> Option<Self> {
         #[cfg(windows)]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -643,6 +664,7 @@ impl NativeRuleRuntime {
                     let mut backend = ProductionRuleBackend {
                         started: Instant::now(),
                         signal: worker_signal.clone(),
+                        allowed,
                     };
                     let mut suppression = None;
                     while wake_rx.recv().is_ok() {
@@ -739,7 +761,7 @@ impl NativeRuleRuntime {
         }
         #[cfg(not(windows))]
         {
-            let _ = rules;
+            let _ = (rules, allowed);
             None
         }
     }
@@ -1137,6 +1159,28 @@ mod tests {
         fn shutdown(self: Box<Self>) {
             self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn unavailable_runtime_can_retry_unchanged_rules_on_explicit_reload() {
+        struct RetryFactory(Arc<LifecycleCounts>);
+        impl RuleRuntimeFactory for RetryFactory {
+            fn start(&self, _: Arc<Vec<VirtualDesktopRule>>) -> Option<Box<dyn RuleRuntimeHandle>> {
+                if self.0.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    None
+                } else {
+                    Some(Box::new(FakeRuntime(Arc::clone(&self.0))))
+                }
+            }
+        }
+        let counts = Arc::new(LifecycleCounts::default());
+        let mut controller = RuleRuntimeController::new(Arc::new(RetryFactory(Arc::clone(&counts))));
+        controller.reconcile(&[rule()]);
+        assert_eq!(controller.status(), RuleRuntimeStatus::Unavailable);
+        controller.reconcile(&[rule()]);
+        assert_eq!(controller.status(), RuleRuntimeStatus::Running);
+        controller.reconcile(&[rule()]);
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

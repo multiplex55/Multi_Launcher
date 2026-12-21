@@ -71,6 +71,7 @@ pub enum PluginMembershipTarget {
     MouseGestures,
     Bookmarks,
     Folders,
+    VirtualDesktop,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -88,6 +89,7 @@ impl PluginMembershipTarget {
             Self::MouseGestures => <crate::plugins::mouse_gestures::MouseGesturesPlugin as BuiltinIdentity>::ID,
             Self::Bookmarks => <crate::plugins::bookmarks::BookmarksPlugin as BuiltinIdentity>::ID,
             Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
+            Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -100,6 +102,7 @@ impl PluginMembershipTarget {
         else if id == Self::MouseGestures.id() { Some(Self::MouseGestures) }
         else if id == Self::Bookmarks.id() { Some(Self::Bookmarks) }
         else if id == Self::Folders.id() { Some(Self::Folders) }
+        else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -442,6 +445,7 @@ mod tests {
             (PluginMembershipTarget::ClipboardModify, "clipboard_modify"),
             (PluginMembershipTarget::MultiManager, "MultiManager"),
             (PluginMembershipTarget::MouseGestures, "mouse_gestures"),
+            (PluginMembershipTarget::VirtualDesktop, "virtual_desktop"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

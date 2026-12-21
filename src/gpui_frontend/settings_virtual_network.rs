@@ -27,6 +27,109 @@ enum Draft {
     Network { refresh: f32, unit: NetUnit },
 }
 
+fn virtual_save_may_have_changed_rules(kind: Kind, result: &Result<Draft, ScopedSettingsError>) -> bool {
+    kind == Kind::Virtual && (result.is_ok() || matches!(result, Err(ScopedSettingsError::CommittedUnverified(_))))
+}
+
+impl RootWindow {
+    pub(super) fn watch_virtual_desktop_rules(&self, completed: std::sync::mpsc::Receiver<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                match completed.try_recv() {
+                    Ok(()) | Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                }
+            }
+            let _ = weak.update(cx, |root, cx| {
+                if let Some(view) = &root.settings_virtual_desktop { view.update(cx, |_, cx| cx.notify()); }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn fence_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
+        self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
+        if let Some(owner) = &self.virtual_desktop_rules {
+            let completed = owner.configure(false, None);
+            self.watch_virtual_desktop_rules(completed, cx);
+        }
+    }
+
+    fn invalidate_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
+        self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
+        if let Some(owner) = &self.virtual_desktop_rules {
+            let completed = owner.unavailable();
+            self.watch_virtual_desktop_rules(completed, cx);
+        }
+    }
+
+    fn recover_virtual_desktop_rules(
+        &mut self,
+        generation: u64,
+        path: &str,
+        settings: &multi_launcher::settings::Settings,
+        cx: &mut Context<Self>,
+    ) {
+        use multi_launcher::virtual_desktop::rules::RuleRuntimeStatus;
+        let Some(owner) = &self.virtual_desktop_rules else { return; };
+        if self.virtual_desktop_rules_generation != generation || self.settings_path != path
+            || self.plugin_membership_pending.is_some() || self.plugin_membership_uncertain
+            || self.enabled_plugins != settings.enabled_plugins || owner.status() != RuleRuntimeStatus::Unavailable
+        { return; }
+        self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
+        let enabled = settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop"));
+        let completed = owner.configure(enabled, settings.plugin_settings.get("virtual_desktop"));
+        self.watch_virtual_desktop_rules(completed, cx);
+    }
+
+    pub(super) fn reconcile_virtual_desktop_rules(&mut self, cx: &mut Context<Self>) {
+        self.virtual_desktop_rules_generation = self.virtual_desktop_rules_generation.wrapping_add(1);
+        let generation = self.virtual_desktop_rules_generation;
+        let Some(owner) = self.virtual_desktop_rules.clone() else { return; };
+        let enabled = !self.plugin_membership_uncertain
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop"));
+        if !enabled {
+            let completed = owner.configure(false, None);
+            self.watch_virtual_desktop_rules(completed, cx);
+            return;
+        }
+        owner.suspend();
+        let path = self.settings_path.clone();
+        let receiver = match self.settings_save_workers.begin_scoped_preferences_read(path.clone()) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read Virtual Desktop rules");
+                let completed = owner.unavailable();
+                self.watch_virtual_desktop_rules(completed, cx);
+                return;
+            }
+        };
+        cx.spawn(async move |weak, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Disconnected) => break Err("Settings reader ended".into()),
+                    Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                }
+            };
+            let _ = weak.update(cx, |root, cx| {
+                if root.virtual_desktop_rules_generation != generation || root.settings_path != path
+                    || root.plugin_membership_uncertain
+                    || root.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("virtual_desktop")) { return; }
+                let completed = match result {
+                    Ok(settings) if settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("virtual_desktop")) => owner.configure(true, settings.plugin_settings.get("virtual_desktop")),
+                    Ok(_) => owner.configure(false, None),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not read committed Virtual Desktop rules");
+                        owner.unavailable()
+                    }
+                };
+                root.watch_virtual_desktop_rules(completed, cx);
+            });
+        }).detach();
+    }
+}
+
 pub(super) struct Section {
     kind: Kind,
     root: WeakEntity<RootWindow>,
@@ -530,6 +633,16 @@ impl Render for Section {
             .flex_col()
             .min_w_0()
             .gap_2();
+        if self.kind == Kind::Virtual {
+            use multi_launcher::virtual_desktop::rules::RuleRuntimeStatus;
+            let status = self.root.upgrade().and_then(|root| root.read(cx).virtual_desktop_rules.as_ref().map(|owner| owner.status()));
+            let label = match status {
+                Some(RuleRuntimeStatus::Disabled) => "Auto-switch runtime disabled",
+                Some(RuleRuntimeStatus::Running) => "Auto-switch runtime running",
+                Some(RuleRuntimeStatus::Unavailable) | None => "Auto-switch runtime unavailable",
+            };
+            panel = panel.child(Label::new(label));
+        }
         match self.draft.as_ref() {
             Some(Draft::Network { unit, .. }) => {
                 panel = panel
@@ -750,6 +863,17 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn virtual_runtime_invalidation_distinguishes_uncertain_and_failed_saves() {
+        use super::{virtual_save_may_have_changed_rules, Draft, Kind, ScopedSettingsError};
+        let uncertain = Err(ScopedSettingsError::CommittedUnverified("readback failed".into()));
+        let failed = Err(ScopedSettingsError::Store("write failed".into()));
+        let verified = Ok(Draft::Virtual(Default::default()));
+        assert!(virtual_save_may_have_changed_rules(Kind::Virtual, &uncertain));
+        assert!(virtual_save_may_have_changed_rules(Kind::Virtual, &verified));
+        assert!(!virtual_save_may_have_changed_rules(Kind::Virtual, &failed));
+        assert!(!virtual_save_may_have_changed_rules(Kind::Network, &uncertain));
+    }
     use super::{Draft, Field, Kind, changes, normalize_ids, target_status, verified_draft};
     use multi_launcher::plugins::virtual_desktop::VirtualDesktopPluginSettings;
     use multi_launcher::settings::{
@@ -896,6 +1020,8 @@ impl Section {
             return;
         };
         self.attempt = attempt;
+        let root = self.root.clone();
+        let rule_generation = root.upgrade().map(|root| root.read(cx).virtual_desktop_rules_generation);
         let receiver = match workers.begin_scoped_preferences_read(path.clone()) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -924,6 +1050,7 @@ impl Section {
             let Some(entity) = weak.upgrade() else {
                 return;
             };
+            let mut recovered_settings = None;
             let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || !view.reading
@@ -953,6 +1080,7 @@ impl Section {
                         view.baseline = Some(draft.clone());
                         view.draft = Some(draft);
                         view.sync_inputs(window, cx);
+                        if view.kind == Kind::Virtual { recovered_settings = Some(settings); }
                     }
                     Err(error) => {
                         view.status =
@@ -961,6 +1089,9 @@ impl Section {
                 }
                 cx.notify();
             });
+            if let (Some(root), Some(generation), Some(settings)) = (root.upgrade(), rule_generation, recovered_settings) {
+                let _ = root.update(cx, |root, cx| root.recover_virtual_desktop_rules(generation, &path, &settings, cx));
+            }
         })
         .detach();
     }
@@ -1035,7 +1166,7 @@ impl Section {
             let result = loop {
                 match receiver.try_recv() {
                     Ok(result) => break result,
-                    Err(TryRecvError::Disconnected) => break Err(ScopedSettingsError::Store("Settings writer ended without an acknowledgement.".into())),
+                    Err(TryRecvError::Disconnected) => break Err(ScopedSettingsError::CommittedUnverified("Settings writer ended without an acknowledgement.".into())),
                     Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
                 }
             };
@@ -1043,7 +1174,7 @@ impl Section {
             // canonical pair before updating either the editor or live owner.
             let result = match result {
                 Ok(ack) if changes.iter().all(|change| ack.values.iter().any(|(field, value)| *field == change.field && *value == change.desired)) => {
-                    match workers.begin_scoped_preferences_read(path) {
+                    match workers.begin_scoped_preferences_read(path.clone()) {
                         Ok(receiver) => {
                             let snapshot = loop {
                                 match receiver.try_recv() {
@@ -1065,7 +1196,19 @@ impl Section {
                 Err(error) => Err(error),
             };
             workers.acknowledge_boolean_preference_save(token.id());
-            let Some(entity) = weak.upgrade() else { return; };
+            let may_have_changed_rules = virtual_save_may_have_changed_rules(kind, &result);
+            let uncertain_virtual = kind == Kind::Virtual && matches!(&result, Err(ScopedSettingsError::CommittedUnverified(_)));
+            let verified_virtual = kind == Kind::Virtual && result.is_ok();
+            let Some(entity) = weak.upgrade() else {
+                if uncertain_virtual || verified_virtual {
+                    if let Some(root) = root.upgrade() {
+                        let _ = root.update(cx, |root, cx| {
+                            if root.settings_path == path { root.invalidate_virtual_desktop_rules(cx); }
+                        });
+                    }
+                }
+                return;
+            };
             let mut saved = None;
             let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
@@ -1090,7 +1233,17 @@ impl Section {
                 }
                 cx.notify();
             });
+            if may_have_changed_rules && (uncertain_virtual || (verified_virtual && saved.is_none())) {
+                if let Some(root) = root.upgrade() {
+                    let _ = root.update(cx, |root, cx| {
+                        if root.settings_path == path { root.invalidate_virtual_desktop_rules(cx); }
+                    });
+                }
+            }
             if let Some(draft) = saved {
+                if matches!(&draft, Draft::Virtual(_)) && let Some(root) = root.upgrade() {
+                    let _ = root.update(cx, |root, cx| root.reconcile_virtual_desktop_rules(cx));
+                }
                 if let (Some(root), Draft::Network { refresh, unit }) = (root.upgrade(), draft) {
                     let _ = root.update(cx, |root, cx| {
                         root.search_catalog.providers.network.configure(unit, Some(&serde_json::json!({"refresh_rate": refresh, "unit": unit})));
