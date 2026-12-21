@@ -7,7 +7,7 @@ pub(super) struct SearchForm {
     pub(super) match_options: MatchOptions,
     roots: Vec<DirectoryRow>,
     next_row: u64,
-    picker_attempt: u64,
+    pub(super) picker_attempt: u64,
     pub(super) picker_pending: bool,
     global_request: Option<utility_mount::MountReceipt>,
     global_roots: Option<Vec<PathBuf>>,

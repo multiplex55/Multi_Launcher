@@ -838,6 +838,11 @@ pub(super) struct DiffView {
 }
 
 impl DiffView {
+    pub(super) fn activity_folder_receipt(&self) -> Option<(MountIdentity, u64)> {
+        matches!(self.workspace.current_view.view, DomainView::FolderCompare(_))
+            .then_some((self.mount, self.workspace.current_view.id))
+    }
+
     fn new(
         mount: MountIdentity,
         root: WeakEntity<RootWindow>,

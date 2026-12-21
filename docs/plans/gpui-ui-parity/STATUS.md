@@ -640,3 +640,7 @@ Date & Time Studio retains its session through native rehosting and checked Cale
 ## G15/G23 Chart axis reset and Activity projection
 
 Chart axes reset in the draft. Activity projects all owners with checked navigation and effects. Other owner navigation remains pending. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#chart-axis-reset-and-activity-projection)
+
+## G07/G23 Search recovery and Activity navigation
+
+File Search supports checked Ripgrep fallback recovery. Activity adds guarded owner navigation. Historical closed Folder Compare reopening remains pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#search-recovery-and-activity-navigation)

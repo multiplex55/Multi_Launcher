@@ -12,6 +12,7 @@ use multi_launcher::file_search::{
 };
 
 mod diagnostics;
+mod rg_recovery;
 mod export_results;
 mod filename_columns;
 mod floating;
@@ -2307,6 +2308,9 @@ impl FileSearchView {
                                 this.restore_directory_rows(vec![explicit], window, cx);
                             }
                             this.diagnostics.begin(request.max_results);
+                            if this.coordinator.production_settings().is_some_and(|s| s != &this.settings) {
+                                this.coordinator.reconfigure_from_settings(this.settings.clone());
+                            }
                             let id = this
                                 .coordinator
                                 .start_search_with_retirement_guard(request, permit);

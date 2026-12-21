@@ -271,6 +271,16 @@ pub(super) struct ScreenshotEditor {
 }
 
 impl ScreenshotEditor {
+    pub(super) fn activity_mount(&self) -> Option<MountIdentity> {
+        self.open.then_some(self.mount)
+    }
+
+    pub(super) fn focus_activity_editor(&self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && self.mount == mount && !self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
     fn new(
         mount: MountIdentity,
         source: image::RgbaImage,

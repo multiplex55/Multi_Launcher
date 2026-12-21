@@ -457,9 +457,15 @@ pub(super) struct FileOperationsCenterView {
     selected: HashSet<SourceNodeId>,
     alternative: Option<(SourceNodeId, Entity<InputState>)>,
     selection_scope: Option<(Ticket, ReviewGeneration)>,
+    activity_job: Option<TransferJobId>,
 }
 
 impl FileOperationsCenterView {
+    pub(super) fn focus_activity_job(&mut self, job: TransferJobId, cx: &mut Context<Self>) {
+        self.activity_job = Some(job);
+        cx.notify();
+    }
+
     fn new(
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
@@ -480,7 +486,7 @@ impl FileOperationsCenterView {
         }).detach();
         Self {
             presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
-            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, host_error: None, geometry_error: None,
+            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
         }
     }
@@ -1304,7 +1310,7 @@ impl Render for FileOperationsCenterView {
             }
             if let Some(job) = &snapshot.active {
                 let id = job.id;
-                body = body.child(Label::new(format!("Active #{} · {:?} · {} / {} files", id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get())))
+                body = body.child(Label::new(format!("{}Active #{} · {:?} · {} / {} files", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get())))
                     .child(div().flex().gap_2()
                         .child(Button::new("pause-transfer").label("Pause")
                             .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))))
@@ -1317,7 +1323,7 @@ impl Render for FileOperationsCenterView {
                 let id = job.id;
                 let before = index.checked_sub(1).map(|i| snapshot.queued[i].id);
                 let name = job.roots.first().map(|p| p.display().to_string()).unwrap_or_default();
-                body = body.child(Label::new(format!("#{} · {} · {}", id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get())))
+                body = body.child(Label::new(format!("{}#{} · {} · {}", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get())))
                     .child(div().flex().gap_2()
                         .child(Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
                             .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))))
@@ -1326,7 +1332,7 @@ impl Render for FileOperationsCenterView {
             }
             body = body.child(Label::new("Transfer job history"));
             for job in &snapshot.history {
-                body = body.child(Label::new(format!("#{} · {:?}", job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get())));
+                body = body.child(Label::new(format!("{}#{} · {:?}", if self.activity_job == Some(job.id) { "▶ " } else { "" }, job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get())));
             }
         }
         let history_busy = self.history.busy();

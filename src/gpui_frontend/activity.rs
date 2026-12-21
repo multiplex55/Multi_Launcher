@@ -54,9 +54,75 @@ fn sanitized_diagnostics(snapshot: &ActivitySnapshot) -> String {
 }
 
 fn owner_available(owner: ActivityOwner) -> bool {
-    matches!(owner, ActivityOwner::FileSearch | ActivityOwner::FolderSize | ActivityOwner::Table
+    match owner {
+        ActivityOwner::Indexing | ActivityOwner::FileSearch | ActivityOwner::Table
         | ActivityOwner::DuplicateFinder | ActivityOwner::Hash | ActivityOwner::Rename
-        | ActivityOwner::SearchReplace | ActivityOwner::Xml | ActivityOwner::Macro)
+        | ActivityOwner::SearchReplace | ActivityOwner::Xml | ActivityOwner::FolderCompare
+        | ActivityOwner::HotFolder | ActivityOwner::Screenshot | ActivityOwner::Ocr
+        | ActivityOwner::LivePin | ActivityOwner::Macro | ActivityOwner::FolderSize
+        | ActivityOwner::Recording => true,
+        ActivityOwner::FileTransfer => cfg!(windows),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationReceipt {
+    Tool,
+    LauncherFocus,
+    Folder(floating_workspace::MountIdentity, u64),
+    Screenshot(u64, floating_workspace::MountIdentity),
+    #[cfg(windows)]
+    Transfer(multi_launcher::file_transfer::TransferJobId),
+}
+
+fn navigation_still_current(key_current: bool, expected: NavigationReceipt, actual: Option<NavigationReceipt>) -> bool {
+    key_current && actual == Some(expected)
+}
+
+fn closed_activity_current(open: bool, expected: u64, actual: u64) -> bool {
+    !open && expected == actual
+}
+
+#[cfg(any(windows, test))]
+fn exact_job_for_key<T: Copy>(mut jobs: impl Iterator<Item = (Option<ActivityKey>, T)>, key: ActivityKey) -> Option<T> {
+    jobs.find_map(|(activity, id)| (activity == Some(key)).then_some(id))
+}
+
+#[cfg(windows)]
+fn exact_transfer_job(
+    snapshot: &multi_launcher::file_transfer::TransferQueueSnapshot,
+    key: ActivityKey,
+) -> Option<multi_launcher::file_transfer::TransferJobId> {
+    exact_job_for_key(snapshot.active.iter().chain(&snapshot.queued).chain(&snapshot.history)
+        .map(|job| (job.activity, job.id)), key)
+}
+
+fn navigation_receipt(root: &RootWindow, key: ActivityKey, cx: &App) -> Option<NavigationReceipt> {
+    if !owner_available(key.owner()) { return None; }
+    match key.owner() {
+        ActivityOwner::Indexing | ActivityOwner::Ocr => Some(NavigationReceipt::LauncherFocus),
+        ActivityOwner::FolderCompare => {
+            let (mount, id) = root.diff_view.as_ref()?.read(cx).activity_folder_receipt()?;
+            root.floating_workspace_mount_is_current(diff_view::KEY, mount, cx)
+                .then_some(NavigationReceipt::Folder(mount, id))
+        }
+        ActivityOwner::Screenshot => root.screenshot_editors.iter().filter_map(|(&id, editor)| {
+            let mount = editor.read(cx).activity_mount()?;
+            root.floating_workspace_mount_is_current(
+                floating_workspace::FloatingWindowKey::ScreenshotEditor(id), mount, cx,
+            ).then_some((id, mount))
+        }).max_by_key(|(id, _)| *id).map(|(id, mount)| NavigationReceipt::Screenshot(id, mount)),
+        ActivityOwner::HotFolder if root.plugin_membership_uncertain
+            || root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "hotfolder")
+            || root.hotfolder_control_pending.is_some()
+            || root.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("hotfolder")) => None,
+        #[cfg(windows)]
+        ActivityOwner::FileTransfer => {
+            let snapshot = root.transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+            exact_transfer_job(&snapshot, key).map(NavigationReceipt::Transfer)
+        }
+        _ => Some(NavigationReceipt::Tool),
+    }
 }
 
 fn cancel_exact_hash(center: &ActivityCenter, rendered: &[ActivityRow], key: ActivityKey, current_hash: Option<u64>) -> ActivityCancelResult {
@@ -152,7 +218,8 @@ impl ActivityView {
         let Some(native) = root_entity.read(cx).native_window else { return; };
         if checked_native_window(window).ok().flatten() != Some(native) { return; }
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
-        if !owner_available(key.owner()) || !self.rows.iter().any(|row| row.key == key)
+        let Some(receipt) = navigation_receipt(root_entity.read(cx), key, cx) else { return; };
+        if !self.rows.iter().any(|row| row.key == key)
             || !self.center.snapshot().rows.iter().any(|row| row.key == key) { return; }
         let root = self.root.clone();
         self.close(window, cx);
@@ -170,10 +237,70 @@ impl ActivityView {
                     || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
                     || !root.activity_view.as_ref().is_some_and(|v| {
                         let v = v.read(cx);
-                        !v.open && v.refresh_epoch == closed_epoch
-                    })
-                    || !root.activity_center.snapshot().rows.iter().any(|row| row.key == key) { return; }
+                        closed_activity_current(v.open, closed_epoch, v.refresh_epoch)
+                    }) { return; }
+                let key_current = root.activity_center.snapshot().rows.iter().any(|row| row.key == key);
+                if !navigation_still_current(key_current, receipt, navigation_receipt(root, key, cx)) {
+                    #[cfg(windows)]
+                    if key.owner() == ActivityOwner::FileTransfer {
+                        let owner = cx.weak_entity();
+                        window.defer(cx, move |window, app| {
+                            let _ = owner.update(app, |root, cx| {
+                                if root.restart_admission.is_fenced() || !window.is_window_active()
+                                    || window.has_active_prompt() || window.has_active_dialog(cx)
+                                    || root.native_window != Some(native) || !native_window_is_valid(native)
+                                    || current_foreground_identity() != Some(native.identity)
+                                    || checked_native_window(window).ok().flatten() != Some(native)
+                                    || !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                    || !root.root_visibility.is_current(revision, true)
+                                    || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+                                    || !root.activity_view.as_ref().is_some_and(|view| {
+                                        let view = view.read(cx);
+                                        closed_activity_current(view.open, closed_epoch, view.refresh_epoch)
+                                    }) { return; }
+                                root.open_activity(None, window, cx);
+                                if let Some(view) = &root.activity_view {
+                                    view.update(cx, |view, cx| {
+                                        view.cancel_status = Some("Transfer activity has expired.");
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    return;
+                }
                 match key.owner() {
+                    ActivityOwner::Indexing | ActivityOwner::Ocr => root.query.focus_handle(cx).focus(window, cx),
+                    ActivityOwner::FolderCompare => {
+                        if let NavigationReceipt::Folder(mount, _) = receipt {
+                            root.raise_floating_workspace_window(diff_view::KEY, mount, window, cx);
+                        }
+                    }
+                    ActivityOwner::Screenshot => {
+                        if let NavigationReceipt::Screenshot(id, mount) = receipt {
+                            root.raise_floating_workspace_window(
+                                floating_workspace::FloatingWindowKey::ScreenshotEditor(id), mount, window, cx,
+                            );
+                            if let Some(editor) = root.screenshot_editors.get(&id) {
+                                editor.update(cx, |editor, cx| editor.focus_activity_editor(mount, window, cx));
+                            }
+                        }
+                    }
+                    ActivityOwner::HotFolder => root.open_hotfolder_view(window, cx),
+                    ActivityOwner::Recording => root.activate_screen_recorder(
+                        multi_launcher::commands::RecordingCommand::Open, window, cx,
+                    ),
+                    ActivityOwner::LivePin => { let _ = root.open_pinboard_list(window, cx); }
+                    #[cfg(windows)]
+                    ActivityOwner::FileTransfer => {
+                        if let NavigationReceipt::Transfer(job) = receipt {
+                            root.open_file_operations_center_view(None, window, cx);
+                            if let Some(view) = &root.file_operations_center_view {
+                                view.update(cx, |view, cx| view.focus_activity_job(job, cx));
+                            }
+                        }
+                    }
                     ActivityOwner::FileSearch => root.open_file_search(window, cx),
                     ActivityOwner::FolderSize => root.open_folder_size(window, cx),
                     ActivityOwner::Table => {
@@ -345,8 +472,10 @@ impl Render for ActivityView {
         let current_hash = self.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .current_request_id().map(|id| id.get());
         let needle = self.filter.read(cx).value().to_string();
+        let root = self.root.upgrade();
         let rows = self.rows.iter().filter(|row| matches_filter(row, &needle)).map(|row| {
             let key = row.key;
+            let can_navigate = root.as_ref().is_some_and(|root| navigation_receipt(root.read(cx), key, cx).is_some());
             let (row_id, label_id) = row_element_ids(key.operation_id().get());
             let progress = row.progress
                 .map(|progress| match progress.total {
@@ -358,7 +487,11 @@ impl Render for ActivityView {
                     row.lifecycle.label(), row.retirement.label(), format_elapsed(row.elapsed), progress)).id(SharedString::from(label_id)))
                 .child(Label::new(format!("Owner-accounted: {} · Estimate: {}", bytes(row.resources.owner_accounted_bytes), bytes(row.resources.estimated_bytes))))
                 .children(row.diagnostic.map(|d| Label::new(d.label())))
-                .when(owner_available(key.owner()), |line| line.child(
+                .when(!can_navigate && key.owner() == ActivityOwner::Screenshot, |line|
+                    line.child(Label::new("No screenshot editor is open.")))
+                .when(cfg!(windows) && !can_navigate && key.owner() == ActivityOwner::FileTransfer, |line|
+                    line.child(Label::new("Transfer activity has expired.")))
+                .when(can_navigate, |line| line.child(
                     Button::new(SharedString::from(format!("activity-open-{}", key.operation_id().get())))
                         .label("Open owner tool").on_click(cx.listener(move |this, _, window, cx| this.navigate(key, view_id, epoch, window, cx)))
                 ))
@@ -413,6 +546,41 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     #[::core::prelude::v1::test]
+    fn navigation_owner_coverage_and_exact_job_receipt() {
+        use multi_launcher::activity::{ActivityCenter, ActivityIncarnation, ActivityOperation, ActivityOwner, ActivitySlot};
+        let owners = [
+            ActivityOwner::Indexing, ActivityOwner::FileSearch, ActivityOwner::Table,
+            ActivityOwner::DuplicateFinder, ActivityOwner::Hash, ActivityOwner::Rename,
+            ActivityOwner::SearchReplace, ActivityOwner::Xml, ActivityOwner::FolderCompare,
+            ActivityOwner::HotFolder, ActivityOwner::Screenshot, ActivityOwner::Ocr,
+            ActivityOwner::LivePin, ActivityOwner::Macro, ActivityOwner::FolderSize,
+            ActivityOwner::Recording,
+        ];
+        assert!(owners.into_iter().all(super::owner_available));
+        assert_eq!(super::owner_available(ActivityOwner::FileTransfer), cfg!(windows));
+        let center = ActivityCenter::new();
+        let old = center.start(ActivityOwner::FileTransfer, ActivitySlot::Primary,
+            ActivityIncarnation::new(1), ActivityOperation::TransferFiles).unwrap();
+        let new = center.start(ActivityOwner::FileTransfer, ActivitySlot::Secondary,
+            ActivityIncarnation::new(2), ActivityOperation::TransferFiles).unwrap();
+        let jobs = [(None, 10), (Some(old.key()), 11), (Some(new.key()), 12)];
+        assert_eq!(super::exact_job_for_key(jobs.into_iter(), new.key()), Some(12));
+        assert_eq!(super::exact_job_for_key(jobs.into_iter().filter(|(_, id)| *id != 12), new.key()), None);
+        assert_eq!(super::exact_job_for_key(jobs.into_iter(), old.key()), Some(11));
+    }
+
+    #[::core::prelude::v1::test]
+    fn expired_navigation_restores_only_the_same_closed_activity() {
+        use super::NavigationReceipt;
+        assert!(super::navigation_still_current(true, NavigationReceipt::Tool, Some(NavigationReceipt::Tool)));
+        assert!(!super::navigation_still_current(false, NavigationReceipt::Tool, Some(NavigationReceipt::Tool)));
+        assert!(!super::navigation_still_current(true, NavigationReceipt::Tool, None));
+        assert!(super::closed_activity_current(false, 7, 7));
+        assert!(!super::closed_activity_current(true, 7, 7));
+        assert!(!super::closed_activity_current(false, 7, 8));
+    }
+
+    #[::core::prelude::v1::test]
     fn action_edges_reject_stale_focus_visibility_and_restart() {
         assert!(super::action_edge_current(3, 3, true, true, true));
         assert!(!super::action_edge_current(3, 4, true, true, true));
@@ -441,7 +609,7 @@ mod tests {
         let diagnostics = super::sanitized_diagnostics(&snapshot);
         assert!(diagnostics.contains("Table utility"));
         assert!(diagnostics.contains("XML toolkit"));
-        assert!(!super::owner_available(ActivityOwner::Screenshot));
+        assert!(super::owner_available(ActivityOwner::Screenshot));
         center.clear_terminal_history();
         let remaining = center.snapshot().rows;
         assert_eq!(remaining.len(), 1);

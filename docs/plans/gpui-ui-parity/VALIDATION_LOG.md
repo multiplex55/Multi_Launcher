@@ -6247,3 +6247,13 @@ Run 1a1b73a6-3ef7-460a-8b16-59cc2ea65989 passed 142/142, 11869 skipped. Build 1m
 Chart Reset Axes sets Auto in the draft including bounds and ticks, preserving references and other options. Normal Apply commits. Cancel preserves existing state. Checked ticket and invalid recovery are covered.
 
 Activity projects all owners with stock filter, resource and sanitized diagnostic labels. Terminal history clearing preserves active work. Clipboard checks native foreground, epoch, visibility and admission. Exact registered cancellation uses the common prompt and modal guard. Deferred navigation checks native root, visibility, key and current closed epoch, retaining Table profile. Supported owners include FileSearch, FolderSize, Table, DuplicateFinder, Hash, Rename, SearchReplace, XML and Macro. Other navigation remains pending. Native and formal acceptance remain pending.
+
+## Search recovery and Activity navigation
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(activity) | test(file_search) | test(ripgrep) | test(file_operations_center) | test(diff_view) | test(screenshot_editor)'`
+
+Run 1886dcbe-93ad-4569-961b-fcd1bb8d395a passed 677/677, 11340 skipped. Build 2m04s, tests 49.183s, exit 0. Log gpui-activity-search-diff-screenshot-verification-message-fix.log. Corrections covered recursive test marker and E0616 DiagnosticsState setter.
+
+File Search offers one-time Locate or Dismiss for exact Ripgrep to Native fallback. Owned picker checks native, mount and diagnostic, resolves selected path and uses fresh disk scoped CAS/ack preserving siblings. Future searches adopt configuration without interrupting current work. Tests use fake and temporary data.
+
+Activity navigates retained mounted Folder Compare, existing Screenshot editor with exact mount focus and no recapture, Hot Folder, Recorder Open, Live Pin, Indexing/OCR launcher focus, and exact Windows transfer job key selection and highlight. Expired deferred navigation restores Activity with guarded epoch, native and visibility. Historical closed Folder Compare reopen awaits retained session lifecycle. Native, visual and formal acceptance remain pending.

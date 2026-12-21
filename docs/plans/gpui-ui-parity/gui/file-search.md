@@ -99,3 +99,5 @@ A backend algorithm test verified all three exact case hits in the selected file
 The [containing directory receipt](../VALIDATION_LOG.md#p104-file-search-open-containing-directory) passed 48/48 focused tests. File, directory and Content rows open the literal parent of the selected path. The checked parent must be a local directory. The child need not still exist.
 
 The exact menu, row, page, mount and returned focus guard the single worker and final association effect. Missing or invalid parents produce scoped feedback. Native paired Explorer verification remains pending.
+
+Ripgrep recovery supports checked one-time Locate or Dismiss without interrupting the current search. [Verification](../VALIDATION_LOG.md#search-recovery-and-activity-navigation)
