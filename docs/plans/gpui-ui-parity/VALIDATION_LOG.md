@@ -5971,3 +5971,13 @@ Run e2eaaffa-659a-4213-90e7-969f23f56472 passed 285/285, 11552 skipped. Build 53
 Schedule Preview supports stock daily and weekly recurrence with default 7, resolved, gap and repeated statuses, selected copy and exact focus, native and source receipts. Calendar preparation creates an unsaved draft at the selected local minute using the current actionable loaded owner, preserving existing editor, details and conflicts. Deferred loading remains pending.
 
 Visual editing supports Shift multiselect, connector, group, ungroup and delete, geometry, fill, border, opacity, text, label, connector route and direction properties, pan, zoom and Fit. Apply and Cancel are explicit. Dirty or composing state blocks rehost. Clean rehost preserves selection and rebinds, with read-only protection before rehost. Manual connector routing, layers, presets, image authoring and full properties remain pending, alongside native, visual and formal acceptance.
+
+## QR clipboard and Downloads Triage
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(qr_generator) | test(qr::) | test(downloads_triage) | test(file_search::actions)'`
+
+Run 1be160f4-4dc4-45cf-95e0-1485474c98e6 passed 82/82, 11758 skipped. Build 1m57s, tests 4.913s, exit 0. Log gpui-qr-downloads-triage-verification-window-app-mut.log. E0308 app and E0596 window modal guard mutability were corrected. Independent reviews cleared corrections.
+
+QR Paste, Copy Text and Copy QR check acquisition and exact preview raster with revocable native, restart, focus and workspace ownership. Stale output and failed paste retain the draft. Fake backend tests cover the paths.
+
+Downloads checks exact ReviewReceipt selection, path, restart and mount for background Open, Reveal and Compare pair results. Pending recycle gates and matching token terminal cleanup are covered. Copy and Move transfer review remain pending. Native, visual and formal acceptance remain pending.

@@ -11,6 +11,25 @@ use std::time::SystemTime;
 use std::collections::BTreeSet;
 use multi_launcher::file_transfer::{MAX_RECYCLE_SELECTION, RecycleReport, recycle_downloads};
 use multi_launcher::batch_rename::ExplicitDirectoryRoot;
+use multi_launcher::file_transfer::{compare_downloads_pair, with_downloads_entry_path};
+
+#[derive(Clone, Copy)]
+enum EntryAction {
+    Open,
+    Reveal,
+    Compare,
+}
+
+fn entry_action_allowed(action: EntryAction, entries: &[EntrySnapshot]) -> bool {
+    match action {
+        EntryAction::Open | EntryAction::Reveal => entries.len() == 1,
+        EntryAction::Compare => entries.len() == 2
+            && entries.iter().all(|entry| entry.metadata().kind == EntryKind::File)
+            && entries[0].identity() != entries[1].identity()
+            && entries[0].metadata().byte_len.is_some()
+            && entries[0].metadata().byte_len == entries[1].metadata().byte_len,
+    }
+}
 
 const PAGE_SIZE: usize = 100;
 const RECYCLE_PAGE_SIZE: usize = 50;
@@ -500,6 +519,96 @@ impl DownloadsTriageView {
         cx.notify();
     }
 
+    fn entry_action(
+        &mut self,
+        receipt: ReviewReceipt,
+        action: EntryAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspect_cancel.is_some() || self.cancellation.is_some() || self.picker.is_some()
+            || self.rename_edit.is_some() || self.recycle_confirmation.is_some()
+            || !self.review_is_current(&receipt, cx.entity_id())
+            || !window.is_window_active() || !inspect_modal_clear(window, cx)
+        { return; }
+        let entries = &receipt.entries;
+        if !entry_action_allowed(action, entries) { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(native) = state.native_window else { return; };
+        let host = window.window_handle();
+        let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
+        let visibility = state.root_visibility.clone();
+        if !state.root_window.is_some_and(|root| root.window_id() == host.window_id())
+            || current_foreground_identity() != Some(native.identity)
+            || !json_utility::native_host_current(&visibility, revision, Some(native), false)
+        { return; }
+        let mount = self.inspect_owner.attach();
+        let cancel = ScanCancellation::new();
+        self.inspect_cancel = Some(cancel.clone());
+        self.inspect_error = None;
+        self.inspect_focus.focus(window, cx);
+        let worker_cancel = cancel.clone();
+        let worker_mount = mount.clone();
+        let admission = self.admission.clone();
+        let worker_visibility = visibility.clone();
+        let entries = receipt.entries.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let current = || !worker_cancel.is_cancelled() && worker_mount.is_current()
+                && !admission.is_fenced()
+                && current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(&worker_visibility, revision, Some(native), false);
+            let result = (|| -> anyhow::Result<String> {
+                anyhow::ensure!(current(), "Selection changed.");
+                match action {
+                    EntryAction::Open | EntryAction::Reveal => {
+                        with_downloads_entry_path(&entries[0], &worker_cancel, |path| {
+                            anyhow::ensure!(current(), "Selection changed.");
+                            match action {
+                                EntryAction::Open => multi_launcher::file_search::actions::open_path(path),
+                                _ => multi_launcher::file_search::actions::reveal_path(path),
+                            }
+                        })?;
+                        Ok("Requested Windows action.".into())
+                    }
+                    EntryAction::Compare => {
+                        let identical = compare_downloads_pair(&entries[0], &entries[1], &worker_cancel)?;
+                        Ok(format!("{} and {} {}.", entries[0].leaf().as_os_str().to_string_lossy(),
+                            entries[1].leaf().as_os_str().to_string_lossy(),
+                            if identical { "are identical" } else { "differ" }))
+                    }
+                }
+            })();
+            result.map_err(|error| error.to_string())
+        });
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let Some(view) = view.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if !mount.is_current() || cancel.is_cancelled() { return; }
+                view.inspect_cancel = None;
+                if !view.review_is_current(&receipt, cx.entity_id()) {
+                    cx.notify();
+                    return;
+                }
+                let host_current = view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.native_window == Some(native)
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                });
+                if host_current && window.is_window_active() && view.inspect_focus.is_focused(window) {
+                    view.inspect_error = Some(result.unwrap_or_else(|error| format!("Downloads action failed: {error}")));
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn retire(&mut self) {
         self.retire_inspect();
         self.recycle_selected.clear();
@@ -665,6 +774,7 @@ impl DownloadsTriageView {
 
     fn review_recycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+            || self.inspect_cancel.is_some()
             || !window.is_window_active() || !inspect_modal_clear(window, cx)
         {
             return;
@@ -1103,8 +1213,24 @@ impl Render for DownloadsTriageView {
             )
             .child(
                 div().flex().flex_wrap().gap_2()
+                    .children([
+                        ("downloads-triage-open", "Open", EntryAction::Open),
+                        ("downloads-triage-reveal", "Reveal", EntryAction::Reveal),
+                        ("downloads-triage-compare", "Compare", EntryAction::Compare),
+                    ].into_iter().map(|(id, label, action)| {
+                        let receipt = review_receipt.clone()
+                            .filter(|receipt| entry_action_allowed(action, &receipt.entries));
+                        Button::new(id).label(label).tab_stop(true)
+                            .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(receipt) = receipt.clone() {
+                                    view.entry_action(receipt, action, window, cx);
+                                }
+                            }))
+                    }))
                     .child(Button::new("downloads-triage-recycle").label(format!("Recycle selected ({})…", self.recycle_selected.len())).tab_stop(true)
                         .disabled(self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
+                            || self.inspect_cancel.is_some()
                             || recycle_page_count(self.recycle_selected.len()).is_none())
                         .on_click(cx.listener(|view, _, window, cx| view.review_recycle(window, cx))))
                     .child(Button::new("downloads-triage-reviewed").label("Mark reviewed").tab_stop(true)
@@ -1477,6 +1603,33 @@ mod tests {
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
 
     #[test]
+    fn downloads_entry_actions_require_distinct_equal_length_files_for_compare() {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.txt");
+        let second = directory.path().join("second.txt");
+        let longer = directory.path().join("longer.txt");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::write(&second, b"abc").unwrap();
+        std::fs::write(&longer, b"longer").unwrap();
+        let cancel = ScanCancellation::new();
+        let capture = |path: &std::path::Path| multi_launcher::file_transfer::inspect_source(path, &cancel).unwrap();
+        let a = capture(&first);
+        let b = capture(&second);
+        let c = capture(&longer);
+        assert!(entry_action_allowed(EntryAction::Open, std::slice::from_ref(&a)));
+        assert!(!entry_action_allowed(EntryAction::Reveal, &[]));
+        assert!(!entry_action_allowed(EntryAction::Compare, &[a.clone(), a.clone()]));
+        assert!(!entry_action_allowed(EntryAction::Compare, &[a.clone(), c]));
+        assert!(entry_action_allowed(EntryAction::Compare, &[a.clone(), b.clone()]));
+        assert!(compare_downloads_pair(&a, &b, &cancel).unwrap());
+        std::fs::write(&second, b"changed").unwrap();
+        assert!(compare_downloads_pair(&a, &b, &cancel).is_err());
+        std::fs::remove_file(&first).unwrap();
+        assert!(with_downloads_entry_path(&a, &cancel, |_| Ok(())).is_err());
+    }
+
+    #[test]
     fn downloads_recycle_confirmation_pages_respect_selection_limit() {
         use super::recycle_page_count;
         assert_eq!(recycle_page_count(0), None);
@@ -1558,6 +1711,15 @@ mod tests {
             view.generation = 1;
             view.scan = Some(Arc::new(scan));
             view.select_row(index, 1, cx);
+            let pending = ScanCancellation::new();
+            view.inspect_cancel = Some(pending.clone());
+            let revision = view.selection_revision;
+            view.review_recycle(window, cx);
+            assert!(view.recycle_confirmation.is_none());
+            assert_eq!(view.selection_revision, revision);
+            assert!(!pending.is_cancelled());
+            view.retire_inspect();
+            assert!(pending.is_cancelled());
             view.toggle_recycle(other, 1, cx);
             let review = view.review_receipt(cx.entity_id()).expect("batch review receipt");
             assert_eq!(review.entries.len(), 2);

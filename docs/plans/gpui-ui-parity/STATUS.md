@@ -528,3 +528,7 @@ Date modes retain typed anchors and frozen now across remount. Visual diagram au
 ## G16/G17 schedule preparation and advanced visual editing
 
 Schedule Preview and checked Calendar draft preparation are implemented. Advanced Visual editing adds multiselection, grouping, properties and viewport controls. Deferred Calendar loading, manual routing, layers, presets and images remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)
+
+## G18/G11 QR clipboard and Downloads Triage
+
+QR clipboard actions and Downloads Triage Open, Reveal and Compare have checked source paths. Transfer review remains pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#qr-clipboard-and-downloads-triage)

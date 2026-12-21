@@ -18,6 +18,9 @@ use std::{
     },
 };
 
+#[path = "qr_generator/clipboard.rs"]
+mod clipboard;
+
 pub(super) const TITLE: &str = "QR Generator";
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 620.0,
@@ -63,6 +66,7 @@ enum QrPreviewOutput {
 
 struct QrPreviewSnapshot {
     key: QrRenderKey,
+    source: String,
     metadata: QrPayloadMetadata,
     output: QrPreviewOutput,
 }
@@ -179,6 +183,7 @@ impl QrPreviewCache {
         };
         self.snapshot = Some(QrPreviewSnapshot {
             key,
+            source: source.to_owned(),
             metadata,
             output,
         });
@@ -302,6 +307,10 @@ enum QrFeedback {
     Saved,
     SavePath,
     SaveFailed,
+    Pasted,
+    CopiedText,
+    CopiedQr,
+    ClipboardFailed,
 }
 
 impl QrFeedback {
@@ -310,6 +319,10 @@ impl QrFeedback {
             Self::Saved => "Saved QR PNG",
             Self::SavePath => "Choose a filename ending in .png.",
             Self::SaveFailed => "Could not save QR PNG. Check the destination and try again.",
+            Self::Pasted => "Pasted clipboard text",
+            Self::CopiedText => "Copied text to clipboard",
+            Self::CopiedQr => "Copied QR image to clipboard",
+            Self::ClipboardFailed => "Clipboard operation failed. Try again.",
         }
     }
 }
@@ -324,6 +337,10 @@ pub(super) struct QrGeneratorView {
     revision: u64,
     next_save_sequence: u64,
     pending_save: Option<QrPngSaveReceipt>,
+    clipboard_operation: Option<Arc<AtomicBool>>,
+    clipboard_focus_guard: Option<Subscription>,
+    clipboard_activation_guard: Option<Subscription>,
+    clipboard_workspace_guard: Option<Subscription>,
     editor: Entity<TextareaState>,
     _editor_subscription: Subscription,
     preview: QrPreviewCache,
@@ -364,6 +381,10 @@ impl QrGeneratorView {
             revision: 1,
             next_save_sequence: 0,
             pending_save: None,
+            clipboard_operation: None,
+            clipboard_focus_guard: None,
+            clipboard_activation_guard: None,
+            clipboard_workspace_guard: None,
             editor,
             _editor_subscription: editor_subscription,
             preview: QrPreviewCache {
@@ -514,6 +535,12 @@ impl QrGeneratorView {
     }
 
     fn revoke_save(&mut self) {
+        if let Some(operation) = self.clipboard_operation.take() {
+            operation.store(false, Ordering::Release);
+        }
+        self.clipboard_focus_guard = None;
+        self.clipboard_activation_guard = None;
+        self.clipboard_workspace_guard = None;
         if let Some(receipt) = self.pending_save.take() {
             receipt.revoke();
         }
@@ -648,20 +675,20 @@ impl Render for QrGeneratorView {
                         Button::new("qr-generator-paste")
                             .small()
                             .label("Paste")
-                            .disabled(true),
+                            .disabled(self.clipboard_operation.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.start_clipboard(mount, clipboard::Action::Paste, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("qr-generator-copy-text")
                             .small()
                             .label("Copy Text")
-                            .disabled(true),
+                            .disabled(self.clipboard_operation.is_some() || metadata.character_count == 0)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.start_clipboard(mount, clipboard::Action::CopyText, window, cx);
+                            })),
                     ),
-            )
-            .child(
-                Label::new("Paste and clipboard copy are disabled in this GPUI host.")
-                    .w_full()
-                    .min_w(px(0.0))
-                    .whitespace_normal(),
             )
             .child(Label::new(format!(
                 "{} characters · {} UTF-8 bytes",
@@ -729,7 +756,10 @@ impl Render for QrGeneratorView {
                     .child(
                         Button::new("qr-generator-copy-qr")
                             .label("Copy QR")
-                            .disabled(true),
+                            .disabled(status != QrPreviewStatus::Ready || self.clipboard_operation.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.start_clipboard(mount, clipboard::Action::CopyQr, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("qr-generator-save-png")
