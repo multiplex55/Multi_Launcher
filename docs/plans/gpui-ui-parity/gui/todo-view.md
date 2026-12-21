@@ -18,3 +18,5 @@ The normal Search route now mounts the same retained Todo View as a fixed-size a
 ### Exact Note-origin editing and dirty transfer
 
 The same task draft opened from the rendered Note link. A Windows pointer drag changed Priority to 43, and the attached → native → attached round trip preserved the value. Cancel returned the canonical task to Priority 1. The native Note link also opened the exact task in a separate native Todo window. The Todo JSON matched the fixture after shutdown. [Windows evidence](../evidence/visual/note-editor/README.md#corrected-find-and-repeated-todo-transfer)
+
+Clear Completed uses inline confirmation with exact snapshot and owner checks. [Verification](../VALIDATION_LOG.md#todo-clearing-and-markdown-links)

@@ -469,7 +469,7 @@ fn escaped_fence_fallback(source: &str, range: Range<usize>, message: &str) -> S
     )
 }
 
-pub(crate) fn safe_link_destination(destination: &str) -> Option<String> {
+pub fn safe_link_destination(destination: &str) -> Option<String> {
     if destination.is_empty()
         || destination.len() > 8192
         || destination

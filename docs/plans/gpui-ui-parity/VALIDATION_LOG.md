@@ -6031,3 +6031,13 @@ Run 9a6f03b8-5a33-4c8b-afe7-89ca41d6ea5d passed 280/280, 11593 skipped. Build 16
 Radial tooltip supports Inherit/Clear/Set and icon Inherit/Clear. External, search path, resource and managed picker sources bind the same cell with atomic provenance and undo. Legacy LivePreview has no stock or GPUI production caller. Isolated native and embedded previews remain available.
 
 Process search shares SystemDataRuntime and same-handle native FILETIME/name capture. Ordinary and gesture activation check exact first terminal row, PID birth and HWND, native, turn, membership, capability, focus, modal and restart authority, with expected foreground handoff. Unknown birth and Kill remain unpublishable. Processes picker async ownership remains open. Native, visual and formal acceptance remain pending.
+
+## Todo clearing and Markdown links
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(todo_view) | test(clear_completed) | test(todo::checked) | test(markdown_studio) | test(notes_markdown::html)'`
+
+Run 33e9a8ae-75a5-4aae-9e26-3419c8aaffdf passed 116/116, 11763 skipped. Build 6m05s, tests 7.580s, exit 0. Log gpui-todo-markdown-studio-verification.log. Review corrections cleared.
+
+Todo inline confirmation and cancellation use the full unfiltered completed snapshot, exact owner, mount and membership epoch. Checked asynchronous clearing preserves incomplete items. Stale files cancel without writing. Escape, rehost and close retire the confirmation.
+
+Markdown explicitly opens safe HTTP, HTTPS and mailto links through the shared validator. Exact rendered input, document, mount, native focus and owner, and dialog or prompt lease guard the background opener. Relative paths remain unexpanded and rendering never opens links. Native, visual and formal acceptance remain pending.

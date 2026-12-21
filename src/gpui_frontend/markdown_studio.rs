@@ -17,6 +17,7 @@ mod authoring;
 mod export;
 pub(super) mod fence;
 mod floating;
+mod links;
 mod outline;
 mod preview_work;
 pub(super) use floating::{
@@ -88,6 +89,7 @@ pub(super) struct Studio {
     document_epoch: u64,
     source: Entity<TextareaState>,
     preview: Entity<TextViewState>,
+    link_revision: Arc<AtomicU64>,
     preview_images: Arc<preview_work::Images>,
     preview_fences: Option<Arc<multi_launcher::notes_markdown::MarkdownPreview>>,
     preview_work: preview_work::Queue,
@@ -146,6 +148,7 @@ impl Studio {
             outline_expanded: false,
             outline_scroll: ScrollHandle::new(),
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
+            link_revision: Arc::new(AtomicU64::new(0)),
             preview_images: Arc::default(),
             preview_fences: None,
             preview_work: preview_work::Queue::default(),
@@ -170,6 +173,7 @@ impl Studio {
             if matches!(event, InputEvent::Change)
                 && source.entity_id() == studio.source.entity_id()
             {
+                studio.link_revision.fetch_add(1, Ordering::AcqRel);
                 studio.sync_source(cx);
             }
         })
@@ -817,6 +821,7 @@ impl Studio {
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
         let Some(document) = &self.document else {
             return;
         };
@@ -1142,6 +1147,7 @@ impl Studio {
         if !self.sync_source(cx) {
             return;
         }
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
         let Some(document) = &mut self.document else {
             return;
         };
@@ -1205,6 +1211,7 @@ impl Studio {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
         self.invalidate_print_parent(cx);
         let Some(mut document) = self.document.take() else {
             return;
@@ -1504,6 +1511,7 @@ impl Render for Studio {
                         .on_click(cx.listener(move |studio, _, window, cx| {
                             if studio.input_owner_current(window, cx) {
                                 studio.sync_source(cx);
+                                studio.link_revision.fetch_add(1, Ordering::AcqRel);
                                 studio.mode = mode;
                                 studio.focus_host(window, cx);
                                 cx.notify();
@@ -1694,6 +1702,8 @@ impl Render for Studio {
                 panes.child(source)
             })
             .when(self.mode != ViewMode::Edit, |panes| {
+                let link_receipt = self.preview_link_receipt(cx);
+                let link_owner = cx.entity().downgrade();
                 panes.child(
                     div()
                         .id("studio-preview-pane")
@@ -1740,7 +1750,20 @@ impl Render for Studio {
                                         })
                                         .markdown_extensions(
                                             MarkdownExtensions::default().raw_html(false),
-                                        ),
+                                        )
+                                        .on_link_click(move |href, event, window, cx| {
+                                            let allowed = match event {
+                                                ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
+                                                ClickEvent::Keyboard(_) => true,
+                                                ClickEvent::Touch(click) => !click.long_press,
+                                            };
+                                            if allowed && let Some(receipt) = &link_receipt {
+                                                let href = href.to_string();
+                                                let _ = link_owner.update(cx, |studio, cx| {
+                                                    studio.open_preview_link(receipt, &href, window, cx);
+                                                });
+                                            }
+                                        }),
                                 ),
                         ),
                 )

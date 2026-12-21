@@ -155,6 +155,11 @@ pub(super) fn todo_search_rows_for_snapshot(
 
 enum TodoWrite {
     Toggle(CheckedTodoReceipt),
+    ClearCompleted {
+        snapshot: Arc<CheckedTodoSnapshot>,
+        reviewed: Vec<TodoEntry>,
+        membership: Arc<dyn Fn() -> bool + Send + Sync>,
+    },
     Edit {
         basis: CheckedTodoEditBasis,
         desired: CheckedTodoEdit,
@@ -166,6 +171,32 @@ enum TodoWrite {
         target: multi_launcher::plugins::note::NoteLinkMenuTarget,
         notes_version: u64,
     },
+}
+
+#[derive(Clone)]
+struct TodoClearReview {
+    owner: Arc<CheckedTodoOwner>,
+    snapshot: Arc<CheckedTodoSnapshot>,
+    reviewed: Vec<TodoEntry>,
+    mount: utility_mount::MountReceipt,
+    membership: Arc<dyn Fn() -> bool + Send + Sync>,
+    token: Arc<()>,
+}
+
+impl TodoClearReview {
+    fn new(owner: Arc<CheckedTodoOwner>, snapshot: Arc<CheckedTodoSnapshot>, mount: utility_mount::MountReceipt, membership: Arc<dyn Fn() -> bool + Send + Sync>) -> Option<Self> {
+        if !membership() || !snapshot.actionable || !Arc::ptr_eq(&snapshot, &owner.snapshot()) {
+            return None;
+        }
+        let reviewed: Vec<_> = snapshot.entries.iter().filter(|entry| entry.done).cloned().collect();
+        (!reviewed.is_empty()).then_some(Self { owner, snapshot, reviewed, mount, membership, token: Arc::new(()) })
+    }
+
+    fn current(&self, owner: &Arc<CheckedTodoOwner>, mount: &utility_mount::MountReceipt) -> bool {
+        (self.membership)() && self.mount.is_current() && self.mount.matches(mount)
+            && Arc::ptr_eq(&self.owner, owner)
+            && Arc::ptr_eq(&self.snapshot, &owner.snapshot())
+    }
 }
 
 struct PreparedTodoEditors {
@@ -247,6 +278,7 @@ pub(super) struct TodoView {
     note_picker: Option<TodoNotePicker>,
     linked_note_catalog: Option<(Arc<CheckedTodoSnapshot>, Arc<NoteCatalog>)>,
     priority_drag: Option<TodoPriorityDrag>,
+    clear_review: Option<TodoClearReview>,
     pub(super) busy: bool,
     pub(super) feedback: Option<String>,
     pub(super) geometry_error: Option<String>,
@@ -308,6 +340,7 @@ impl TodoView {
             note_picker: None,
             linked_note_catalog: None,
             priority_drag: None,
+            clear_review: None,
             busy: false,
             feedback: None,
             geometry_error: None,
@@ -402,6 +435,7 @@ impl TodoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_review = None;
         self.mount = self.mount_owner.attach();
         self.host = host;
         self.native = native;
@@ -463,6 +497,7 @@ impl TodoView {
         self.note_reveal = None;
         self.note_picker = None;
         self.priority_drag = None;
+        self.clear_review = None;
         self.focus_guard = None;
         self.activation_guard = None;
     }
@@ -552,7 +587,13 @@ impl TodoView {
             return false;
         }
         if !held {
-            self.close(window, cx);
+            if self.clear_review.is_some() && !self.busy {
+                self.clear_review = None;
+                self.feedback = None;
+                cx.notify();
+            } else {
+                self.close(window, cx);
+            }
         }
         true
     }
@@ -1074,6 +1115,46 @@ impl TodoView {
         self.start_checked_write(owner, TodoWrite::Toggle(receipt), window, cx);
     }
 
+    fn begin_clear_completed(
+        &mut self, owner: Arc<CheckedTodoOwner>, snapshot: Arc<CheckedTodoSnapshot>,
+        mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.host_close_blocked() || self.clear_review.is_some() || !self.current(window, cx)
+            || !mount.is_current() || !mount.matches(&self.mount)
+            || !self.owner.lock().ok().and_then(|slot| slot.clone()).is_some_and(|state| {
+                state.is_ok_and(|current| Arc::ptr_eq(&current, &owner))
+            })
+        { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let membership = root.read(cx).todo_membership_guard();
+        self.clear_review = TodoClearReview::new(owner, snapshot, mount.clone(), membership);
+        self.feedback = self.clear_review.is_none().then(|| "Completed Todos cannot be safely cleared; refresh the list.".into());
+        cx.notify();
+    }
+
+    fn finish_clear_completed(
+        &mut self, review: &TodoClearReview, confirm: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.current(window, cx) || !review.mount.is_current()
+            || !review.mount.matches(&self.mount)
+            || !self.clear_review.as_ref().is_some_and(|active| Arc::ptr_eq(&active.token, &review.token))
+        { return; }
+        self.clear_review = None;
+        self.feedback = None;
+        if confirm {
+            let owner = self.owner.lock().ok().and_then(|slot| slot.clone()).and_then(Result::ok);
+            let Some(owner) = owner.filter(|owner| review.current(owner, &self.mount)) else {
+                self.feedback = Some("Completed Todos changed; review them again.".into());
+                cx.notify();
+                return;
+            };
+            self.start_checked_write(owner, TodoWrite::ClearCompleted {
+                snapshot: review.snapshot.clone(), reviewed: review.reviewed.clone(), membership: review.membership.clone(),
+            }, window, cx);
+        }
+        cx.notify();
+    }
+
     fn start_checked_write(
         &mut self,
         owner: Arc<CheckedTodoOwner>,
@@ -1083,7 +1164,11 @@ impl TodoView {
     ) {
         let draft_revision = match &write {
             TodoWrite::Edit { revision, .. } => Some(*revision),
-            TodoWrite::Toggle(_) | TodoWrite::LinkNote { .. } => None,
+            TodoWrite::Toggle(_) | TodoWrite::LinkNote { .. } | TodoWrite::ClearCompleted { .. } => None,
+        };
+        let cleared_count = match &write {
+            TodoWrite::ClearCompleted { reviewed, .. } => Some(reviewed.len()),
+            _ => None,
         };
         let Some(native) = self.native else {
             return;
@@ -1130,6 +1215,9 @@ impl TodoView {
             };
             let outcome = match write {
                 TodoWrite::Toggle(receipt) => owner.toggle(&receipt, current),
+                TodoWrite::ClearCompleted { snapshot, reviewed, membership } => {
+                    owner.clear_completed_checked(&snapshot, &reviewed, || current() && membership())
+                }
                 TodoWrite::Edit { basis, desired, .. } => owner.edit(&basis, &desired, current),
                 TodoWrite::LinkNote { snapshot, id, target, notes_version } => {
                     let same_row = || current() && Arc::ptr_eq(&owner.snapshot(), &snapshot);
@@ -1161,7 +1249,11 @@ impl TodoView {
                                 view.clear_draft();
                                 view.feedback = None;
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                if let Some(count) = cleared_count {
+                                    view.feedback = Some(format!("Cleared {count} completed Todo(s)."));
+                                }
+                            }
                         }
                         cx.notify();
                         return true;
@@ -1384,6 +1476,39 @@ impl Render for TodoView {
             None => return panel.child(Label::new("Loading Todos…")).child(footer),
         };
         let snapshot = owner.snapshot();
+        let clear_mount = self.mount.clone();
+        let clear_owner = owner.clone();
+        let clear_snapshot = snapshot.clone();
+        let can_clear = snapshot.actionable && snapshot.entries.iter().any(|entry| entry.done);
+        panel = panel.child(
+            div().flex().items_center().gap_1().child(
+                Button::new("todo-clear-completed")
+                    .label("Clear Completed")
+                    .small()
+                    .danger()
+                    .disabled(blocked || !can_clear || self.clear_review.is_some())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.begin_clear_completed(clear_owner.clone(), clear_snapshot.clone(), &clear_mount, window, cx);
+                    })),
+            ),
+        );
+        if let Some(review) = self.clear_review.clone() {
+            let confirm = review.clone();
+            panel = panel.child(
+                div().flex().items_center().gap_1()
+                    .child(Label::new("Clear completed todos?"))
+                    .child(Button::new("todo-clear-confirm").label("Confirm").small().danger()
+                        .disabled(blocked)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear_completed(&confirm, true, window, cx);
+                        })))
+                    .child(Button::new("todo-clear-cancel").label("Cancel").small()
+                        .disabled(blocked)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear_completed(&review, false, window, cx);
+                        }))),
+            );
+        }
         let linked_notes = self.linked_notes_for(&snapshot);
         let filter = self.filter.read(cx).value();
         let sort = self.sort;
@@ -1572,6 +1697,56 @@ mod tests {
     use gpui_kit::{Bounds, point, px, size};
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    fn clear_completed_reviews_full_snapshot_and_cancel_does_not_write() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::plugins::todo::{TODO_FILE, sorted_todo_indices, TodoSortMode};
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let bytes = br#"[{"id":"a","text":"Visible","done":true},{"id":"b","text":"Hidden","done":true},{"id":"c","text":"Keep","done":false}]"#;
+        std::fs::write(&path, bytes).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let snapshot = owner.snapshot();
+        let mount_owner = super::utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
+        let review = super::TodoClearReview::new(owner.clone(), snapshot.clone(), mount.clone(), Arc::new(|| true)).unwrap();
+        assert_eq!(sorted_todo_indices(&snapshot.entries, "Visible", TodoSortMode::Priority).len(), 1);
+        assert_eq!(review.reviewed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(review.current(&owner, &mount));
+        drop(review);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), bytes.as_slice());
+        let review = super::TodoClearReview::new(owner.clone(), snapshot.clone(), mount.clone(), Arc::new(|| true)).unwrap();
+        let cleared = owner.clear_completed_checked(&snapshot, &review.reviewed, || true).unwrap();
+        assert_eq!(cleared.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c"]);
+        assert!(!review.current(&owner, &mount));
+        owner.shutdown();
+    }
+
+    #[test]
+    fn clear_completed_rejects_retired_mount_membership_and_changed_file() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::plugins::todo::TODO_FILE;
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join(TODO_FILE);
+        std::fs::write(&path, br#"[{"id":"a","text":"Done","done":true}]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let snapshot = owner.snapshot();
+        let mount_owner = super::utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
+        let review = super::TodoClearReview::new(owner.clone(), snapshot.clone(), mount.clone(), Arc::new(|| false));
+        assert!(review.is_none());
+        let review = super::TodoClearReview::new(owner.clone(), snapshot.clone(), mount.clone(), Arc::new(|| true)).unwrap();
+        mount_owner.retire();
+        assert!(!review.current(&owner, &mount));
+        let changed = br#"[{"id":"a","text":"Changed","done":true}]"#;
+        std::fs::write(&path, changed).unwrap();
+        assert!(owner.clear_completed_checked(&snapshot, &review.reviewed, || true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), changed.as_slice());
+        owner.shutdown();
+    }
 
     #[test]
     fn todo_membership_transition_revokes_retained_effects() {

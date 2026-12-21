@@ -21,3 +21,5 @@ Select `markdown_studio_has_one_exact_typed_route`, `markdown_studio_query_enter
 5. Connect the exact Mermaid fence to a functioning GPUI Diagram Studio, which is a dependency of the round-trip. Require an accepted Diagram origin and exact Studio document, host and draft on return. Replace only the reviewed fence in one history step.
 
 Keep the Studio editor and publication work sequential because they share document and host ownership. Validate the exact typed entry, dirty cancellation, preservation across presentation changes, and current-frame Export / Print handoff. Then replay the representative authoring and publication paths against egui on a paired Windows candidate. [Export / Print](markdown-print.md) · [Windowing contract](../DAILY_DRIVER_WINDOWING.md)
+
+Explicit safe link activation checks rendered document and native ownership through background dispatch. [Verification](../VALIDATION_LOG.md#todo-clearing-and-markdown-links)

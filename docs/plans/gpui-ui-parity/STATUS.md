@@ -552,3 +552,7 @@ Password policy, reveal and protected copy use checked ownership. Diagram Visual
 ## G20/G21 radial cell media and process search
 
 Radial cell media and checked process search use shared source ownership. Process picker async ownership and legacy LivePreview remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#radial-cell-media-and-process-search)
+
+## G13/G14 Todo clearing and Markdown links
+
+Todo Clear Completed uses checked asynchronous confirmation. Markdown Studio supports explicit safe link activation. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#todo-clearing-and-markdown-links)
