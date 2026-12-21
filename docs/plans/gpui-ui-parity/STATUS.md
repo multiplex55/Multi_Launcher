@@ -556,3 +556,7 @@ Radial cell media and checked process search use shared source ownership. Proces
 ## G13/G14 Todo clearing and Markdown links
 
 Todo Clear Completed uses checked asynchronous confirmation. Markdown Studio supports explicit safe link activation. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#todo-clearing-and-markdown-links)
+
+## G15/G12 Programmer Inspector and Note Graph
+
+Programmer Inspector supports checked result inspection and editing. Note Graph supports attached View and checked note navigation. Full inspector controls, independent hosts and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#programmer-inspector-and-note-graph)

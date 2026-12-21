@@ -147,6 +147,7 @@ mod todo_view;
 mod todo_quick_add;
 mod todo_quick_add_list;
 mod calendar_view;
+mod note_graph;
 mod calendar_results;
 mod dashboard;
 mod dashboard_editor;
@@ -485,6 +486,7 @@ fn notes_provider_row_is_current(
     }
     let effective = multi_launcher::common::query::split_action_filters(query).0;
     quick_notes::current_provider(query, action, enabled, capabilities)
+        || note_graph::current_provider(query, action, enabled, capabilities)
         || unused_note_assets::current_provider(query, action, enabled, capabilities)
         || providers.note_query_row(&effective, action, true)
         || providers.note_source(&effective, action).is_some()
@@ -943,6 +945,7 @@ impl LauncherSearchCatalog {
                 let duplicate_result = provider == "duplicate_finder" && duplicate_finder::current_provider(raw_query, &action, None, None);
                 let zip_result = zip_provider_is_current(&provider, raw_query, &action, None, None);
                 let quick_notes_result = provider == "notes" && (quick_notes::current_provider(raw_query, &action, None, None)
+                    || note_graph::current_provider(raw_query, &action, None, None)
                     || unused_note_assets::current_provider(raw_query, &action, None, None)
                     || relationship.map_or_else(|| self.providers.note_query_row(&note_effective, &action, self.note_settings.templates_enabled),
                         |projection| projection.query_row(&action)));
@@ -3403,6 +3406,8 @@ struct RootWindow {
     todo_owner: search_providers::TodoOwnerSlot,
     todo_wake: Arc<HashWakeSignal>,
     calendar_view: Option<Entity<calendar_view::CalendarView>>,
+    note_graph_view: Option<Entity<note_graph::View>>,
+    note_graph_settings: multi_launcher::settings::NoteGraphSettings,
     calendar_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, String>>>>,
     calendar_wake: Arc<HashWakeSignal>,
     calendar_results: calendar_results::Owner,
@@ -11383,6 +11388,7 @@ impl RootWindow {
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
         self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(view) = &self.note_graph_view { view.update(cx, |view, _| view.shutdown()); }
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
         self.retire_search_jump_mode();
@@ -15425,6 +15431,8 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notes") {
             if quick_notes::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_quick_notes(window, cx);
+            } else if note_graph::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_note_graph(result.action.args.as_deref(), window, cx);
             } else if result.action.action.starts_with("query:todo links id:") {
                 self.start_mention_handoff(generation, index, search_command_epoch, query, result.action, source, origin, window, cx);
             } else if self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
@@ -18770,6 +18778,7 @@ impl RootWindow {
         }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+        if let Some(view) = &self.note_graph_view { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -20243,6 +20252,9 @@ impl Render for RootWindow {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
+            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
+        }
+        if let Some(view) = self.note_graph_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
         // ScrollHandle bounds update during prepaint. Re-render either tool
@@ -23061,6 +23073,7 @@ pub(crate) fn run_foundation_window(
         .and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     let table_resources = startup_settings.table_utility_resources;
     let generator_preferences = startup_settings.password_generator.clone();
+    let note_graph_settings = startup_settings.note_graph.clone();
     let screenshot_editor_enabled_for_root = startup_settings.screenshot_use_editor;
     let screenshot_output_dir_for_root = startup_settings
         .screenshot_dir
@@ -23480,6 +23493,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_settings_native_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+                    if let Some(view) = &root.note_graph_view { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -23926,6 +23940,8 @@ pub(crate) fn run_foundation_window(
                 todo_owner: todo_slot_for_root.clone(),
                 todo_wake: todo_wake_for_root.clone(),
                 calendar_view: None,
+                note_graph_view: None,
+                note_graph_settings: note_graph_settings.clone(),
                 calendar_owner: calendar_slot_for_root.clone(),
                 calendar_wake: calendar_wake_for_root.clone(),
                 calendar_results: calendar_results::Owner::default(),

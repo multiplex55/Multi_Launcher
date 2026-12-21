@@ -314,7 +314,7 @@ fn installed_note_root_query(row: &Action) -> bool {
             "query:note search " | "query:note list" | "query:note backlinks " | "query:note mentions " | "query:note templates" |
             "query:note template list" | "query:note new " | "query:note add " |
             "query:note create " | "query:note alias " | "query:note aliases" |
-            "query:note open " | "query:note today" | "query:note rm ")
+            "query:note open " | "query:note today" | "query:note rm " | "query:note graph")
             || note_reload_action_is_stock(row))
 }
 
@@ -550,6 +550,9 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
         if let Ok(mut slot) = self.projected.lock() { *slot = None; }
         if let Ok(mut slot) = self.note_queries_projected.lock() { *slot = None; }
         if let Some(action) = super::unused_note_assets::action(query) {
+            return vec![action];
+        }
+        if let Some(action) = super::note_graph::query_action(query) {
             return vec![action];
         }
         if bare_notes_query(query) {
@@ -2018,7 +2021,7 @@ mod tests {
         let notes = &providers.quick_notes as &dyn Plugin;
         let mut results = LauncherSearchResults::default();
         let expected = [
-            "note:dialog", "query:note search ", "query:note list", "query:note backlinks ", "query:note mentions ", "query:note templates", "query:note new ",
+            "note:dialog", "query:note search ", "query:note list", "query:note graph", "query:note backlinks ", "query:note mentions ", "query:note templates", "query:note new ",
             "query:note add ", "query:note open ", "query:note today", "query:note rm ", "note:reload",
             "note:unused_assets",
         ];
@@ -2089,7 +2092,8 @@ mod tests {
         assert!(root_reload_position > root.iter().position(|row| row.action == "query:note rm ").unwrap());
         assert!(root_reload_position < root.iter().position(|row| row.action == "note:unused_assets").unwrap());
         assert!(reload.args.is_none());
-        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note links" | "note link" | "note graph")));
+        assert!(!commands.iter().any(|row| matches!(row.label.as_str(), "note links" | "note link")));
+        assert!(commands.iter().any(|row| row.label == "note graph" && row.action == "query:note graph"));
         assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
         let denied = HashMap::from([("notes".to_owned(), Vec::new())]);
         assert!(providers.cached_commands_for_search(Some(&enabled), Some(&denied)).is_empty());
@@ -2479,10 +2483,11 @@ mod tests {
         let provider = super::QuickNotesBare::default();
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(multi_launcher::plugins::note::NotePlugin::new()));
         let root = provider.search("notes");
-        assert_eq!(root[3].action, "query:note backlinks ");
-        assert_eq!(root[4].action, "query:note mentions ");
-        assert_eq!(root[5].action, "query:note templates");
-        assert_eq!(root[6].action, "query:note new ");
+        assert_eq!(root[3].action, "query:note graph");
+        assert_eq!(root[4].action, "query:note backlinks ");
+        assert_eq!(root[5].action, "query:note mentions ");
+        assert_eq!(root[6].action, "query:note templates");
+        assert_eq!(root[7].action, "query:note new ");
         let rows = provider.search("note search needle");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "note:open:alpha");

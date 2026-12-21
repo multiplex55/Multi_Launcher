@@ -6041,3 +6041,13 @@ Run 33e9a8ae-75a5-4aae-9e26-3419c8aaffdf passed 116/116, 11763 skipped. Build 6m
 Todo inline confirmation and cancellation use the full unfiltered completed snapshot, exact owner, mount and membership epoch. Checked asynchronous clearing preserves incomplete items. Stale files cancel without writing. Escape, rehost and close retire the confirmation.
 
 Markdown explicitly opens safe HTTP, HTTPS and mailto links through the shared validator. Exact rendered input, document, mount, native focus and owner, and dialog or prompt lease guard the background opener. Relative paths remain unexpanded and rendering never opens links. Native, visual and formal acceptance remain pending.
+
+## Programmer Inspector and Note Graph
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(calculation_pad_inspector) | test(calculation_pad::inspector) | test(calculation_pad_host) | test(note_graph) | test(note_editor) | test(search_providers)'`
+
+Run 17ca13cc-ec1d-469e-9f05-a2267995644b passed 199/199, 11688 skipped. Build 31.63s, tests 11.274s, exit 0. Log gpui-programmer-inspector-note-graph-verification-graph-fixtures.log. Initial 197/199 fixtures omitted stock graph guidance row index 3. Exact expectations were migrated and review corrections cleared.
+
+Inspector Tools and integer-result Inspect Bits share width, toggles, NOT, shift, rotate and format. Dirty candidates persist locally until explicit refresh. Copy and insert check source mutation, caret, fold, focus, recovery and undo. Typed entry, arbitrary counts, annotations, field operations and full independent host and preferences remain pending.
+
+Note Graph preserves typed raw/JSON query and guidance order. Attached View shares engine, canvas, search, selection, pin, pan and zoom, global/local depth, tags and Details. Open checks exact current note version and mount. Close is deferred and exact. Settings are scoped. Full tuning controls, independent popout, native, visual and formal acceptance remain pending.

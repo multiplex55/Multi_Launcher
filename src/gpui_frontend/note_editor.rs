@@ -202,6 +202,9 @@ pub(super) enum OpenOrigin {
     PinnedDashboard {
         source: super::dashboard::PinnedResultOrigin,
     },
+    Graph {
+        source: super::note_graph::OpenReceipt,
+    },
 }
 
 #[derive(Clone)]
@@ -7016,7 +7019,7 @@ impl RootWindow {
                             })
                     })
             }
-            OpenOrigin::Dashboard { .. } | OpenOrigin::PinnedDashboard { .. } => true,
+            OpenOrigin::Dashboard { .. } | OpenOrigin::PinnedDashboard { .. } | OpenOrigin::Graph { .. } => true,
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
             | OpenOrigin::QuickNative { .. } => {
@@ -7426,6 +7429,9 @@ impl RootWindow {
             || matches!(&origin, OpenOrigin::PinnedDashboard { source }
                 if !source.current(self, window, cx)
                     || !source.note_source().is_some_and(|(current, note)| current == version && *note == expected))
+            || matches!(&origin, OpenOrigin::Graph { source }
+                if !source.current(self, window, cx)
+                    || !source.note_source(cx).is_some_and(|(current, note)| current == version && note == expected))
         {
             return;
         }
@@ -7550,6 +7556,8 @@ impl RootWindow {
                         ),
                         OpenOrigin::PinnedDashboard { source } => source.current(root, window, cx)
                             && source.note_source().is_some_and(|(current, note)| current == version && *note == expected),
+                        OpenOrigin::Graph { source } => source.current(root, window, cx)
+                            && source.note_source(cx).is_some_and(|(current, note)| current == version && note == expected),
                     };
                     if !origin_current {
                         return;

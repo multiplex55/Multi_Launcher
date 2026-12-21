@@ -34,6 +34,8 @@ mod recovery;
 pub(super) mod reference;
 #[path = "calculation_pad_programmer.rs"]
 mod programmer;
+#[path = "calculation_pad_inspector.rs"]
+mod inspector;
 #[path = "calculation_pad_watches.rs"]
 mod watches;
 use multi_launcher::calculation_pad::{
@@ -209,6 +211,7 @@ fn source_syntax_decorations(source: &str, colors: SourceSyntaxColors) -> Vec<Te
 enum CopyTarget {
     CanonicalAll,
     Comparison { right: bool },
+    Inspector,
     CanonicalLine(LineId),
     FormattedLine { line: LineId, revision: u64 },
     OutputWatch { id: calculation_pad::OutputWatchId, expected_basis: EvaluationBasis, formatted: bool, format_revision: u64 },
@@ -217,6 +220,7 @@ enum CopyTarget {
 #[derive(Clone, Copy)]
 enum ResultMenuAction {
     Navigate,
+    Inspect,
     Compare,
     Copy(CopyTarget),
 }
@@ -231,6 +235,7 @@ struct ResultMenu {
 
 #[derive(Clone, Copy)]
 enum ConfigMenuAction {
+    Inspector,
     New,
     Open,
     Save,
@@ -649,7 +654,7 @@ fn copy_payload(
                 _ => value.canonical_result(),
             }
         }
-        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } => None,
+        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } | CopyTarget::Inspector => None,
     }
 }
 
@@ -996,7 +1001,7 @@ fn copy_target_format_revision(target: CopyTarget) -> Option<u64> {
     match target {
         CopyTarget::FormattedLine { revision, .. } => Some(revision),
         CopyTarget::OutputWatch { formatted: true, format_revision, .. } => Some(format_revision),
-        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::OutputWatch { formatted: false, .. } => None,
+        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::OutputWatch { formatted: false, .. } => None,
     }
 }
 
@@ -1123,6 +1128,7 @@ pub(super) struct CalculationPadView {
     recovery: recovery::Owner,
     reference: Option<Entity<reference::Companion>>,
     comparison: programmer::Panel,
+    inspector: inspector::Panel,
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
@@ -1401,6 +1407,7 @@ impl CalculationPadView {
             open: true,
             reference: None,
             comparison: programmer::Panel::default(),
+            inspector: inspector::Panel::default(),
             root,
             host: window.window_handle(),
             native,
@@ -3726,6 +3733,7 @@ impl CalculationPadView {
             ConfigMenuAction::RememberSource(desired) => self.save_recovery_preference(receipt, desired, window, cx),
             ConfigMenuAction::Examples => self.open_reference(window, cx),
             ConfigMenuAction::Compare => self.open_comparison(window, cx),
+            ConfigMenuAction::Inspector => self.open_inspector(None, window, cx),
             ConfigMenuAction::Dependencies => self.open_dependencies(window, cx),
             ConfigMenuAction::Sensitivity => self.open_sensitivity(window, cx),
             ConfigMenuAction::Charts => self.open_charts(window, cx),
@@ -4388,6 +4396,7 @@ impl CalculationPadView {
                 let sensitivity = examples_selected.clone();
                 let charts = examples_selected.clone();
                 let compare = examples_selected.clone();
+                let inspector = examples_selected.clone();
                 menu.item(PopupMenuItem::new("Examples & reference")
                     .disabled(!enabled)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Examples))))
@@ -4400,6 +4409,9 @@ impl CalculationPadView {
                     .item(PopupMenuItem::new("Compare results…")
                         .disabled(!enabled)
                         .on_click(move |_, _, _| compare.set(Some(ConfigMenuAction::Compare))))
+                    .item(PopupMenuItem::new("Programmer Inspector…")
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| inspector.set(Some(ConfigMenuAction::Inspector))))
                     .item(PopupMenuItem::new("Charts…")
                         .disabled(!enabled)
                         .on_click(move |_, _, _| charts.set(Some(ConfigMenuAction::Charts))))
@@ -4615,6 +4627,7 @@ impl CalculationPadView {
         let choices = [
             ("Go to source", ResultMenuAction::Navigate, current),
             ("Select for comparison", ResultMenuAction::Compare, current && value),
+            ("Inspect Bits", ResultMenuAction::Inspect, current && self.session.as_ref().and_then(|session| session.inspector_source(line)).is_some()),
             ("Copy", ResultMenuAction::Copy(CopyTarget::CanonicalLine(line)), copy),
             (
                 "Copy formatted",
@@ -4630,7 +4643,7 @@ impl CalculationPadView {
         let clicked = chosen.clone();
         let action_context = row_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let [go, compare, copy, formatted] = choices;
+            let [go, compare, inspect, copy, formatted] = choices;
             let item = |(label, action, enabled): (&str, ResultMenuAction, bool)| {
                 let clicked = clicked.clone();
                 PopupMenuItem::new(label.to_owned()).disabled(!enabled).on_click(move |_, _, _| {
@@ -4639,6 +4652,7 @@ impl CalculationPadView {
             };
             menu.action_context(action_context).item(item(go))
                 .item(item(compare))
+                .item(item(inspect))
                 .item(item(copy))
                 .item(item(formatted))
         });
@@ -4703,6 +4717,9 @@ impl CalculationPadView {
                                     match choice {
                                         ResultMenuAction::Compare if view.navigation_current(basis, window, cx) => {
                                             view.select_comparison_result(line, window, cx);
+                                        }
+                                        ResultMenuAction::Inspect if view.navigation_current(basis, window, cx) => {
+                                            view.open_inspector(Some(line), window, cx);
                                         }
                                         ResultMenuAction::Navigate => {
                                             view.navigate_result(basis, line, &mount, revision, serial, window, cx);
@@ -4887,6 +4904,7 @@ impl CalculationPadView {
         };
         let text = match target {
             CopyTarget::Comparison { right } => self.comparison_text(basis, right, cx),
+            CopyTarget::Inspector => self.inspector_text(basis),
             CopyTarget::OutputWatch { id, expected_basis, formatted, .. } => {
                 let Some(value) = self.session.as_ref().and_then(|session| {
                     session.output_watch_value_for_copy(id, expected_basis).ok()
@@ -6453,6 +6471,9 @@ impl Render for CalculationPadView {
         }
         if self.comparison.open {
             panel = panel.child(self.render_comparison(cx));
+        }
+        if self.inspector.open {
+            panel = panel.child(self.render_inspector(cx));
         }
         if let Some(editable_inputs_panel) = editable_inputs_panel {
             panel = panel.child(editable_inputs_panel);
