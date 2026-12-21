@@ -6,7 +6,12 @@ use multi_launcher::image_compare::{DifferenceClass, ImageInput, ImageInputId};
 pub(super) enum Mode {
     A,
     B,
+    Wipe,
     Difference,
+}
+
+fn wipe_split(bounds: Bounds<Pixels>, fraction: f32) -> Pixels {
+    bounds.origin.x + bounds.size.width * (1.0 - fraction.clamp(0.0, 1.0))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,6 +243,7 @@ fn checkerboard(bounds: Bounds<Pixels>, window: &mut Window) {
 pub(super) fn viewport(
     frame: Option<std::sync::Weak<Frame>>,
     mode: Mode,
+    wipe: f32,
     owner: WeakEntity<CompareView>,
 ) -> impl IntoElement {
     let empty = frame.is_none();
@@ -258,8 +264,27 @@ pub(super) fn viewport(
             let layer = &frame.layers[match mode {
                 Mode::A => 0,
                 Mode::B => 1,
+                Mode::Wipe => 1,
                 Mode::Difference => 2,
             }];
+            if mode == Mode::Wipe {
+                let canvas = frame.layers[2].dimensions;
+                let display = aligned_bounds(bounds, canvas, canvas);
+                let split = wipe_split(display, wipe);
+                for (index, clip) in [
+                    (0, Bounds::new(display.origin, size(split - display.origin.x, display.size.height))),
+                    (1, Bounds::new(point(split, display.origin.y), size(display.right() - split, display.size.height))),
+                ] {
+                    if clip.size.width <= px(0.) { continue; }
+                    let layer = &frame.layers[index];
+                    let image_bounds = aligned_bounds(bounds, frame.layers[2].dimensions, layer.dimensions);
+                    let _ = window.paint_image(clip, image_bounds, Corners::default(), layer.image.clone(), 0, false);
+                }
+                if wipe > 0. && wipe < 1. {
+                    window.paint_quad(fill(Bounds::new(point(split, display.origin.y), size(px(1.), display.size.height)), rgb(0xffffff)));
+                }
+                return;
+            }
             let image_bounds = aligned_bounds(bounds, frame.layers[2].dimensions, layer.dimensions);
             if let Err(error) = window.paint_image(
                 bounds,
@@ -317,6 +342,15 @@ mod tests {
         sync::{Arc, mpsc::sync_channel},
         time::Duration,
     };
+
+    #[test]
+    fn wipe_split_preserves_stock_endpoints_and_midpoint() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(50.)));
+        assert_eq!(super::wipe_split(bounds, 0.), px(110.));
+        assert_eq!(super::wipe_split(bounds, 0.5), px(60.));
+        assert_eq!(super::wipe_split(bounds, 1.), px(10.));
+        assert_eq!(super::wipe_split(bounds, -1.), px(110.));
+    }
 
     #[test]
     fn exact_png_pair_survives_failed_replacement_and_retires_after_last_paint() {

@@ -252,9 +252,56 @@ impl SampleRequest {
 struct SampleResult {
     request: SampleRequest,
     description: String,
+    sources: Option<SampleSources>,
 }
 
+struct SampleSources {
+    launcher: Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>>,
+    document: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>,
+    macro_available: bool,
+}
+
+impl SampleSources {
+    fn launcher_current(&self, live: Option<&Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>>) -> bool {
+        same_optional_snapshot(self.launcher.as_ref(), live)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SampleActions {
+    macro_available: bool,
+    launcher_available: bool,
+}
+
+impl HotFolderExternalActionAdapter for SampleActions {
+    fn supports(&self, action: &RuleAction) -> bool {
+        match action {
+            RuleAction::MkMacro { .. } => self.macro_available,
+            RuleAction::RegisteredLauncherAction { reference, .. } => self.launcher_available
+                && matches!(reference.target.as_ref(),
+                    Some(multi_launcher::universal_actions::PersistableActionTargetRef::CustomAction { action })
+                        if saved_application(action).is_some()),
+            _ => false,
+        }
+    }
+
+    fn dispatch(&self, request: HotFolderExternalActionRequest, _: &multi_launcher::file_operations::ScanCancellation) -> HotFolderExternalActionOutcome {
+        HotFolderExternalActionOutcome {
+            operation_id: request.operation_id, macro_run_id: None,
+            status: HotFolderTerminalStatus::Failure, phase: HotFolderExecutionPhase::Admission,
+            reason: Some("Sample previews cannot execute actions.".into()),
+        }
+    }
+}
+
+#[cfg(test)]
 fn evaluate_native_sample(request: SampleRequest) -> SampleResult {
+    evaluate_sample_with_inputs(request, &HotFolderCapabilityInputs::empty(), SampleActions {
+        macro_available: false, launcher_available: false,
+    })
+}
+
+fn evaluate_sample_with_inputs(request: SampleRequest, inputs: &HotFolderCapabilityInputs, adapter: SampleActions) -> SampleResult {
     let condition = (|| -> Result<String, String> {
         let root = std::fs::canonicalize(&request.rule.watched_root).map_err(|_| "Watched root is unavailable".to_owned())?;
         if !std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) { return Err("Watched root is not a directory".into()); }
@@ -273,17 +320,20 @@ fn evaluate_native_sample(request: SampleRequest) -> SampleResult {
                     .map_err(|_| "Rename plan is invalid".to_owned())?;
                 format!("Rename to {}", sample.with_file_name(next).display())
             }
-            _ => "External action unavailable in GPUI".into(),
+            RuleAction::RegisteredLauncherAction { reference, .. } =>
+                format!("Run the exact registered primary action {}", reference.action_id),
+            RuleAction::MkMacro { macro_id, .. } =>
+                format!("Run exact MkMacro ID {macro_id} with its validated defaults"),
         };
         Ok(format!("Sample matches · {} bytes · {plan}", metadata.len()))
     })();
-    let capability = match HotFolderCapabilityInputs::empty().evaluate_rule(&request.rule, &NativeActions) {
+    let capability = match inputs.evaluate_rule(&request.rule, &adapter) {
         ActionCapability::Supported { .. } => "Action available".to_owned(),
         ActionCapability::Unsupported { reason } | ActionCapability::Unavailable { reason } |
         ActionCapability::Invalid { reason } => reason.to_owned(),
     };
     let description = format!("{} · {capability}", condition.unwrap_or_else(|error| error));
-    SampleResult { request, description }
+    SampleResult { request, description, sources: None }
 }
 
 struct NativeActions;
@@ -1032,14 +1082,26 @@ impl HotFolderView {
         let Some(sample) = editor.sample.clone() else { return; };
         let request = SampleRequest { mount: self.mount, rule: editor.draft(cx), sample, event: editor.sample_event };
         let Some(permit) = self.admission.admit() else { return; };
+        let launcher = self.launcher_snapshot(cx);
+        let document = self.macro_document(cx);
+        let macro_available = self.root.upgrade().is_some_and(|root| {
+            root.read(cx).mkmacro_playback.lifetime.get().is_some_and(|pair| pair.playback().is_available())
+        });
+        let inputs = HotFolderCapabilityInputs {
+            launcher_targets: launcher.as_deref().map_or_else(Vec::new, |rows| rows.to_vec()),
+            mkmacro_document: document.as_deref().cloned().unwrap_or_default(),
+        };
+        let adapter = SampleActions { macro_available, launcher_available: launcher.is_some() };
         let receipt = self.receipt();
         self.pending = Some(Pending::Sample);
-        let task = cx.background_executor().spawn(async move { evaluate_native_sample(request) });
+        let task = cx.background_executor().spawn(async move { evaluate_sample_with_inputs(request, &inputs, adapter) });
         cx.spawn_in(window, async move |weak, cx| {
             let _permit = permit;
-            let result = task.await;
+            let mut result = task.await;
+            result.sources = Some(SampleSources { launcher, document, macro_available });
             let _ = weak.update_in(cx, |view, window, cx| {
                 if !view.finish(receipt, Pending::Sample, window, cx) { return; }
+                if !view.sample_sources_current(&result, cx) { view.notice = Some("Action definitions changed. Test the rule again.".into()); cx.notify(); return; }
                 if let Some(editor) = &mut view.editor
                     && result.request.matches(view.mount, &editor.draft(cx), editor.sample.as_ref(), editor.sample_event)
                 {
@@ -1048,6 +1110,18 @@ impl HotFolderView {
                 }
             });
         }).detach();
+    }
+
+    fn sample_sources_current(&self, result: &SampleResult, cx: &App) -> bool {
+        let Some(sources) = &result.sources else { return false; };
+        match &result.request.rule.action {
+            RuleAction::RegisteredLauncherAction { .. } =>
+                sources.launcher_current(self.launcher_snapshot(cx).as_ref()),
+            RuleAction::MkMacro { .. } => same_optional_snapshot(sources.document.as_ref(), self.macro_document(cx).as_ref())
+                && self.root.upgrade().is_some_and(|root| root.read(cx).mkmacro_playback.lifetime.get()
+                    .is_some_and(|pair| pair.playback().is_available()) == sources.macro_available),
+            _ => true,
+        }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1234,6 +1308,14 @@ impl HotFolderView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.act(receipt, intent, window, cx);
             }))
+    }
+}
+
+fn same_optional_snapshot<T: ?Sized>(old: Option<&Arc<T>>, live: Option<&Arc<T>>) -> bool {
+    match (old, live) {
+        (Some(old), Some(live)) => Arc::ptr_eq(old, live),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1518,6 +1600,7 @@ impl Render for HotFolderView {
                 .child(self.button("hf-test-sample", "Test sample (read only)", Intent::TestSample, cx));
             if let Some(result) = &editor.sample_result
                 && result.request.matches(self.mount, &draft, editor.sample.as_ref(), editor.sample_event)
+                && self.sample_sources_current(result, cx)
             {
                 form = form.child(Label::new(result.description.clone()));
             }
@@ -2006,6 +2089,70 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replacing_launcher_publication_retires_sample_summary() {
+        use super::*;
+        let publication = LauncherPublication::default();
+        publication.publish(&[], &HashMap::new(), &HashMap::new());
+        let sources = SampleSources { launcher: publication.snapshot(), document: None, macro_available: false };
+        assert!(sources.launcher_current(publication.snapshot().as_ref()));
+        publication.publish(&[], &HashMap::new(), &HashMap::new());
+        assert!(!sources.launcher_current(publication.snapshot().as_ref()));
+        publication.revoke();
+        assert!(!sources.launcher_current(publication.snapshot().as_ref()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_registered_action_checks_exact_published_target_without_dispatch() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let publication = LauncherPublication::default();
+        let row = Action { label: "Tool".into(), desc: "Application".into(),
+            action: r"C:\Tools\tool.exe".into(), args: Some("--test".into()) };
+        publication.publish(&[row], &HashMap::new(), &HashMap::new());
+        let targets = publication.snapshot().unwrap();
+        let mut rule = fixture(temp.path());
+        std::fs::create_dir(&rule.watched_root).unwrap();
+        let sample = rule.watched_root.join("sample.txt");
+        std::fs::write(&sample, b"unchanged").unwrap();
+        rule.action = multi_launcher::hotfolder::bind_registered_launcher_action(&targets[0]).unwrap();
+        let inputs = HotFolderCapabilityInputs { launcher_targets: targets.to_vec(), ..HotFolderCapabilityInputs::empty() };
+        let request = SampleRequest { mount: MountIdentity { generation: 1, session_epoch: 1 },
+            rule, sample: sample.clone(), event: HotFolderEventKind::Created };
+        let adapter = SampleActions { macro_available: false, launcher_available: true };
+        assert!(matches!(inputs.evaluate_rule(&request.rule, &adapter), ActionCapability::Supported { .. }));
+        let result = evaluate_sample_with_inputs(request.clone(), &inputs, adapter);
+        assert!(result.description.contains("exact registered primary action"));
+        assert!(!matches!(inputs.evaluate_rule(&request.rule, &SampleActions { launcher_available: false, ..adapter }), ActionCapability::Supported { .. }));
+        assert_eq!(std::fs::read(sample).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn sample_external_summary_is_passive_and_checks_snapshot() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let mut rule = fixture(temp.path());
+        std::fs::create_dir(&rule.watched_root).unwrap();
+        let sample = rule.watched_root.join("sample.txt");
+        std::fs::write(&sample, b"unchanged").unwrap();
+        let fingerprint = serde_json::from_value(serde_json::json!("0".repeat(64))).unwrap();
+        rule.action = RuleAction::MkMacro { macro_id: 42, configuration_fingerprint: fingerprint };
+        let adapter = SampleActions { macro_available: false, launcher_available: false };
+        assert!(!adapter.supports(&rule.action));
+        assert!(SampleActions { macro_available: true, ..adapter }.supports(&rule.action));
+        let request = SampleRequest {
+            mount: MountIdentity { generation: 1, session_epoch: 1 },
+            rule, sample: sample.clone(), event: HotFolderEventKind::Created,
+        };
+        let result = evaluate_sample_with_inputs(request, &HotFolderCapabilityInputs::empty(), adapter);
+        assert!(result.description.contains("MkMacro ID 42"));
+        assert_eq!(std::fs::read(sample).unwrap(), b"unchanged");
+        let original = Arc::new(1);
+        assert!(same_optional_snapshot(Some(&original), Some(&original)));
+        assert!(!same_optional_snapshot(Some(&original), Some(&Arc::new(1))));
+    }
+
     #[cfg(windows)]
     #[test]
     fn registered_process_types_preserve_exact_saved_arguments_and_launch_errors() {

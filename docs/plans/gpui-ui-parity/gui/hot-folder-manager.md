@@ -23,3 +23,5 @@ Typed native Copy, Move and Rename authoring exposes scope, trigger, filters, se
 Typed MkMacro selection uses the pair-bound GPUI runtime and store. Admission checks the exact ID, transitive fingerprint and runtime-compiled dependencies. Start, cancellation and terminal reporting retain run ownership. Live capability refresh preserves pause, tripped roots and unrelated existing-only state while recognizing the exact newly valid macro ID and fingerprint. External launcher action verification remains pending. [Verification](../VALIDATION_LOG.md#hot-folder-macro-binding-and-paste-sequences-jump)
 
 Checked membership reserves the retained owner and fences pending generations. Known cancellation restores the exact gate, while unknown outcomes fail closed. The driver is retained across transitions. Native paused reenable and full transaction proof remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
+
+Passive tests project checked launcher and macro capabilities and exact IDs through completion and display. [Verification](../VALIDATION_LOG.md#image-compare-paste-and-hot-folder-summaries)

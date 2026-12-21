@@ -15,6 +15,15 @@ pub(super) fn load_windows_clipboard(
     budget: &ImageCompareBudget,
     cancelled: &AtomicBool,
 ) -> Result<LoadedInput, ImageCompareError> {
+    load_windows_clipboard_if(budget, cancelled, &|| true)
+}
+
+#[cfg(windows)]
+pub(super) fn load_windows_clipboard_if(
+    budget: &ImageCompareBudget,
+    cancelled: &AtomicBool,
+    current: &dyn Fn() -> bool,
+) -> Result<LoadedInput, ImageCompareError> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -42,7 +51,7 @@ pub(super) fn load_windows_clipboard(
         }
     }
 
-    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) || !current() {
         return Err(ImageCompareError::Cancelled);
     }
     // SAFETY: a null owner is permitted for this worker-owned clipboard read.
@@ -50,6 +59,9 @@ pub(super) fn load_windows_clipboard(
         ImageCompareError::Read(format!("clipboard could not be opened: {error}"))
     })?;
     let _clipboard = ClipboardOpen;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) || !current() {
+        return Err(ImageCompareError::Cancelled);
+    }
 
     let format = [17_u32, 8_u32]
         .into_iter()
@@ -59,6 +71,9 @@ pub(super) fn load_windows_clipboard(
                 "clipboard has no bounded CF_DIB or CF_DIBV5 image".into(),
             )
         })?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) || !current() {
+        return Err(ImageCompareError::Cancelled);
+    }
     // SAFETY: the clipboard is open and the format was advertised as present.
     let handle = unsafe { GetClipboardData(format) }.map_err(|error| {
         ImageCompareError::Read(format!("clipboard image could not be read: {error}"))

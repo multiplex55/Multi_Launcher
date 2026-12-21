@@ -5991,3 +5991,13 @@ Run cd6dc9a2-01ac-4b07-8748-6291c0865054 passed 74/74, 11768 skipped. Build 2m48
 Downloads checks exact selected snapshots asynchronously and carries them into the existing docked File Operations Center Draft ReviewRequest. Exact tree and approval are revalidated. Destination selection uses normal review. Existing populated, pending or popped-out hosts refuse handoff. Clear draft is available. Transfers require approval.
 
 Calc Pad inline Compare accepts typed left/right inputs or exact result references under frozen shared context. Compare and Refresh are explicit, stale output and copy are guarded, and native InputTransferReceipt and focus/candidate rehost are checked. Broader bit and format companions remain pending. Native, visual and formal acceptance remain pending.
+
+## Image Compare paste and Hot Folder summaries
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(image_compare) | test(hotfolder)'`
+
+Run b2f7fbda-182a-4f86-9c17-b140cf7f5e9b passed 109/109, 11740 skipped. Build 11m41s, tests 7.032s, exit 0. Log gpui-image-compare-hotfolder-verification-slider-fix.log. E0603 and E0599 slider imports were corrected through the public GPUI base.
+
+Explicit Paste A/B uses a shared bounded worker and checks per-side revision, native host, restart, focus and modal revocation before and after acquisition, read and publication. Failure preserves the old image. Independent leases survive atlas retirement. Wipe clips original RGBA pixels with stock endpoints and slider.
+
+Hot Folder passive tests project real launcher and macro capability snapshots and exact ID summaries. Freshness is checked through completion and display. No dispatch occurs. Native, visual and formal acceptance remain pending.

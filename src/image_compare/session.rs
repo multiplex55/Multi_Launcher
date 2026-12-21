@@ -91,6 +91,7 @@ impl ImageCompareSnapshot {
 enum LoadSource {
     File(PathBuf),
     Clipboard,
+    CheckedClipboard(Arc<dyn Fn() -> bool + Send + Sync>),
     #[cfg(test)]
     RawRgba {
         width: u32,
@@ -180,6 +181,13 @@ impl ImageInputBackend for PlatformImageInputBackend {
         match source {
             LoadSource::File(path) => load_file(&path, budget, cancelled),
             LoadSource::Clipboard => load_clipboard(budget, cancelled),
+            LoadSource::CheckedClipboard(current) => {
+                if !current() { return Err(ImageCompareError::Cancelled); }
+                #[cfg(windows)]
+                { super::clipboard::load_windows_clipboard_if(budget, cancelled, current.as_ref()) }
+                #[cfg(not(windows))]
+                { load_clipboard(budget, cancelled) }
+            }
             #[cfg(test)]
             LoadSource::RawRgba {
                 width,
@@ -267,8 +275,12 @@ impl ImageCompareSession {
         self.submit(side, LoadSource::File(path))
     }
 
-    pub(crate) fn paste_image(&self, side: ImageSide) -> Result<u64, ImageSessionError> {
+    pub fn paste_image(&self, side: ImageSide) -> Result<u64, ImageSessionError> {
         self.submit(side, LoadSource::Clipboard)
+    }
+
+    pub fn paste_image_if(&self, side: ImageSide, current: Arc<dyn Fn() -> bool + Send + Sync>) -> Result<u64, ImageSessionError> {
+        self.submit(side, LoadSource::CheckedClipboard(current))
     }
 
     fn submit(&self, side: ImageSide, source: LoadSource) -> Result<u64, ImageSessionError> {
@@ -589,6 +601,7 @@ fn worker_loop(
             }
             let index = request.side.index();
             if !state.closed && state.revisions[index] == request.revision {
+                let result = if request.source.current() { result } else { Err(ImageCompareError::Cancelled) };
                 match result {
                     Ok((input, comparison)) => {
                         state.accepted[index] = Some(input);
@@ -623,8 +636,9 @@ fn process_request(
     request: &LoadRequest,
     cancelled: &AtomicBool,
 ) -> Result<(ImageInput, Option<ImageComparison>), ImageCompareError> {
+    if !request.source.current() { return Err(ImageCompareError::Cancelled); }
     let loaded = backend.load(request.source.clone(), budget, cancelled)?;
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || !request.source.current() {
         return Err(ImageCompareError::Cancelled);
     }
     let input = ImageInput::from_loaded(loaded, request.revision)?;
@@ -650,6 +664,15 @@ fn process_request(
         return Err(ImageCompareError::Cancelled);
     }
     Ok((input, comparison))
+}
+
+impl LoadSource {
+    fn current(&self) -> bool {
+        match self {
+            Self::CheckedClipboard(current) => current(),
+            _ => true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -711,6 +734,79 @@ mod tests {
         wait_for(session, |state| {
             state.statuses[side.index()] == ImageLoadStatus::Ready { revision }
         });
+    }
+
+    struct ClipboardFixture {
+        fail: AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+        revoke_after_read: Option<Arc<AtomicBool>>,
+    }
+
+    impl ImageInputBackend for ClipboardFixture {
+        fn load(&self, source: LoadSource, budget: &ImageCompareBudget, cancelled: &AtomicBool)
+            -> Result<LoadedInput, ImageCompareError>
+        {
+            if matches!(source, LoadSource::Clipboard | LoadSource::CheckedClipboard(_)) {
+                self.reads.fetch_add(1, Ordering::AcqRel);
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(ImageCompareError::Decode("Clipboard fixture failed".into()));
+                }
+                if matches!(source, LoadSource::CheckedClipboard(_))
+                    && let Some(live) = &self.revoke_after_read
+                {
+                    live.store(false, Ordering::Release);
+                }
+                return PlatformImageInputBackend.load(LoadSource::RawRgba {
+                    width: 1, height: 1, pixels: vec![10, 20, 30, 40], label: "Clipboard fixture".into(),
+                }, budget, cancelled);
+            }
+            PlatformImageInputBackend.load(source, budget, cancelled)
+        }
+    }
+
+    #[test]
+    fn image_compare_session_paste_is_explicit_and_preserves_other_side_on_failure() {
+        let backend = Arc::new(ClipboardFixture { fail: AtomicBool::new(false), reads: 0.into(), revoke_after_read: None });
+        let session = ImageCompareSession::with_test_backend(ImageCompareBudget::default(), backend.clone());
+        assert_eq!(backend.reads.load(Ordering::Acquire), 0);
+        let a = session.paste_image(ImageSide::A).unwrap();
+        wait_ready(&session, ImageSide::A, a);
+        let before = session.snapshot();
+        assert!(before.input(ImageSide::B).is_none());
+        let id = before.input(ImageSide::A).unwrap().id();
+        let b = session.paste_image(ImageSide::B).unwrap();
+        wait_ready(&session, ImageSide::B, b);
+        let b_id = session.snapshot().input(ImageSide::B).unwrap().id();
+        backend.fail.store(true, Ordering::Release);
+        let b = session.paste_image(ImageSide::B).unwrap();
+        wait_for(&session, |state| matches!(state.statuses[1], ImageLoadStatus::Failed { revision, .. } if revision == b));
+        let after = session.snapshot();
+        assert_eq!(after.input(ImageSide::A).unwrap().id(), id);
+        assert_eq!(after.input(ImageSide::B).unwrap().id(), b_id);
+        assert_eq!(backend.reads.load(Ordering::Acquire), 3);
+        session.close();
+    }
+
+    #[test]
+    fn image_compare_checked_paste_rejects_revocation_before_and_after_read() {
+        let live = Arc::new(AtomicBool::new(true));
+        let backend = Arc::new(ClipboardFixture {
+            fail: AtomicBool::new(false), reads: 0.into(), revoke_after_read: Some(live.clone()),
+        });
+        let session = ImageCompareSession::with_test_backend(ImageCompareBudget::default(), backend.clone());
+        let a = session.paste_image(ImageSide::A).unwrap();
+        wait_ready(&session, ImageSide::A, a);
+        let id = session.snapshot().input(ImageSide::A).unwrap().id();
+        let guard = live.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || guard.load(Ordering::Acquire));
+        let revision = session.paste_image_if(ImageSide::A, current.clone()).unwrap();
+        wait_for(&session, |state| state.statuses[0] == ImageLoadStatus::Cancelled { revision });
+        assert_eq!(session.snapshot().input(ImageSide::A).unwrap().id(), id);
+        assert_eq!(backend.reads.load(Ordering::Acquire), 2);
+        let revision = session.paste_image_if(ImageSide::A, current).unwrap();
+        wait_for(&session, |state| state.statuses[0] == ImageLoadStatus::Cancelled { revision });
+        assert_eq!(backend.reads.load(Ordering::Acquire), 2);
+        session.close();
     }
 
     #[test]

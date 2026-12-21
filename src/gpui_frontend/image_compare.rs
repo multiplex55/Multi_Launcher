@@ -2,6 +2,8 @@
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use multi_launcher::{
     image_compare::{
         ImageBudgetLease, ImageCompareSession, ImageCompareSnapshot, ImageLoadStatus, ImageSide,
@@ -115,7 +117,10 @@ impl Host {
         self.owner.retire();
         self.subscription = None;
         if let Some(view) = self.view.take() {
-            view.update(cx, |view, cx| view.release_frame(window, cx));
+            view.update(cx, |view, cx| {
+                view.paste_guards = [None, None];
+                view.release_frame(window, cx);
+            });
         }
         self.session.close();
     }
@@ -308,6 +313,7 @@ impl RootWindow {
                     }
                     let snapshot = host.session.snapshot();
                     view.update(cx, |state, cx| {
+                        state.retire_settled_pastes(&snapshot);
                         cx.notify();
                         let key = PairKey::of(&snapshot)?;
                         if state.frame.as_ref().is_some_and(|frame| frame.key == key)
@@ -541,8 +547,34 @@ pub(super) struct CompareView {
     frame: Option<Arc<Frame>>,
     failed: Option<(PairKey, String)>,
     mode: Mode,
+    wipe: f32,
+    wipe_slider: Entity<SliderState>,
+    _wipe_subscription: Subscription,
+    paste_guards: [Option<PasteGuard>; 2],
     notice: Option<String>,
     picking: bool,
+}
+
+struct PasteGuard {
+    lease: PasteLease,
+    _focus: Subscription,
+    _activation: Subscription,
+    _workspace: Subscription,
+}
+
+struct PasteLease {
+    revision: u64,
+    live: Arc<AtomicBool>,
+}
+
+impl PasteLease {
+    fn settled(&self, status: &ImageLoadStatus) -> bool {
+        !matches!(status, ImageLoadStatus::Loading { revision } if *revision == self.revision)
+    }
+}
+
+impl Drop for PasteLease {
+    fn drop(&mut self) { self.live.store(false, Ordering::Release); }
 }
 
 impl EventEmitter<FileRequest> for CompareView {}
@@ -555,6 +587,13 @@ impl CompareView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let wipe_slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(50.));
+        let subscription = cx.subscribe(&wipe_slider, |view, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
+                if value.is_finite() { view.wipe = (value / 100.).clamp(0., 1.); }
+                cx.notify();
+            }
+        });
         Self {
             root,
             mount,
@@ -566,6 +605,10 @@ impl CompareView {
             frame: None,
             failed: None,
             mode: Mode::Difference,
+            wipe: 0.5,
+            wipe_slider,
+            _wipe_subscription: subscription,
+            paste_guards: [None, None],
             notice: None,
             picking: false,
         }
@@ -600,6 +643,72 @@ impl CompareView {
         if let Some(frame) = self.frame.take() {
             frame.retire(window, cx);
         }
+    }
+
+    fn retire_settled_pastes(&mut self, snapshot: &ImageCompareSnapshot) {
+        for (index, side) in [ImageSide::A, ImageSide::B].into_iter().enumerate() {
+            if self.paste_guards[index].as_ref().is_some_and(|guard| {
+                guard.lease.settled(snapshot.status(side))
+            }) {
+                self.paste_guards[index] = None;
+            }
+        }
+    }
+
+    fn paste(&mut self, side: ImageSide, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) { return; }
+        let Some(root_entity) = self.root.upgrade() else { return; };
+        let root = root_entity.read(cx);
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let Some(native) = root.native_window else { return; };
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = root.restart_admission.clone();
+        let mount = self.mount.clone();
+        let Some(identity) = self.mount() else { return; };
+        if checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let live = Arc::new(AtomicBool::new(true));
+        let blur = live.clone();
+        let focus = cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+            blur.store(false, Ordering::Release);
+        });
+        let activation_live = live.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { activation_live.store(false, Ordering::Release); }
+        });
+        let workspace_live = live.clone();
+        let host = window.window_handle();
+        let workspace = cx.observe(&root_entity, move |_, root, cx| {
+            let root = root.read(cx);
+            if root.floating_workspace.focused_window() != Some(KEY)
+                || !root.floating_workspace_mount_is_current(KEY, identity, cx)
+                || root.restart_admission.is_fenced()
+                || host.update(cx, |_, window, cx| window.has_active_dialog(cx) || window.has_active_prompt()).unwrap_or(true)
+            { workspace_live.store(false, Ordering::Release); }
+        });
+        let guard_live = live.clone();
+        let current = Arc::new(move || {
+            let _keep_permit = &permit;
+            live.load(Ordering::Acquire) && mount.is_current() && !admission.is_fenced()
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+        });
+        match self.session.paste_image_if(side, current) {
+            Ok(revision) => {
+                let index = match side { ImageSide::A => 0, ImageSide::B => 1 };
+                self.paste_guards[index] = Some(PasteGuard {
+                    lease: PasteLease { revision, live: guard_live },
+                    _focus: focus, _activation: activation, _workspace: workspace,
+                });
+                self.notice = None;
+            }
+            Err(error) => {
+                guard_live.store(false, Ordering::Release);
+                self.notice = Some(error.to_string());
+            }
+        }
+        cx.notify();
     }
 
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -715,9 +824,18 @@ impl Render for CompareView {
                         cx.notify();
                     }
                 }));
-            inputs = inputs
-                .child(button)
-                .child(Button::new(paste_id).small().label(paste).disabled(true));
+            let paste_request = FileRequest { side, mount: self.mount.clone(), revisions: snapshot.revisions() };
+            let consumed = Cell::new(false);
+            inputs = inputs.child(button).child(Button::new(paste_id).small().label(paste)
+                .disabled(self.picking)
+                .on_click(cx.listener(move |state, _, window, cx| {
+                    if state.current(window, cx)
+                        && paste_request.current(&state.mount, state.session.snapshot().revisions())
+                        && !consumed.replace(true)
+                    {
+                        state.paste(side, window, cx);
+                    }
+                })));
         }
         let mut modes = div().flex().items_center().gap_1();
         for (mode, id, label) in [
@@ -730,7 +848,10 @@ impl Render for CompareView {
                     Button::new("image-mode-wipe")
                         .small()
                         .label("Wipe")
-                        .disabled(true),
+                        .disabled(self.picking || self.frame.is_none())
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            if state.current(window, cx) { state.mode = Mode::Wipe; cx.notify(); }
+                        })),
                 );
             }
             let key = self.frame.as_ref().map(|frame| frame.key);
@@ -778,6 +899,19 @@ impl Render for CompareView {
                 ))
                 .id("image-compare-inputs"),
             );
+        if self.mode == Mode::Wipe && self.frame.is_some() {
+            body = body.child(div().flex().items_center().gap_1()
+                .child(Label::new("A to B wipe"))
+                .child(Slider::new(&self.wipe_slider).accessibility_label("A to B wipe")
+                    .w(px(180.)).h(px(24.)).flex().items_center()
+                    .child(SliderTrack::new(&self.wipe_slider).w_full().h(px(24.)).flex().items_center()
+                        .child(SliderIndicator::new(&self.wipe_slider).relative().w_full().h(px(8.))
+                            .bg(cx.theme().primary).rounded(px(4.))
+                            .child(SliderThumb::new(&self.wipe_slider).absolute()
+                                .left(gpui::relative(self.wipe)).top(px(-7.)).ml(px(-8.))
+                                .w(px(16.)).h(px(22.)).rounded(px(4.)).bg(cx.theme().primary)))))
+                .child(Label::new(format!("{}%", (self.wipe * 100.).round() as u32))));
+        }
         if let Some(status) = self.status(&snapshot) {
             body = body.child(
                 Label::new(status)
@@ -815,6 +949,7 @@ impl Render for CompareView {
         body.child(presentation::viewport(
             self.frame.as_ref().map(Arc::downgrade),
             self.mode,
+            self.wipe,
             cx.weak_entity(),
         ))
     }
@@ -970,8 +1105,27 @@ pub(super) fn render_current_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{FileRequest, ImageSide, MountOwner, Picker};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use super::{FileRequest, ImageLoadStatus, ImageSide, MountOwner, PasteLease, Picker};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    #[test]
+    fn paste_leases_retire_only_the_settled_side_and_revision() {
+        let a = Arc::new(AtomicBool::new(true));
+        let b = Arc::new(AtomicBool::new(true));
+        let mut leases = [
+            Some(PasteLease { revision: 3, live: a.clone() }),
+            Some(PasteLease { revision: 7, live: b.clone() }),
+        ];
+        assert!(!leases[0].as_ref().unwrap().settled(&ImageLoadStatus::Loading { revision: 3 }));
+        if leases[0].as_ref().unwrap().settled(&ImageLoadStatus::Ready { revision: 3 }) {
+            leases[0] = None;
+        }
+        assert!(!a.load(Ordering::Acquire));
+        assert!(b.load(Ordering::Acquire));
+        assert!(leases[1].as_ref().unwrap().settled(&ImageLoadStatus::Loading { revision: 8 }));
+        drop(leases);
+        assert!(!b.load(Ordering::Acquire));
+    }
 
     #[test]
     fn chooser_rejects_replacement_revisions_remount_and_duplicate_delivery() {
