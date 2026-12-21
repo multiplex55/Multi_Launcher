@@ -533,6 +533,10 @@ impl QueryDeliveryError {
     }
 }
 
+fn todo_navigation_result(accepted: bool, destination: &str) -> Result<(), QueryDeliveryError> {
+    accepted.then_some(()).ok_or_else(|| QueryDeliveryError::Stale(format!("The Todo {destination} declined the test.")))
+}
+
 pub(in crate::gpui_frontend) struct QueryReveal {
     pub(in crate::gpui_frontend) foreground: ForegroundIdentity,
     revision: u64,
@@ -549,6 +553,17 @@ pub(in crate::gpui_frontend) struct QueryReveal {
     file: Option<(Option<FrozenBinding>, super::super::file_search::ScopedReceipt)>,
     window_test: Option<DesignerWindowTest>,
     timer_test: Option<DesignerTimerTest>,
+    todo_test: Option<DesignerTodoTest>,
+}
+
+enum DesignerTodoTest {
+    Selected {
+        projection: Arc<super::super::radial_runtime::todo_query::Projection>,
+        binding: FrozenBinding,
+    },
+    Empty(Arc<super::super::radial_runtime::todo_query::Projection>),
+    Navigation,
+    NavigationEmpty,
 }
 
 enum DesignerTimerTest {
@@ -710,7 +725,7 @@ impl RootWindow {
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query, action, command, permit,
                             calculator_fallback: None, file: None,
-                            timer_test: None, window_test: Some(DesignerWindowTest { projection, close: None, current }) };
+                            timer_test: None, todo_test: None, window_test: Some(DesignerWindowTest { projection, close: None, current }) };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -742,7 +757,7 @@ impl RootWindow {
                         designer, host, receipt, configuration, epoch: destination.epoch,
                         previous_query: destination.previous_query, action: result.action, command, permit,
                         calculator_fallback: None, file: None,
-                        timer_test: None, window_test: Some(DesignerWindowTest { projection, close: Some(close), current }) };
+                        timer_test: None, todo_test: None, window_test: Some(DesignerWindowTest { projection, close: Some(close), current }) };
                     if root.designer_query_current(&reveal, window, cx) {
                         root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                     }
@@ -838,7 +853,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: None, file: Some((None, scoped)), timer_test: None, window_test: None };
+                            calculator_fallback: None, file: Some((None, scoped)), timer_test: None, todo_test: None, window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -855,7 +870,84 @@ impl RootWindow {
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                     previous_query: destination.previous_query.clone(), action: row.action, command, permit,
-                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)), timer_test: None, window_test: None };
+                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)), timer_test: None, todo_test: None, window_test: None };
+                if root.designer_query_current(&reveal, window, cx) {
+                    root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                }
+            });
+        }).detach();
+    }
+
+    fn test_designer_todo_query(
+        &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !configuration.current() || current_foreground_identity() != Some(native.identity)
+            || !native_window_is_valid(native) || !self.designer_source_current(designer, host, &receipt, window, cx) {
+            return;
+        }
+        let destination = QueryDestination::capture(self, cx);
+        let effective = multi_launcher::common::query::split_action_filters(&query).0;
+        let navigation = ["todo", "todo view", "todo links"].iter().any(|q| effective.eq_ignore_ascii_case(q));
+        let capture = if navigation { None } else {
+            match super::super::radial_runtime::todo_query::Request::capture(self, &query) {
+                Some(capture) => Some(capture),
+                None => { self.launcher_search_error = Some("Todo source is unavailable.".into()); cx.notify(); return; }
+            }
+        };
+        let live = receipt.live.clone();
+        let worker_configuration = configuration.clone();
+        let admission = self.restart_admission.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !live.load(Ordering::Acquire) || !worker_configuration.current() || admission.is_fenced() {
+                return Err("The Designer test changed.".to_owned());
+            }
+            capture.map(|request| request.project()).transpose().map(|p| p.map(Arc::new))
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let projection = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !receipt.live.load(Ordering::Acquire) || !configuration.current()
+                    || current_foreground_identity() != Some(native.identity) || !native_window_is_valid(native)
+                    || root.restart_admission.is_fenced() || !destination.current(root, cx)
+                    || !root.designer_source_current(designer, host, &receipt, window, cx) { return; }
+                let projection = match projection {
+                    Ok(projection) => projection,
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                let (action, command, todo_test) = if let Some(projection) = projection {
+                    match root.freeze_designer_todo_first(&query, &projection) {
+                        Ok((binding, row, _)) => {
+                            let Ok(command) = multi_launcher::commands::parse_action(&row.action) else { return; };
+                            (row.action, command, DesignerTodoTest::Selected { projection, binding })
+                        }
+                        Err(error) if error == "No executable first launcher result is available"
+                            && root.designer_todo_projection_empty(&query, &projection) => {
+                            let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                            let command = Command::Query(QueryCommand::Set { query, argument: None });
+                            (action, command, DesignerTodoTest::Empty(projection))
+                        }
+                        Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                    }
+                } else {
+                    match root.freeze_designer_todo_navigation(&query) {
+                        Ok((row, command)) => (row.action, command, DesignerTodoTest::Navigation),
+                        Err(error) if error == "No executable first launcher result is available"
+                            && root.designer_todo_navigation_empty(&query) => {
+                            let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                            let command = Command::Query(QueryCommand::Set { query, argument: None });
+                            (action, command, DesignerTodoTest::NavigationEmpty)
+                        }
+                        Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                    }
+                };
+                let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                    designer, host, receipt, configuration, epoch: destination.epoch,
+                    previous_query: destination.previous_query, action, command, permit,
+                    calculator_fallback: None, file: None, window_test: None, timer_test: None,
+                    todo_test: Some(todo_test) };
                 if root.designer_query_current(&reveal, window, cx) {
                     root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                 }
@@ -922,7 +1014,7 @@ impl RootWindow {
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query, action, command, permit,
                             calculator_fallback: None, file: None, window_test: None,
-                            timer_test: projection.map(DesignerTimerTest::Empty) };
+                            timer_test: projection.map(DesignerTimerTest::Empty), todo_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -937,7 +1029,7 @@ impl RootWindow {
                         designer, host, receipt, configuration, epoch: destination.epoch,
                         previous_query: destination.previous_query, action: row.action, command, permit,
                         calculator_fallback: None, file: None, window_test: None,
-                        timer_test: Some(DesignerTimerTest::Dialog) };
+                        timer_test: Some(DesignerTimerTest::Dialog), todo_test: None };
                     if root.designer_query_current(&reveal, window, cx) {
                         root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                     }
@@ -1040,7 +1132,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: Some(projection), file: None, timer_test: None, window_test: None };
+                            calculator_fallback: Some(projection), file: None, timer_test: None, todo_test: None, window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -1056,7 +1148,7 @@ impl RootWindow {
                 if !super::super::calculator_search::radial_command_matches(&identity, &row.action, &command) { return; }
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
-                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None, timer_test: None, window_test: None };
+                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, window_test: None };
                 if !root.designer_query_current(&reveal, window, cx) { return; }
                 let admission = root.restart_admission.clone();
                 let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt.live.load(Ordering::Acquire)
@@ -1123,6 +1215,80 @@ impl RootWindow {
         if !self.designer_query_current(&reveal, window, cx) || !window.is_window_active()
             || checked_native_window(window).map_err(Stale)? != self.native_window {
             return Err(Stale("The Designer test destination changed.".into()));
+        }
+        if let Some(test) = &reveal.todo_test {
+            let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
+                return Err(Stale("The Todo test binding changed.".into()));
+            };
+            if !self.todo_edit_search_enabled() { return Err(Stale("Todo search is disabled.".into())); }
+            match test {
+                DesignerTodoTest::NavigationEmpty => {
+                    if !self.designer_todo_navigation_empty(query)
+                        || !self.freeze_designer_todo_navigation(query)
+                            .is_err_and(|error| error == "No executable first launcher result is available") {
+                        return Err(Stale("The empty Todo navigation changed.".into()));
+                    }
+                }
+                DesignerTodoTest::Empty(projection) => {
+                    if !self.designer_todo_projection_empty(query, projection)
+                        || !self.freeze_designer_todo_first(query, projection)
+                            .is_err_and(|error| error == "No executable first launcher result is available") {
+                        return Err(Stale("The empty Todo result changed.".into()));
+                    }
+                }
+                DesignerTodoTest::Navigation => {
+                    let (row, command) = self.freeze_designer_todo_navigation(query).map_err(Stale)?;
+                    if row.action != reveal.action || command != reveal.command {
+                        return Err(Stale("The Todo navigation changed.".into()));
+                    }
+                    match command {
+                        Command::Todo(multi_launcher::commands::TodoCommand::Dialog) => {
+                            todo_navigation_result(self.open_todo_list_view_checked(window, cx), "dialog")?;
+                            self.claim_search_command_epoch();
+                            return Ok(());
+                        }
+                        Command::Todo(multi_launcher::commands::TodoCommand::View) => {
+                            todo_navigation_result(self.open_todo_view_checked(window, cx), "view")?;
+                            self.claim_search_command_epoch();
+                            return Ok(());
+                        }
+                        Command::Query(QueryCommand::Set { .. }) => {}
+                        _ => return Err(Stale("The Todo navigation changed.".into())),
+                    }
+                }
+                DesignerTodoTest::Selected { projection, binding } => {
+                    let (fresh, row, selected) = self.freeze_designer_todo_first(query, projection).map_err(Stale)?;
+                    let command = multi_launcher::commands::parse_action(&row.action)
+                        .map_err(|error| Stale(error.to_string()))?;
+                    if &fresh != binding || row.action != reveal.action || command != reveal.command
+                        || !selected.matches_binding(binding) {
+                        return Err(Stale("The first Todo result changed.".into()));
+                    }
+                    let previous_epoch = self.search_command_epoch;
+                    let epoch = previous_epoch.wrapping_add(1).max(1);
+                    let signal = self.search_command_epoch_signal.clone();
+                    let visibility = self.root_visibility.clone();
+                    let admission = self.restart_admission.clone();
+                    let revision = reveal.revision;
+                    let live = reveal.receipt.live.clone();
+                    let configuration = reveal.configuration.clone();
+                    let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                        { live.load(Ordering::Acquire) && configuration.current()
+                            && !admission.is_fenced() && {
+                                let current_epoch = signal.load(Ordering::Acquire);
+                                current_epoch == previous_epoch || current_epoch == epoch
+                            }
+                            && visibility.request_revision.load(Ordering::Acquire) == revision });
+                    let todo = super::super::radial_saved_actions::TodoReveal {
+                        projection: projection.clone(), selected,
+                        source: ActivationSource::RadialRelease, launcher_query: reveal.previous_query,
+                    };
+                    self.dispatch_radial_todo(binding, &todo, current, window, cx)
+                        .map_err(|error| Stale(error.to_string()))?;
+                    self.claim_search_command_epoch();
+                    return Ok(());
+                }
+            }
         }
         if let Some(test) = &reveal.timer_test {
             let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
@@ -1214,7 +1380,7 @@ impl RootWindow {
                 .map_err(|error| QueryDeliveryError::Dispatched(error.to_string()));
             }
         }
-        if reveal.file.is_none() && reveal.window_test.is_none() && reveal.timer_test.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
+        if reveal.file.is_none() && reveal.window_test.is_none() && reveal.timer_test.is_none() && reveal.todo_test.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
             if let Some(projection) = &reveal.calculator_fallback {
                 let result = self.freeze_radial_calculator_first(query, projection);
                 if !result.is_err_and(|error| error == "No executable first launcher result is available") {
@@ -1251,6 +1417,18 @@ impl RootWindow {
 
         let configuration = QueryConfigurationWitness::capture(self);
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
+            let effective = multi_launcher::common::query::split_action_filters(query).0;
+            let todo_navigation = ["todo", "todo view", "todo links"].iter()
+                .any(|q| effective.eq_ignore_ascii_case(q));
+            if todo_navigation || super::super::todo_links::is_query(query)
+                || multi_launcher::plugins::todo::todo_edit_filter(&effective).is_some()
+            {
+                if !self.todo_edit_search_enabled() { return Err("Todo search is disabled.".into()); }
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_todo_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
             if super::super::timer_search::requires_owner(query) || super::super::timer_search::bare_query(query) {
                 let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
                 self.test_designer_timer_query(designer, designer_host, native, receipt.clone(), query.clone(),
@@ -1333,7 +1511,7 @@ impl RootWindow {
                 foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
                 designer, host: designer_host, receipt: receipt.clone(), configuration,
                 epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
-                action, command, permit, calculator_fallback: None, file: None, timer_test: None, window_test: None,
+                action, command, permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, window_test: None,
             };
             return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
                 .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
@@ -1351,6 +1529,25 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn todo_navigation_rejection_preserves_stale_settlement() {
+        let admitted = super::super::super::todo_view::navigation_admitted;
+        assert!(admitted(true, true, true, true, true, true));
+        for flags in [
+            [false, true, true, true, true, true],
+            [true, false, true, true, true, true],
+            [true, true, false, true, true, true],
+            [true, true, true, false, true, true],
+            [true, true, true, true, false, true],
+            [true, true, true, true, true, false],
+        ] {
+            assert!(!admitted(flags[0], flags[1], flags[2], flags[3], flags[4], flags[5]));
+        }
+        // A declined popup scheduling result follows the same stale settlement.
+        assert!(!todo_navigation_result(false, "view").unwrap_err().settlement().1);
+        assert!(todo_navigation_result(true, "view").is_ok());
+    }
     use multi_launcher::universal_actions::action_ids;
 
     #[::core::prelude::v1::test]

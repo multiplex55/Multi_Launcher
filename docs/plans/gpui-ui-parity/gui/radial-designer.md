@@ -84,3 +84,6 @@ Windows projection retains exact native identity. Direct switch and close rechec
 ## Checked Timer dialog actions
 
 TimerBare opens the existing dialog through checked native admission. Start/AlarmSet use the checked lane and stale delivery restores prior visibility. Valid empty results retain the existing fallback. Other routes and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)
+## Checked Todo commands
+
+ExecuteFirst supports Todo edit and exact Todo links using shared Todo projections and checked navigation. Snapshot and owner validation protect delivery. Rejected navigation restores prior visibility. Mutating commands and fuzzy links remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)

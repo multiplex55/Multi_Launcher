@@ -8,4 +8,4 @@ G23 owns `dashboard-widget-system_status`. The `SystemStatusWidget::settings_ui`
 
 Use a fake system snapshot. Select `production_prepare_materializes_favorites_and_complete_dashboard_status_families` and `successful_submission_advances_schedule_and_inflight_request_queues_followup`.
 
-Native and GPUI remain pending.
+GPUI uses typed sparse visibility settings and shared system snapshots. Per-slot refresh scheduling supports automatic, manual and throttled refresh, including legacy overrides. Clipboard sampling retains its incarnation across visibility changes. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)

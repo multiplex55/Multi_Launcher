@@ -62,6 +62,7 @@ struct Source {
 pub(super) struct Projection {
     source: Arc<Source>,
     rows: Vec<Arc<Receipt>>,
+    complete: bool,
 }
 
 pub(super) enum Destination {
@@ -132,11 +133,13 @@ impl Request {
             &format!("{leading} todo links {trailing}"), None, None,
         );
         let source = Arc::new(Source { request: self, version });
-        let rows = routed.into_iter().filter_map(|(_, action)| {
+        let routed_count = routed.len();
+        let rows: Vec<_> = routed.into_iter().filter_map(|(_, action)| {
             let destination = destination(&action, &source.request.snapshot.entries, &notes)?;
             Some(Arc::new(Receipt { source: source.clone(), action, destination }))
         }).collect();
-        source.current().then_some(Projection { source, rows })
+        let complete = rows.len() == routed_count;
+        source.current().then_some(Projection { source, rows, complete })
     }
 }
 
@@ -154,6 +157,7 @@ impl Source {
 }
 
 impl Projection {
+    pub(super) fn radial_complete(&self) -> bool { self.complete }
     pub(super) fn radial_rows(&self) -> &[Arc<Receipt>] { &self.rows }
 
     pub(super) fn radial_current(&self) -> bool { self.source.current() }

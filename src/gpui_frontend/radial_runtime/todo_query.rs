@@ -93,18 +93,24 @@ impl Request {
         let mut direct = Vec::new();
         let mut links = None;
         if todo_links::is_query(&self.query) {
-            links = Some(
-                todo_links::Request::pinned(&self.query, self.owner.clone(), self.snapshot.clone())
-                    .project()
-                    .ok_or_else(|| "Todo Links source is unavailable or changed".to_owned())?,
-            );
+            let projection = todo_links::Request::pinned(&self.query, self.owner.clone(), self.snapshot.clone())
+                .project()
+                .ok_or_else(|| "Todo Links source is unavailable or changed".to_owned())?;
+            if !projection.radial_complete() {
+                return Err("A Todo Links result has no checked destination".into());
+            }
+            links = Some(projection);
         } else if let Some(filter) = multi_launcher::plugins::todo::todo_edit_filter(&effective) {
             let entries = todo_view::todo_search_rows_for_snapshot(
                 self.owner.clone(),
                 self.snapshot.clone(),
                 filter,
             );
-            let actions: Vec<_> = entries.iter().map(|(action, _)| action.clone()).collect();
+            // Route the complete stock list before checking identities. An
+            // unidentifiable row must not disappear and promote a later row.
+            let actions: Vec<_> = multi_launcher::plugins::todo::todo_edit_rows(
+                filter, &self.snapshot.entries, &fuzzy_matcher::skim::SkimMatcherV2::default(),
+            ).into_iter().map(|(_, action)| action).collect();
             let routed = search_providers::search_routed(
                 [&search_providers::TodoEditRows(&actions)
                     as &dyn multi_launcher::plugin::Plugin],
@@ -113,10 +119,9 @@ impl Request {
                 self.caps.as_ref(),
             );
             for (_, action) in routed {
-                if let Some((_, entry)) = entries.iter().find(|(candidate, _)| candidate == &action)
-                {
-                    direct.push((action, entry.clone()));
-                }
+                let (_, entry) = entries.iter().find(|(candidate, _)| candidate == &action)
+                    .ok_or_else(|| "Todo result has no unique source".to_owned())?;
+                direct.push((action, entry.clone()));
             }
         } else {
             return Err("Unsupported Todo query".into());
@@ -134,6 +139,14 @@ impl Request {
 }
 
 impl Projection {
+    pub(in crate::gpui_frontend) fn root_current(&self, root: &RootWindow, query: &str) -> bool {
+        self.source.query == query && root.todo_edit_search_enabled()
+            && Arc::ptr_eq(&self.source.slot, &root.todo_owner)
+            && self.source.notes.as_ref().is_none_or(|(slot, _)|
+                Arc::ptr_eq(slot, &root.search_catalog.providers.notes_owner()))
+            && self.current()
+    }
+
     pub(in crate::gpui_frontend) fn current(&self) -> bool {
         self.source.current()
             && self
@@ -214,7 +227,8 @@ impl Selection {
                 let (_, snapshot, id) = entry.pinned_parts();
                 matches!(multi_launcher::commands::parse_action(action),
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::Edit { index }))
-                    if snapshot.entries.get(index).is_some_and(|todo| todo.id == id))
+                    if snapshot.entries.get(index).is_some_and(|todo| todo.id == id)
+                        && snapshot.entries.iter().filter(|todo| todo.id == id).count() == 1)
             }
             Self::Link(link) => match link.radial_destination() {
                 todo_links::Destination::Note(note) => {
@@ -263,6 +277,50 @@ impl Selection {
 mod tests {
     use super::*;
     use multi_launcher::platform::app_data::AppDataRoot;
+
+    #[::core::prelude::v1::test]
+    fn unresolved_stock_link_is_an_error_instead_of_an_empty_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        std::fs::write(dir.path().join(multi_launcher::plugins::todo::TODO_FILE),
+            r#"[{"id":"source","text":"Source","done":false,"entity_refs":[{"kind":"note","id":"missing-g20-unique-note"}]}]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let slot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
+        let notes: NoteSlot = Arc::new(std::sync::Mutex::new(Some(Arc::new(NoteOwner::new()))));
+        let request = Request::capture_sources("todo links id:source", slot, notes, None, None).unwrap();
+        assert!(request.project().is_err());
+        owner.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn designer_selection_rejects_duplicate_rows_and_replaced_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        std::fs::write(dir.path().join(multi_launcher::plugins::todo::TODO_FILE),
+            r#"[{"id":"one","text":"Review package","done":false,"priority":2}]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let slot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
+        let notes: NoteSlot = Arc::new(std::sync::Mutex::new(None));
+        let mut projection = Request::capture_sources("todo edit review", slot.clone(), notes, None, None)
+            .unwrap().project().unwrap();
+        let row = LauncherSearchResult {
+            action: projection.rows()[0].1.clone(),
+            origin: LauncherResultOrigin::Provider("todo".into()),
+            display_label: None, hide_description: false,
+        };
+        let selected = projection.select(&row).unwrap();
+        let binding = FrozenBinding::Runtime {
+            target: ActionTarget::Generic { action: row.action.clone() },
+            selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE, identity: None,
+        };
+        assert!(selected.matches_binding(&binding));
+        projection.direct.push(projection.direct[0].clone());
+        assert!(projection.select(&row).is_none());
+        *slot.lock().unwrap() = None;
+        assert!(!projection.current());
+        assert!(!projection.durable_current(|| true));
+        owner.shutdown();
+    }
 
     #[::core::prelude::v1::test]
     fn capture_requires_a_live_note_owner_only_for_links() {

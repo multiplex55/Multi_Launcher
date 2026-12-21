@@ -26,6 +26,7 @@ mod timers_properties;
 mod stopwatch_properties;
 mod browser_tabs_properties;
 mod clipboard_snippets_properties;
+mod system_status_properties;
 mod todo_properties;
 mod weather_properties;
 mod tempfiles_properties;
@@ -2017,6 +2018,7 @@ impl Editor {
             "browser_tabs" => browser_tabs_properties::Properties { editor, disabled }.into_any_element(),
             "stopwatch" => stopwatch_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
+            "system_status" => system_status_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_recent" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),
             _ => return None,

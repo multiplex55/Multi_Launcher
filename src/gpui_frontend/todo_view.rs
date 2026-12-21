@@ -9,6 +9,10 @@ use multi_launcher::plugins::todo::{
     CheckedTodoSnapshot, TodoEntry, TodoSortMode, sorted_todo_indices,
 };
 
+pub(super) fn navigation_admitted(root: bool, native: bool, owner: bool, active: bool, modal_clear: bool, restart_clear: bool) -> bool {
+    root && native && owner && active && modal_clear && restart_clear
+}
+
 #[path = "todo_view_floating.rs"]
 mod floating;
 
@@ -1740,7 +1744,19 @@ impl RootWindow {
         .detach();
     }
     pub(super) fn open_todo_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_todo_view_with(None, window, cx);
+        let _ = self.open_todo_view_with(None, window, cx);
+    }
+
+    pub(super) fn open_todo_view_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !navigation_admitted(
+            self.root_window == Some(window.window_handle()),
+            self.native_window.is_some_and(|native| checked_native_window(window) == Ok(Some(native))
+                && current_foreground_identity() == Some(native.identity)),
+            self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+            window.is_window_active(), !window.has_active_prompt() && !window.has_active_dialog(cx),
+            !self.restart_admission.is_fenced(),
+        ) { return false; }
+        self.open_todo_view_with(None, window, cx)
     }
 
     pub(super) fn present_dashboard_todo(
@@ -1839,22 +1855,22 @@ impl RootWindow {
         mut handoff: Option<TodoEntryHandoff>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
-            return;
+            return false;
         }
         let Some(native) = self
             .native_window
             .filter(|native| current_foreground_identity() == Some(native.identity))
         else {
-            return;
+            return false;
         };
         if self.todo_popup.is_some() {
-            if let Some(TodoEntryHandoff { owner, snapshot, basis, permit, origin_current, replacement_query }) = handoff {
+            return if let Some(TodoEntryHandoff { owner, snapshot, basis, permit, origin_current, replacement_query }) = handoff {
                 let source_query = self.query.read(cx).value();
                 let root = cx.weak_entity();
                 let source = window.window_handle();
@@ -1910,11 +1926,12 @@ impl RootWindow {
                             });
                         }).detach();
                     },
-                );
+                )
             } else {
-                self.reveal_todo_popup(window, cx);
-            }
-            return;
+                self.reveal_todo_popup_checked(window, cx, |_, _| true, |view, window, cx| {
+                    <TodoView as utility_host::HostedUtility>::focus(view, window, cx);
+                })
+            };
         }
         if self
             .todo_retiring
@@ -1923,7 +1940,7 @@ impl RootWindow {
         {
             self.launcher_search_error = Some(WAIT.into());
             cx.notify();
-            return;
+            return false;
         }
         let view = match self.todo_view.clone() {
             Some(view) if view.read(cx).open => {
@@ -1932,8 +1949,9 @@ impl RootWindow {
                         self.install_docked_todo_handoff(&view, entry, window, cx);
                     }
                     self.raise_todo_workspace(window, cx);
+                    return true;
                 }
-                return;
+                return false;
             }
             Some(view) => {
                 view.update(cx, |view, cx| {
@@ -1997,6 +2015,7 @@ impl RootWindow {
             .detach();
         }
         cx.notify();
+        true
     }
 
     fn install_docked_todo_handoff(

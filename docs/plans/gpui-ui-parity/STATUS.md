@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Designer Todo and Dashboard System Status checkpoint
+
+G20 adds checked Designer Todo edit and exact Todo links, plus the existing dialog and query fallback. Snapshot and owner checks protect dispatch and visibility rollback. Mutating commands and other providers remain pending. G23 System Status adds six sparse visibility settings and per-slot refresh scheduling, preserving Clipboard sampling across visibility changes.
+
+Independent reviews cleared navigation admission and scheduling corrections. Focused verification passed 408/408. Native, visual and formal acceptance remain pending, as does coordinator acceptance. Stable executable last observed as PID 28184. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)
+
 ## Designer Timer and Dashboard Notes Tags checkpoint
 
 G20 adds checked Timer dialog admission and rollback on stale delivery. Terminal Pause/Resume retains exact occurrence authority. TimerBare opens the existing dialog, and Start/AlarmSet use the checked lane. Valid empty results retain the existing fallback. List/cancel/rm/stopwatch and other routes remain pending where applicable.

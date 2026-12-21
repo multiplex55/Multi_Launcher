@@ -1,5 +1,9 @@
 # G20 — Radial runtime and Radial Designer
 
+## Designer Todo checked commands
+
+ExecuteFirst supports Todo edit and exact Todo links through the shared read-only projection and checked navigation. Owner replacement, duplicate rows and unresolved links are rejected. Rejected navigation restores prior visibility. Existing Todo dialog and query fallback remain available. Mutating commands, fuzzy links and other providers remain open. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)
+
 ## Designer Calculator ExecuteFirst
 
 Read-only asynchronous Calculator projection preserves stock ranking. Checked dispatch shares copy and history handling with the provider, recording once in either save mode. Valid empty results allow fallback. Other asynchronous, contextual and destructive providers remain open. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)

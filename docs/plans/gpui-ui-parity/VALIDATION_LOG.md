@@ -1,5 +1,13 @@
 # Validation log
 
+## Designer Todo and Dashboard System Status
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(todo_links) | test(todo_view) | test(todo_list) | test(dashboard::system_snapshot) | test(system_status) | test(dashboard_editor) | test(dashboard::checked_editor)'`
+
+Run `29a8503b-2498-4582-b65f-848fceebca15` exited 0 with 408/408 passed across three binaries and 11270 skipped. Build took 22m50s and tests 28.269s. Log `gpui-radial-todo-dashboard-system-status-verification.log`, VERIFY_EXIT 0. Warnings included an unused `reveal_todo_popup` method and an image lifetime warning.
+
+Reviews cleared checked Todo navigation admission and stale visibility settlement, duplicate and replaced owner rejection, and unresolved link handling. System Status review cleared independent slot timing and Clipboard sampling across hide/show. Native, visual and formal acceptance remain pending. The stable executable was last observed as PID 28184.
+
 ## Radial runtime R1 and MkMacro visual conditions
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_runtime) | test(launcher_invocation) | test(invocation_reconfigure) | test(gpui_frontend::invocation) | test(condition_visual) | test(mkmacro::children::condition) | test(mkmacro::action_draft) | test(visual_wait)'` exited 0 with 157/157 passed and 11361 skipped. Build 5m14s, tests 9.604s. Run `1605e60c-370b-48b3-b55a-925c022962e6`, log `gpui-radial-runtime-conditions-verification.log`.

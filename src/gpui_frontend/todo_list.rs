@@ -593,13 +593,30 @@ impl Render for TodoListView {
 
 impl RootWindow {
     pub(super) fn open_todo_list_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.open_todo_list_view_inner(window, cx);
+    }
+
+    pub(super) fn open_todo_list_view_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !super::todo_view::navigation_admitted(
+            self.root_window == Some(window.window_handle()) && self.floating_workspace_host_is_current(),
+            self.native_window.is_some_and(|native| checked_native_window(window) == Ok(Some(native))
+                && current_foreground_identity() == Some(native.identity)),
+            self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+            window.is_window_active(), !window.has_active_prompt() && !window.has_active_dialog(cx),
+            !self.restart_admission.is_fenced(),
+        )
+        { return false; }
+        self.open_todo_list_view_inner(window, cx)
+    }
+
+    fn open_todo_list_view_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || self
                 .root_window
                 .is_none_or(|host| host.window_id() != window.window_handle().window_id())
         {
-            return;
+            return false;
         }
         let existing = self.todo_list_view.as_ref().map(|view| view.read(cx));
         let mount = if let Some(view) = existing.filter(|view| view.open) {
@@ -616,6 +633,7 @@ impl RootWindow {
         };
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
+        true
     }
 
     fn close_todo_list_view(

@@ -1,5 +1,9 @@
 # G23 — Dashboard, Calendar, Todo, timers, and activity surfaces
 
+## System Status widget
+
+System Status uses shared snapshots with per-slot refresh scheduling and typed sparse visibility settings for CPU, memory, disk, network, volume and brightness. Clipboard sampling survives visibility changes. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)
+
 ## Browser Tabs widget and properties
 
 Browser Tabs owns a scoped plugin per slot. Settings revisions, throttling, checked switch receipts and unique completion leases guard focus, restart, mount and epoch changes. Typed sparse properties preserve unrelated settings. Independent review cleared unique selection lease corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)

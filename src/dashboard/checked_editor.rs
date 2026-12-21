@@ -463,6 +463,22 @@ pub enum ClipboardSnippetsProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum SystemStatusProperty {
+    Materialize,
+    Interval(f32),
+    Mode(super::widgets::RefreshMode),
+    Throttle(f32),
+    ManualOnly(bool),
+    Cpu(bool),
+    Memory(bool),
+    Disk(bool),
+    Network(bool),
+    Volume(bool),
+    Brightness(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum ClipboardRecentProperty {
     Materialize,
     Count(usize),
@@ -1400,6 +1416,65 @@ impl DashboardDraft {
             return Ok(false);
         }
         slot.slot.settings = parsed;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_system_status_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: SystemStatusProperty,
+    ) -> anyhow::Result<bool> {
+        use super::widgets::SystemStatusConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "system_status", "System Status slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        if !matches!(property, SystemStatusProperty::Reset) {
+            let _: SystemStatusConfig = if slot.slot.settings.is_null() {
+                SystemStatusConfig::default()
+            } else {
+                serde_json::from_value(slot.slot.settings.clone())?
+            };
+        }
+        let change = match property {
+            SystemStatusProperty::Materialize => None,
+            SystemStatusProperty::Interval(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh every 1 to 300 seconds.");
+                Some(("refresh_interval_secs", to_raw_value(&value)?))
+            }
+            SystemStatusProperty::Mode(value) => {
+                raw.insert("manual_refresh_only".into(), to_raw_value(&(value == super::widgets::RefreshMode::Manual))?);
+                Some(("refresh_mode", to_raw_value(&value)?))
+            }
+            SystemStatusProperty::Throttle(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Minimum interval must be 1 to 300 seconds.");
+                Some(("refresh_throttle_secs", to_raw_value(&value)?))
+            }
+            SystemStatusProperty::ManualOnly(value) => Some(("manual_refresh_only", to_raw_value(&value)?)),
+            SystemStatusProperty::Cpu(value) => Some(("show_cpu", to_raw_value(&value)?)),
+            SystemStatusProperty::Memory(value) => Some(("show_memory", to_raw_value(&value)?)),
+            SystemStatusProperty::Disk(value) => Some(("show_disk", to_raw_value(&value)?)),
+            SystemStatusProperty::Network(value) => Some(("show_network", to_raw_value(&value)?)),
+            SystemStatusProperty::Volume(value) => Some(("show_volume", to_raw_value(&value)?)),
+            SystemStatusProperty::Brightness(value) => Some(("show_brightness", to_raw_value(&value)?)),
+            SystemStatusProperty::Reset => {
+                for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs",
+                    "manual_refresh_only", "show_cpu", "show_memory", "show_disk", "show_network",
+                    "show_volume", "show_brightness"] {
+                    raw.remove(key);
+                }
+                None
+            }
+        };
+        if let Some((key, value)) = change { raw.insert(key.into(), value); }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
         Ok(true)
@@ -2981,6 +3056,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(draft.slots()[0].slot, live);
+    }
+
+    #[test]
+    fn system_status_sparse_edits_preserve_unknown_and_reset_known_fields() {
+        use super::SystemStatusProperty as Prop;
+        use crate::dashboard::widgets::{RefreshMode, SystemStatusConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"system_status","row":0,"col":0,"settings":{"show_cpu":false,"opaque":[1,2]}},
+            {"widget":"system_status","row":1,"col":0,"settings":null}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_system_status_property(token, &expected, Prop::Interval(f32::NAN)).is_err());
+        assert!(draft.set_system_status_property(token, &expected, Prop::Throttle(301.0)).is_err());
+        assert!(draft.set_system_status_property(token, &expected, Prop::Memory(false)).unwrap());
+        assert!(draft.set_system_status_property(token, &expected, Prop::Reset).is_err());
+        for property in [Prop::Mode(RefreshMode::Throttled), Prop::Throttle(8.0), Prop::Interval(2.5),
+            Prop::Network(false), Prop::Volume(false), Prop::Brightness(false), Prop::Disk(false)] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_system_status_property(token, &expected, property).unwrap());
+        }
+        let expected = draft.slots()[0].slot.clone();
+        let config: SystemStatusConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.refresh_mode, RefreshMode::Throttled);
+        assert!(!config.show_cpu && !config.show_memory && !config.show_disk && !config.show_network
+            && !config.show_volume && !config.show_brightness);
+        assert_eq!(expected.settings["opaque"], serde_json::json!([1, 2]));
+        assert!(draft.set_system_status_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
+        draft.save(|| true).unwrap();
     }
 
     #[test]

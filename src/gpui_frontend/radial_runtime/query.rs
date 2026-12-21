@@ -329,6 +329,60 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn freeze_designer_todo_navigation(
+        &self, query: &str,
+    ) -> Result<(LauncherSearchResult, Command), String> {
+        let row = self.radial_terminal_first(query, None, None, None, None, None, None, None, None)?;
+        if !self.todo_edit_search_enabled()
+            || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "todo")
+            || !super::super::todo_view::current_provider(query, &row.action,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        {
+            return Err("The first result is not a current Todo navigation action".into());
+        }
+        let command = parse_action(&row.action).map_err(|error| error.to_string())?;
+        let valid = (row.action == multi_launcher::plugins::todo::todo_dialog_action()
+            && matches!(&command, Command::Todo(multi_launcher::commands::TodoCommand::Dialog)))
+            || (row.action == multi_launcher::plugins::todo::todo_view_action()
+                && matches!(&command, Command::Todo(multi_launcher::commands::TodoCommand::View)))
+            || (row.action == multi_launcher::plugins::todo::todo_links_usage_action()
+                && matches!(&command, Command::Query(QueryCommand::Set { query, argument: None }) if query == "todo links "));
+        if !valid { return Err("Unsupported Todo navigation action".into()); }
+        Ok((row, command))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_todo_navigation_empty(&self, query: &str) -> bool {
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        self.todo_edit_search_enabled()
+            && ["todo", "todo view", "todo links"].iter().any(|q| effective.eq_ignore_ascii_case(q))
+            && terminal_provider_rows(self, query, None, None, None, None, None, None, None, None)
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
+    pub(in crate::gpui_frontend) fn freeze_designer_todo_first(
+        &self, query: &str, projection: &todo_query::Projection,
+    ) -> Result<(FrozenBinding, LauncherSearchResult, todo_query::Selection), String> {
+        if !projection.root_current(self, query) {
+            return Err("Todo source changed".into());
+        }
+        let (selection, row) = self.freeze_radial_projected_first(
+            query, None, None, None, None, Some(projection), None, None, None,
+        )?;
+        let selected = projection.select(&row)
+            .ok_or_else(|| "The first result requires its own checked test destination".to_owned())?;
+        if !selected.matches_binding(&selection.binding) || !projection.root_current(self, query) {
+            return Err("The first Todo result changed".into());
+        }
+        Ok((selection.binding, row, selected))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_todo_projection_empty(
+        &self, query: &str, projection: &todo_query::Projection,
+    ) -> bool {
+        projection.root_current(self, query)
+            && terminal_provider_rows(self, query, None, None, None, None, Some(projection), None, None, None)
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
+
     /// Freeze the actual ranked result and retain the exact provider operation.
     pub(in crate::gpui_frontend) fn freeze_designer_window_first(&mut self, query: &str, projection: &WindowProjection)
         -> Result<(FrozenBinding, LauncherSearchResult, multi_launcher::plugins::windows::WindowOperationRow, Command), String> {
