@@ -186,7 +186,7 @@ pub(super) struct GestureEditor {
     owner: Arc<GpuiGestureOwner>,
     mount_owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
-    host: AnyWindowHandle,
+    pub(super) host: AnyWindowHandle,
     pub(super) host_native: Option<NativeWindow>,
     pub(super) host_popout: bool,
     effect_authority: Arc<AtomicBool>,
@@ -243,6 +243,50 @@ pub(super) struct GestureEditor {
 }
 
 impl GestureEditor {
+    pub(super) fn directory_loaded(&self) -> Result<bool, &'static str> {
+        if self.snapshot.is_some() { Ok(true) }
+        else if self.initial_snapshot_pending || self.busy { Ok(false) }
+        else { Err("The Mouse Gestures document could not be loaded.") }
+    }
+
+    /// Reveal the exact published binding after the destination owns focus.
+    pub(super) fn reveal_directory_binding(
+        &mut self,
+        publication: u64,
+        entry: &multi_launcher::hotkey::directory::EntryId,
+        gesture_index: usize,
+        binding_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.busy || self.rehosting || self.lost_host.is_some() || self.binding_child.is_some()
+            || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx)
+        {
+            return Err("Finish the current Mouse Gestures edit first.");
+        }
+        let snapshot = self.snapshot.as_ref().ok_or("Mouse Gestures is unavailable.")?;
+        if !self.owner.editor_snapshot_is_current(snapshot)
+            || !multi_launcher::plugins::mouse_gestures::hotkey_directory_binding_matches_committed(
+                publication, entry, gesture_index, binding_index, &snapshot.database,
+            )
+        {
+            return Err("The Mouse Gesture binding changed after publication.");
+        }
+        let row = snapshot.database.gestures.get(gesture_index)
+            .ok_or("The Mouse Gesture is no longer present.")?.clone();
+        let basis = BindingEditBasis::capture(&row, binding_index)
+            .ok_or("The Mouse Gesture binding is unavailable or ambiguous.")?;
+        if snapshot.database.gestures.iter().filter(|item| **item == row).count() != 1 {
+            return Err("The Mouse Gesture is ambiguous.");
+        }
+        self.select(gesture_index, window, cx);
+        self.open_binding(gesture_index, row, Some(basis), window, cx);
+        if self.binding_child.is_none() {
+            return Err("The Mouse Gesture binding could not be opened.");
+        }
+        Ok(())
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         owner: Arc<GpuiGestureOwner>,

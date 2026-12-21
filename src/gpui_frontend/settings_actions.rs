@@ -2266,6 +2266,31 @@ fn playback_shortcut_control(
             .tab_index(0).readonly(busy || !enabled))
 }
 
+impl ActionsSettings {
+    pub(super) fn focus_directory_playback(
+        &mut self, setting: multi_launcher::hotkey::directory::PasteSetting,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        use multi_launcher::hotkey::directory::PasteSetting;
+        let index = match setting {
+            PasteSetting::Next => 0,
+            PasteSetting::Cancel => 1,
+            PasteSetting::Start => return,
+        };
+        if self.busy() || !window.is_window_active() || window.has_active_dialog(cx) {
+            return;
+        }
+        if let Some((host, inputs, _)) = &self.playback_chord_controls
+            && *host == window.window_handle().window_id()
+            && self.draft.as_ref().is_some_and(|draft| draft.playback_chords()[index].is_some())
+        {
+            inputs[index].focus_handle(cx).focus(window, cx);
+        } else {
+            self.playback_enable_focus[index].focus(window, cx);
+        }
+    }
+}
+
 fn playback_binding_status(configured: Option<&str>, binding: (Option<Hotkey>, bool)) -> &'static str {
     let Some(configured) = configured.filter(|chord| !chord.trim().is_empty()) else { return "Disabled"; };
     let (candidate, observer_live) = binding;

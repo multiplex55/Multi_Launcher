@@ -51,6 +51,8 @@ pub struct DirectoryProjectionInputs<'a> {
     pub runtime_route_current: bool,
     pub applied_launcher_hotkey: Option<Hotkey>,
     pub runtime_related_bindings: &'a [RelatedBinding],
+    pub playback_bindings: &'a [RelatedBinding],
+    pub playback_generation: Option<u64>,
     pub runtime_generation: u64,
     pub sequence_runtime_acknowledged: bool,
     pub route_pending: bool,
@@ -91,6 +93,8 @@ pub fn project_directory_sources(
         runtime_route_current,
         applied_launcher_hotkey,
         runtime_related_bindings,
+        playback_bindings,
+        playback_generation,
         macro_reservations,
         runtime_generation,
         sequence_runtime_acknowledged,
@@ -495,6 +499,10 @@ pub fn project_directory_sources(
                             })
                         } else {
                             exact_legacy_trigger_active(active_legacy_triggers, chord)
+                                || playback_bindings.iter().any(|binding| {
+                                    binding.action == RelatedAction::PasteSequence(action.clone())
+                                        && parse_hotkey(chord) == Some(binding.hotkey)
+                                })
                         } =>
                 {
                     state = CandidateState::Configured;
@@ -605,6 +613,11 @@ pub fn project_directory_sources(
                         })
                     } else {
                         exact_legacy_trigger_active(active_legacy_triggers, active_chord)
+                            || playback_bindings.iter().any(|binding| {
+                                binding.action == RelatedAction::PasteSequence(
+                                    PasteSequenceHotkeyAction::Start(sequence.id)
+                                ) && parse_hotkey(active_chord) == Some(binding.hotkey)
+                            })
                     }
             });
             let (state, reason) = if !paste_enabled {
@@ -662,6 +675,20 @@ pub fn project_directory_sources(
             reason: Some(Reason::OwnerUnavailable),
             edit: None,
         });
+    }
+    if let Some(generation) = playback_generation {
+        for candidate in &mut paste_candidates {
+            candidate.expected_runtime_generation = candidate.expected_runtime_generation.map(|_| generation);
+            if candidate.id.as_str().starts_with("paste.sequence.") {
+                candidate.source_revision = sequence_snapshot.map_or(0, SequenceSnapshot::revision);
+            }
+        }
+        for receipt in &mut paste_receipts {
+            receipt.generation = generation;
+            if receipt.id.as_str().starts_with("paste.sequence.") {
+                receipt.source_revision = sequence_snapshot.map_or(0, SequenceSnapshot::revision);
+            }
+        }
     }
     let paste_source = directory_source_snapshot(
         Source::PasteSequences,

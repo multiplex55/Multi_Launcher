@@ -12,3 +12,5 @@ Select `hotkey_directory_ui_opens_from_settings_and_edits_only_after_fresh_activ
 GPUI source now shares filtering and sorting and retains a standalone directory with checked Main Settings launcher navigation. Other owner publications, editor destinations and hosted presentation remain pending. [Verification](../VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)
 
 Shared projection preserves egui evidence and reservations. GPUI broader publication and destination routing remain pending. [Verification](../VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)
+
+GPUI now checks source publication and routes supported destinations with receipt, rehost and asynchronous loading guards. Registration evidence and authoring coverage remain incomplete for the cases recorded in the [verification](../VALIDATION_LOG.md#directory-publications-and-destinations). Docking and native acceptance remain pending.

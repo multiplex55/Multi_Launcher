@@ -335,6 +335,34 @@ pub(super) struct Manager {
 }
 
 impl Manager {
+    pub(super) fn directory_loaded(&self) -> Result<bool, &'static str> {
+        if self.pending.is_some() { Ok(false) }
+        else if self.baseline.is_some() { Ok(true) }
+        else { Err("The macro document could not be loaded.") }
+    }
+
+    /// Select a directory macro only while its published document still matches.
+    pub(super) fn reveal_directory_macro(
+        &mut self,
+        id: u64,
+        document: &MkMacroDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.authoring_unblocked(cx) || self.dirty(cx) {
+            return Err("Save or discard the current macro draft first.");
+        }
+        if self.baseline.as_ref().is_none_or(|baseline| baseline.document().as_ref() != document)
+            || self.draft.macros.iter().filter(|item| item.id == id).count() != 1
+        {
+            return Err("The macro changed after directory publication.");
+        }
+        self.select(Some(id), window, cx);
+        self.property_presentation.reveal_playback();
+        cx.notify();
+        Ok(())
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         playback_lifetime: playback::Lifetime,

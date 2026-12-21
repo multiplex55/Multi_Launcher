@@ -313,11 +313,29 @@ pub(super) struct PasteSequencesView {
 }
 
 impl PasteSequencesView {
+    /// Reveal a saved directory destination without replacing an unsaved draft.
+    pub(super) fn reveal_directory_sequence(
+        &mut self,
+        id: SequenceId,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.busy() || self.rehosting || self.suspended || self.draft_blocked() {
+            return Err(WAIT);
+        }
+        let snapshot = self.snapshot.as_ref().ok_or("The saved sequence list is unavailable.")?;
+        let current = self.draft.compose(cx).map_err(|_| "Save or discard the current sequence draft first.")?;
+        check_directory_sequence(snapshot, &current, id, revision)?;
+        self.select(id, revision, window, cx);
+        Ok(())
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
         native: Option<NativeWindow>,
-        invocation: SequenceInvocationContext,
+        invocation: Option<SequenceInvocationContext>,
         loaded: Result<SequenceSnapshot, String>,
         jump_controller: JumpModeController,
         window: &mut Window,
@@ -350,7 +368,7 @@ impl PasteSequencesView {
             last_editor_focus: None,
             editor_host: window.window_handle().window_id(),
             transfer: None,
-            invocation: Some(invocation),
+            invocation,
             snapshot,
             pending_write: None,
             reset_after_removal: false,
@@ -572,6 +590,13 @@ impl PasteSequencesView {
         let Some(current) = self.snapshot.as_ref() else {
             return;
         };
+        let Some(path) = self.root.upgrade().map(|root| {
+            root.read(cx).app_data_root.path().join(PASTE_SEQUENCES_FILE)
+        }) else {
+            self.status = Some("The sequence profile is unavailable.".into());
+            cx.notify();
+            return;
+        };
         let bound_remove = remove.filter(|id| current.sequence(*id).is_some_and(|sequence| sequence.hotkey.is_some()));
         let change = || remove.map_or_else(
             || self.draft.compose(cx).map(AuthoringChange::Save),
@@ -620,11 +645,6 @@ impl PasteSequencesView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(windows)]
-                    let path = route.as_ref().map(|(_, _, profile, _, _)| profile.path().join(PASTE_SEQUENCES_FILE))
-                        .unwrap_or_else(|| PASTE_SEQUENCES_FILE.into());
-                    #[cfg(not(windows))]
-                    let path = PASTE_SEQUENCES_FILE;
                     let store = SequenceStore::new(path);
                     #[cfg(windows)]
                     let mut route = route;
@@ -721,13 +741,35 @@ impl PasteSequencesView {
                     Err(_) => {}
                 }
                 drop(permit);
-                let _ = view.root.update(cx, |_, cx| cx.notify());
+                let _ = view.root.update(cx, |root, cx| {
+                    root.refresh_hotkey_directory(cx);
+                    cx.notify();
+                });
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
+}
+
+fn check_directory_sequence(
+    snapshot: &SequenceSnapshot,
+    current: &SequenceDraft,
+    id: SequenceId,
+    revision: u64,
+) -> Result<(), &'static str> {
+    if snapshot.revision() != revision
+        || snapshot.sequences().iter().filter(|sequence| sequence.id == id).count() != 1
+    {
+        return Err("The saved sequence changed after the directory was published.");
+    }
+    let clean = current.id.and_then(|selected| snapshot.sequence(selected))
+        .is_some_and(|sequence| *current == SequenceDraft::from_sequence(sequence));
+    if !(clean || *current == SequenceDraft::new("New sequence", vec![])) {
+        return Err("Save or discard the current sequence draft first.");
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -849,6 +891,24 @@ fn playback_settings_entry_allowed(current: bool, owns_focus: bool, foreground: 
 }
 
 impl RootWindow {
+    pub(super) fn open_directory_paste(
+        &mut self,
+        snapshot: SequenceSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).open) { return; }
+        if self.restart_admission.is_fenced() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).busy()) { return; }
+        let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
+        let native = self.native_window;
+        let jump = self.search_jump_mode.fresh();
+        let view = cx.new(|cx| PasteSequencesView::new(root, admission, native, None, Ok(snapshot), jump, window, cx));
+        self.paste_sequences = Some(view);
+        self.raise_paste_sequences_workspace(window, cx);
+        cx.notify();
+    }
+
     fn open_paste_playback_settings(&mut self, origin: PlaybackSettingsOrigin, window: &mut Window, cx: &mut Context<Self>) {
         let owns_focus = origin.editor.upgrade().is_some_and(|editor| editor.read(cx).owns_focus(window, cx));
         if !playback_settings_entry_allowed(
@@ -1069,6 +1129,7 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
+        let sequence_path = self.app_data_root.path().join(PASTE_SEQUENCES_FILE);
         let visibility = self.root_visibility.clone();
         let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
         let origin = visibility.snippet_origin.lock().ok().and_then(|value| {
@@ -1136,7 +1197,7 @@ impl RootWindow {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    SequenceStore::new(PASTE_SEQUENCES_FILE)
+                    SequenceStore::new(sequence_path)
                         .load()
                         .map_err(|error| error.to_string())
                 })
@@ -1149,7 +1210,7 @@ impl RootWindow {
                 let admission = root.restart_admission.clone();
                 let jump_controller = root.search_jump_mode.fresh();
                 let view = cx.new(|cx| {
-                    PasteSequencesView::new(weak, admission, native, invocation, loaded, jump_controller, window, cx)
+                    PasteSequencesView::new(weak, admission, native, Some(invocation), loaded, jump_controller, window, cx)
                 });
                 root.paste_sequences = Some(view.clone());
                 root.raise_paste_sequences_workspace(window, cx);
@@ -1975,6 +2036,23 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_sequence_rejects_stale_missing_and_dirty_drafts() {
+        use super::{check_directory_sequence, SequenceDraft};
+        use multi_launcher::paste_sequence::{SequenceId, SequenceStore, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SequenceStore::new(dir.path().join("sequences.json"));
+        let mut snapshot = store.load().unwrap();
+        let id = snapshot.upsert(SequenceDraft::new("Saved", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+        let draft = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        let revision = snapshot.revision();
+        assert!(check_directory_sequence(&snapshot, &draft, id, revision).is_ok());
+        assert!(check_directory_sequence(&snapshot, &draft, id, revision + 1).is_err());
+        assert!(check_directory_sequence(&snapshot, &draft, SequenceId::from_raw(id.get() + 1).unwrap(), revision).is_err());
+        let mut dirty = draft;
+        dirty.name.push_str(" changed");
+        assert!(check_directory_sequence(&snapshot, &dirty, id, revision).is_err());
+    }
     #[test]
     fn bound_saved_remove_confirmation_is_retired_by_keep_or_revision_change() {
         use super::{HotkeyChord, RemoveConfirmation, utility_mount::MountOwner};

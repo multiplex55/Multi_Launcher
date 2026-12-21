@@ -56,6 +56,7 @@ fn same_other_routes(current: &Settings, candidate: &Settings) -> bool {
 }
 
 struct Prepared {
+    _directory_pending: DirectoryPending,
     id: HotkeyReconfigurationId,
     generation: u64,
     base_revision: u64,
@@ -65,6 +66,19 @@ struct Prepared {
     help: QuickHelpShortcutAdmission,
     candidate: Option<invocation::Installed>,
     fallback: Option<invocation::Installed>,
+}
+
+struct DirectoryPending {
+    owner: Arc<invocation::Owner>,
+    generation: u64,
+    wake: Sender<()>,
+}
+
+impl Drop for DirectoryPending {
+    fn drop(&mut self) {
+        self.owner.clear_directory_pending(self.generation);
+        let _ = self.wake.send(());
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,7 +97,7 @@ fn saved_bindings(root: &std::path::Path, settings: &Settings) -> Result<Vec<Seq
         .map_err(|error| Error::Validation(error.to_string()))
 }
 
-fn read_route_reservations(
+pub(super) fn read_route_reservations(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
     let bindings = saved_bindings(root.path(), settings)?;
@@ -110,7 +124,7 @@ fn read_route_reservations_with_bindings(
     validate_route_reservations(root, settings, &radial, bindings)
 }
 
-fn validate_route_reservations(
+pub(super) fn validate_route_reservations(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
     radial: &crate::RadialDocument, bindings: &[SequenceHotkeyBinding],
 ) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
@@ -906,7 +920,12 @@ impl Runtime {
                     })?;
                     let candidate = self.listener(launcher, proposed_help)?;
                     let fallback = self.listener(active.1, active.2)?;
+                    self.owner.mark_directory_pending(generation);
+                    let _ = self.wake.send(());
                     Ok(Prepared {
+                        _directory_pending: DirectoryPending {
+                            owner: self.owner.clone(), generation, wake: self.wake.clone(),
+                        },
                         id,
                         generation,
                         base_revision: active.0,

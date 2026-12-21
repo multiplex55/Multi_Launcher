@@ -5885,3 +5885,11 @@ Directory source coverage currently includes Main Settings and checked launcher 
 Focused Nextest run 30dd731f-f4a4-404c-ad5f-9a7ce0fa6a0e passed 217/217, with 11545 skipped. Build 17m56s, tests 14.874s, exit 0. Log gpui-directory-projection-virtual-desktop-runtime-verification.log.
 
 Shared directory projection retains egui exact evidence and reservation behavior. GPUI broader source publication and destination routing remain pending. The retained Virtual Desktop runtime uses canonical settings for startup, membership, save and reload, with disable and shutdown retirement. Review corrections cover coalesced effects, revocation and unavailable or failed runtime status. Native, visual and formal acceptance remain pending.
+
+## Directory publications and destinations
+
+Run 539e0631-935d-4496-aed8-00b31292cf22 passed 2036/2036, with 9732 skipped. Build 17m07s, tests 133.331s, exit 0. Log gpui-directory-publication-destinations-verification-path-alias.log.
+
+Focused locked fast-dev Nextest selected hotkey_directory, hotkey::directory, directory_view, launcher_hotkey, invocation, paste_sequences, paste_sequence::, mkmacro, radial_designer, gesture_editor and settings_actions. Earlier compilation retries and a 1944/1945 run preceded the final result. The invalid empty fixture was corrected. Independent review covered source verification, receipt and rehost guards, async loading and sequence path normalization.
+
+Checked routes cover sequences, recorder, properties, radial shortcuts, gesture and Next/Cancel. Actual macro, radial and Screen Draw registration remains unresolved. Macro playback hotkey, radial trigger and Main Quit, Help and RecordingStop authoring controls remain absent. Utility dock/popout and native, visual and formal acceptance remain pending.

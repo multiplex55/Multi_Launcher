@@ -364,6 +364,31 @@ fn numeric_binding(
 }
 
 impl Manager {
+    pub(in crate::gpui_frontend) fn reveal_directory_recorder(
+        &mut self,
+        setting: multi_launcher::hotkey::directory::MacroRecorderSetting,
+        document: &MkMacroDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.authoring_unblocked(cx) || self.dirty(cx) {
+            return Err("Save or discard the current macro draft first.");
+        }
+        if self.baseline.as_ref().is_none_or(|baseline| baseline.document().as_ref() != document) {
+            return Err("The recorder settings changed after directory publication.");
+        }
+        self.ensure_record_options_host(window, cx);
+        let receipt = self.recording_controls.options.receipt().ok_or("Record Options is unavailable.")?;
+        if !receipt.is_current_open_or_closed(self, window, self.recording_controls.options.open) {
+            return Err("The macro editor no longer owns its window.");
+        }
+        if !self.recording_controls.options.open {
+            self.set_record_options_open(&receipt, true, window, cx);
+        }
+        // Enter the same guarded capture flow used by the corresponding row.
+        self.reveal_recorder_shortcut(setting, window, cx)
+    }
+
     pub(super) fn ensure_record_options_host(
         &mut self,
         window: &mut Window,

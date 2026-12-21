@@ -492,3 +492,7 @@ The source checkpoint adds a shared directory view and a standalone GPUI directo
 ## G24 directory projection and Virtual Desktop runtime
 
 Shared directory projection preserves egui evidence and reservations. GPUI broader publication and destination routing remain pending. The retained Virtual Desktop runtime reconciles canonical settings on startup, membership changes, saves and reloads, and retires on disable and shutdown. Native acceptance remains pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)
+
+## G24 directory publications and destinations
+
+Source now connects checked directory publication and editor routing, including sequence receipt path normalization. Native, visual and formal acceptance remain pending. Macro, radial and Screen Draw registration evidence, missing authoring controls and utility docking remain open. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#directory-publications-and-destinations)

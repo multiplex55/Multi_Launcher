@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, Weak, atomic::{AtomicU64, Ordering}};
 
 pub mod admission;
 mod playback;
@@ -98,7 +98,51 @@ pub const PASTE_SEQUENCE_SCHEMA_VERSION: u32 = 1;
 
 const CLIPBOARD_REFERENCE_LABEL: &str = "Clipboard history item";
 
-static SEQUENCE_FILE_TRANSACTION: Mutex<()> = Mutex::new(());
+// Receipts exist only while a caller is preparing an in-memory action. Writers
+// invalidate the matching receipt before attempting a durable replacement.
+static SEQUENCE_FILE_TRANSACTION: LazyLock<Mutex<HashMap<PathBuf, Weak<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sequence_transaction_path(path: &Path) -> PathBuf {
+    // Resolve existing files and, for a new file, its nearest existing parent.
+    // Both reads and writes use this identity before entering the transaction.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = absolute.ancestors().find_map(|ancestor| {
+        let suffix = absolute.strip_prefix(ancestor).ok()?;
+        std::fs::canonicalize(ancestor).ok().map(|base| {
+            if suffix.as_os_str().is_empty() { base } else { base.join(suffix) }
+        })
+    }).unwrap_or(absolute);
+    #[cfg(windows)]
+    let resolved = PathBuf::from(crate::platform::app_data::normalize_windows_identity_path(&resolved));
+    resolved
+}
+
+#[derive(Clone)]
+pub struct SequenceReadReceipt {
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl SequenceReadReceipt {
+    /// Claim an unchanged store without waiting on a writer. The callback must
+    /// only update in-memory state and must not call back into the sequence store.
+    pub fn try_claim<T>(&self, claim: impl FnOnce() -> T) -> Option<T> {
+        let _transaction = SEQUENCE_FILE_TRANSACTION.try_lock().ok()?;
+        if self.epoch.load(Ordering::Acquire) != self.expected { return None; }
+        Some(claim())
+    }
+}
+
+fn invalidate_sequence_receipts(
+    transaction: &HashMap<PathBuf, Weak<AtomicU64>>, path: &Path,
+) -> Result<(), SequenceStoreError> {
+    if let Some(epoch) = transaction.get(path).and_then(Weak::upgrade) {
+        epoch.try_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+            .map_err(|_| SequenceStoreError::RevisionExhausted)?;
+    }
+    Ok(())
+}
 
 /// A stable identifier assigned when a draft is first added to a sequence
 /// document. IDs are monotonically allocated and are never derived from row
@@ -784,6 +828,23 @@ impl SequenceStore {
         })
     }
 
+    /// Load under the writer transaction on a background thread and issue a
+    /// receipt for a later nonblocking, in-memory claim.
+    pub fn load_with_receipt(&self) -> Result<(SequenceSnapshot, SequenceReadReceipt), SequenceStoreError> {
+        let path = sequence_transaction_path(&self.path);
+        let mut transaction = SEQUENCE_FILE_TRANSACTION.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.load()?;
+        let epoch = transaction.get(&path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            transaction.retain(|_, epoch| epoch.strong_count() != 0);
+            let epoch = Arc::new(AtomicU64::new(0));
+            transaction.insert(path, Arc::downgrade(&epoch));
+            epoch
+        });
+        let expected = epoch.load(Ordering::Acquire);
+        Ok((snapshot, SequenceReadReceipt { epoch, expected }))
+    }
+
     /// Resolve a stable ID against the current persisted document.
     pub fn load_sequence(&self, id: SequenceId) -> Result<Option<Sequence>, SequenceStoreError> {
         Ok(self.load()?.sequence(id).cloned())
@@ -796,7 +857,8 @@ impl SequenceStore {
             return Ok(());
         }
 
-        let _transaction = SEQUENCE_FILE_TRANSACTION
+        let path = sequence_transaction_path(&self.path);
+        let transaction = SEQUENCE_FILE_TRANSACTION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = load_document(&self.path)?;
@@ -814,6 +876,7 @@ impl SequenceStore {
             .ok_or(SequenceStoreError::RevisionExhausted)?;
         let mut committed = snapshot.document.clone();
         committed.revision = revision;
+        invalidate_sequence_receipts(&transaction, &path)?;
         save_json_atomic(&self.path, &committed)?;
         snapshot.document = committed;
         snapshot.dirty = false;
@@ -829,7 +892,8 @@ impl SequenceStore {
         expected_revision: u64,
         previous: &SequenceSnapshot,
     ) -> Result<(), SequenceStoreError> {
-        let _transaction = SEQUENCE_FILE_TRANSACTION
+        let path = sequence_transaction_path(&self.path);
+        let transaction = SEQUENCE_FILE_TRANSACTION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = load_document(&self.path)?;
@@ -848,6 +912,7 @@ impl SequenceStore {
         restored.revision = revision;
         restored.next_id = restored.next_id.max(current.next_id);
         restored.validate()?;
+        invalidate_sequence_receipts(&transaction, &path)?;
         save_json_atomic(&self.path, &restored)?;
         Ok(())
     }
@@ -1580,6 +1645,54 @@ mod tests {
     use chrono::{DateTime, FixedOffset};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
+
+    #[test]
+    fn directory_receipts_reject_writes_and_do_not_invalidate_other_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = SequenceStore::new(dir.path().join("first.json"));
+        let second = SequenceStore::new(dir.path().join("second.json"));
+        let (mut draft, receipt) = first.load_with_receipt().unwrap();
+        let previous = draft.clone();
+        let mut other = second.load().unwrap();
+        other.upsert(SequenceDraft::new("Other", vec![Step::LiteralText { text: "other".into() }])).unwrap();
+        second.commit(&mut other).unwrap();
+        assert_eq!(receipt.epoch.load(super::Ordering::Acquire), receipt.expected);
+
+        // A writer or another claimant owns the transaction. The UI must never wait.
+        {
+            let _transaction = super::SEQUENCE_FILE_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(receipt.try_claim(|| panic!("must not claim a busy transaction")).is_none());
+        }
+
+        draft.upsert(SequenceDraft::new("First", vec![Step::LiteralText { text: "first".into() }])).unwrap();
+        first.commit(&mut draft).unwrap();
+        assert!(receipt.try_claim(|| ()).is_none());
+        let (_, after_commit) = first.load_with_receipt().unwrap();
+        first.rollback_if_revision(draft.revision(), &previous).unwrap();
+        assert!(after_commit.try_claim(|| ()).is_none());
+    }
+
+    #[test]
+    fn directory_receipts_follow_relative_and_absolute_store_aliases() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let absolute = dir.path().join("sequences.json");
+        let relative = absolute.strip_prefix(&cwd).unwrap().to_path_buf();
+        let reader = SequenceStore::new(&absolute);
+        let writer = SequenceStore::new(relative);
+        let (mut draft, receipt) = reader.load_with_receipt().unwrap();
+        draft.upsert(SequenceDraft::new("Saved", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+        writer.commit(&mut draft).unwrap();
+        assert_ne!(receipt.epoch.load(super::Ordering::Acquire), receipt.expected);
+        assert!(receipt.try_claim(|| ()).is_none());
+
+        let (_, receipt) = writer.load_with_receipt().unwrap();
+        let previous = reader.load().unwrap();
+        reader.rollback_if_revision(previous.revision(), &SequenceStore::new(
+            dir.path().join("missing.json")).load().unwrap()).unwrap();
+        assert_ne!(receipt.epoch.load(super::Ordering::Acquire), receipt.expected);
+        assert!(receipt.try_claim(|| ()).is_none());
+    }
 
     #[test]
     fn hotkey_reservation_projection_preserves_order_and_disabled_plugin() {

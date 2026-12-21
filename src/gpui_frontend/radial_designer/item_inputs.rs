@@ -48,6 +48,41 @@ impl Editor {
 }
 
 impl Designer {
+    pub(in crate::gpui_frontend) fn reveal_directory_shortcut(
+        &mut self,
+        revision: u64,
+        menu_id: &str,
+        cell_id: &str,
+        shortcut_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.item_input_available(cx) || self.item_input.is_some() || self.session.is_dirty() {
+            return Err("Save or discard the current Radial edit first.");
+        }
+        if self.session.baseline.revision.0 != revision {
+            return Err("The Radial document changed after publication.");
+        }
+        let mut matches = self.session.draft.menus.iter().filter(|menu| menu.id.as_str() == menu_id)
+            .flat_map(|menu| menu.rings.iter().flat_map(move |ring| ring.cells.iter()
+                .filter(move |cell| cell.id.as_str() == cell_id)
+                .flat_map(move |cell| cell.shortcuts.iter().filter(move |shortcut| shortcut.id.as_str() == shortcut_id)
+                    .map(move |shortcut| (menu, ring, cell, shortcut)))));
+        let (menu, ring, cell, shortcut) = matches.next().ok_or("The Radial shortcut is missing.")?;
+        if matches.next().is_some() { return Err("The Radial shortcut is ambiguous."); }
+        let selection = StableSelection::Cell { menu_id: menu.id.clone(), ring_id: ring.id.clone(), cell_id: cell.id.clone() };
+        let editor = Editor { selection: selection.clone(), generation: self.session.generation,
+            kind: Kind::Shortcut(Some(shortcut.id.clone())), gesture: shortcut.gesture,
+            scope: shortcut.scope, case_sensitive: false };
+        let value = shortcut.chord.clone();
+        let name = cell.label.clone();
+        self.select(selection.clone(), name, false, window, cx);
+        let editor = Editor { generation: self.session.generation, ..editor };
+        self.open_item_input(editor, value, window, cx);
+        if self.item_input.is_none() { return Err("The Radial shortcut editor is unavailable."); }
+        Ok(())
+    }
+
     fn item_input_available(&self, cx: &Context<Self>) -> bool {
         !self.retired && !self.session.is_closed() && !self.prompt_close
             && self.delete_target.is_none() && self.session.conflict.is_none()

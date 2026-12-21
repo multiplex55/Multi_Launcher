@@ -131,6 +131,9 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn directory_document(&self) -> Arc<RadialDocument> {
+        self.document.clone()
+    }
     pub(super) fn designer_last_external(&self) -> Option<(multi_launcher::radial::context::WindowIdentity, multi_launcher::window_catalog::WindowNativeIdentity, u64)> {
         self.controller.observed_external()
     }

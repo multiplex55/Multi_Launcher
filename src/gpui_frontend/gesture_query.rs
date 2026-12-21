@@ -630,6 +630,7 @@ impl RootWindow {
                 let status = owner.take_status();
                 if root
                     .update(cx, |root, cx| {
+                        root.refresh_hotkey_directory(cx);
                         if let Some(status) = status {
                             root.gesture_status =
                                 status.map(|error| format!("Mouse Gestures: {error}"));

@@ -177,6 +177,28 @@ pub(in crate::gpui_frontend) fn drain_recorder_shortcuts(
 }
 
 impl Manager {
+    pub(in crate::gpui_frontend::mkmacro) fn reveal_recorder_shortcut(
+        &mut self,
+        setting: multi_launcher::hotkey::directory::MacroRecorderSetting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        use multi_launcher::hotkey::directory::MacroRecorderSetting;
+        let action = match setting {
+            MacroRecorderSetting::RecordToggle => Action::Toggle,
+            MacroRecorderSetting::PauseResume => Action::PauseResume,
+            MacroRecorderSetting::Marker => Action::Marker,
+        };
+        let receipt = self.recording_controls.options.receipt().ok_or("Record Options is unavailable.")?;
+        self.edit_recorder_shortcut(&receipt, action, false, window, cx);
+        if !self.recording_controls.capture.as_ref().is_some_and(|capture| {
+            matches!(capture.phase, CapturePhase::Waiting(current) if current == action)
+        }) {
+            return Err("The recorder shortcut cannot be edited while recording or busy.");
+        }
+        Ok(())
+    }
+
     fn recorder_arm(&self) -> Option<Arm> {
         let state = &self.recording_controls;
         if !self.open

@@ -445,7 +445,7 @@ pub(crate) fn test_directory_runtime_guard() -> TestDirectoryRuntimeGuard {
 
 /// Confirms a directory request against the exact current gesture publication
 /// and owner database before the editor reloads or reveals a positional row.
-pub(crate) fn hotkey_directory_binding_matches_committed(
+pub fn hotkey_directory_binding_matches_committed(
     publication: u64,
     entry_id: &crate::hotkey::directory::EntryId,
     gesture_index: usize,

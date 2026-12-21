@@ -18,6 +18,7 @@ use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
 #[derive(Default)]
 pub(super) struct Owner {
     revision: AtomicU64,
+    directory_pending: AtomicU64,
     installed: Mutex<Option<Installed>>,
     playback_candidates: Vec<PlaybackShortcutRoute>,
     playback_edit: std::sync::atomic::AtomicU8,
@@ -25,6 +26,8 @@ pub(super) struct Owner {
     passive: Mutex<PassiveObserver>,
     #[cfg(windows)]
     shared_launcher: AtomicBool,
+    #[cfg(windows)]
+    shared_hotkey: Mutex<Option<Hotkey>>,
 }
 
 pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
@@ -75,6 +78,20 @@ pub(super) struct Turn {
 }
 
 impl Owner {
+    pub(super) fn directory_pending(&self) -> Option<u64> {
+        match self.directory_pending.load(Ordering::Acquire) {
+            0 => None,
+            generation => Some(generation),
+        }
+    }
+
+    pub(super) fn mark_directory_pending(&self, generation: u64) {
+        self.directory_pending.store(generation, Ordering::Release);
+    }
+
+    pub(super) fn clear_directory_pending(&self, generation: u64) {
+        let _ = self.directory_pending.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
     pub(super) fn playback_edit_blocked(&self) -> bool { self.playback_edit.load(Ordering::Acquire) != 0 }
 
     #[cfg(windows)]
@@ -197,6 +214,7 @@ impl Owner {
     #[cfg(windows)]
     pub(super) fn start_observer(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
         let shared_launcher = config.launcher_enabled;
+        let shared_hotkey = config.hotkey;
         let mut passive = self.passive.lock().map_err(|_| "Passive invocation owner lock poisoned.".to_owned())?;
         if !matches!(*passive, PassiveObserver::Absent) {
             return Err("Passive invocation observer is already installed.".into());
@@ -232,6 +250,9 @@ impl Owner {
             }
         }
         self.shared_launcher.store(shared_launcher, Ordering::Release);
+        if let Ok(mut installed) = self.shared_hotkey.lock() {
+            *installed = shared_launcher.then_some(shared_hotkey);
+        }
         tracing::info!(shared_launcher, "GPUI invocation observer ready");
         Ok(())
     }
@@ -354,6 +375,24 @@ impl Owner {
         let installed = self.installed.lock().ok()?;
         let active = installed.as_ref()?;
         Some((active.revision, active.launcher.hotkey(), active.quick_help.as_ref().map(|trigger| trigger.hotkey())))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn directory_routes(&self) -> Option<(u64, Option<Hotkey>, Vec<Hotkey>)> {
+        let installed = self.installed.lock().ok()?;
+        let active = installed.as_ref()?;
+        if !active.listener.is_active() || self.revision.load(Ordering::Acquire) != active.revision {
+            return None;
+        }
+        let mut polling = Vec::new();
+        polling.extend(active.quick_help.as_ref().map(|trigger| trigger.hotkey()));
+        let shared = if self.shared_launcher() {
+            self.with_service(|_| self.shared_hotkey.lock().ok().and_then(|value| *value)).flatten()
+        } else {
+            polling.push(active.launcher.hotkey());
+            None
+        };
+        Some((active.revision, shared, polling))
     }
 
     #[cfg(windows)]

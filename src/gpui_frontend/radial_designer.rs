@@ -63,6 +63,13 @@ impl Drop for Designer {
 }
 
 impl Designer {
+    pub(super) fn directory_loaded(&self) -> Result<bool, &'static str> {
+        if !self.session.is_initial_snapshot_pending() { Ok(true) }
+        else if self.session.pending_request.is_none() && self.session.last_error.is_some() {
+            Err("The Radial document could not be loaded.")
+        } else { Ok(false) }
+    }
+
     pub(super) fn blocks_close(&self) -> bool {
         !self.retired
     }
@@ -143,7 +150,10 @@ impl Designer {
                 self.send(request);
             }
         }
-        if changed { cx.notify(); }
+        if changed {
+            let _ = self.root.update(cx, |root, cx| root.refresh_hotkey_directory(cx));
+            cx.notify();
+        }
         self.poll_preview(cx);
         self.poll_native_preview(cx);
         !self.retired && (!self.session.is_closed() || self.style_picker.is_some() || self.native_preview_active())

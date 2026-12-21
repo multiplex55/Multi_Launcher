@@ -282,6 +282,10 @@ impl Snapshot {
             .map(|current| current.revision)
     }
 
+    pub fn source_snapshot(&self, source: Source) -> Option<&SourceSnapshot> {
+        self.sources.iter().find(|current| current.source == source)
+    }
+
     /// Count owner rows before the display model collapses duplicate identities.
     pub fn identity_count(&self, source: Source, id: &EntryId) -> usize {
         self.sources

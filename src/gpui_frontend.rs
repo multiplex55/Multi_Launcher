@@ -3478,6 +3478,7 @@ struct RootWindow {
     hash_native_geometry_error: Option<String>,
     hash_size_write_error: Option<String>,
     hotkey_directory: Option<(AnyWindowHandle, Entity<hotkey_directory::DirectoryView>, Subscription)>,
+    hotkey_directory_publication: hotkey_directory::Publisher,
     secondary: SecondaryWindowState,
     secondary_revision: Arc<AtomicU64>,
     secondary_close_subscription: Option<Subscription>,
@@ -12656,6 +12657,7 @@ impl RootWindow {
     }
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
+        self.refresh_hotkey_directory(cx);
         self.sync_playback_shortcut_scope();
         self.dismiss_revoked_cold_preparation(cx);
         self.revalidate_note_remove_provider();
@@ -23856,6 +23858,7 @@ pub(crate) fn run_foundation_window(
                 hash_native_geometry_error: None,
                 hash_size_write_error: None,
                 hotkey_directory: None,
+                hotkey_directory_publication: Default::default(),
                 secondary: SecondaryWindowState::Closed,
                 secondary_revision: Arc::new(AtomicU64::new(0)),
                 secondary_close_subscription: None,
@@ -24755,6 +24758,7 @@ pub(crate) fn run_foundation_window(
                     if mkmacro_commands.source.take_publication() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.refresh_named_mkmacro_publication(cx));
                     }
+                    let _ = root_view.update(&mut *cx, |root, cx| root.refresh_hotkey_directory(cx));
                     let Some(turn) = invocation_for_run.turn() else { break; };
                     let Some(_operation) = restart_admission_for_hotkey.admit() else {
                         turn.clear_quick_help();

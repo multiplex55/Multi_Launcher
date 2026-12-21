@@ -8,6 +8,12 @@ pub(super) struct Presentation {
 }
 
 impl Presentation {
+    pub(super) fn reveal_playback(&mut self) {
+        self.preferences.master_open = true;
+        self.preferences.focus_steps = false;
+        self.preferences.playback_open = true;
+    }
+
     pub(super) fn load(path: String) -> Self {
         let preferences = Settings::read_current(&path)
             .map(|settings| settings.mkmacro_properties)

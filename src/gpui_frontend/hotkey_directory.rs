@@ -1,9 +1,9 @@
 //! Retained, read-only directory. Navigation never executes a shortcut.
 use super::*;
 use multi_launcher::hotkey::directory::{
-    AppliedRouteReceipt, Candidate, CandidateState, EditDestination, EntryId, MainSetting,
-    Owner, Reason, RouteKind, Scope, Snapshot, Source, SourceSnapshot,
+    CandidateState, EditDestination, EntryId, MainSetting, RouteKind, Snapshot, Source, SourceSnapshot,
 };
+use multi_launcher::hotkey::directory::PasteSetting;
 use multi_launcher::hotkey::directory_view::{
     compare_entries, conflict_text, entry_is_editable, matches_filter, reason_text, status_label,
     validate_edit_request, DirectorySort, HotkeyDirectoryEditRequest,
@@ -19,86 +19,449 @@ struct NavigationOrigin {
     serial: u64,
 }
 
+#[derive(Clone)]
+struct DirectoryDelivery {
+    root: WeakEntity<RootWindow>,
+    target: DirectoryTarget,
+    request: HotkeyDirectoryEditRequest,
+    origin: NavigationOrigin,
+    mount: Option<utility_mount::MountReceipt>,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    source: DirectorySourceCheck,
+    sequence_receipt: Option<multi_launcher::paste_sequence::SequenceReadReceipt>,
+}
+
+#[derive(Clone)]
+enum DirectorySourceCheck {
+    Runtime,
+    Macro(Arc<multi_launcher::mkmacro::MkMacroDocument>),
+    Sequence(std::path::PathBuf, multi_launcher::paste_sequence::SequenceSnapshot),
+    Playback(std::path::PathBuf, multi_launcher::settings::PlaybackChordSnapshot),
+}
+
+impl DirectorySourceCheck {
+    fn verify_disk(&self) -> Result<Option<multi_launcher::paste_sequence::SequenceReadReceipt>, &'static str> {
+        match self {
+            Self::Sequence(path, expected) => {
+                let (actual, receipt) = multi_launcher::paste_sequence::SequenceStore::new(path.clone())
+                    .load_with_receipt().map_err(|_| "The saved sequence could not be checked.")?;
+                if actual != *expected { return Err("The saved sequence changed after publication."); }
+                return Ok(Some(receipt));
+            }
+            Self::Playback(path, expected) => {
+                let actual = Settings::playback_chord_snapshot(path)
+                    .map_err(|_| "The playback shortcuts could not be checked.")?;
+                if actual != *expected { return Err("The playback shortcuts changed after publication."); }
+            }
+            Self::Runtime | Self::Macro(_) => {}
+        }
+        Ok(None)
+    }
+
+    fn current(&self, root: &RootWindow) -> bool {
+        match self {
+            Self::Sequence(path, _) => *path == root.app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
+            Self::Playback(path, _) => path.as_path() == std::path::Path::new(&root.settings_path),
+            Self::Macro(expected) => multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot()
+                .ok().flatten().as_ref() == Some(expected),
+            Self::Runtime => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DirectoryTarget {
+    Settings(PasteSetting),
+    Paste(Entity<paste_sequences::PasteSequencesView>, multi_launcher::paste_sequence::SequenceId, u64),
+    Macro(Entity<mkmacro::Manager>, u64, Arc<multi_launcher::mkmacro::MkMacroDocument>),
+    Recorder(Entity<mkmacro::Manager>, multi_launcher::hotkey::directory::MacroRecorderSetting, Arc<multi_launcher::mkmacro::MkMacroDocument>),
+    Shortcut(Entity<radial_designer::Designer>, u64, String, String, String),
+    Gesture(Entity<gesture_editor::GestureEditor>, u64, EntryId, usize, usize),
+}
+
+impl DirectoryTarget {
+    fn loaded(&self, cx: &App) -> Result<bool, &'static str> {
+        match self {
+            Self::Macro(view, ..) | Self::Recorder(view, ..) => view.read(cx).directory_loaded(),
+            Self::Shortcut(view, ..) => view.read(cx).directory_loaded(),
+            Self::Gesture(view, ..) => view.read(cx).directory_loaded(),
+            Self::Settings(_) | Self::Paste(..) => Ok(true),
+        }
+    }
+
+    fn mount(&self, cx: &App) -> Option<utility_mount::MountReceipt> {
+        match self {
+            Self::Paste(view, ..) => Some(view.read(cx).receipt()),
+            Self::Macro(view, ..) | Self::Recorder(view, ..) => Some(view.read(cx).mount.clone()),
+            Self::Gesture(view, ..) => Some(view.read(cx).mount_receipt()),
+            Self::Settings(_) | Self::Shortcut(..) => None,
+        }
+    }
+
+    fn host(&self, root: &RootWindow, cx: &App) -> Option<AnyWindowHandle> {
+        match self {
+            Self::Settings(_) => root.root_window,
+            Self::Paste(view, ..) => Some(view.read(cx).host),
+            Self::Macro(view, ..) | Self::Recorder(view, ..) => Some(view.read(cx).host),
+            Self::Shortcut(_, ..) => root.radial_designer.as_ref().map(|(host, _)| *host),
+            Self::Gesture(view, ..) => Some(view.read(cx).host),
+        }
+    }
+
+    fn current(&self, root: &RootWindow) -> bool {
+        match self {
+            Self::Settings(_) => true,
+            Self::Paste(view, ..) => root.paste_sequences.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
+            Self::Macro(view, ..) | Self::Recorder(view, ..) => root.mkmacro.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
+            Self::Shortcut(view, ..) => root.radial_designer.as_ref().is_some_and(|(_, v)| v.entity_id() == view.entity_id()),
+            Self::Gesture(view, ..) => root.gesture_editor.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()),
+        }
+    }
+
+    fn deliver(self, window: &mut Window, cx: &mut App) -> Result<(), &'static str> {
+        if !window.is_window_active() || checked_native_window(window).ok().flatten().is_none()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+        { return Err("The destination window is unavailable."); }
+        match self {
+            Self::Settings(_) => Err("Settings requires its owning host."),
+            Self::Paste(view, id, revision) => view.update(cx, |view, cx| view.reveal_directory_sequence(id, revision, window, cx)),
+            Self::Macro(view, id, document) => view.update(cx, |view, cx| view.reveal_directory_macro(id, &document, window, cx)),
+            Self::Recorder(view, setting, document) => view.update(cx, |view, cx| view.reveal_directory_recorder(setting, &document, window, cx)),
+            Self::Shortcut(view, revision, menu, cell, shortcut) => view.update(cx, |view, cx| {
+                view.reveal_directory_shortcut(revision, &menu, &cell, &shortcut, window, cx)
+            }),
+            Self::Gesture(view, publication, entry, gesture, binding) => view.update(cx, |view, cx| {
+                view.reveal_directory_binding(publication, &entry, gesture, binding, window, cx)
+            }),
+        }
+    }
+}
+
+impl DirectoryDelivery {
+    fn current(&self, window: &Window, cx: &App) -> bool {
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        root.directory_request_current(&self.request, self.origin, cx) && self.target.current(root)
+            && self.source.current(root)
+            && self.target.host(root, cx).is_some_and(|h| h.window_id() == self.host.window_id())
+            && window.window_handle().window_id() == self.host.window_id()
+            && checked_native_window(window).ok().flatten() == Some(self.native)
+            && match (&self.mount, self.target.mount(cx)) {
+                (Some(issued), Some(live)) => issued.is_current() && issued.matches(&live),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn resume(mut self, cx: &mut App) {
+        let Some(root) = self.root.upgrade() else { return; };
+        root.update(cx, |_, cx| {
+            cx.spawn(async move |root, cx| {
+                let source = self.source.clone();
+                let checked = cx.background_executor().spawn(async move { source.verify_disk() }).await;
+                let Some(root) = root.upgrade() else { return; };
+                let current = checked.is_ok() && root.update(cx, |root, _| self.source.current(root));
+                if !current {
+                    root.update(cx, |root, cx| {
+                        root.restart_status = Some(checked.err().unwrap_or("The shortcut source changed.").into());
+                        root.complete_directory_navigation(self.origin, cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+                self.sequence_receipt = checked.ok().flatten();
+                let host = self.host;
+                let fallback = root.clone();
+                let origin = self.origin;
+                let updated = host.update(cx, |_, window, _| {
+                    window.on_next_frame(move |window, cx| self.finish(window, cx));
+                });
+                if updated.is_err() {
+                    fallback.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                }
+            }).detach();
+        });
+    }
+
+    fn finish(self, window: &mut Window, cx: &mut App) {
+        let Some(root) = self.root.upgrade() else { return; };
+        if !self.current(window, cx) || current_foreground_identity() != Some(self.native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+        {
+            root.update(cx, |root, cx| root.complete_directory_navigation(self.origin, cx));
+            return;
+        }
+        match self.target.loaded(cx) {
+            Ok(false) => {
+                let directory = root.read(cx).hotkey_directory.as_ref().map(|(_, view, _)| view.clone());
+                if let Some(directory) = directory {
+                    directory.update(cx, |view, cx| view.watch_destination(self, cx));
+                }
+                return;
+            }
+            Err(error) => {
+                root.update(cx, |root, cx| {
+                    root.restart_status = Some(error.into());
+                    root.complete_directory_navigation(self.origin, cx);
+                    cx.notify();
+                });
+                return;
+            }
+            Ok(true) => {}
+        }
+        let origin = self.origin;
+        let settings = matches!(self.target, DirectoryTarget::Settings(_));
+        let result = match self.target {
+            DirectoryTarget::Settings(setting) => root.update(cx, |root, cx| {
+                if !root.open_settings_editor(window, cx, SettingsOpenOrigin::Menu, None) {
+                    return Err("Settings is open in another window.");
+                }
+                root.open_settings_playback_section(window, cx);
+                let view = root.settings_actions.clone().ok_or("Paste settings are unavailable.")?;
+                let shell = root.settings_editor.shell_receipt().ok_or("Settings is unavailable.")?;
+                let root = cx.weak_entity();
+                let request = self.request.clone();
+                let origin = self.origin;
+                let source = self.source.clone();
+                let host = self.host;
+                cx.spawn(async move |_, cx| {
+                    let check = source.clone();
+                    let checked = cx.background_executor().spawn(async move { check.verify_disk() }).await;
+                    let Some(owner) = root.upgrade() else { return; };
+                    let fallback = owner.clone();
+                    let updated = host.update(cx, |_, window, _| {
+                        window.on_next_frame(move |window, cx| {
+                            let current = {
+                                let root = owner.read(cx);
+                                checked.is_ok() && source.current(root)
+                                    && root.directory_request_current(&request, origin, cx)
+                                    && root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                                    && root.settings_actions.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                            };
+                            if current && window.is_window_active()
+                                && current_foreground_identity() == Some(shell.native().identity)
+                                && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                            {
+                                view.update(cx, |view, cx| view.focus_directory_playback(setting, window, cx));
+                            }
+                            owner.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                        });
+                    });
+                    if updated.is_err() {
+                        fallback.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                    }
+                }).detach();
+                Ok(())
+            }),
+            target @ DirectoryTarget::Paste(..) => self.sequence_receipt.as_ref()
+                .and_then(|receipt| receipt.try_claim(|| target.deliver(window, cx)))
+                .unwrap_or(Err("The saved sequence changed or is being written.")),
+            target => target.deliver(window, cx),
+        };
+        if let Err(error) = result {
+            root.update(cx, |root, cx| { root.restart_status = Some(error.into()); cx.notify(); });
+        }
+        if !settings || result.is_err() {
+            root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+        }
+    }
+}
+
+fn directory_activation_allowed(
+    current: bool, foreground: Option<ForegroundIdentity>, origin: ForegroundIdentity, destination: ForegroundIdentity,
+) -> bool {
+    current && foreground.is_some_and(|identity| identity == origin || identity == destination)
+}
+
+fn preserve_directory_navigation(waiting: bool, same_evidence: bool) -> bool {
+    waiting && same_evidence
+}
+
 fn navigation_current(serial: u64, current: u64, same_view: bool, same_window: bool) -> bool {
     serial == current && same_view && same_window
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Publication {
-    chords: [Option<String>; 4],
-    launcher: Option<(u64, Hotkey)>,
-    help: Option<Hotkey>,
-    shared: bool,
+struct Evidence {
+    radial_revision: u64,
+    routes: Option<(u64, Option<Hotkey>, Vec<Hotkey>)>,
+    playback: Option<(
+        multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutGeneration,
+        Vec<multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutRoute>,
+    )>,
+    gestures: SourceSnapshot,
+    playback_pending: bool,
+    launcher_pending: Option<u64>,
 }
 
-fn publication(settings: &Settings, invocation: &Arc<invocation::Owner>) -> Publication {
-    #[cfg(windows)]
-    let active = invocation.turn().filter(|turn| turn.current())
-        .and_then(|_| invocation.active_routes())
-        .filter(|(generation, _, _)| invocation.turn().is_some_and(|turn|
-            turn.current() && turn.generation() == *generation));
-    #[cfg(not(windows))]
-    let active: Option<(u64, Hotkey, Option<Hotkey>)> = { let _ = invocation; None };
-    #[cfg(windows)]
-    let shared = invocation.shared_launcher();
-    #[cfg(not(windows))]
-    let shared = false;
-    Publication {
-        chords: [
-            Some(settings.hotkey.as_deref().unwrap_or("F2").to_owned()),
-            settings.quit_hotkey.clone(),
-            settings.help_hotkey.clone(),
-            settings.recording_stop_hotkey.clone(),
-        ],
-        launcher: active.map(|(generation, launcher, _)| (generation, launcher)),
-        help: active.and_then(|(_, _, help)| help),
-        shared,
+#[derive(Default)]
+pub(super) struct Publisher {
+    revision: u64,
+    evidence: Option<Evidence>,
+    sources: Vec<SourceSnapshot>,
+    snapshot: Option<Snapshot>,
+    macro_document: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>,
+}
+
+impl Publisher {
+    fn publish(&mut self, evidence: Evidence, sources: Vec<SourceSnapshot>,
+        macros: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>) -> Option<Snapshot> {
+        if self.evidence.as_ref() != Some(&evidence) || self.sources != sources || self.macro_document != macros {
+            self.revision = self.revision.checked_add(1)?;
+            let mut stamped = sources.clone();
+            for source in &mut stamped {
+                if source.source != Source::MouseGestures {
+                    source.revision = self.revision;
+                }
+                if source.source == Source::Macros {
+                    for candidate in Arc::make_mut(&mut source.candidates) {
+                        candidate.source_revision = self.revision;
+                    }
+                }
+            }
+            if let Some(previous) = &self.snapshot {
+                for source in &mut stamped {
+                    if source.pending_generation.is_some()
+                        && let Some(merged) = previous.replacing_source(self.revision, source.clone())
+                        && let Some(merged_source) = merged.source_snapshot(source.source)
+                    {
+                        *source = merged_source.clone();
+                    }
+                }
+            }
+            self.snapshot = Some(Snapshot::from_sources(self.revision, stamped));
+            self.evidence = Some(evidence);
+            self.sources = sources;
+            self.macro_document = macros;
+        }
+        self.snapshot.clone()
     }
 }
 
-fn snapshot(publication: &Publication, revision: u64) -> Snapshot {
-    let mut candidates = Vec::new();
-    let mut receipts = Vec::new();
-    for (index, (id, label, setting)) in [
-        ("main.launcher", "Toggle launcher", MainSetting::Launcher),
-        ("main.quit", "Quit launcher", MainSetting::Quit),
-        ("main.help", "Open launcher help", MainSetting::Help),
-        ("main.recording_stop", "Stop and save recording", MainSetting::RecordingStop),
-    ].into_iter().enumerate() {
-        let chord = publication.chords[index].as_ref().map(|s| s.trim().to_owned());
-        let parsed = chord.as_deref().and_then(parse_hotkey);
-        let generation = match setting {
-            MainSetting::Launcher => publication.launcher
-                .filter(|(_, active)| Some(*active) == parsed).map(|(g, _)| g),
-            MainSetting::Help => publication.launcher
-                .filter(|_| publication.help == parsed && parsed.is_some()).map(|(g, _)| g),
-            _ => None,
-        };
-        let (state, reason) = if chord.is_none() {
-            (CandidateState::Disabled, None)
-        } else if parsed.is_none() {
-            (CandidateState::Invalid, Some(Reason::InvalidChord))
-        } else {
-            (CandidateState::Configured, generation.is_none().then_some(Reason::RouteNotAcknowledged))
-        };
-        if let (Some(generation), Some(chord)) = (generation, chord.as_ref()) {
-            receipts.push(AppliedRouteReceipt {
-                id: EntryId::new(id), chord: chord.clone(), source_revision: revision, generation,
-            });
-        }
-        candidates.push(Candidate {
-            id: EntryId::new(id), owner: Owner::Launcher, owner_label: "Launcher".into(),
-            action_label: label.into(), chord,
-            route: if publication.shared && setting == MainSetting::Launcher {
-                RouteKind::SharedHook
-            } else { RouteKind::LegacyPolling },
-            scope: Scope::ProcessWide, source_revision: revision,
-            expected_runtime_generation: generation, state, reason,
-            // The current GPUI Settings owner exposes the launcher hotkey editor.
-            edit: (setting == MainSetting::Launcher).then_some(EditDestination::MainSettings(setting)),
+fn evidence(root: &RootWindow) -> Evidence {
+    #[cfg(windows)]
+    let routes = root.invocation.directory_routes();
+    #[cfg(not(windows))]
+    let routes = None;
+    let playback = root.invocation.playback_installation().filter(|_| !root.invocation.playback_edit_blocked())
+        .map(|(_, installed)| (installed.generation, installed.routes));
+    Evidence {
+        radial_revision: root.radial_runtime.directory_document().revision.0,
+        routes, playback,
+        gestures: multi_launcher::plugins::mouse_gestures::hotkey_directory_source(),
+        playback_pending: root.invocation.playback_edit_blocked(),
+        launcher_pending: root.invocation.directory_pending(),
+    }
+}
+
+fn playback_bindings(evidence: &Evidence) -> Vec<multi_launcher::hotkey::launcher_invocation::RelatedBinding> {
+    use multi_launcher::hotkey::launcher_invocation::{RelatedAction, RelatedBinding, PasteSequenceHotkeyAction};
+    use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut;
+    evidence.playback.iter().flat_map(|(_, routes)| routes).map(|route| RelatedBinding {
+        hotkey: route.hotkey,
+        action: RelatedAction::PasteSequence(match route.shortcut {
+            PlaybackShortcut::Next => PasteSequenceHotkeyAction::Next,
+            PlaybackShortcut::Cancel => PasteSequenceHotkeyAction::Cancel,
+            PlaybackShortcut::Start(id) => PasteSequenceHotkeyAction::Start(id),
+        }),
+    }).collect()
+}
+
+struct Loaded {
+    settings: Settings,
+    sequences: Option<multi_launcher::paste_sequence::SequenceSnapshot>,
+    routes: Vec<crate::PasteSequenceHotkeyRoute>,
+    omissions: Vec<crate::PasteSequenceRouteOmission>,
+    macros: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>,
+    playback_chords: Option<multi_launcher::settings::PlaybackChordSnapshot>,
+}
+
+fn project(settings: &Settings, document: &multi_launcher::radial::model::RadialDocument,
+    evidence: &Evidence, loaded: &Loaded) -> Vec<SourceSnapshot> {
+    use multi_launcher::hotkey::directory_projection::{project_directory_sources, DirectoryProjectionInputs};
+    let generation = evidence.routes.as_ref().map_or(0, |(generation, _, _)| *generation);
+    let shared = evidence.routes.as_ref().and_then(|(_, shared, _)| *shared)
+        .filter(|hotkey| settings.radial.enabled && settings.radial.shared_tap_hold && *hotkey == settings.hotkey());
+    let polling = evidence.routes.as_ref().map_or(&[][..], |(_, _, polling)| polling.as_slice());
+    let playback = playback_bindings(evidence);
+    let routes: Vec<_> = loaded.routes.iter().filter(|route| playback.iter().any(|binding|
+        binding.hotkey == route.hotkey && binding.action ==
+            multi_launcher::hotkey::launcher_invocation::RelatedAction::PasteSequence(route.action.clone())
+    )).cloned().collect();
+    let mut related = playback.clone();
+    if let Some(help) = settings.help_hotkey.as_deref().and_then(parse_hotkey) && polling.contains(&help) {
+        related.push(multi_launcher::hotkey::launcher_invocation::RelatedBinding {
+            hotkey: help, action: multi_launcher::hotkey::launcher_invocation::RelatedAction::Help,
         });
     }
-    Snapshot::from_sources(revision, vec![SourceSnapshot::new(Source::MainSettings, revision, candidates, receipts)])
+    let mut presentation = crate::paste_sequence_route_presentation(settings, generation, &routes,
+        &loaded.omissions, crate::active_physical_paste_policy(settings, document, &routes));
+    for route in &routes {
+        use multi_launcher::paste_sequence::SequenceShortcutPresentation::Active;
+        match route.action {
+            multi_launcher::hotkey::launcher_invocation::PasteSequenceHotkeyAction::Next =>
+                presentation.next = Active(route.chord.clone()),
+            multi_launcher::hotkey::launcher_invocation::PasteSequenceHotkeyAction::Cancel =>
+                presentation.cancel = Active(route.chord.clone()),
+            _ => {}
+        }
+    }
+    let mut reserved = crate::reserved_launcher_hotkeys_with_sequences(settings, &loaded.routes);
+    if settings.radial.enabled {
+        reserved.extend(crate::radial_global_hotkey_reservations(settings, document));
+    }
+    let mut sources = project_directory_sources(DirectoryProjectionInputs {
+        settings, configured_recording_stop_hotkey: None, radial_document: document,
+        sequence_snapshot: loaded.sequences.as_ref(), sequence_routes: &routes,
+        sequence_presentation: Some(&presentation), sequence_omissions: &loaded.omissions,
+        macro_document: loaded.macros.as_deref(), macro_revision: 0,
+        active_legacy_triggers: polling, active_legacy_recording_stop: None,
+        runtime_route_current: shared.is_some(), applied_launcher_hotkey: shared,
+        runtime_related_bindings: &related, playback_bindings: &playback,
+        playback_generation: evidence.playback.as_ref().map(|(generation, _)| generation.routes),
+        runtime_generation: generation, sequence_runtime_acknowledged: evidence.playback.is_some(),
+        route_pending: false, source_publication_revision: 0, macro_reservations: &reserved,
+    });
+    for source in &mut sources {
+        if source.source == Source::MainSettings {
+            for candidate in Arc::make_mut(&mut source.candidates) {
+                if candidate.id.as_str() == "main.help" {
+                    candidate.route = RouteKind::LegacyPolling;
+                }
+                if let Some(generation) = evidence.launcher_pending
+                    && matches!(candidate.id.as_str(), "main.launcher" | "main.help")
+                    && candidate.state == CandidateState::Configured
+                {
+                    candidate.state = CandidateState::Pending { generation };
+                    candidate.expected_runtime_generation = Some(generation);
+                }
+            }
+            if let Some(generation) = evidence.launcher_pending {
+                source.pending_generation = Some(generation);
+                let mut receipts = source.applied_routes.to_vec();
+                receipts.retain(|receipt| !matches!(receipt.id.as_str(), "main.launcher" | "main.help"));
+                source.applied_routes = receipts.into();
+            }
+        }
+    }
+    if evidence.playback_pending {
+        for source in &mut sources {
+            if source.source == Source::PasteSequences {
+                source.pending_generation = Some(generation);
+                source.applied_routes = Arc::from([]);
+                for candidate in Arc::make_mut(&mut source.candidates) {
+                    if candidate.chord.is_some() && matches!(candidate.state,
+                        CandidateState::Configured | CandidateState::OmittedByPrecedence | CandidateState::Unknown) {
+                        candidate.state = CandidateState::Pending { generation };
+                        candidate.expected_runtime_generation = Some(generation);
+                    }
+                }
+            }
+        }
+    }
+    sources.push(evidence.gestures.clone());
+    sources
 }
 
 pub(super) struct DirectoryView {
@@ -106,34 +469,73 @@ pub(super) struct DirectoryView {
     input: Entity<InputState>,
     _subscription: Subscription,
     sort: DirectorySort,
-    publication: Option<Publication>,
+    publication: Option<Evidence>,
     snapshot: Option<Snapshot>,
     revision: u64,
     request: u64,
+    refreshing: bool,
+    refresh_again: bool,
+    pending_watch: Option<Subscription>,
+    navigation_waiting: bool,
     status: Option<String>,
 }
 
 impl DirectoryView {
+    fn watch_destination(&mut self, delivery: DirectoryDelivery, cx: &mut Context<Self>) {
+        self.navigation_waiting = true;
+        macro_rules! watch {
+            ($view:expr) => {{
+                let delivery = delivery.clone();
+                cx.observe(&$view, move |view, _, cx| {
+                    if !matches!(delivery.target.loaded(cx), Ok(false)) {
+                        view.pending_watch.take();
+                        let delivery = delivery.clone();
+                        cx.defer(move |cx| delivery.resume(cx));
+                    }
+                })
+            }};
+        }
+        self.pending_watch = Some(match delivery.target.clone() {
+            DirectoryTarget::Macro(view, ..) | DirectoryTarget::Recorder(view, ..) => watch!(view),
+            DirectoryTarget::Shortcut(view, ..) => watch!(view),
+            DirectoryTarget::Gesture(view, ..) => watch!(view),
+            DirectoryTarget::Settings(_) | DirectoryTarget::Paste(..) => return,
+        });
+    }
+
     fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
         let subscription = cx.subscribe(&input, |_: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
         Self { root, input, _subscription: subscription, sort: DirectorySort::Owner,
-            publication: None, snapshot: None, revision: 0, request: 0, status: None }
+            publication: None, snapshot: None, revision: 0, request: 0, refreshing: false, refresh_again: false, pending_watch: None, navigation_waiting: false, status: None }
     }
 
     fn refresh(&mut self, edit: Option<(HotkeyDirectoryEditRequest, WindowId, NativeWindow)>, cx: &mut Context<Self>) {
+        self.pending_watch.take();
+        self.navigation_waiting = false;
         self.request = self.request.wrapping_add(1);
+        self.refreshing = true;
+        self.refresh_again = false;
         let request = self.request;
         let Some(root) = self.root.upgrade() else { return; };
         let path = root.read(cx).settings_path.clone();
+        let settings_path = path.clone();
+        let profile = root.read(cx).app_data_root.clone();
+        let current_evidence = evidence(root.read(cx));
+        let document = root.read(cx).radial_runtime.directory_document();
+        let validation_document = document.clone();
+        let check_navigation = edit.is_some();
+        let check_playback = edit.as_ref().is_some_and(|(request, _, _)| matches!(
+            request.destination,
+            EditDestination::PasteSequence { sequence_id: None, setting: PasteSetting::Next | PasteSetting::Cancel }
+        ));
         let origin = edit.as_ref().map(|(_, window, native)| NavigationOrigin {
             view: cx.entity_id(), window: *window, native: *native,
             visibility: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire),
             serial: request,
         });
-        let check_navigation = edit.is_some();
         cx.spawn(async move |view, cx| {
             let loaded = cx.background_executor().spawn(async move {
                 let settings = Settings::load(&path).map_err(|error| error.to_string())?;
@@ -142,12 +544,35 @@ impl DirectoryView {
                 if check_navigation {
                     Settings::with_exact_launcher_hotkey_snapshot(&path, &leaf, || Ok(()))?;
                 }
-                Ok(settings)
+                let playback_chords = if check_playback {
+                    let chords = Settings::playback_chord_snapshot(&path).map_err(|error| error.to_string())?;
+                    if chords.chords != [settings.paste_sequence.next_hotkey.clone(), settings.paste_sequence.cancel_hotkey.clone()] {
+                        return Err("Playback shortcuts changed while reading.".to_owned());
+                    }
+                    Some(chords)
+                } else { None };
+                let sequences = multi_launcher::paste_sequence::SequenceStore::new(
+                    profile.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE)).load().ok();
+                let bindings = sequences.as_ref().map_or_else(Vec::new, |snapshot| snapshot.hotkey_bindings());
+                let (routes, omissions) = super::invocation_reconfigure::validate_route_reservations(
+                    &profile, &settings, &validation_document, &bindings)
+                    .map(|(_, routes, omissions)| (routes, omissions)).unwrap_or_default();
+                let macros = multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot().ok().flatten();
+                Ok(Loaded { settings, sequences, routes, omissions, macros, playback_chords })
             }).await;
             let _ = view.update(cx, |view, cx| {
                 if view.request != request { return; }
-                let settings = match loaded {
-                    Ok(settings) => settings,
+                view.refreshing = false;
+                if std::mem::take(&mut view.refresh_again) {
+                    let retry = if origin.is_some_and(|origin| {
+                        root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) != origin.visibility
+                            || current_foreground_identity() != Some(origin.native.identity)
+                    }) { None } else { edit };
+                    view.refresh(retry, cx);
+                    return;
+                }
+                let loaded = match loaded {
+                    Ok(loaded) => loaded,
                     Err(error) => {
                         view.snapshot = None;
                         view.status = Some(format!("Could not read shortcut settings: {error}"));
@@ -155,23 +580,35 @@ impl DirectoryView {
                         return;
                     }
                 };
-                let current = publication(&settings, &root.read(cx).invocation);
-                if view.publication.as_ref() != Some(&current) || view.snapshot.is_none() {
-                    view.revision = view.revision.wrapping_add(1).max(1);
-                    view.snapshot = Some(snapshot(&current, view.revision));
-                    view.publication = Some(current);
+                if evidence(root.read(cx)) != current_evidence
+                    || root.read(cx).settings_path != settings_path
+                    || multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot().ok().flatten() != loaded.macros
+                {
+                    view.snapshot = None;
+                    view.status = Some("Shortcut sources changed. Refresh to continue.".into());
+                    cx.notify();
+                    view.refresh(None, cx);
+                    return;
                 }
+                let sources = project(&loaded.settings, &document, &current_evidence, &loaded);
+                let snapshot = root.update(cx, |root, _| root.hotkey_directory_publication.publish(current_evidence.clone(), sources, loaded.macros.clone()));
+                view.snapshot = snapshot;
+                view.publication = Some(current_evidence);
                 view.status = None;
                 if let Some((edit, _, _)) = edit {
                     match validate_edit_request(&edit, view.snapshot.as_ref()) {
-                        Ok(EditDestination::MainSettings(MainSetting::Launcher)) => {
+                        Ok(destination) => {
                             root.update(cx, |root, cx| {
                                 if let Some(origin) = origin {
-                                    root.directory_reveal_launcher(edit, settings, origin, cx);
+                                    if destination == EditDestination::MainSettings(MainSetting::Launcher) {
+                                        root.directory_reveal_launcher(edit, origin, cx);
+                                    } else {
+                                        view.navigation_waiting = true;
+                                        root.directory_reveal_destination(edit, destination, loaded.sequences, loaded.macros, loaded.playback_chords, origin, cx);
+                                    }
                                 }
                             });
                         }
-                        Ok(_) => view.status = Some("This shortcut has no current GPUI editor.".into()),
                         Err(error) => view.status = Some(error.into()),
                     }
                 }
@@ -193,7 +630,7 @@ impl Render for DirectoryView {
                 .child(Button::new("directory-status").label("Status").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Status; cx.notify(); })))
                 .child(Button::new("directory-conflicts").label("Conflicts first").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Conflicts; cx.notify(); })))
                 .child(Button::new("directory-refresh").label("Refresh").on_click(cx.listener(|view, _, _, cx| view.refresh(None, cx)))))
-            .child(Label::new("Only the launcher settings source is currently available in GPUI."));
+            ;
         if let Some(status) = &self.status { body = body.child(Label::new(status.clone())); }
         if let Some(snapshot) = &self.snapshot {
             let mut rows = snapshot.entries().iter().filter(|entry| matches_filter(entry, snapshot, &query)).collect::<Vec<_>>();
@@ -227,6 +664,223 @@ impl Render for DirectoryView {
 }
 
 impl RootWindow {
+    fn cancel_directory_navigation(origin: NavigationOrigin, cx: &mut Context<Self>) {
+        let root = cx.weak_entity();
+        cx.defer(move |cx| {
+            if let Some(root) = root.upgrade() {
+                root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+            }
+        });
+    }
+
+    fn complete_directory_navigation(&mut self, origin: NavigationOrigin, cx: &mut Context<Self>) {
+        let Some((window, view, _)) = self.hotkey_directory.as_ref() else { return; };
+        if window.window_id() != origin.window || view.entity_id() != origin.view { return; }
+        view.update(cx, |view, cx| {
+            if view.request != origin.serial { return; }
+            view.navigation_waiting = false;
+            view.pending_watch.take();
+            if std::mem::take(&mut view.refresh_again) {
+                let view = view.root.clone();
+                cx.defer(move |cx| {
+                    let Some(root) = view.upgrade() else { return; };
+                    let directory = root.read(cx).hotkey_directory.as_ref().map(|(_, view, _)| view.clone());
+                    if let Some(directory) = directory {
+                        directory.update(cx, |view, cx| {
+                            if view.request == origin.serial { view.refresh(None, cx); }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    fn directory_request_current(
+        &self, request: &HotkeyDirectoryEditRequest, origin: NavigationOrigin, cx: &App,
+    ) -> bool {
+        let current = evidence(self);
+        !self.restart_admission.is_fenced()
+            && self.root_visibility.request_revision.load(Ordering::Acquire) == origin.visibility
+            && self.hotkey_directory.as_ref().is_some_and(|(window, view, _)| {
+                let same_view = view.entity_id() == origin.view;
+                let view = view.read(cx);
+                navigation_current(origin.serial, view.request, same_view, window.window_id() == origin.window)
+                    && view.publication.as_ref() == Some(&current)
+                    && self.hotkey_directory_publication.evidence.as_ref() == Some(&current)
+                    && validate_edit_request(request, view.snapshot.as_ref()).is_ok()
+            })
+    }
+
+    fn directory_reveal_destination(
+        &mut self, request: HotkeyDirectoryEditRequest, destination: EditDestination,
+        sequences: Option<multi_launcher::paste_sequence::SequenceSnapshot>,
+        macros: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>,
+        playback: Option<multi_launcher::settings::PlaybackChordSnapshot>,
+        origin: NavigationOrigin, cx: &mut Context<Self>,
+    ) {
+        let source = match &destination {
+            EditDestination::PasteSequence { sequence_id: Some(_), setting: PasteSetting::Start } =>
+                sequences.clone().map(|snapshot| DirectorySourceCheck::Sequence(
+                    self.app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE), snapshot)),
+            EditDestination::PasteSequence { sequence_id: None, setting: PasteSetting::Next | PasteSetting::Cancel } =>
+                playback.map(|snapshot| DirectorySourceCheck::Playback(self.settings_path.clone().into(), snapshot)),
+            EditDestination::MacroPlayback { .. } | EditDestination::MacroRecorder(_) =>
+                macros.clone().map(DirectorySourceCheck::Macro),
+            _ => Some(DirectorySourceCheck::Runtime),
+        };
+        let Some(source) = source else {
+            Self::cancel_directory_navigation(origin, cx);
+            return;
+        };
+        cx.spawn(async move |root, cx| {
+            let check = source.clone();
+            let checked = cx.background_executor().spawn(async move { check.verify_disk() }).await;
+            let Some(root) = root.upgrade() else { return; };
+            root.update(cx, |root, cx| {
+                if checked.is_err() || !source.current(root)
+                    || !root.directory_request_current(&request, origin, cx)
+                    || current_foreground_identity() != Some(origin.native.identity)
+                {
+                    if let Err(error) = checked { root.restart_status = Some(error.into()); cx.notify(); }
+                    Self::cancel_directory_navigation(origin, cx);
+                    return;
+                }
+                root.directory_open_verified_destination(request, destination, sequences, macros, source, origin, cx);
+            });
+        }).detach();
+    }
+
+    fn directory_open_verified_destination(
+        &mut self, request: HotkeyDirectoryEditRequest, destination: EditDestination,
+        sequences: Option<multi_launcher::paste_sequence::SequenceSnapshot>,
+        macros: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>,
+        source: DirectorySourceCheck, origin: NavigationOrigin, cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.root_window else {
+            Self::cancel_directory_navigation(origin, cx);
+            return;
+        };
+        let root = cx.entity();
+        cx.defer(move |cx| {
+            let _ = host.update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    if !source.current(root) || !root.directory_request_current(&request, origin, cx)
+                        || current_foreground_identity() != Some(origin.native.identity)
+                        || window.has_active_dialog(cx) || window.has_active_prompt()
+                    {
+                        Self::cancel_directory_navigation(origin, cx);
+                        return;
+                    }
+                    let target = match destination {
+                        EditDestination::PasteSequence { sequence_id: None, setting: setting @ (PasteSetting::Next | PasteSetting::Cancel) } =>
+                            Some(DirectoryTarget::Settings(setting)),
+                        EditDestination::PasteSequence { sequence_id: Some(id), setting: PasteSetting::Start } => {
+                            let Some(snapshot) = sequences else { Self::cancel_directory_navigation(origin, cx); return; };
+                            let Some(sequence_id) = snapshot.sequences().iter().find(|s| s.id.get() == id).map(|s| s.id) else { Self::cancel_directory_navigation(origin, cx); return; };
+                            let revision = snapshot.revision();
+                            if revision != request.source_revision { Self::cancel_directory_navigation(origin, cx); return; }
+                            if !root.paste_sequences.as_ref().is_some_and(|v| v.read(cx).open) {
+                                root.open_directory_paste(snapshot, window, cx);
+                            }
+                            root.paste_sequences.clone().map(|v| DirectoryTarget::Paste(v, sequence_id, revision))
+                        }
+                        EditDestination::MacroPlayback { macro_id } => {
+                            let Some(document) = macros else { Self::cancel_directory_navigation(origin, cx); return; };
+                            if !root.mkmacro.as_ref().is_some_and(|v| v.read(cx).open) {
+                                root.open_mkmacro(window, cx);
+                            }
+                            root.mkmacro.clone().map(|v| DirectoryTarget::Macro(v, macro_id, document))
+                        }
+                        EditDestination::MacroRecorder(setting) => {
+                            let Some(document) = macros else { Self::cancel_directory_navigation(origin, cx); return; };
+                            if !root.mkmacro.as_ref().is_some_and(|v| v.read(cx).open) {
+                                root.open_mkmacro(window, cx);
+                            }
+                            root.mkmacro.clone().map(|v| DirectoryTarget::Recorder(v, setting, document))
+                        }
+                        EditDestination::RadialShortcut { menu_id, cell_id, shortcut_id } => {
+                            if root.radial_designer.is_none() { root.open_radial_designer(false, cx); }
+                            root.radial_designer.as_ref().map(|(_, v)| DirectoryTarget::Shortcut(
+                                v.clone(), request.source_revision, menu_id, cell_id, shortcut_id))
+                        }
+                        EditDestination::GestureBinding { publication, gesture_index, binding_index } => {
+                            if !root.gesture_editor.as_ref().is_some_and(|v| v.read(cx).open) {
+                                root.open_gesture_editor(false, window, cx);
+                            }
+                            root.gesture_editor.clone().map(|v| DirectoryTarget::Gesture(
+                                v, publication, request.entry_id.clone(), gesture_index as usize, binding_index as usize))
+                        }
+                        _ => None,
+                    };
+                    let Some(target) = target else {
+                        root.restart_status = Some("This shortcut has no available GPUI editor.".into());
+                        Self::cancel_directory_navigation(origin, cx);
+                        cx.notify();
+                        return;
+                    };
+                    let Some(host) = target.host(root, cx) else { Self::cancel_directory_navigation(origin, cx); return; };
+                    let mount = target.mount(cx);
+                    let root = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let fallback = root.clone();
+                        let updated = host.update(cx, |_, window, cx| {
+                            let Ok(Some(native)) = checked_native_window(window) else {
+                                if let Some(root) = root.upgrade() {
+                                    root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                                }
+                                return;
+                            };
+                            let delivery = DirectoryDelivery { root, target, request, origin, mount, host, native, source, sequence_receipt: None };
+                            let foreground = current_foreground_identity();
+                            if !directory_activation_allowed(
+                                delivery.current(window, cx) && !window.has_active_dialog(cx) && !window.has_active_prompt(),
+                                foreground, origin.native.identity, native.identity,
+                            ) {
+                                if let Some(root) = delivery.root.upgrade() {
+                                    root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                                }
+                                return;
+                            }
+                            if foreground != Some(native.identity) {
+                                if activate_native_window(native).is_err() {
+                                    if let Some(root) = delivery.root.upgrade() {
+                                        root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                                    }
+                                    return;
+                                }
+                            }
+                            delivery.resume(cx);
+                        });
+                        if updated.is_err() && let Some(root) = fallback.upgrade() {
+                            root.update(cx, |root, cx| root.complete_directory_navigation(origin, cx));
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    pub(super) fn refresh_hotkey_directory(&mut self, cx: &mut Context<Self>) {
+        let root = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(root) = root.upgrade() else { return; };
+            let (current, directory) = {
+                let root = root.read(cx);
+                (evidence(root), root.hotkey_directory.as_ref().map(|(_, view, _)| view.clone()))
+            };
+            if let Some(directory) = directory {
+                directory.update(cx, |view, cx| {
+                if preserve_directory_navigation(view.navigation_waiting, view.publication.as_ref() == Some(&current)) {
+                    view.refresh_again = true;
+                } else if !view.refreshing {
+                    view.refresh(None, cx);
+                } else {
+                    view.refresh_again = true;
+                }
+                });
+            }
+        });
+    }
     pub(super) fn open_hotkey_directory(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
         if let Some((window, view, _)) = self.hotkey_directory.as_ref() {
@@ -272,7 +926,7 @@ impl RootWindow {
     }
 
     fn directory_reveal_launcher(
-        &mut self, request: HotkeyDirectoryEditRequest, settings: Settings,
+        &mut self, request: HotkeyDirectoryEditRequest,
         origin: NavigationOrigin, cx: &mut Context<Self>
     ) {
         let Some(host) = self.root_window else { return; };
@@ -286,7 +940,7 @@ impl RootWindow {
                         || current_foreground_identity() != Some(origin.native.identity)
                         || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
                     { return; }
-                    let current = publication(&settings, &root.invocation);
+                    let current = evidence(root);
                     let valid = root.hotkey_directory.as_ref().is_some_and(|(window, view, _)| {
                         let same_view = view.entity_id() == origin.view;
                         let view = view.read(cx);
@@ -331,8 +985,50 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{navigation_current, parse_hotkey, snapshot, Publication};
-    use multi_launcher::hotkey::directory::Status;
+    use super::{directory_activation_allowed, navigation_current, preserve_directory_navigation, project, DirectorySourceCheck, Evidence, ForegroundIdentity, Loaded, Publisher};
+    use multi_launcher::hotkey::{parse_hotkey, directory::{Source, SourceSnapshot, Status}};
+    use multi_launcher::settings::Settings;
+
+    #[test]
+    fn automatic_refresh_preserves_only_current_navigation() {
+        assert!(preserve_directory_navigation(true, true));
+        assert!(!preserve_directory_navigation(true, false));
+        assert!(!preserve_directory_navigation(false, true));
+        assert!(!preserve_directory_navigation(false, false));
+    }
+
+    #[test]
+    fn activation_requires_current_receipt_and_authorized_foreground() {
+        let origin = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let destination = ForegroundIdentity { hwnd: 4, ..origin };
+        let other = ForegroundIdentity { hwnd: 5, ..origin };
+        assert!(directory_activation_allowed(true, Some(origin), origin, destination));
+        assert!(directory_activation_allowed(true, Some(destination), origin, destination));
+        assert!(!directory_activation_allowed(false, Some(origin), origin, destination));
+        assert!(!directory_activation_allowed(true, Some(other), origin, destination));
+        assert!(!directory_activation_allowed(true, None, origin, destination));
+    }
+
+    #[test]
+    fn source_checks_reject_changed_sequence_and_playback_documents() {
+        use multi_launcher::paste_sequence::{SequenceDraft, SequenceStore, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let sequence_path = dir.path().join("sequences.json");
+        let store = SequenceStore::new(&sequence_path);
+        let mut snapshot = store.load().unwrap();
+        let source = DirectorySourceCheck::Sequence(sequence_path, snapshot.clone());
+        assert!(source.verify_disk().is_ok());
+        snapshot.upsert(SequenceDraft::new("Saved", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        assert!(source.verify_disk().is_err());
+
+        let settings_path = dir.path().join("settings.json");
+        let chords = Settings::playback_chord_snapshot(&settings_path).unwrap();
+        let source = DirectorySourceCheck::Playback(settings_path.clone(), chords);
+        assert!(source.verify_disk().is_ok());
+        std::fs::write(settings_path, r#"{"paste_sequence":{"next_hotkey":"F8"}}"#).unwrap();
+        assert!(source.verify_disk().is_err());
+    }
 
     #[test]
     fn replaced_directory_cannot_deliver_an_old_navigation() {
@@ -343,21 +1039,38 @@ mod tests {
     }
 
     #[test]
-    fn active_requires_matching_runtime_chord_and_generation() {
+    fn publication_requires_exact_live_launcher_and_replaces_stale_evidence() {
         let hotkey = parse_hotkey("F2").unwrap();
-        let mut publication = Publication {
-            chords: [Some("F2".into()), None, None, None],
-            launcher: Some((7, hotkey)), help: None, shared: false,
+        let mut settings = Settings::default();
+        settings.hotkey = Some("F2".into());
+        settings.radial.enabled = false;
+        let document = multi_launcher::radial::model::RadialDocument::starter();
+        let gestures = SourceSnapshot::new(Source::MouseGestures, 1, Vec::new(), Vec::new());
+        let mut evidence = Evidence {
+            radial_revision: document.revision.0,
+            routes: Some((7, None, vec![hotkey])),
+            playback: None,
+            gestures,
+            playback_pending: false,
+            launcher_pending: None,
         };
-        let current = snapshot(&publication, 2);
-        assert_eq!(current.entries().iter().find(|e| e.id.as_str() == "main.launcher").unwrap().status,
+        let loaded = Loaded {
+            settings: settings.clone(), sequences: None, routes: Vec::new(),
+            omissions: Vec::new(), macros: None, playback_chords: None,
+        };
+        let mut publisher = Publisher::default();
+        let sources = project(&settings, &document, &evidence, &loaded);
+        let current = publisher.publish(evidence.clone(), sources, None).unwrap();
+        assert_eq!(current.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status,
             Status::Active { generation: 7 });
-        publication.chords[0] = Some("F3".into());
-        let changed = snapshot(&publication, 3);
-        assert_eq!(changed.entries().iter().find(|e| e.id.as_str() == "main.launcher").unwrap().status,
-            Status::Unknown);
-        publication.launcher = None;
-        assert_eq!(snapshot(&publication, 4).entries().iter().find(|e| e.id.as_str() == "main.launcher").unwrap().status,
-            Status::Unknown);
+        evidence.routes = Some((8, None, vec![parse_hotkey("F3").unwrap()]));
+        let sources = project(&settings, &document, &evidence, &loaded);
+        let changed = publisher.publish(evidence.clone(), sources, None).unwrap();
+        assert_eq!(changed.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status, Status::Unknown);
+        assert_ne!(current.publication(), changed.publication());
+        evidence.routes = None;
+        let sources = project(&settings, &document, &evidence, &loaded);
+        let missing = publisher.publish(evidence, sources, None).unwrap();
+        assert_eq!(missing.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status, Status::Unknown);
     }
 }
