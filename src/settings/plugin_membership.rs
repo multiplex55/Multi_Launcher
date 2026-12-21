@@ -66,6 +66,7 @@ pub enum PluginMembershipTarget {
     HotFolder,
     Snippets,
     ClipboardModify,
+    MultiManager,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -79,6 +80,7 @@ impl PluginMembershipTarget {
             Self::HotFolder => <crate::plugins::hotfolder::HotFolderPlugin as BuiltinIdentity>::ID,
             Self::Snippets => <crate::plugins::snippets::SnippetsPlugin as BuiltinIdentity>::ID,
             Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
+            Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
 
@@ -86,6 +88,7 @@ impl PluginMembershipTarget {
         if id == Self::HotFolder.id() { Some(Self::HotFolder) }
         else if id == Self::Snippets.id() { Some(Self::Snippets) }
         else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
+        else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
 }
@@ -424,6 +427,7 @@ mod tests {
         for (plugin, id) in [
             (PluginMembershipTarget::Snippets, "snippets"),
             (PluginMembershipTarget::ClipboardModify, "clipboard_modify"),
+            (PluginMembershipTarget::MultiManager, "MultiManager"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

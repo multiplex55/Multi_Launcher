@@ -441,3 +441,11 @@ P0.18 indexed Query+Execute and G23 Mute Active passed 87 focused tests. Indexed
 ## Saved gesture associations and Volume sliders
 
 P0.18 Gesture Query+Execute supports checked saved shortcuts, HTTP(S) URLs, documents and folders. G23 Volume sliders keep changes in a local draft and submit one checked write on release. Canceled slider entities are retired to reject late drag events. Focused verification passed 89/89. Native pointer, keyboard, accessibility and physical gesture acceptance remain pending. [Verification](VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
+
+## MultiManager membership and direct gesture associations
+
+P0.14 adds checked MultiManager membership with exact ID comparison, checked persistence and hotkey generation changes. Pending transitions retire startup reconnect and refuse busy editors. Startup reconnect runs once per startup, including when a membership change is canceled.
+
+P0.18 adds checked direct Execute for shortcuts, HTTP(S) URLs, documents and folders. Launch admission retains the current foreground and release authority, original arguments and existing checked launch owners. Authoring rejects unsupported shortcut arguments.
+
+Focused Nextest passed 538/538. Physical gesture, hotkey, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#multimanager-membership-and-direct-gesture-associations)

@@ -449,7 +449,9 @@ impl MultiManagerView {
     fn capture_available(&self, cx: &App) -> bool {
         self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
-            root.enabled_plugins
+            root.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+                && !root.plugin_membership_uncertain
+                && root.enabled_plugins
                 .as_ref()
                 .is_none_or(|enabled| enabled.contains("MultiManager"))
                 && multi_launcher::settings::provider_search_capability_enabled(
@@ -3951,7 +3953,9 @@ impl RootWindow {
             .unwrap_or_else(|| std::path::Path::new("."));
         let path = state::resolve_relative_to(base, &settings.workspaces_path);
         self.multi_manager_auto.start(
-            settings.auto_reconnect_on_load, path, self.restart_admission.clone(),
+            settings.auto_reconnect_on_load
+                && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("MultiManager")),
+            path, self.restart_admission.clone(),
         );
         let wake = self.multi_manager_auto.wake.clone();
         cx.spawn(async move |root, cx| {
@@ -4025,6 +4029,12 @@ impl RootWindow {
     }
 
     pub(super) fn open_multi_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+            || self.plugin_membership_uncertain
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("MultiManager"))
+        {
+            return;
+        }
         if self.multi_manager_view.as_ref().is_some_and(|view| {
             let view = view.read(cx);
             !view.open && view.pending

@@ -1192,6 +1192,12 @@ impl PathsView {
 
 impl RootWindow {
     pub(super) fn open_multi_manager_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+            || self.plugin_membership_uncertain
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("MultiManager"))
+        {
+            return;
+        }
         if self.restart_admission.is_fenced()
             || self.multi_manager_paths_uncertain
             || window.has_active_dialog(cx)

@@ -499,20 +499,60 @@ pub use editor::{BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, Ges
 pub struct GestureExecutable<'a> {
     pub target: &'a str,
     pub args: Option<&'a str>,
+    pub kind: GestureTargetKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureTargetKind {
+    Application,
+    Shortcut,
+    Url,
+    Document,
+    Folder,
+}
+
+/// Classify literal targets before the checked platform owner verifies them.
+pub fn classify_gesture_target(target: &str, args: Option<&str>) -> Option<GestureTargetKind> {
+    if target.trim() != target || target.chars().any(char::is_control) {
+        return None;
+    }
+    let no_args = args.is_none_or(|value| value.trim().is_empty());
+    let http = target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || target.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if http {
+        let violation = std::cell::Cell::new(false);
+        let mark = |_| violation.set(true);
+        let parsed = url::Url::options().syntax_violation_callback(Some(&mark)).parse(target).ok()?;
+        return (no_args && !violation.get() && parsed.host_str().is_some()
+            && matches!(parsed.scheme(), "http" | "https")
+            && !target.chars().any(|c| c.is_whitespace() || c == '\\')
+            && target.bytes().enumerate().all(|(i, b)| b != b'%' ||
+                target.as_bytes().get(i + 1..i + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))))
+            .then_some(GestureTargetKind::Url);
+    }
+    #[cfg(windows)]
+    {
+        let path = std::path::Path::new(target);
+        if !crate::actions::exec::ordinary_local_path_is_admissible(path) { return None; }
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if extension.eq_ignore_ascii_case("exe") { return Some(GestureTargetKind::Application); }
+        if crate::actions::exec::shortcut_path_is_admissible(target) {
+            return no_args.then_some(GestureTargetKind::Shortcut);
+        }
+        if ["txt", "rtf", "pdf", "docx", "xlsx", "pptx"].iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+            return Some(GestureTargetKind::Document);
+        }
+        return no_args.then_some(GestureTargetKind::Folder);
+    }
+    #[cfg(not(windows))]
+    { let _ = no_args; None }
 }
 
 /// Classify without filesystem access; native identity is checked at execution.
 pub fn gesture_executable(binding: &crate::mouse_gestures::db::BindingEntry) -> Option<GestureExecutable<'_>> {
     if binding.kind != crate::mouse_gestures::db::BindingKind::Execute { return None; }
-    let path = std::path::Path::new(&binding.action);
-    #[cfg(windows)]
-    let admissible = crate::actions::exec::ordinary_local_path_is_admissible(path);
-    #[cfg(not(windows))]
-    let admissible = false;
-    if !admissible || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-        return None;
-    }
-    Some(GestureExecutable { target: &binding.action, args: binding.args.as_deref() })
+    let kind = classify_gesture_target(&binding.action, binding.args.as_deref())?;
+    Some(GestureExecutable { target: &binding.action, args: binding.args.as_deref(), kind })
 }
 
 fn gpui_binding_supported(binding: &crate::mouse_gestures::db::BindingEntry) -> bool {
@@ -1461,10 +1501,25 @@ mod persistence_tests {
         let effect = gesture_executable(&binding).unwrap();
         assert_eq!(effect.target, binding.action);
         assert_eq!(effect.args, binding.args.as_deref());
-        for target in ["query:hello", "https://example.com/app.exe", r"\\server\share\app.exe", r"C:\Tools\app.lnk", "app.exe"] {
+        for target in ["query:hello", r"\\server\share\app.exe", "app.exe"] {
             binding.action = target.into();
             assert!(gesture_executable(&binding).is_none(), "{target}");
         }
+        binding.args = None;
+        for (target, kind) in [
+            ("https://example.com/app.exe", GestureTargetKind::Url),
+            (r"C:\Tools\app.lnk", GestureTargetKind::Shortcut),
+            (r"C:\Docs\report.pdf", GestureTargetKind::Document),
+            (r"C:\Tools", GestureTargetKind::Folder),
+        ] {
+            binding.action = target.into();
+            assert_eq!(gesture_executable(&binding).unwrap().kind, kind);
+        }
+        binding.action = r"C:\Docs\report.pdf".into();
+        binding.args = Some("  exact arguments  ".into());
+        assert_eq!(gesture_executable(&binding).unwrap().args, Some("  exact arguments  "));
+        binding.action = "https://example.com/".into();
+        assert!(gesture_executable(&binding).is_none());
         binding.action = r"C:\Tools\app.exe".into();
         binding.kind = BindingKind::SetQuery;
         assert!(gesture_executable(&binding).is_none());

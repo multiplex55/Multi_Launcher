@@ -73,3 +73,5 @@ Snapshot on 2026-11-28. **19 P0 workflows**, **16 at Stage 2** and **3 at Stage 
 P0.18 indexed Gesture Query+Execute passed focused tests. The first row uses current indexed authority, with existing saved routes preserved. Physical hold, motion, release and hidden-launcher acceptance remain pending. [Verification](VALIDATION_LOG.md#indexed-gesture-and-mute-active)
 
 P0.18 checked Gesture Query+Execute now covers saved shortcuts, HTTP(S) URLs, documents and folders. Focused verification passed. Physical gesture acceptance remains pending. [Verification](VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
+
+P0.14 MultiManager membership and P0.18 direct gesture shortcut, URL, document and folder execution passed focused verification. Physical gesture and hotkey replay remain open. [Verification](VALIDATION_LOG.md#multimanager-membership-and-direct-gesture-associations)

@@ -53,3 +53,5 @@ The existing Edit child now changes Type using the same exact-slot authority. La
 Indexed application Query+Execute now uses the first actual result and current indexed authority, including extended Windows paths. Unsupported first results remain rejected. Focused verification passed. Physical gesture acceptance remains pending. [Verification](../VALIDATION_LOG.md#indexed-gesture-and-mute-active)
 
 Gesture Query+Execute also supports checked saved shortcuts, HTTP(S) URLs, documents and folders. The first ranked row is bound to the canonical disk action and current receipt before one-shot worker dispatch. Physical gesture acceptance remains pending. [Verification](../VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
+
+Direct Execute accepts checked shortcuts, HTTP(S) URLs, documents and folders with foreground and release authority. Unsupported shortcut arguments remain rejected. Physical gesture replay remains pending.

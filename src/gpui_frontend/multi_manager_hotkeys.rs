@@ -33,6 +33,8 @@ impl RootWindow {
     pub(super) fn configure_multi_manager_hotkeys(&self) {
         let settings = &self.search_catalog.multi_manager_settings;
         let enabled = settings.enabled
+            && self.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+            && !self.plugin_membership_uncertain
             && self
                 .enabled_plugins
                 .as_ref()
@@ -220,5 +222,27 @@ impl Owner {
             }
             thread::park_timeout(configuration.poll);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_transition_revokes_queued_generation() {
+        let owner = Owner::default();
+        let configuration = Configuration {
+            path: "workspaces.json".into(),
+            poll: Duration::from_millis(100),
+        };
+        owner.configure(Some(configuration.clone()));
+        let issued = owner.generation.load(Ordering::Acquire);
+        owner.configure(Some(configuration.clone()));
+        assert_eq!(owner.generation.load(Ordering::Acquire), issued);
+        owner.configure(None);
+        assert_ne!(owner.generation.load(Ordering::Acquire), issued);
+        owner.configure(Some(configuration));
+        assert_ne!(owner.generation.load(Ordering::Acquire), issued);
     }
 }

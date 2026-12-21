@@ -1572,6 +1572,31 @@ impl GestureHost<'_> {
 impl ExternalCommandHost for GestureHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         anyhow::ensure!(command.namespace.is_none() && command.target == action.action && command.args == action.args, "Gesture target changed");
+        use multi_launcher::plugins::mouse_gestures::{classify_gesture_target, GestureTargetKind};
+        let kind = classify_gesture_target(&action.action, action.args.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Unsupported gesture target"))?;
+        if kind != GestureTargetKind::Application {
+            let association = match kind {
+                GestureTargetKind::Shortcut => {
+                    #[cfg(windows)] { AssociationKind::SavedShortcut }
+                    #[cfg(not(windows))] { anyhow::bail!("Shortcuts require Windows") }
+                }
+                GestureTargetKind::Url => AssociationKind::SavedUrl,
+                GestureTargetKind::Document => AssociationKind::SavedDocument,
+                GestureTargetKind::Folder => AssociationKind::SavedFolder,
+                GestureTargetKind::Application => unreachable!(),
+            };
+            return checked_saved_association_with(association, action, command, |target| {
+                if association == AssociationKind::SavedDocument {
+                    launch_saved_document_if_current(target, command.args.as_deref(), || self.gate.claim(|| self.current()))
+                } else {
+                    multi_launcher::actions::exec::launch_association_if_current(target, || self.gate.claim(|| self.current()))
+                }
+            }, |target| {
+                #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current(target, || self.gate.claim(|| self.current())) }
+                #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
+            });
+        }
         #[cfg(windows)]
         multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target))?;
         multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
@@ -2277,7 +2302,10 @@ impl RootWindow {
             self.root_visibility.request_revision.load(Ordering::Acquire), self.restart_admission.is_fenced()) { return; }
         let action = guard.release.action.clone();
         let Ok(parsed) = multi_launcher::commands::parse_action(&action) else { return; };
-        let Some(command) = ordinary_external(&parsed).cloned() else { return; };
+        let multi_launcher::commands::Command::External(command) = parsed else { return; };
+        if command.namespace.is_some() || command.target != action.action || command.args != action.args
+            || multi_launcher::plugins::mouse_gestures::classify_gesture_target(&action.action, action.args.as_deref()).is_none()
+        { return; }
         let Some(root) = self.root_window else { return; };
         let query = self.query.read(cx).value().to_string();
         let focus = if source == guard.root.identity && self.root_visibility.visible.load(Ordering::Acquire) {

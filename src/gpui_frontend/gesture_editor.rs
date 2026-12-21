@@ -266,8 +266,8 @@ impl GestureEditor {
             tokens: cx.new(|cx| InputState::new(window, cx).placeholder(direction_tokens_hint(DirMode::Four))),
             binding: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query")),
-            execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
-            execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
+            execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Execute binding name")),
+            execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Local path or HTTP(S) URL")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
             snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
@@ -1672,9 +1672,9 @@ impl GestureEditor {
         if let Some(binding) = executable {
             panel = self.render_binding_actions(panel, index, &row, binding, busy, cx);
         }
-        panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Executable binding name"));
-        panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Executable path"));
-        panel = panel.child(Input::new(&self.execute_args).readonly(busy).aria_label("Executable arguments"));
+        panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Execute binding name"));
+        panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Local path or HTTP URL"));
+        panel = panel.child(Input::new(&self.execute_args).readonly(busy).aria_label("Binding arguments"));
         let execute_mount = self.mount.clone();
         panel = panel.child(Button::new("gesture-save-execute").label("Save Execute").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !execute_mount.is_current() || !execute_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&row) || view.selected_execute != executable { return; }

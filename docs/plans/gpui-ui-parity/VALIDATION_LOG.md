@@ -5814,3 +5814,11 @@ Nextest e7016cf6-9a7f-4bf4-8d31-cb15184056bd passed 87, skipped 11610 across thr
 Run `877f9d2e-b41d-4524-ae95-8ce9ef503600` exited 0 with 89/89 passed across three binaries and 11610 skipped. Build took 11m03s and tests 5.223s. Log `gpui-gesture-saved-associations-dashboard-sliders-verification.log`, VERIFY_EXIT 0.
 
 Saved association execution checks the exact first result, canonical disk action and current receipt before one-shot worker dispatch. Slider Change updates the draft and Release submits through checked master or session owners with readback. Keyboard release follows the same path. Disabled thumbs reject input independently, and cancellation retires the sender to prevent late drag events from rearming it. Native pointer, keyboard, accessibility and physical gesture acceptance remain pending.
+
+## MultiManager membership and direct gesture associations
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(multi_manager_auto) | test(multi_manager_hotkeys) | test(multi_manager) | test(mouse_gestures) | test(gesture_editor) | test(gesture_query) | test(external_launch)'`
+
+Run `80e203fd-25c7-48e2-8d8a-16e48b4ef320` exited 0 with 538 passed and 11170 skipped across three binaries. Build took 19m53s and tests 33.366s. Log `gpui-multimanager-membership-direct-gesture-verification.log`, VERIFY_EXIT 0.
+
+Reviews cleared the membership fixture and the direct gesture conversion fixture. Native physical gesture and hotkey replay, visual evidence and formal acceptance remain pending.

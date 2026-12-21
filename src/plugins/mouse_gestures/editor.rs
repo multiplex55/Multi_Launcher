@@ -204,7 +204,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             let enabled = matches!(binding, ExecuteBindingTarget::Create { enabled: true });
             let candidate = BindingEntry { label, kind: BindingKind::Execute, action: target, args, enabled };
-            anyhow::ensure!(super::gesture_executable(&candidate).is_some(), "Choose an ordinary absolute local executable");
+            anyhow::ensure!(super::gesture_executable(&candidate).is_some(), "Choose a supported application, shortcut, URL, document, or folder");
             let row = &mut db.gestures[index];
             if let ExecuteBindingTarget::Edit(binding) = binding {
                 let existing = row.bindings.get_mut(binding).ok_or_else(|| anyhow::anyhow!("Binding changed"))?;
@@ -235,7 +235,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
                     anyhow::ensure!(args.as_deref().is_none_or(|args| !args.contains(['\r', '\n'])), "Arguments must use a single line");
                     updated.action = target;
                     updated.args = args;
-                    anyhow::ensure!(super::gesture_executable(&updated).is_some(), "Choose an ordinary absolute local executable");
+                    anyhow::ensure!(super::gesture_executable(&updated).is_some(), "Choose a supported application, shortcut, URL, document, or folder");
                 }
                 BindingEditPayload::Toggle if converted => {
                     updated.action.clear();
@@ -631,6 +631,31 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn checked_execute_associations_preserve_target_and_binding_state() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::Execute {
+            index: 0, expected, binding: ExecuteBindingTarget::Create { enabled: false },
+            label: "Website".into(), target: "https://example.com/path".into(), args: None,
+        }).unwrap();
+        let expected = db.gestures[0].clone();
+        assert!(apply_edit(&mut db, GestureEdit::Execute {
+            index: 0, expected: expected.clone(), binding: ExecuteBindingTarget::Edit(0),
+            label: "Website".into(), target: "https://example.com/".into(), args: Some("--invalid".into()),
+        }).is_err());
+        apply_edit(&mut db, GestureEdit::Execute {
+            index: 0, expected, binding: ExecuteBindingTarget::Edit(0), label: "Document".into(),
+            target: r"C:\Docs\report.pdf".into(), args: Some("  exact args  ".into()),
+        }).unwrap();
+        let binding = &db.gestures[0].bindings[0];
+        assert!(!binding.enabled);
+        assert_eq!(binding.action, r"C:\Docs\report.pdf");
+        assert_eq!(binding.args.as_deref(), Some("  exact args  "));
+    }
+
     #[test]
     fn checked_enabled_transition_preserves_rows_and_refuses_stale_or_ambiguous_enable() {
         let mut db = GestureDb::default();
@@ -885,7 +910,7 @@ mod tests {
         {
             let query = db.gestures[0].clone();
             assert!(apply_edit(&mut db, edit(query.clone(), BindingEditPayload::Execute {
-                target: r"C:\Apps\sample.lnk".into(), args: None,
+                target: r"C:\Apps\sample.lnk".into(), args: Some("--unsupported".into()),
             })).is_err());
             assert_eq!(db.gestures[0], query);
             apply_edit(&mut db, edit(query, BindingEditPayload::Execute {
