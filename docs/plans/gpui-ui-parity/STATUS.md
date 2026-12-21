@@ -431,3 +431,7 @@ G23 adds checked per-session level and mute controls using endpoint, session ins
 ## Indexed gesture and Mute Active checkpoint
 
 P0.18 indexed Query+Execute and G23 Mute Active passed 87 focused tests. Indexed execution binds the first actual external command to current index authority. Mute Active checks the actual foreground process and unique audio session. Ordinary clicks focus the launcher, so the action is unavailable without a unique launcher session. Physical gesture, native audio and slider acceptance remain pending. [Verification](VALIDATION_LOG.md#indexed-gesture-and-mute-active)
+
+## Saved gesture associations and Volume sliders
+
+P0.18 Gesture Query+Execute supports checked saved shortcuts, HTTP(S) URLs, documents and folders. G23 Volume sliders keep changes in a local draft and submit one checked write on release. Canceled slider entities are retired to reject late drag events. Focused verification passed 89/89. Native pointer, keyboard, accessibility and physical gesture acceptance remain pending. [Verification](VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)

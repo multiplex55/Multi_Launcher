@@ -4,6 +4,8 @@ use multi_launcher::actions::system::master_volume::{self, MasterSnapshot};
 use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode};
 use multi_launcher::actions::system::session_volume::{self, SessionSnapshot, SessionAction, SessionScan, ForegroundTarget};
 use std::time::Instant;
+use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -21,6 +23,66 @@ struct Card {
     processes: Result<SessionScan, String>,
     error: Option<String>,
     guard: Option<Subscription>,
+    sliders: Vec<VolumeSlider>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SliderBasis { Master(MasterSnapshot), Session(SessionSnapshot) }
+impl SliderBasis {
+    fn value(&self) -> u8 { match self { Self::Master(value) => value.percent(), Self::Session(value) => value.value } }
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Master(a), Self::Master(b)) => a.same_endpoint(b),
+            (Self::Session(a), Self::Session(b)) => a.same_session(b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Draft(Option<u8>, bool);
+impl Draft {
+    fn change(&mut self, value: f32) {
+        if !self.1 { self.0 = valid_level(value); }
+    }
+    fn retire(&mut self) { self.0 = None; self.1 = true; }
+    fn release(&mut self, value: f32, basis: u8) -> Option<u8> {
+        let draft = self.0.take()?;
+        (valid_level(value) == Some(draft) && draft != basis).then_some(draft)
+    }
+}
+fn valid_level(value: f32) -> Option<u8> {
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then(|| value.round() as u8)
+}
+
+struct VolumeSlider {
+    basis: SliderBasis,
+    stamp: (u64, u64, u64),
+    state: Entity<SliderState>,
+    focus: FocusHandle,
+    draft: Draft,
+    _subscription: Subscription,
+    _blur: Subscription,
+    _activation: Subscription,
+}
+
+impl Card {
+    fn editing(&self) -> bool { self.sliders.iter().any(|slider| slider.draft.0.is_some()) }
+}
+
+fn render_slider(slider: &VolumeSlider, enabled: bool, label: &str, cx: &App) -> AnyElement {
+    let state = &slider.state;
+    let progress = gpui::relative(state.read(cx).percentage().end);
+    let palette = appearance::current(cx).palette;
+    let fill = appearance::to_hsla(palette.control_fill);
+    let outline = appearance::to_hsla(palette.primary_text);
+    Slider::new(state).track_focus(&slider.focus).accessibility_label(label.to_owned()).disabled(!enabled)
+        .w(px(150.0)).h(px(24.0)).flex().items_center()
+        .child(SliderTrack::new(state).disabled(!enabled).w_full().h(px(24.0)).flex().items_center()
+            .child(SliderIndicator::new(state).relative().w_full().h(px(8.0)).bg(fill).rounded(px(4.0))
+                .child(SliderThumb::new(state).disabled(!enabled).absolute().left(progress).top(px(-7.0)).ml(px(-8.0))
+                    .w(px(16.0)).h(px(22.0)).rounded(px(4.0)).border_1().border_color(outline).bg(fill))))
+        .into_any_element()
 }
 
 impl Drop for Card {
@@ -50,12 +112,12 @@ impl State {
     pub(super) fn clear(&mut self) { self.generation = None; self.slots.clear(); }
     pub(super) fn heartbeat(&self, visible: bool, now: Instant) -> Duration {
         if !visible { return Duration::from_secs(60); }
-        self.slots.values().filter(|card| !card.busy)
+        self.slots.values().filter(|card| !card.busy && !card.editing())
             .filter_map(|card| wait(&card.config, card.last, card.pending, now))
             .min().unwrap_or(Duration::from_secs(60)).max(Duration::from_millis(16))
     }
     pub(super) fn needs_tick(&self) -> bool {
-        self.slots.values().any(|card| !card.busy && wait(&card.config, card.last, card.pending, Instant::now()).is_some())
+        self.slots.values().any(|card| !card.busy && !card.editing() && wait(&card.config, card.last, card.pending, Instant::now()).is_some())
     }
 }
 
@@ -91,10 +153,10 @@ impl RootWindow {
             let Widget::Volume(config) = &slot.widget else { continue; };
             let card = state.slots.entry(slot.identity.clone()).or_insert_with(|| Card {
                 config: config.clone(), lease: Arc::new(AtomicBool::new(true)), last: None, pending: false,
-                busy: false, master: None, processes: Err("Audio sessions not loaded.".into()), error: None, guard: None,
+                busy: false, master: None, processes: Err("Audio sessions not loaded.".into()), error: None, guard: None, sliders: vec![],
             });
             let now = Instant::now();
-            if card.busy || !wait(config, card.last, card.pending, now).is_some_and(|delay| delay.is_zero()) { continue; }
+            if card.busy || card.editing() || !wait(config, card.last, card.pending, now).is_some_and(|delay| delay.is_zero()) { continue; }
             card.busy = true;
             card.last = Some(now);
             card.pending = false;
@@ -132,13 +194,91 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn dashboard_volume_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn prepare_volume_sliders(&mut self, id: &SlotIdentity, stamp: (u64, u64, u64), window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
+        let mut bases: Vec<_> = card.master.iter().cloned().map(SliderBasis::Master).collect();
+        if let Ok(scan) = &card.processes { bases.extend(scan.rows.iter().cloned().map(SliderBasis::Session)); }
+        card.sliders.retain(|slider| slider.stamp == stamp && bases.iter().any(|basis| basis.same_target(&slider.basis)
+            && (slider.draft.0.is_none() || slider.basis == *basis)));
+        for basis in bases {
+            if let Some(slider) = card.sliders.iter_mut().find(|slider| slider.basis.same_target(&basis)) {
+                if slider.basis != basis {
+                    slider.draft.0 = None;
+                    slider.basis = basis.clone();
+                }
+                let value = f32::from(slider.draft.0.unwrap_or_else(|| basis.value()));
+                if slider.state.read(cx).value().end() != value {
+                    slider.state.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+                continue;
+            }
+            let state = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(f32::from(basis.value())));
+            let focus = cx.focus_handle().tab_stop(true);
+            let event_id = id.clone();
+            let subscription = cx.subscribe_in(&state, window, move |root, state, event: &SliderEvent, window, cx| {
+                root.dashboard_volume_slider_event(&event_id, stamp, state, event, window, cx);
+            });
+            let blur_id = id.clone();
+            let blur_state = state.clone();
+            let blur = cx.on_blur(&focus, window, move |root, _, cx| {
+                root.cancel_volume_draft(&blur_id, &blur_state, cx);
+            });
+            let activation_id = id.clone();
+            let activation_state = state.clone();
+            let activation = cx.observe_window_activation(window, move |root, window, cx| {
+                if !window.is_window_active() { root.cancel_volume_draft(&activation_id, &activation_state, cx); }
+            });
+            card.sliders.push(VolumeSlider { basis, stamp, state, focus, draft: Draft::default(), _subscription: subscription, _blur: blur, _activation: activation });
+        }
+    }
+
+    fn cancel_volume_draft(&mut self, id: &SlotIdentity, state: &Entity<SliderState>, cx: &mut Context<Self>) {
+        if let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) {
+            if let Some(index) = card.sliders.iter().position(|slider| slider.state == *state) {
+                // Drop this exact event subscription and its focus owner. An old drag payload may
+                // still hold the retired entity, but cannot deliver another event to this card.
+                let mut retired = card.sliders.remove(index);
+                retired.draft.retire();
+                self.dashboard_tick(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn dashboard_volume_slider_event(&mut self, id: &SlotIdentity, stamp: (u64, u64, u64), state: &Entity<SliderState>, event: &SliderEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (generation, epoch, revision) = stamp;
+        if window.has_active_dialog(cx) || !self.dashboard_volume_enabled() || !self.dashboard_action_current(generation, id, epoch, revision, window, cx) {
+            self.cancel_volume_draft(id, state, cx);
+            return;
+        }
+        let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
+        if card.busy || !card.lease.load(Ordering::Acquire) { self.cancel_volume_draft(id, state, cx); return; }
+        let Some(slider) = card.sliders.iter_mut().find(|slider| slider.stamp == stamp && slider.state == *state) else { return; };
+        if !slider.focus.is_focused(window) { self.cancel_volume_draft(id, state, cx); return; }
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => { slider.draft.change(*value); cx.notify(); }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let basis = slider.basis.clone();
+                let Some(percent) = slider.draft.release(*value, basis.value()) else { cx.notify(); return; };
+                match basis {
+                    SliderBasis::Master(basis) => self.set_dashboard_volume(id, generation, epoch, revision, &basis, percent, true, window, cx),
+                    SliderBasis::Session(basis) => self.set_dashboard_session(id, generation, epoch, revision, &basis, SessionAction::Level(percent), None, window, cx),
+                }
+                self.dashboard_tick(cx);
+                cx.notify();
+            }
+            _ => { self.cancel_volume_draft(id, state, cx); }
+        }
+    }
+
+    pub(super) fn dashboard_volume_tile(&mut self, slot: &Slot, generation: u64, epoch: u64, revision: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = slot.identity.clone();
         let widget_id = format!("dashboard-volume-{id:?}");
+        self.prepare_volume_sliders(&id, (generation, epoch, revision), window, cx);
         let card = self.dashboard_ui.volume.slots.get(&id);
         let refresh_id = id.clone();
         let mut tile = div().flex().flex_col().gap_1().child(Label::new("System volume"))
-            .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh").disabled(card.is_none_or(|card| card.busy))
+            .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh").disabled(card.is_none_or(|card| card.busy || card.editing()))
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if window.has_active_dialog(cx) || !root.dashboard_action_current(generation, &refresh_id, epoch, revision, window, cx) { return; }
                     if let Some(card) = root.dashboard_ui.volume.slots.get_mut(&refresh_id) { card.pending = true; }
@@ -150,12 +290,15 @@ impl RootWindow {
         if let Some(error) = &card.error { tile = tile.child(Label::new(error.clone())); }
         if let Some(master) = &card.master {
             let percent = master.percent();
-            tile = tile.child(Label::new(format!("{percent}%")));
+            if let Some(slider) = card.sliders.iter().find(|slider| slider.basis == SliderBasis::Master(master.clone())) {
+                tile = tile.child(render_slider(slider, !card.busy, "Master output level slider", cx))
+                    .child(Label::new(format!("{}%", slider.draft.0.unwrap_or(percent))));
+            }
             for (label, value) in [("−5", percent.saturating_sub(5)), ("−1", percent.saturating_sub(1)), ("+1", percent.saturating_add(1).min(100)), ("+5", percent.saturating_add(5).min(100))] {
                 let id = id.clone();
                 let master = master.clone();
-                tile = tile.child(Button::new(SharedString::from(format!("{widget_id}-{label}"))).small().label(label).disabled(card.busy || percent == value)
-                    .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_volume(&id, generation, epoch, revision, &master, value, window, cx))));
+                tile = tile.child(Button::new(SharedString::from(format!("{widget_id}-{label}"))).small().label(label).disabled(card.busy || card.editing() || percent == value)
+                    .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_volume(&id, generation, epoch, revision, &master, value, false, window, cx))));
             }
         }
         // The stock action targets the actual foreground at click time. A launcher click normally owns that foreground.
@@ -169,7 +312,7 @@ impl RootWindow {
         }));
         let active_id = id.clone();
         tile = tile.child(Button::new(SharedString::from(format!("{widget_id}-mute-active"))).small().label("Mute active")
-            .disabled(card.busy || foreground_basis.is_none())
+            .disabled(card.busy || card.editing() || foreground_basis.is_none())
             .on_click(cx.listener(move |root, _, window, cx| {
                 if window.has_active_dialog(cx) || !root.dashboard_action_current(generation, &active_id, epoch, revision, window, cx) { return; }
                 let Some(basis) = foreground_basis.as_ref() else { return; };
@@ -183,11 +326,15 @@ impl RootWindow {
         if let Ok(rows) = &card.processes {
             for (index, row) in rows.rows.iter().enumerate() {
                 let mut controls = div().flex().flex_row().gap_1().child(Label::new(format!("{} (PID {})", row.name, row.pid())));
+                if let Some(slider) = card.sliders.iter().find(|slider| slider.basis == SliderBasis::Session(row.clone())) {
+                    controls = controls.child(render_slider(slider, !card.busy, &format!("{} audio session level", row.name), cx))
+                        .child(Label::new(format!("{}%", slider.draft.0.unwrap_or(row.value))));
+                }
                 let actions = [("−5", SessionAction::Level(row.value.saturating_sub(5))), ("−1", SessionAction::Level(row.value.saturating_sub(1))), ("+1", SessionAction::Level(row.value.saturating_add(1).min(100))), ("+5", SessionAction::Level(row.value.saturating_add(5).min(100)))];
                 for (label, action) in actions.into_iter().chain(row.muted.map(|muted| (if muted { "Unmute" } else { "Mute" }, SessionAction::Mute(!muted)))) {
                     let id = id.clone();
                     let basis = row.clone();
-                    controls = controls.child(Button::new(SharedString::from(format!("{widget_id}-session-{index}-{label}"))).small().label(label).disabled(card.busy || matches!(action, SessionAction::Level(value) if value == row.value))
+                    controls = controls.child(Button::new(SharedString::from(format!("{widget_id}-session-{index}-{label}"))).small().label(label).disabled(card.busy || card.editing() || matches!(action, SessionAction::Level(value) if value == row.value))
                         .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_session(&id, generation, epoch, revision, &basis, action, None, window, cx))));
                 }
                 tile = tile.child(controls);
@@ -196,14 +343,15 @@ impl RootWindow {
         tile.into_any_element()
     }
 
-    fn set_dashboard_volume(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, master: &MasterSnapshot, percent: u8, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_dashboard_volume(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, master: &MasterSnapshot, percent: u8, absolute: bool, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) || !self.dashboard_volume_enabled() || !self.dashboard_action_current(generation, id, epoch, revision, window, cx) { return; }
         let Some(native) = self.native_window else { return; };
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
-        if card.busy || card.master.as_ref() != Some(master) { return; }
-        let Ok(request) = master.relative_request(percent) else { return; };
+        if card.busy || card.editing() || card.master.as_ref() != Some(master) { return; }
+        let request = if absolute { master.request(percent) } else { master.relative_request(percent) };
+        let Ok(request) = request else { return; };
         card.busy = true;
         let lease = card.lease.clone();
         let operation = Arc::new(AtomicBool::new(true));
@@ -252,7 +400,7 @@ impl RootWindow {
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
-        if card.busy || !card.processes.as_ref().is_ok_and(|rows| rows.rows.iter().filter(|row| *row == basis).count() == 1) { return; }
+        if card.busy || card.editing() || !card.processes.as_ref().is_ok_and(|rows| rows.rows.iter().filter(|row| *row == basis).count() == 1) { return; }
         let Ok(request) = basis.request(action) else { return; };
         card.busy = true;
         let lease = card.lease.clone();
@@ -304,10 +452,29 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait, process_labels, mute_label, SessionScan};
+    use super::{wait, process_labels, mute_label, SessionScan, Draft};
 
     use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn slider_changes_are_drafts_and_release_is_one_shot() {
+        let mut draft = Draft::default();
+        assert_eq!(draft.release(20.0, 10), None);
+        draft.change(20.0);
+        draft.change(21.0);
+        assert_eq!(draft.release(21.0, 10), Some(21));
+        assert_eq!(draft.release(21.0, 10), None);
+        // Keyboard emits Change and Release for each step.
+        draft.change(22.0); assert_eq!(draft.release(22.0, 21), Some(22));
+        draft.change(f32::NAN); assert_eq!(draft.release(22.0, 21), None);
+        draft.change(101.0); assert_eq!(draft.release(101.0, 21), None);
+        draft.change(23.0); draft.retire(); assert_eq!(draft.release(23.0, 22), None);
+        draft.change(25.0); assert_eq!(draft.release(25.0, 22), None);
+        let mut draft = Draft::default();
+        draft.change(22.0); assert_eq!(draft.release(22.0, 22), None);
+        draft.change(24.0); assert_eq!(draft.release(25.0, 22), None);
+    }
 
     #[test]
     fn process_read_error_empty_and_unknown_mute_remain_distinct() {

@@ -1374,7 +1374,7 @@ impl RootWindow {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_volume_tile(slot, generation, epoch, revision, cx)));
+                        .child(self.dashboard_volume_tile(slot, generation, epoch, revision, window, cx)));
                 }
                 Widget::GestureHealth => {
                     live_slots.insert(slot.identity.clone());

@@ -133,6 +133,7 @@ fn admitted_query_outcome(action: Action) -> Option<QueryOutcome> {
 enum FirstRoute {
     Utility,
     Saved(ExternalCommand),
+    SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
 }
 
@@ -165,9 +166,22 @@ fn first_live_result(results: &LauncherSearchResults, terminal: bool, query: &st
     {
         return Some((row, FirstRoute::Utility));
     }
-    let command = (row.origin == LauncherResultOrigin::Saved)
-        .then(|| external_launch::saved_local_application(&row.action)).flatten()?;
-    Some((row, FirstRoute::Saved(command)))
+    if row.origin != LauncherResultOrigin::Saved { return None; }
+    if let Some(command) = external_launch::saved_local_application(&row.action) {
+        return Some((row, FirstRoute::Saved(command)));
+    }
+    #[cfg(windows)]
+    {
+        use external_launch::AssociationKind;
+        let association = external_launch::saved_shortcut(&row.action).map(|command| (command, AssociationKind::SavedShortcut))
+            .or_else(|| external_launch::saved_url(&row.action).map(|command| (command, AssociationKind::SavedUrl)))
+            .or_else(|| external_launch::saved_document(&row.action).map(|command| (command, AssociationKind::SavedDocument)))
+            .or_else(|| super::saved_folder::candidate(&row.action).map(|command| (command, AssociationKind::SavedFolder)));
+        let (command, kind) = association?;
+        return Some((row, FirstRoute::SavedAssociation(command, kind)));
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 #[cfg(any(test, windows))]
@@ -402,11 +416,36 @@ mod tests {
         assert!(first_live_result(&results, true, "app").is_none());
         for target in [
             "example.exe", r"C:example.exe", r"\\server\share\example.exe",
-            r"C:\Apps\example.lnk", r"C:\Apps\report.pdf", r"C:\Apps", "https://example.com/app.exe",
+            "https:///missing-host", "launcher:toggle",
         ] {
             let unsupported = Action { action: target.into(), ..action.clone() };
             results.replace_test_actions("app".into(), vec![unsupported, action.clone()], Default::default(), 10);
             assert!(first_live_result(&results, true, "app").is_none(), "{target}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_associations_require_exact_first_saved_row_and_supported_shape() {
+        use super::{external_launch::AssociationKind, FirstRoute, LauncherResultOrigin};
+
+        for (target, kind) in [
+            (r"C:\Apps\example.lnk", AssociationKind::SavedShortcut),
+            (r"C:\Docs\report.pdf", AssociationKind::SavedDocument),
+            (r"C:\Docs", AssociationKind::SavedFolder),
+            ("https://example.com/page", AssociationKind::SavedUrl),
+        ] {
+            let action = Action { label: "App".into(), desc: "Test".into(), action: target.into(), args: None };
+            let mut results = LauncherSearchResults::default();
+            results.replace_test_actions("app".into(), vec![action.clone()], Default::default(), 10);
+            let (row, FirstRoute::SavedAssociation(command, actual)) = first_live_result(&results, true, "app").unwrap() else {
+                panic!("expected saved association");
+            };
+            assert_eq!(actual, kind);
+            assert_eq!(command.target, target);
+            assert!(!first_result_still_current(&results, results.generation, "other", &row));
+            results.actions[0].origin = LauncherResultOrigin::Indexed { generation: 1, index: 0 };
+            assert!(first_live_result(&results, true, "app").is_none());
         }
     }
     #[test]
@@ -540,9 +579,10 @@ impl RootWindow {
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
             route => {
-                let (command, indexed) = match route {
-                    FirstRoute::Saved(command) => (command, None),
-                    FirstRoute::Indexed(command, authority) => (command, Some(authority)),
+                let (command, indexed, association) = match route {
+                    FirstRoute::Saved(command) => (command, None, None),
+                    FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
+                    FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
@@ -559,6 +599,7 @@ impl RootWindow {
                     canonical_revision: self.search_catalog.canonical_revision,
                     canonical_epoch: self.search_catalog.canonical_epoch.clone(),
                     indexed,
+                    association,
                 };
                 let guard = external_launch::OmniGuard {
                     catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),

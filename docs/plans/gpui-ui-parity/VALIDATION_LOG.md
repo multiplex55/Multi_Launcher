@@ -5798,3 +5798,11 @@ Source review cleared strict matching-entry uncertainty, checked Clear confirmat
 ## Indexed gesture and Mute Active
 
 Nextest e7016cf6-9a7f-4bf4-8d31-cb15184056bd passed 87, skipped 11610 across three binaries. Build 20m01s, tests 5.144s, exit 0. Log gpui-gesture-indexed-dashboard-mute-active-verification.log. Extended paths use the indexed Command::External classifier and current authority. Mute Active checks foreground HWND, PID, TID and birth, resolves the unique session and sets mute true with one-shot admission and readback. Ordinary clicks focus the launcher. Physical gesture, native audio and slider evidence remain pending.
+
+## Saved gesture associations and Volume sliders
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(gesture_query) | test(indexed_applications) | test(external_launch) | test(session_volume) | test(dashboard::volume) | test(master_volume) | test(volume_data)'`
+
+Run `877f9d2e-b41d-4524-ae95-8ce9ef503600` exited 0 with 89/89 passed across three binaries and 11610 skipped. Build took 11m03s and tests 5.223s. Log `gpui-gesture-saved-associations-dashboard-sliders-verification.log`, VERIFY_EXIT 0.
+
+Saved association execution checks the exact first result, canonical disk action and current receipt before one-shot worker dispatch. Slider Change updates the draft and Release submits through checked master or session owners with readback. Keyboard release follows the same path. Disabled thumbs reject input independently, and cancellation retires the sender to prevent late drag events from rearming it. Native pointer, keyboard, accessibility and physical gesture acceptance remain pending.

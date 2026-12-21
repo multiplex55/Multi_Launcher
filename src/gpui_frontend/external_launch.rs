@@ -842,6 +842,7 @@ pub(super) struct GestureSavedReceipt {
     pub canonical_revision: u64,
     pub canonical_epoch: Arc<AtomicU64>,
     pub indexed: Option<super::indexed_applications::LaunchAuthority>,
+    pub association: Option<AssociationKind>,
 }
 
 impl GestureSavedReceipt {
@@ -1523,6 +1524,26 @@ impl ExternalCommandHost for SavedGestureHost<'_> {
                 && command.args == action.args, "Invalid indexed gesture target");
             return checked_indexed_effect(action, authority, || self.receipt.current(self.guard),
                 || self.guard.effect_current() && self.receipt.current(self.guard));
+        }
+        if let Some(kind) = self.receipt.association {
+            let current = || self.receipt.current(self.guard);
+            anyhow::ensure!(current(), "Gesture Search result is no longer current");
+            let admit = || current() && self.receipt.saved_on_disk(action)
+                && self.guard.effect_current() && current();
+            return checked_saved_association_with(kind, action, command,
+                |target| {
+                    if kind == AssociationKind::SavedDocument {
+                        launch_saved_document_if_current(target, command.args.as_deref(), admit)
+                    } else {
+                        multi_launcher::actions::exec::launch_association_if_current(target, admit)
+                    }
+                },
+                |target| {
+                    #[cfg(windows)]
+                    { multi_launcher::actions::exec::launch_shortcut_if_current(target, admit) }
+                    #[cfg(not(windows))]
+                    { let _ = target; anyhow::bail!("Shortcuts require Windows") }
+                });
         }
         anyhow::ensure!(saved_local_application(action).as_ref() == Some(command), "Invalid saved gesture target");
         let current = || self.receipt.current(self.guard);

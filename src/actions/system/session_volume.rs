@@ -7,6 +7,7 @@ struct Identity { endpoint: Vec<u16>, instance: Vec<u16>, pid: u32, birth: u64 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot { identity: Identity, pub name: String, pub value: u8, pub muted: Option<bool> }
 impl SessionSnapshot {
+    pub fn same_session(&self, other: &Self) -> bool { self.identity == other.identity }
     pub fn pid(&self) -> u32 { self.identity.pid }
     pub fn request(&self, action: SessionAction) -> Result<SessionRequest, String> {
         match action {

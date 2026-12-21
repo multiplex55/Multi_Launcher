@@ -20,6 +20,8 @@ pub struct MasterSnapshot {
 }
 
 impl MasterSnapshot {
+    pub fn same_endpoint(&self, other: &Self) -> bool { self.endpoint == other.endpoint }
+
     pub fn percent(&self) -> u8 {
         self.percent
     }
