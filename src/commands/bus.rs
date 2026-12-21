@@ -69,7 +69,8 @@ impl CommandBus {
         let Ok(command @ Command::VirtualDesktop(
             VirtualDesktopCommand::List | VirtualDesktopCommand::Current |
             VirtualDesktopCommand::Switch { .. } | VirtualDesktopCommand::SwitchNext |
-            VirtualDesktopCommand::SwitchPrevious
+            VirtualDesktopCommand::SwitchPrevious | VirtualDesktopCommand::ActivateWindow { .. } |
+            VirtualDesktopCommand::MoveWindow { .. }
         )) = super::parse_action(action) else {
             return Err(CommandError::new("launcher", "Invalid checked Virtual Desktop action"));
         };
@@ -781,6 +782,29 @@ impl CommandBus {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn checked_virtual_desktop_windows_use_stock_completion_policy() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::actions::Action;
+        use crate::commands::{ActivationSource, VirtualDesktopMoveWindowPayload, VirtualDesktopWindowPayload};
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: false };
+        let actions = [
+            Action { label: "Window".into(), desc: "Virtual Desktop".into(), action: "vd:activate-window".into(),
+                args: serde_json::to_string(&VirtualDesktopWindowPayload { hwnd: 42 }).ok() },
+            Action { label: "Window".into(), desc: "Virtual Desktop".into(), action: "vd:move-window".into(),
+                args: serde_json::to_string(&VirtualDesktopMoveWindowPayload {
+                    hwnd: 42, target: "00000001-0000-0000-0000-000000000000".into(), follow: true,
+                }).ok() },
+        ];
+        let list = Action { label: "Window".into(), desc: "Virtual Desktop".into(),
+            action: "vd:list".into(), args: None };
+        let expected = CommandBus.complete_checked_virtual_desktop_action(&list, ActivationSource::Click, preferences, Ok(())).unwrap();
+        for action in actions {
+            assert_eq!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Click, preferences, Ok(())).unwrap(), expected);
+            assert!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Gesture, preferences, Ok(())).is_err());
+            assert!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Click, preferences, Err(anyhow::anyhow!("failed"))).is_err());
+        }
+    }
     #[test]
     fn checked_system_action_rejects_forgery_and_failed_effects() {
         use super::{CommandBus, LauncherRunPreferences};

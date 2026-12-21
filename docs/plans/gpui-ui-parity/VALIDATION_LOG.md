@@ -6127,3 +6127,13 @@ Run c49d447b-fd4a-49d5-821c-bf4f1e66d28e passed 35/35, 11917 skipped. Build 1m53
 Note Graph capture-phase window listeners check current mount, active state and left button. Outside-canvas dragging uses inverse camera and offset, pins velocity to zero, and supports click selection and release. Window exit, deactivation and rebuild cancel ownership.
 
 Inspector supports variable shifts and rotates, checked casts and explicit reinterpretation, field mask and extract, and checked half-open annotated ranges. Local drafts and errors remain available. Stale insert and undo are guarded. Native visual, focus and formal acceptance remain pending.
+
+## Inspector labels and Virtual Desktop windows
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(calculation_pad_inspector) | test(bit_labels) | test(virtual_desktop) | test(external_launch) | test(window_catalog)'`
+
+Run 88544490-2dd9-4e28-be7b-606f27db6f2a passed 178/178, 11781 skipped. Build 3m59s, tests 11.397s, exit 0. Log gpui-inspector-virtual-desktop-verification-fix.log. Prior run b3a6e370-eac4-4530-9877-2690578e0d44 passed 173/178, exit 100, build 11m36s, tests 11.521s. Four fake snapshots lacked window capabilities and a static assertion broke after visibility changed. Fixtures and a narrow public wrapper corrected these while retaining assertions.
+
+Inspector labels use shared JSON and checked temporary-file tests. Picker and worker verify host, native, lease and document revision, review replacement and overwrite, and publish atomic exports. Source, close and modal revocation cover attached root.
+
+Virtual Desktop window list, details and move use shared catalog generation refresh, exact HWND, PID, TID, birth and ordered desktop IDs. The original window receipt survives the move query. Same-session checked move distinguishes move-only from target activation and follow receipts, including partial follow errors. Native and formal acceptance remain pending.

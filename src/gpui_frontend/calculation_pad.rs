@@ -2569,9 +2569,13 @@ impl CalculationPadView {
                 || self.find.is_open())
     }
     fn revoke_copy(&mut self) {
+        self.inspector.revoke_file_effect();
         if let Some(lease) = &self.copy_lease {
             lease.store(false, Ordering::Release);
         }
+    }
+    pub(super) fn revoke_inspector_file(&mut self) {
+        self.inspector.retire_file();
     }
     pub(super) fn revoke_document(&mut self) {
         if let Some(lease) = &self.document_lease { lease.store(false, Ordering::Release); }
@@ -5213,6 +5217,7 @@ impl CalculationPadView {
 }
 impl Drop for CalculationPadView {
     fn drop(&mut self) {
+        self.inspector.retire_file();
         self.auto_close_delimiter_gate.set(false);
         self.revoke_copy();
         self.revoke_document();
@@ -6176,6 +6181,10 @@ impl CalculationPadView {
 }
 impl Render for CalculationPadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || (!window.is_window_active() && !self.inspector.file_choosing()) {
+            self.revoke_inspector_file();
+        }
         self.auto_close_delimiter_gate.set(false);
         let watch_host_authority = self.host_authority_receipt();
         let watch_pad_focus = self.editor.focus_handle(cx);

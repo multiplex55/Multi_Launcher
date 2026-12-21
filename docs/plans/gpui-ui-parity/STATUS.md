@@ -592,3 +592,7 @@ Stock process and system actions use checked one-shot effect ownership. Native a
 ## G12/G15 Note Graph pointer ownership and Programmer Inspector
 
 Note Graph supports guarded window-level dragging. Programmer Inspector adds checked variable bit operations, casts and field ranges. Native visual, focus and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)
+
+## G15/G24 Inspector labels and Virtual Desktop windows
+
+Inspector labels use checked JSON import/export. Virtual Desktop supports checked window list, details and move. Create, close, rename, launch and bind remain open. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)

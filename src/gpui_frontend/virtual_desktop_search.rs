@@ -9,6 +9,42 @@ use multi_launcher::virtual_desktop::{
     adjacent_index,
 };
 use std::sync::atomic::AtomicBool;
+use multi_launcher::window_catalog::{WindowSwitchIdentity, WindowCatalogSnapshot};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowReceipt {
+    identity: WindowSwitchIdentity,
+    birth: u64,
+}
+
+fn window_receipt(hwnd: usize) -> Option<WindowReceipt> {
+    let identity = multi_launcher::window_catalog::current_switch_identity(hwnd)?;
+    let birth = multi_launcher::window_catalog::process_creation_filetime(identity.native.pid)?;
+    Some(WindowReceipt { identity, birth })
+}
+
+fn follow_after_move(
+    moved: Result<(), String>, follow: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    moved?;
+    follow().map_err(|error| format!("Window moved, but follow failed: {error}"))
+}
+
+fn window_foreground_matches(
+    foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
+    window: &WindowReceipt, backend: &dyn DesktopBackend,
+) -> bool {
+    foreground == Some(window.identity.native) && backend.window_current(window)
+}
+
+fn projected_window_receipt(
+    hwnd: usize, pid: u32, moving: bool, navigation: Option<&WindowReceipt>,
+    live: impl FnOnce(usize) -> Option<WindowReceipt>,
+) -> Option<WindowReceipt> {
+    let current = live(hwnd).filter(|r| r.identity.native.hwnd == hwnd && r.identity.native.pid == pid)?;
+    if moving && navigation != Some(&current) { return None; }
+    Some(current)
+}
 
 trait DesktopBackend: Send + Sync {
     fn snapshot(&self) -> Result<VirtualDesktopSnapshot, String>;
@@ -18,6 +54,14 @@ trait DesktopBackend: Send + Sync {
         expected: &VirtualDesktopSnapshot,
         current: &dyn Fn() -> bool,
     ) -> Result<(), String>;
+    fn window_current(&self, window: &WindowReceipt) -> bool {
+        window_receipt(window.identity.native.hwnd).as_ref() == Some(window)
+    }
+    fn move_window(&self, window: &WindowReceipt, id: &VirtualDesktopId,
+        expected: &VirtualDesktopSnapshot, current: &dyn Fn() -> bool) -> Result<(), String> {
+        let _ = (window, id, expected, current);
+        Err("Window movement is unavailable".into())
+    }
 }
 
 struct NativeDesktop;
@@ -35,12 +79,20 @@ impl DesktopBackend for NativeDesktop {
             .switch_to_snapshot_guarded(id, expected, current)
             .map_err(|e| e.to_string())
     }
+    fn move_window(&self, window: &WindowReceipt, id: &VirtualDesktopId,
+        expected: &VirtualDesktopSnapshot, current: &dyn Fn() -> bool) -> Result<(), String> {
+        VirtualDesktopService.move_window_snapshot_guarded(window.identity.native.hwnd, id, expected,
+            &|| current() && self.window_current(window)).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Information(VirtualDesktopId),
     Switch(Option<VirtualDesktopId>),
+    Activate(WindowReceipt),
+    Move { window: WindowReceipt, desktop: VirtualDesktopId, follow: bool },
+    Query { text: String, window: Option<WindowReceipt> },
 }
 
 struct Projection {
@@ -48,6 +100,7 @@ struct Projection {
     snapshot: Option<VirtualDesktopSnapshot>,
     rows: Vec<(Action, Target)>,
     diagnostics: Vec<Action>,
+    catalog_generation: Option<u64>,
 }
 
 fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
@@ -100,7 +153,45 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
         snapshot: Some(snapshot),
         rows,
         diagnostics,
+        catalog_generation: None,
     }
+}
+
+fn project_windows(
+    query: &str, snapshot: VirtualDesktopSnapshot, catalog: &WindowCatalogSnapshot,
+    receipt: &dyn Fn(usize, u32) -> Option<WindowReceipt>,
+    describe: &dyn Fn(usize) -> Option<multi_launcher::window_catalog::WindowDescriptor>,
+) -> Projection {
+    let actions = VirtualDesktopPlugin::search_window_snapshot(query, &snapshot, catalog, describe)
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut diagnostics = Vec::new();
+    let capture = |hwnd| {
+        let window = catalog.windows.iter().find(|window| window.hwnd == hwnd)?;
+        receipt(hwnd, window.pid)
+    };
+    for action in actions {
+        let target = match parse_action(&action) {
+            Ok(Command::VirtualDesktop(VirtualDesktopCommand::ActivateWindow { hwnd })) =>
+                capture(hwnd).map(Target::Activate),
+            Ok(Command::VirtualDesktop(VirtualDesktopCommand::MoveWindow { hwnd, target, follow })) =>
+                VirtualDesktopId::parse(&target).ok().filter(|id|
+                    snapshot.capabilities.window_movement && snapshot.desktops.iter().any(|d| &d.id == id))
+                    .and_then(|desktop| capture(hwnd).map(|window| Target::Move { window, desktop, follow })),
+            _ => action.action.strip_prefix("query:").and_then(|text| {
+                if let Some(hwnd) = text.strip_prefix("vd windows move ") {
+                    let hwnd = hwnd.trim().parse::<usize>().ok()?;
+                    Some(Target::Query { text: text.to_owned(), window: Some(capture(hwnd)?) })
+                } else if text.starts_with("vd windows details ") {
+                    Some(Target::Query { text: text.to_owned(), window: None })
+                } else { None }
+            }),
+        };
+        if let Some(target) = target { rows.push((action, target)); }
+        else { diagnostics.push(action); }
+    }
+    Projection { query: query.to_owned(), snapshot: Some(snapshot), rows, diagnostics,
+        catalog_generation: Some(catalog.generation) }
 }
 
 #[derive(Clone)]
@@ -115,6 +206,75 @@ pub(super) struct Authority {
 }
 
 impl Authority {
+    pub(super) fn query_target(&self) -> Option<&str> {
+        match &self.target { Target::Query { text, .. } => Some(text), _ => None }
+    }
+
+    pub(super) fn foreground_target_current(&self) -> bool {
+        let window = match &self.target {
+            Target::Activate(window) | Target::Move { window, follow: true, .. } => window,
+            _ => return false,
+        };
+        let foreground = super::current_foreground_identity().map(|f|
+            multi_launcher::window_catalog::WindowNativeIdentity {
+                hwnd: f.hwnd, pid: f.process_id, tid: f.thread_id,
+            });
+        window_foreground_matches(foreground, window, self.backend.as_ref())
+    }
+
+    pub(super) fn window_hosted(&self) -> bool {
+        matches!(self.target, Target::Activate(_) | Target::Move { follow: true, .. })
+    }
+
+    pub(super) fn requires_foreground_handoff(&self) -> bool {
+        self.window_hosted() || matches!(self.target, Target::Switch(Some(_)))
+    }
+
+    pub(super) fn execute_window_hosted(
+        &self, initiating: multi_launcher::window_catalog::WindowNativeIdentity,
+        current: &dyn Fn() -> bool, receipt_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        claim: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if matches!(self.target, Target::Activate(_)) {
+            if !current() { return Err("Window activation was superseded".into()); }
+            return self.activate_window(initiating, receipt_current, claim);
+        }
+        let Target::Move { window, desktop, follow: true } = &self.target else {
+            return Err("Invalid window follow target".into());
+        };
+        let mut move_only = self.clone();
+        move_only.target = Target::Move { window: window.clone(), desktop: desktop.clone(), follow: false };
+        let moved = move_only.execute_claimed(current, claim);
+        let authority = self.clone();
+        let window = window.clone();
+        let desktop = desktop.clone();
+        let checked = multi_launcher::window_activation::CheckedWindowSwitch {
+            initiating, selected: window.identity.clone(),
+            is_current: Arc::new(move || authority.live() && receipt_current()
+                && authority.backend.window_current(&window)
+                && VirtualDesktopService.desktops_for_windows(&[window.identity.native.hwnd])
+                    .is_ok_and(|ids| ids.iter().any(|(hwnd, id)| *hwnd == window.identity.native.hwnd && id.as_ref() == Some(&desktop)))),
+        };
+        follow_after_move(moved, || multi_launcher::window_activation::activate_checked_window_switch(checked)
+            .map_err(|e| e.to_string()))
+    }
+
+    pub(super) fn activate_window(
+        &self, initiating: multi_launcher::window_catalog::WindowNativeIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>, claim: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let Target::Activate(window) = &self.target else { return Err("Invalid window target".into()); };
+        if !self.live() || !current() || self.claimed.swap(true, Ordering::AcqRel)
+            || self.backend.snapshot()? != self.snapshot || !self.backend.window_current(window)
+            || !claim() { return Err("Window activation was superseded".into()); }
+        let authority = self.clone();
+        let window = window.clone();
+        let checked = multi_launcher::window_activation::CheckedWindowSwitch {
+            initiating, selected: window.identity.clone(),
+            is_current: Arc::new(move || authority.live() && current() && authority.backend.window_current(&window)),
+        };
+        multi_launcher::window_activation::activate_checked_window_switch(checked).map_err(|e| e.to_string())
+    }
     pub(super) fn matches_action(&self, action: &Action) -> bool {
         self.action == *action
     }
@@ -174,6 +334,17 @@ impl Authority {
                 self.backend.switch(id, &snapshot, &valid)
             }
             Target::Switch(None) => Ok(()),
+            Target::Query { .. } | Target::Activate(_) =>
+                Err("Virtual Desktop action requires its dedicated host".into()),
+            Target::Move { window, desktop, follow } => {
+                if *follow { return Err("Window follow requires the checked activation host".into()); }
+                if !snapshot.capabilities.window_movement || !snapshot.desktops.iter().any(|d| &d.id == desktop)
+                    || !self.backend.window_current(window) || !claim() || !valid() {
+                    return Err("Window movement was superseded or is unavailable".into());
+                }
+                self.backend.move_window(window, desktop, &snapshot, &valid)?;
+                Ok(())
+            }
         }
     }
 }
@@ -183,6 +354,7 @@ pub(super) struct Owner {
     epoch: Arc<AtomicU64>,
     projected: Mutex<Option<Projection>>,
     pending: Mutex<Option<(String, u64)>>,
+    navigation: Mutex<Option<WindowReceipt>>,
 }
 
 impl Default for Owner {
@@ -192,6 +364,7 @@ impl Default for Owner {
             epoch: Arc::new(AtomicU64::new(0)),
             projected: Mutex::new(None),
             pending: Mutex::new(None),
+            navigation: Mutex::new(None),
         }
     }
 }
@@ -207,7 +380,36 @@ fn eligible(
 }
 
 impl Owner {
+    pub(super) fn bind_navigation(&self, authority: &Authority) {
+        if let Target::Query { window: Some(window), .. } = &authority.target {
+            *self.navigation.lock().unwrap_or_else(|e| e.into_inner()) = Some(window.clone());
+        }
+    }
+
+    fn navigation_for(&self, query: &str) -> Option<WindowReceipt> {
+        let mut navigation = self.navigation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut words = query.split_whitespace();
+        let hwnd = match (words.next(), words.next(), words.next(), words.next()) {
+            (Some(vd), Some(windows), Some(movement), Some(hwnd))
+                if vd.eq_ignore_ascii_case("vd") && windows.eq_ignore_ascii_case("windows")
+                    && movement.eq_ignore_ascii_case("move") => hwnd.parse::<usize>().ok(),
+            _ => None,
+        };
+        if !navigation.as_ref().is_some_and(|window| Some(window.identity.native.hwnd) == hwnd) {
+            *navigation = None;
+        }
+        navigation.clone()
+    }
+    pub(super) fn window_catalog_changed(&self, generation: u64) -> bool {
+        self.projected.lock().is_ok_and(|p| p.as_ref()
+            .and_then(|p| p.catalog_generation).is_some_and(|old| old != generation))
+    }
     pub(super) fn retire(&self) {
+        *self.navigation.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.retire_projection();
+    }
+
+    fn retire_projection(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.projected.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -321,6 +523,21 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn virtual_desktop_windows_query(&self, query: &str) -> bool {
+        query.split_whitespace().nth(0).is_some_and(|s| s.eq_ignore_ascii_case("vd"))
+            && query.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("windows"))
+            && self.project_virtual_desktop(query)
+    }
+    pub(super) fn virtual_desktop_windows_changed(&mut self, query: &str) -> bool {
+        if !self.virtual_desktop_windows_query(query) { return false; }
+        let generation = self.shared_window_catalog().window_catalog().generation();
+        let owner = &self.search_catalog.providers.virtual_desktop;
+        if owner.window_catalog_changed(generation) {
+            owner.retire_projection();
+            true
+        } else { false }
+    }
+
     pub(super) fn virtual_desktop_visible(&self) -> bool {
         !self.restart_admission.is_fenced()
             && json_utility::native_host_current(
@@ -371,7 +588,8 @@ impl RootWindow {
         }) {
             return true;
         }
-        owner.retire();
+        let navigation = owner.navigation_for(&effective);
+        owner.retire_projection();
         let epoch = owner.epoch.clone();
         let revision = epoch.load(Ordering::Acquire);
         let visibility = self.root_visibility.clone();
@@ -380,6 +598,10 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let backend = owner.backend.clone();
         let query_for_worker = effective.clone();
+        let window_catalog = if effective.split_whitespace().nth(1)
+            .is_some_and(|word| word.eq_ignore_ascii_case("windows")) {
+            Some(self.shared_window_catalog())
+        } else { None };
         let was_idle = matches!(
             self.relationship_search,
             search_providers::RelationshipFlight::Idle
@@ -406,11 +628,37 @@ impl RootWindow {
                 Some((
                     revision,
                     match snapshot {
-                        Ok(snapshot) => project(&query_for_worker, snapshot),
+                        Ok(snapshot) => {
+                            if let Some(catalog) = window_catalog {
+                                let initial = catalog.window_catalog().snapshot_with_desktops_and_refresh();
+                                let ready = if initial.generation == 0 {
+                                    catalog.window_catalog().refresh_and_wait(std::time::Duration::from_secs(3)).map(|_| ())
+                                } else { Ok(()) };
+                                match ready {
+                                    Ok(_) => {
+                                        let catalog = catalog.window_catalog().snapshot_with_desktops_and_refresh();
+                                        project_windows(&query_for_worker, snapshot, &catalog,
+                                            &|hwnd, pid| {
+                                                let moving = query_for_worker.split_whitespace().nth(2)
+                                                    .is_some_and(|s| s.eq_ignore_ascii_case("move"));
+                                                projected_window_receipt(hwnd, pid, moving, navigation.as_ref(), window_receipt)
+                                            },
+                                            &multi_launcher::window_catalog::describe_window_for_search)
+                                    }
+                                    Err(error) => Projection {
+                                        query: query_for_worker, snapshot: None, rows: Vec::new(),
+                                        catalog_generation: None,
+                                        diagnostics: vec![Action { label: "Windows are unavailable".into(),
+                                            desc: error.into(), action: "query:vd ".into(), args: None }],
+                                    },
+                                }
+                            } else { project(&query_for_worker, snapshot) }
+                        }
                         Err(error) => Projection {
                             query: query_for_worker,
                             snapshot: None,
                             rows: Vec::new(),
+                            catalog_generation: None,
                             diagnostics: vec![Action {
                                 label: "Virtual desktops are unavailable".into(),
                                 desc: format!(
@@ -431,8 +679,13 @@ impl RootWindow {
                 if owner.epoch.load(Ordering::Acquire) != revision {
                     return false;
                 }
-                owner.retire();
+                owner.retire_projection();
+                let generation = projection.catalog_generation;
                 *owner.projected.lock().unwrap_or_else(|e| e.into_inner()) = Some(projection);
+                if let Some(generation) = generation
+                    && root.shared_window_catalog().window_catalog().generation() != generation {
+                    root.root_visibility.notify_window_search();
+                }
                 true
             },
             query.to_owned(),
@@ -476,6 +729,8 @@ mod tests {
             capabilities: VirtualDesktopCapabilities {
                 enumeration: true,
                 direct_switching: true,
+                window_membership: true,
+                window_movement: true,
                 ..Default::default()
             },
         }
@@ -525,6 +780,7 @@ mod tests {
             epoch: Arc::new(AtomicU64::new(0)),
             projected: Mutex::new(Some(project(query, snapshot()))),
             pending: Mutex::new(None),
+            navigation: Mutex::new(None),
         };
         (owner, backend)
     }
@@ -674,5 +930,142 @@ mod tests {
         };
         assert!(authority.execute_claimed(&|| true, &claim).is_err());
         assert_eq!(backend.switches.load(Ordering::Acquire), 0);
+    }
+
+    fn test_window() -> multi_launcher::window_catalog::WindowDescriptor {
+        multi_launcher::window_catalog::WindowDescriptor {
+            hwnd: 42, pid: 7, title: "Editor".into(), executable: Some("editor.exe".into()),
+            process_path: None, class_name: None,
+        }
+    }
+
+    fn test_receipt() -> WindowReceipt {
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        WindowReceipt { birth: 123, identity: WindowSwitchIdentity {
+            native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+            descriptor: WindowTargetIdentity::from_descriptor(&test_window()),
+        } }
+    }
+
+    fn window_catalog() -> WindowCatalogSnapshot {
+        WindowCatalogSnapshot {
+            windows: Arc::new(vec![test_window()]),
+            desktop_ids: Arc::new(HashMap::from([(42, Some(id(2)))])),
+            desktop_ids_ready: true, generation: 4,
+        }
+    }
+
+    struct FakeWindows {
+        snapshot: Mutex<VirtualDesktopSnapshot>,
+        window: Mutex<Option<WindowReceipt>>,
+        moves: AtomicUsize,
+        fail: AtomicBool,
+    }
+    impl DesktopBackend for FakeWindows {
+        fn snapshot(&self) -> Result<VirtualDesktopSnapshot, String> { Ok(self.snapshot.lock().unwrap().clone()) }
+        fn switch(&self, _: &VirtualDesktopId, _: &VirtualDesktopSnapshot, _: &dyn Fn() -> bool) -> Result<(), String> {
+            Err("unexpected switch".into())
+        }
+        fn window_current(&self, window: &WindowReceipt) -> bool {
+            self.window.lock().unwrap().as_ref() == Some(window)
+        }
+        fn move_window(&self, window: &WindowReceipt, _: &VirtualDesktopId,
+            expected: &VirtualDesktopSnapshot, current: &dyn Fn() -> bool) -> Result<(), String> {
+            if !current() || self.snapshot()? != *expected || !self.window_current(window) {
+                return Err("changed at native effect".into());
+            }
+            if self.fail.load(Ordering::Acquire) { return Err("native failure".into()); }
+            self.moves.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    fn window_authority() -> (Authority, Arc<FakeWindows>) {
+        let backend = Arc::new(FakeWindows { snapshot: Mutex::new(snapshot()),
+            window: Mutex::new(Some(test_receipt())), moves: AtomicUsize::new(0), fail: AtomicBool::new(false) });
+        let projection = project_windows("vd windows move 42", snapshot(), &window_catalog(),
+            &|_, _| Some(test_receipt()), &|_| None);
+        let (action, target) = projection.rows.into_iter().next().unwrap();
+        (Authority { action, target, snapshot: snapshot(), backend: backend.clone(),
+            epoch: Arc::new(AtomicU64::new(0)), revision: 0, claimed: Arc::new(AtomicBool::new(false)) }, backend)
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_rows_preserve_stock_order_filters_and_passive_diagnostics() {
+        let project = |query| project_windows(query, snapshot(), &window_catalog(),
+            &|_, _| Some(test_receipt()), &|_| Some(test_window()));
+        let windows = project("vd windows editor");
+        assert_eq!(windows.rows.len(), 2);
+        assert_eq!(windows.rows[0].0.action, "vd:activate-window");
+        assert_eq!(windows.rows[0].0.desc, "Work 2 • Desktop 2 • Current");
+        assert_eq!(windows.rows[1].0.action, "query:vd windows move 42 ");
+        let details = project("vd windows details editor");
+        assert_eq!(details.rows[0].0.desc, "Work 2 • Desktop 2");
+        let moves = project("vd windows move 42 work 3");
+        assert_eq!(moves.rows.len(), 2);
+        assert!(matches!(moves.rows[0].1, Target::Move { follow: false, .. }));
+        assert!(matches!(moves.rows[1].1, Target::Move { follow: true, .. }));
+        let unavailable = project_windows("vd windows", snapshot(), &window_catalog(), &|_, _| None, &|_| None);
+        assert!(unavailable.rows.is_empty());
+        assert_eq!(unavailable.diagnostics.len(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_moves_reject_reuse_drift_revocation_and_failure_without_retry() {
+        for case in 0..6 {
+            let (authority, backend) = window_authority();
+            match case {
+                0 => { backend.window.lock().unwrap().as_mut().unwrap().birth += 1; }
+                1 => { *backend.window.lock().unwrap() = None; }
+                2 => { backend.snapshot.lock().unwrap().desktops.swap(0, 2); }
+                3 => { authority.epoch.fetch_add(1, Ordering::AcqRel); }
+                4 => { backend.fail.store(true, Ordering::Release); }
+                _ => {}
+            }
+            let claim = || {
+                if case == 5 { backend.window.lock().unwrap().as_mut().unwrap().identity.native.tid += 1; }
+                true
+            };
+            assert!(authority.execute_claimed(&|| true, &claim).is_err());
+            assert!(authority.execute(&|| true).is_err());
+            assert_eq!(backend.moves.load(Ordering::Acquire), 0);
+        }
+        let (authority, backend) = window_authority();
+        assert!(authority.execute(&|| true).is_ok());
+        assert!(authority.execute(&|| true).is_err());
+        assert_eq!(backend.moves.load(Ordering::Acquire), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_navigation_and_foreground_handoff_require_the_original_identity() {
+        let original = test_receipt();
+        assert!(projected_window_receipt(42, 7, true, Some(&original), |_| Some(original.clone())).is_some());
+        assert!(projected_window_receipt(42, 7, true, None, |_| Some(original.clone())).is_none());
+        let mut reused = original.clone();
+        reused.birth += 1;
+        assert!(projected_window_receipt(42, 7, true, Some(&original), |_| Some(reused.clone())).is_none());
+        let (_, backend) = window_authority();
+        assert!(window_foreground_matches(Some(original.identity.native), &original, backend.as_ref()));
+        let mut other = original.identity.native;
+        other.tid += 1;
+        assert!(!window_foreground_matches(Some(other), &original, backend.as_ref()));
+        *backend.window.lock().unwrap() = Some(reused);
+        assert!(!window_foreground_matches(Some(original.identity.native), &original, backend.as_ref()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn move_only_needs_no_foreground_handoff_and_follow_reports_partial_failure() {
+        let (authority, backend) = window_authority();
+        assert!(!authority.requires_foreground_handoff());
+        assert!(authority.execute(&|| true).is_ok());
+        assert_eq!(backend.moves.load(Ordering::Acquire), 1);
+        let calls = AtomicUsize::new(0);
+        let error = follow_after_move(Ok(()), || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Err("activation failed".into())
+        }).unwrap_err();
+        assert!(error.contains("Window moved, but follow failed"));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(follow_after_move(Err("move failed".into()), || panic!("must not follow")).is_err());
     }
 }

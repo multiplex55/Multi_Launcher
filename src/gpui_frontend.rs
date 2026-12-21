@@ -19250,7 +19250,14 @@ impl Render for RootWindow {
         let command_blocked = window.has_active_dialog(cx) || window.has_active_prompt()
             || self.root_menu_or_dialog_open(&window.context_stack());
         self.external_launch.retire_process_if_blocked(command_blocked);
-        if command_blocked { self.revoke_data_folder(); }
+        if command_blocked {
+            self.revoke_data_folder();
+            if let Some(pad) = &self.calculation_pad_view
+                && pad.read(cx).presentation() == calculation_pad_host::Presentation::Attached
+            {
+                pad.update(cx, |view, _| view.revoke_inspector_file());
+            }
+        }
         self.reconcile_ocr_source(cx);
         let viewport = window.viewport_size();
         self.floating_workspace.set_client_viewport(AppliedWindowSize {
@@ -25306,13 +25313,15 @@ pub(crate) fn run_foundation_window(
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             let query = root.query.read(cx).value().to_string();
                             if root.root_visibility.visible.load(Ordering::Acquire)
-                                && window_search::query_is_windows(&query)
-                                && window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
-                                && !root.restart_admission.is_fenced()
+                                && ((window_search::query_is_windows(&query)
+                                    && window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+                                    && !root.restart_admission.is_fenced())
+                                    || root.virtual_desktop_windows_query(&query))
                             {
                                 if root.external_launch.window_catalog_pending() {
                                     root.window_search.defer_update();
-                                } else {
+                                } else if window_search::query_is_windows(&query)
+                                    || root.virtual_desktop_windows_changed(&query) {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();
                                 }

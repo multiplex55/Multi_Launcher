@@ -56,7 +56,7 @@ pub use calendar::CalendarValue;
 
 pub(crate) use document::syntax::{ProtectedKind, SourceAnalysis};
 
-pub(crate) use bit_labels::{read_bit_labels, write_bit_labels};
+pub use bit_labels::{read_bit_labels, write_bit_labels};
 pub use comparison::{
     ComparisonContext, ComparisonRelation, ComparisonRequest, ComparisonResult,
     ComparisonResultRef, ComparisonRow, ComparisonSide, ComparisonSlot,

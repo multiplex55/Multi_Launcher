@@ -1146,6 +1146,39 @@ pub(super) fn move_window_to_desktop(
     })
 }
 
+pub(super) fn move_window_snapshot_guarded(
+    hwnd: usize, desktop: &VirtualDesktopId, expected: &VirtualDesktopSnapshot,
+    current: &dyn Fn() -> bool,
+) -> Result<(), VirtualDesktopError> {
+    let superseded = || VirtualDesktopError::new(
+        VirtualDesktopErrorKind::Native, "move window to desktop", "Window or desktop selection was superseded",
+    );
+    if !expected.capabilities.enumeration || !expected.capabilities.window_movement || !current() {
+        return Err(superseded());
+    }
+    let session = InternalSession::open()?;
+    let target = session.find(desktop)?;
+    let validate = || -> Result<(), VirtualDesktopError> {
+        let count = unsafe { session.desktops.GetCount() }
+            .map_err(|e| native_error("read virtual desktop count", e))?;
+        if count as usize != expected.desktops.len() { return Err(superseded()); }
+        for (index, entry) in expected.desktops.iter().enumerate() {
+            let actual = id_from_guid(desktop_id(&session.desktop(index as u32)?)
+                .map_err(|e| native_error("read virtual desktop identity", e))?);
+            if actual != entry.id { return Err(superseded()); }
+        }
+        let actual = session.manager.current()
+            .map_err(|e| native_error("query current virtual desktop", e))?;
+        let actual = id_from_guid(desktop_id(&actual)
+            .map_err(|e| native_error("read current virtual desktop identity", e))?);
+        if actual != expected.current()?.id || !current() { return Err(superseded()); }
+        Ok(())
+    };
+    // The view and target belong to this session. Validate after resolving the
+    // view, immediately before the shell's move call.
+    session.move_window_guarded(HWND(hwnd as *mut _), &target, Some(&|| validate().is_ok()))
+}
+
 pub(super) fn move_windows_to_desktops(
     requests: &[(usize, VirtualDesktopId)],
 ) -> Vec<(usize, Result<(), VirtualDesktopError>)> {

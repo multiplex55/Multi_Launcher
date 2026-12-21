@@ -48,7 +48,7 @@ fn decode(bytes: &[u8]) -> anyhow::Result<Vec<InspectorAnnotation>> {
     Ok(labels)
 }
 
-pub(crate) fn read_bit_labels(path: &Path) -> anyhow::Result<Vec<InspectorAnnotation>> {
+pub fn read_bit_labels(path: &Path) -> anyhow::Result<Vec<InspectorAnnotation>> {
     let metadata = fs::symlink_metadata(path).context("Inspect bit-label file")?;
     if !metadata.file_type().is_file() {
         bail!("Bit-label path is not a regular file");
@@ -61,7 +61,7 @@ pub(crate) fn read_bit_labels(path: &Path) -> anyhow::Result<Vec<InspectorAnnota
     decode(&bytes)
 }
 
-pub(crate) fn write_bit_labels(
+pub fn write_bit_labels(
     path: &Path,
     labels: &[InspectorAnnotation],
     source_width: u32,

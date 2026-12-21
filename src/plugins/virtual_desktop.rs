@@ -198,7 +198,81 @@ impl VirtualDesktopPlugin {
             rest.is_empty() || ["list", "current", "next", "previous"]
                 .iter().any(|command| rest.eq_ignore_ascii_case(command))
                 || strip_command(rest, "switch").is_some()
+                || strip_command(rest, "windows").is_some()
         })
+    }
+
+    /// Project stock window rows on the background search lane.
+    pub fn search_window_snapshot(
+        query: &str,
+        snapshot: &VirtualDesktopSnapshot,
+        catalog: &crate::window_catalog::WindowCatalogSnapshot,
+        describe: &dyn Fn(usize) -> Option<crate::window_catalog::WindowDescriptor>,
+    ) -> Option<Vec<Action>> {
+        let rest = strip_command(query.trim(), "vd")?;
+        let (input, details) = if let Some(input) = strip_command(rest, "windows details") {
+            (input, true)
+        } else if let Some(input) = strip_command(rest, "windows move") {
+            if let Some(row) = capability_diagnostic_for_query(rest, snapshot) {
+                return Some(vec![row]);
+            }
+            return Some(Self::window_move_rows(snapshot, input, &catalog.windows));
+        } else {
+            (strip_command(rest, "windows")?, false)
+        };
+        if let Some(row) = capability_diagnostic_for_query(rest, snapshot) {
+            return Some(vec![row]);
+        }
+        let filter = input.trim().to_lowercase();
+        if details && filter.is_empty() { return Some(Vec::new()); }
+        let mut rows = Vec::new();
+        for minimal in catalog.windows.iter() {
+            let window = if details {
+                let Some(window) = describe(minimal.hwnd)
+                    .or_else(|| minimal.executable.is_some().then(|| minimal.clone())) else { continue };
+                window
+            } else { minimal.clone() };
+            if !filter.is_empty() && !window.title.to_lowercase().contains(&filter)
+                && !window.executable.as_deref().is_some_and(|v| v.to_lowercase().contains(&filter)) { continue; }
+            let label = catalog.desktop_ids.get(&window.hwnd).and_then(|id| id.as_ref())
+                .and_then(|id| snapshot.desktops.iter().find(|desktop| &desktop.id == id))
+                .map(|desktop| format!("{} • Desktop {}{}", desktop.display_name(), desktop.index,
+                    if !details && desktop.is_current { " • Current" } else { "" }))
+                .unwrap_or_else(|| if details { "Desktop details unavailable".into() }
+                    else if catalog.desktop_ids_ready { "Unknown Desktop".into() }
+                    else { "Loading desktop details…".into() });
+            rows.push(json_action(format!("Activate {}", window.title), label,
+                "vd:activate-window", &VirtualDesktopWindowPayload { hwnd: window.hwnd }));
+            rows.push(query_action(format!("Move {} to…", window.title),
+                format!("vd windows move {} ", window.hwnd)));
+        }
+        if !details && !filter.is_empty() && catalog.windows.iter().any(|window|
+            window.executable.is_none() && !window.title.to_lowercase().contains(&filter)) {
+            rows.push(query_action(format!("Search executable names for {filter:?}"),
+                format!("vd windows details {filter}")));
+        }
+        Some(rows)
+    }
+
+    fn window_move_rows(
+        snapshot: &VirtualDesktopSnapshot, input: &str,
+        windows: &[crate::window_catalog::WindowDescriptor],
+    ) -> Vec<Action> {
+        let (hwnd, filter) = input.trim().split_once(char::is_whitespace)
+            .unwrap_or((input.trim(), ""));
+        let Ok(hwnd) = hwnd.parse::<usize>() else { return Vec::new(); };
+        let Some(window) = windows.iter().find(|window| window.hwnd == hwnd) else { return Vec::new(); };
+        let filter = filter.trim().to_lowercase();
+        snapshot.desktops.iter().filter(|desktop|
+            desktop.display_name().to_lowercase().contains(&filter)
+                || desktop.index.to_string().contains(&filter)
+                || desktop.id.as_str().contains(&filter))
+            .flat_map(|target| [false, true].map(|follow| json_action(
+                format!("Move {} to {}{}", window.title, target.display_name(),
+                    if follow { " and Follow" } else { "" }),
+                "Virtual Desktop".into(), "vd:move-window",
+                &VirtualDesktopMoveWindowPayload { hwnd, target: target.id.to_string(), follow })))
+            .collect()
     }
 
     /// Project the stock rows without enumerating Windows on the caller's thread.

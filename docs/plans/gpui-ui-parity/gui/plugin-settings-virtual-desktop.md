@@ -14,3 +14,5 @@ GPUI source adds checked sparse settings, on-demand desktop snapshots and stable
 GPUI retains the rule runtime and reconciles canonical settings across startup, membership, save and reload. Disable and shutdown retire the runtime. Coalesced effects and revocation preserve authority, with failure and unavailable status surfaced. Native acceptance remains pending. [Verification](../VALIDATION_LOG.md#directory-projection-and-virtual-desktop-runtime)
 
 Checked search covers list, current, next, previous and switch with ordered GUID snapshots and same-session effects. Additional commands remain pending. [Verification](../VALIDATION_LOG.md#data-health-and-virtual-desktop-search)
+
+Window list, details and move use checked catalog and native identity receipts. Create, close, rename, launch and bind remain open. [Verification](../VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)

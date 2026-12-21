@@ -871,6 +871,11 @@ pub(crate) fn describe_window(_hwnd: usize) -> Option<WindowDescriptor> {
     None
 }
 
+/// Describe one window outside the enumeration callback.
+pub fn describe_window_for_search(hwnd: usize) -> Option<WindowDescriptor> {
+    describe_window(hwnd)
+}
+
 #[cfg(not(windows))]
 fn enumerate_windows() -> Vec<WindowDescriptor> {
     Vec::new()

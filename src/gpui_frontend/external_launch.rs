@@ -1254,7 +1254,7 @@ impl ExternalLaunch {
     }
 
     pub fn window_catalog_pending(&self) -> bool {
-        self.pending.as_ref().is_some_and(|pending| pending.window_catalog)
+        self.pending.as_ref().is_some_and(|pending| pending.window_catalog || pending.virtual_desktop_effect)
     }
     pub fn clipboard_effect_pending(&self) -> bool {
         self.pending.as_ref().is_some_and(|pending| pending.clipboard_effect)
@@ -1973,8 +1973,19 @@ fn execute_request(
             if !authority.matches_action(&request.action) {
                 return Err(CommandError::new("virtual_desktop", "Invalid Virtual Desktop action"));
             }
-            let effect = authority.execute_claimed(&|| guard.current(), &|| guard.effect_current());
-            if effect.is_ok() && guard.effect_gate.is_entered() && authority.destination_current() {
+            let effect = if authority.window_hosted() {
+                let root = guard.native.identity;
+                let initiating = multi_launcher::window_catalog::WindowNativeIdentity {
+                    hwnd: root.hwnd, pid: root.process_id, tid: root.thread_id,
+                };
+                let receipt_guard = guard.clone();
+                authority.execute_window_hosted(initiating, &|| guard.current(),
+                    Arc::new(move || receipt_guard.receipt_current()), &|| guard.effect_current())
+            } else {
+                authority.execute_claimed(&|| guard.current(), &|| guard.effect_current())
+            };
+            if effect.is_ok() && guard.effect_gate.is_entered()
+                && (authority.foreground_target_current() || authority.destination_current()) {
                 switched.store(true, Ordering::Release);
             }
             CommandBus.complete_checked_virtual_desktop_action(
@@ -2691,6 +2702,12 @@ fn switch_receipt_foreground_current(
     current && if success { foreground == Some(target) } else { root_active && foreground == Some(initiating) }
 }
 
+fn virtual_desktop_local_receipt_current(
+    success: bool, entered: bool, window_hosted: bool, local_current: bool,
+) -> bool {
+    local_current && !(success && entered && window_hosted)
+}
+
 struct ExternalNotification;
 struct NoteRemovalNotification;
 struct MultiManagerSaveNotification;
@@ -2710,6 +2727,11 @@ impl RootWindow {
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         if !self.root_visibility.is_current_visible_revision(revision, native)
             || self.root_visibility.has_current_visibility_request() { return; }
+        if let Some(text) = authority.query_target() {
+            self.search_catalog.providers.virtual_desktop.bind_navigation(&authority);
+            self.set_launcher_query_and_local_focus(text.to_owned(), true, window, cx);
+            return;
+        }
         let guard = OmniGuard {
             catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
             effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
@@ -4621,7 +4643,8 @@ impl RootWindow {
             RunCommand::VirtualDesktop { authority, guard, switched }
                 if receipt.result.outcome.is_ok() && switched.load(Ordering::Acquire)
                     && guard.effect_gate.is_entered() && guard.receipt_current() && authority.live()
-                    && current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity)
+                    && (if authority.window_hosted() { authority.foreground_target_current() }
+                        else { current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity) })
                     && !window.has_active_dialog(cx) && !window.has_active_prompt());
         let switch_current = match &receipt.request.command {
             RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } =>
@@ -4635,8 +4658,12 @@ impl RootWindow {
                     && activation_signal.load(Ordering::Acquire) == *activation_epoch
                     && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::VirtualDesktop { authority, guard, switched } => authority.live()
-                && (desktop_handoff || (guard.current() && window.is_window_active()))
-                && (receipt.result.outcome.is_err() || !guard.effect_gate.is_entered() || switched.load(Ordering::Acquire)),
+                && (desktop_handoff || virtual_desktop_local_receipt_current(
+                    receipt.result.outcome.is_ok(), guard.effect_gate.is_entered(), authority.window_hosted(),
+                    guard.current() && window.is_window_active(),
+                ))
+                && (receipt.result.outcome.is_err() || !guard.effect_gate.is_entered()
+                    || !authority.requires_foreground_handoff() || switched.load(Ordering::Acquire)),
             RunCommand::ProcessSwitch { delivery, guard } => delivery.target().is_some_and(|target| {
                 switch_receipt_foreground_current(receipt.result.outcome.is_ok(), delivery.live(guard),
                     current_foreground_identity(), guard.native.identity, target, window.is_window_active())
@@ -6017,6 +6044,14 @@ mod tests {
         assert!(switch_receipt_foreground_current(false, true, Some(root), root, target, true));
         assert!(!switch_receipt_foreground_current(false, true, Some(other), root, target, true));
         assert!(!switch_receipt_foreground_current(true, false, Some(target), root, target, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn successful_window_hosted_receipts_cannot_settle_on_returned_root() {
+        assert!(!virtual_desktop_local_receipt_current(true, true, true, true));
+        assert!(virtual_desktop_local_receipt_current(false, true, true, true));
+        assert!(virtual_desktop_local_receipt_current(true, true, false, true));
+        assert!(!virtual_desktop_local_receipt_current(false, true, true, false));
     }
 
     #[test]

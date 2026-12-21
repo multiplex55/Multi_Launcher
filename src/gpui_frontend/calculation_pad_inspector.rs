@@ -1,6 +1,6 @@
 //! Integer inspection retains local edits until an explicit refresh or insertion.
 use super::*;
-use multi_launcher::calculation_pad::{IntegerMode, IntegerWidth, ProgrammerInspector};
+use multi_launcher::calculation_pad::{DocumentIncarnation, IntegerMode, IntegerWidth, InspectorAnnotation, ProgrammerInspector};
 use multi_launcher::common::numeric_base::NumericBase;
 
 #[derive(Default)]
@@ -12,6 +12,11 @@ pub(super) struct Panel {
     error: Option<String>,
     inputs: Option<[Entity<InputState>; 4]>,
     target_mode: Option<IntegerMode>,
+    file_busy: bool,
+    file_choosing: bool,
+    file_feedback: Option<String>,
+    pending_labels: Option<(Vec<InspectorAnnotation>, (DocumentIncarnation, u64))>,
+    file_lease: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +39,14 @@ enum Operation {
 #[derive(Clone, Copy)]
 enum DraftAction { Left, Right, RotateLeft, RotateRight, Mask, Extract, Annotate }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelFileAction { Import, Export }
+
+fn label_file_current(open: bool, epoch: u64, expected_epoch: u64, lease: bool,
+    stamp: Option<(DocumentIncarnation, u64)>, expected: (DocumentIncarnation, u64)) -> bool {
+    open && epoch == expected_epoch && lease && stamp == Some(expected)
+}
+
 fn draft_operation(action: DraftAction, fields: &[String; 4]) -> Result<Option<Operation>, String> {
     let count = || fields[0].trim().parse::<i128>().map_err(|_| "Enter a valid shift or rotate count.".to_owned());
     let range = || -> Result<(u32, u32), String> {
@@ -54,7 +67,18 @@ fn draft_operation(action: DraftAction, fields: &[String; 4]) -> Result<Option<O
 }
 
 impl Panel {
+    pub(super) fn file_choosing(&self) -> bool { self.file_choosing }
+    pub(super) fn revoke_file_effect(&self) {
+        if let Some(lease) = &self.file_lease { lease.store(false, Ordering::Release); }
+    }
+    pub(super) fn retire_file(&mut self) {
+        if let Some(lease) = self.file_lease.take() { lease.store(false, Ordering::Release); }
+        self.file_busy = false;
+        self.file_choosing = false;
+        self.pending_labels = None;
+    }
     fn apply_draft(&mut self, action: DraftAction, fields: [String; 4]) {
+        self.retire_file();
         match draft_operation(action, &fields) {
             Err(error) => self.error = Some(error),
             Ok(Some(operation)) => self.operate(operation),
@@ -81,6 +105,7 @@ impl Panel {
     }
 
     fn operate(&mut self, operation: Operation) {
+        self.retire_file();
         let result = match operation {
             Operation::Toggle(bit) => self.model.toggle_bit(bit),
             Operation::Mode(mode) => {
@@ -122,6 +147,108 @@ impl Panel {
 }
 
 impl CalculationPadView {
+    fn inspector_label_file(&mut self, action: LabelFileAction, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.epoch != epoch || self.inspector.file_busy || !self.parent_actions_available(window, cx) { return; }
+        let Some(stamp) = self.session.as_ref().and_then(|s| s.document_incarnation().zip(s.revision())) else { return; };
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(authority) = self.host_authority_receipt() else { return; };
+        if !self.host_authority_is_current(&authority, window, cx) || window.has_active_prompt() { return; }
+        self.revoke_copy();
+        self.inspector.retire_file();
+        let lease = Arc::new(AtomicBool::new(true));
+        self.inspector.file_lease = Some(lease.clone());
+        self.inspector.file_busy = true;
+        self.inspector.file_choosing = true;
+        self.inspector.file_feedback = None;
+        let picker = rfd::FileDialog::new().set_parent(&*window).add_filter("Bit labels", &["json"]);
+        let worker_lease = lease.clone();
+        let worker_authority = authority.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !worker_lease.load(Ordering::Acquire) || !worker_authority.worker_current(&visibility, &admission) { return Ok(None); }
+            let path = match action {
+                LabelFileAction::Import => picker.pick_file(),
+                LabelFileAction::Export => picker.set_file_name("bit-labels.json").save_file(),
+            };
+            let Some(path) = path.filter(|_| worker_lease.load(Ordering::Acquire) && worker_authority.worker_current(&visibility, &admission)) else { return Ok(None); };
+            let labels = if action == LabelFileAction::Import {
+                Some(multi_launcher::calculation_pad::read_bit_labels(&path).map_err(|e| e.to_string())?)
+            } else { None };
+            Ok::<_, String>(Some((path, labels)))
+        });
+        let owner = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = host.update(cx, |_, window, app| { let _ = owner.update(app, |view, cx| {
+                let current = label_file_current(view.inspector.open, view.inspector.epoch, epoch,
+                    lease.load(Ordering::Acquire) && view.current(window, cx) && view.host_authority_is_current(&authority, window, cx)
+                        && !window.has_active_prompt(), view.session.as_ref().and_then(|s| s.document_incarnation().zip(s.revision())), stamp);
+                if !current {
+                    if view.inspector.file_lease.as_ref().is_some_and(|live| Arc::ptr_eq(live, &lease)) {
+                        view.inspector.retire_file();
+                        cx.notify();
+                    }
+                    return;
+                }
+                view.inspector.file_busy = false;
+                view.inspector.file_choosing = false;
+                match result {
+                    Err(error) => view.inspector.file_feedback = Some(format!("Could not import labels: {error}")),
+                    Ok(None) => {},
+                    Ok(Some((_, Some(labels)))) => {
+                        if !view.inspector.model.annotations().is_empty() && view.inspector.model.annotations() != labels.as_slice() {
+                            view.inspector.pending_labels = Some((labels, stamp));
+                        } else {
+                            let count = labels.len();
+                            match view.inspector.model.replace_annotations(labels) {
+                                Ok(()) => view.inspector.file_feedback = Some(format!("Imported {count} labels.")),
+                                Err(error) => view.inspector.file_feedback = Some(format!("Could not import labels: {error:?}")),
+                            }
+                        }
+                    }
+                    Ok(Some((path, None))) => {
+                        let labels = view.inspector.model.annotations().to_vec();
+                        let width = view.inspector.model.value().mode().width().bits();
+                        view.inspector.file_busy = true;
+                        let write_lease = lease.clone();
+                        let write_authority = authority.clone();
+                        let visibility = view.visibility.clone();
+                        let admission = view.admission.clone();
+                        let task = cx.background_executor().spawn(async move {
+                            if !write_lease.load(Ordering::Acquire) || !write_authority.worker_current(&visibility, &admission) { return None; }
+                            Some(multi_launcher::calculation_pad::write_bit_labels(&path, &labels, width).map(|()| labels.len()).map_err(|e| e.to_string()))
+                        });
+                        let owner = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let _write_permit = _permit;
+                            let result = task.await;
+                            let _ = owner.update(cx, |view, cx| {
+                                if !view.inspector.file_lease.as_ref().is_some_and(|live| Arc::ptr_eq(live, &lease)) { return; }
+                                if view.inspector.epoch != epoch || !lease.load(Ordering::Acquire)
+                                    || view.session.as_ref().and_then(|s| s.document_incarnation().zip(s.revision())) != Some(stamp) {
+                                    view.inspector.retire_file();
+                                    cx.notify();
+                                    return;
+                                }
+                                view.inspector.file_busy = false;
+                                view.inspector.file_feedback = result.map(|r| match r {
+                                    Ok(count) => format!("Exported {count} labels."),
+                                    Err(error) => format!("Could not export labels: {error}"),
+                                });
+                                view.inspector.retire_file();
+                                cx.notify();
+                            });
+                        }).detach();
+                    }
+                }
+                cx.notify();
+            }); });
+        }).detach();
+        cx.notify();
+    }
     pub(super) fn open_inspector(
         &mut self,
         line: Option<LineId>,
@@ -141,6 +268,8 @@ impl CalculationPadView {
             return;
         }
         self.inspector.line = line;
+        self.inspector.retire_file();
+        self.inspector.file_feedback = None;
         self.inspector.observe(self.session.as_ref());
         self.inspector.open = true;
         if self.inspector.inputs.is_none() {
@@ -299,6 +428,41 @@ impl CalculationPadView {
             );
         }
         body = body.child(controls);
+        body = body.child(div().flex().gap_2()
+            .child(Button::new("inspector-import-labels").label("Import labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Import, epoch, window, cx))))
+            .child(Button::new("inspector-export-labels").label("Export labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Export, epoch, window, cx)))));
+        if let Some((labels, _)) = &panel.pending_labels {
+            body = body.child(Label::new(format!("Replace current labels with {} imported labels?", labels.len())));
+            body = body.child(Button::new("inspector-confirm-labels").label("Replace labels")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                    let Some((labels, stamp)) = view.inspector.pending_labels.take() else { return; };
+                    if !view.inspector.file_lease.as_ref().is_some_and(|lease| lease.load(Ordering::Acquire))
+                        || view.session.as_ref().and_then(|s| s.document_incarnation().zip(s.revision())) != Some(stamp) {
+                        view.inspector.retire_file();
+                        cx.notify();
+                        return;
+                    }
+                    let count = labels.len();
+                    view.inspector.file_feedback = Some(match view.inspector.model.replace_annotations(labels) {
+                        Ok(()) => format!("Imported {count} labels."),
+                        Err(error) => format!("Could not import labels: {error:?}"),
+                    });
+                    view.inspector.retire_file();
+                    view.revoke_copy();
+                    cx.notify();
+                })));
+            body = body.child(Button::new("inspector-cancel-labels").label("Cancel")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
+                        view.inspector.retire_file();
+                        cx.notify();
+                    }
+                })));
+        }
+        if let Some(feedback) = &panel.file_feedback { body = body.child(Label::new(feedback.clone())); }
         if let Some(mode) = panel.target_mode {
             body = body.child(Label::new(format!("Pending target: {}. Use Reinterpret bits to apply the bit pattern.", mode.type_name())));
         }
@@ -336,6 +500,7 @@ impl CalculationPadView {
                 .child(Button::new(format!("inspector-remove-label-{}-{}", range.start, range.end)).label("Remove").small()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                        view.inspector.retire_file();
                         view.inspector.model.remove_annotation(range.clone());
                         view.revoke_copy();
                         cx.notify();
@@ -378,6 +543,7 @@ impl CalculationPadView {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                         view.inspector.open = false;
+                        view.inspector.retire_file();
                         view.inspector.epoch = epoch.wrapping_add(1);
                         view.revoke_copy();
                         cx.notify();
@@ -390,6 +556,34 @@ impl CalculationPadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn label_files_reject_stale_owners_and_preserve_labels_on_failure() {
+        use multi_launcher::calculation_pad::{read_bit_labels, write_bit_labels};
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("u8(3)").unwrap();
+        session.evaluation();
+        let stamp = session.document_incarnation().zip(session.revision()).unwrap();
+        assert!(label_file_current(true, 1, 1, true, Some(stamp), stamp));
+        assert!(!label_file_current(true, 2, 1, true, Some(stamp), stamp));
+        assert!(!label_file_current(true, 1, 1, false, Some(stamp), stamp));
+        session.replace_source("u8(4)").unwrap();
+        assert!(!label_file_current(true, 1, 1, true, session.document_incarnation().zip(session.revision()), stamp));
+        let mut panel = Panel::default();
+        panel.model.set_annotation(0..3, "first".into()).unwrap();
+        panel.model.set_annotation(1..4, "overlap".into()).unwrap();
+        let labels = panel.model.annotations().to_vec();
+        let path = temp.path().join("labels.json");
+        write_bit_labels(&path, &labels, 8).unwrap();
+        assert_eq!(read_bit_labels(&path).unwrap(), labels);
+        std::fs::write(&path, b"invalid json").unwrap();
+        assert!(read_bit_labels(&path).is_err());
+        assert!(write_bit_labels(temp.path(), &labels, 8).is_err());
+        panel.retire_file(); // Cancel leaves the working labels untouched.
+        assert_eq!(panel.model.annotations(), labels.as_slice());
+    }
 
     #[::core::prelude::v1::test]
     fn advanced_drafts_validate_before_changing_working_value() {

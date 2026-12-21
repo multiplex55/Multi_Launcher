@@ -276,6 +276,22 @@ impl VirtualDesktopService {
         windows::move_window_to_desktop(hwnd, desktop, Some(guard))
     }
 
+    /// Move only while the desktop order and current identity still match.
+    pub fn move_window_snapshot_guarded(
+        &self, hwnd: usize, desktop: &VirtualDesktopId, expected: &VirtualDesktopSnapshot,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), VirtualDesktopError> {
+        #[cfg(windows)]
+        {
+            windows::move_window_snapshot_guarded(hwnd, desktop, expected, current)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, desktop, expected, current);
+            Err(VirtualDesktopError::unsupported("move window to desktop", VirtualDesktopCapability::WindowMovement))
+        }
+    }
+
     pub fn move_windows_to_desktops(
         &self,
         requests: &[(usize, VirtualDesktopId)],
