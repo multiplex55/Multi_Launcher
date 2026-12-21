@@ -5,6 +5,8 @@ use multi_launcher::diagram::{
     VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
     VisualStyle, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test,
+    VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
+    VisualConnectorRoute, VisualColor, VisualOwnedLabel, TITLE_OBJECT_ID,
 };
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 
@@ -14,15 +16,71 @@ pub(super) struct CanvasState {
     center: ScenePoint,
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    properties: Option<Properties>,
 }
 
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
             selected: BTreeSet::new(), drag: None, center: ScenePoint::default(), zoom: 1.0,
-            bounds: Rc::new(Cell::new(None)),
+            bounds: Rc::new(Cell::new(None)), properties: None,
         }
     }
+}
+
+struct Properties {
+    token: Rc<()>,
+    id: VisualObjectId,
+    revision: u64,
+    fields: Vec<Entity<TextareaState>>,
+    initial: Vec<String>,
+}
+
+fn connector_anchor(object: &VisualObject, target: &VisualObject) -> VisualAnchor {
+    let dx = target.transform.x - object.transform.x;
+    let dy = target.transform.y - object.transform.y;
+    let angle = -object.transform.rotation_degrees.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let x = dx * cos - dy * sin;
+    let y = dx * sin + dy * cos;
+    let octant = ((y.atan2(x) + std::f64::consts::FRAC_PI_8)
+        .rem_euclid(std::f64::consts::TAU) / std::f64::consts::FRAC_PI_4).floor() as u8;
+    match octant {
+        0 => VisualAnchor::East, 1 => VisualAnchor::SouthEast, 2 => VisualAnchor::South,
+        3 => VisualAnchor::SouthWest, 4 => VisualAnchor::West, 5 => VisualAnchor::NorthWest,
+        6 => VisualAnchor::North, _ => VisualAnchor::NorthEast,
+    }
+}
+
+fn parse_color(value: &str) -> Option<VisualColor> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 8 || !hex.is_ascii() { return None; }
+    let bytes = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(VisualColor::rgba(bytes[0], bytes[1], bytes[2], bytes[3]))
+}
+
+fn color_text(color: VisualColor) -> String {
+    format!("#{:02X}{:02X}{:02X}{:02X}", color.red, color.green, color.blue, color.alpha)
+}
+
+fn property_changed(value: &str, initial: &str, composing: bool) -> bool {
+    composing || value != initial
+}
+
+fn connector_draft(scene: &VisualScene, selection: &BTreeSet<VisualObjectId>) -> Option<VisualObjectDraft> {
+    let objects: Vec<_> = scene.objects.iter().filter(|object| selection.contains(&object.id)
+        && !matches!(object.kind, VisualObjectKind::Connector { .. })).collect();
+    if selection.len() != 2 || objects.len() != 2 { return None; }
+    let connector = VisualConnector {
+        from: VisualConnectorEndpoint { object_id: objects[0].id, anchor: connector_anchor(objects[0], objects[1]) },
+        to: VisualConnectorEndpoint { object_id: objects[1].id, anchor: connector_anchor(objects[1], objects[0]) },
+        route: VisualConnectorRoute::Elbow, direction: VisualConnectorDirection::Forward,
+        label: String::new(), manual_route: None,
+    };
+    Some(VisualObjectDraft {
+        layer_id: DEFAULT_LAYER_ID, transform: VisualTransform::default(), style: VisualStyle::default(),
+        kind: VisualObjectKind::Connector { connector },
+    })
 }
 
 struct Drag {
@@ -39,6 +97,12 @@ struct Drag {
 impl CanvasState {
     pub(super) fn cancel_drag(&mut self) {
         self.drag = None;
+    }
+
+    pub(super) fn cancel_edit(&mut self) {
+        self.cancel_drag();
+        self.properties = None;
+        self.selected.clear();
     }
 }
 
@@ -129,6 +193,219 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, bounds:
 }
 
 impl DiagramStudio {
+    pub(super) fn set_visual_properties_readonly(&self, readonly: bool, cx: &mut Context<Self>) {
+        if let Some(properties) = &self.visual.properties {
+            for field in &properties.fields {
+                field.update(cx, |field, cx| field.set_readonly(readonly, cx));
+            }
+        }
+    }
+
+    pub(super) fn visual_properties_dirty(&self, cx: &App) -> bool {
+        self.visual.properties.as_ref().is_some_and(|properties| {
+            properties.fields.iter().zip(&properties.initial).any(|(field, initial)| {
+                let field = field.read(cx);
+                property_changed(field.value().as_str(), initial, field.has_active_composition())
+            })
+        })
+    }
+
+    pub(super) fn settle_visual_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.visual.properties.is_some() {
+            self.message = Some("Apply or cancel object properties first.".into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn rebind_visual_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(properties) = self.visual.properties.as_ref() else { return; };
+        let id = properties.id;
+        let revision = properties.revision;
+        let initial = properties.initial.clone();
+        let values: Vec<_> = properties.fields.iter().map(|field| field.read(cx).value()).collect();
+        self.open_visual_properties(id, window, cx);
+        if let Some(properties) = self.visual.properties.as_mut().filter(|p| p.id == id && p.revision == revision) {
+            properties.initial = initial;
+            for (field, value) in properties.fields.iter().zip(values) {
+                field.update(cx, |field, cx| field.set_value(value, window, cx));
+            }
+        }
+        self.set_visual_properties_readonly(self.busy() || self.pending(), cx);
+    }
+
+    pub(super) fn visual_property_focused(&self, window: &Window, cx: &App) -> bool {
+        self.visual.properties.as_ref().is_some_and(|properties| {
+            properties.fields.iter().any(|field| field.focus_handle(cx).is_focused(window))
+        })
+    }
+
+    fn visual_properties_view(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let properties = self.visual.properties.as_ref()?;
+        let mut form = div().flex().flex_col().gap_1().child(Label::new("Object properties"));
+        for (label, field) in ["X", "Y", "Width", "Height", "Rotation", "Fill #RRGGBBAA", "Border #RRGGBBAA", "Text / label", "Border width", "Opacity", "Route (straight / elbow / curved)", "Arrows (none / forward / reverse / both)"]
+            .into_iter().zip(&properties.fields) {
+            form = form.child(div().flex().gap_1().child(Label::new(label)).child(Textarea::new(field).disabled(locked)));
+        }
+        let id = properties.id;
+        let revision = properties.revision;
+        let token = properties.token.clone();
+        let cancel_token = token.clone();
+        let mount = self.mount.clone();
+        let identity = self.identity.clone();
+        Some(form.child(Button::new("diagram-visual-apply-properties").label("Apply properties").disabled(locked)
+            .on_click(cx.listener(move |studio, _, window, cx| {
+                if studio.visual_current(&mount, &identity, Some(revision), window, cx)
+                    && studio.visual.properties.as_ref().is_some_and(|p| p.id == id && p.revision == revision && Rc::ptr_eq(&p.token, &token)) {
+                    studio.apply_visual_properties(window, cx);
+                }
+            })))
+            .child(Button::new("diagram-visual-cancel-properties").label("Cancel").disabled(locked)
+                .on_click(cx.listener(move |studio, _, _, cx| {
+                    if !studio.busy() && studio.visual.properties.as_ref().is_some_and(|p| Rc::ptr_eq(&p.token, &cancel_token)) {
+                        studio.visual.properties = None;
+                        cx.notify();
+                    }
+                }))))
+    }
+
+    fn visual_apply(&mut self, operations: &[VisualOperation]) {
+        self.visual.cancel_drag();
+        if let Some(document) = self.document.as_mut() {
+            match document.apply_visual_transaction(operations) {
+                Ok(outcome) => {
+                    self.visual.properties = None;
+                    if !outcome.created_objects.is_empty() {
+                        self.visual.selected = outcome.created_objects.into_iter().collect();
+                    }
+                    self.message = None;
+                }
+                Err(error) => self.message = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub(super) fn open_visual_properties(&mut self, id: VisualObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.document.as_ref() else { return; };
+        let Some(revision) = document.visual_revision() else { return; };
+        let Some(object) = document.visual_scene().and_then(|scene| scene.objects.iter().find(|object| object.id == id)) else { return; };
+        let transform = object.transform;
+        let label = match &object.kind {
+            VisualObjectKind::Text { text } => text.clone(),
+            VisualObjectKind::Container { label } | VisualObjectKind::Swimlane { label, .. } => label.clone(),
+            VisualObjectKind::Connector { connector } => connector.label.clone(),
+            _ => object.owned_label.as_ref().map_or_else(String::new, |label| label.text.clone()),
+        };
+        let mut values = vec![
+            transform.x.to_string(), transform.y.to_string(), transform.width.to_string(),
+            transform.height.to_string(), transform.rotation_degrees.to_string(),
+            color_text(object.style.fill), color_text(object.style.border), label,
+            object.style.border_width.to_string(), object.style.opacity.to_string(),
+        ];
+        if let VisualObjectKind::Connector { connector } = &object.kind {
+            values.push(match connector.route {
+                VisualConnectorRoute::Straight => "straight", VisualConnectorRoute::Elbow => "elbow", VisualConnectorRoute::Curved => "curved",
+            }.into());
+            values.push(match connector.direction {
+                VisualConnectorDirection::None => "none", VisualConnectorDirection::Forward => "forward",
+                VisualConnectorDirection::Reverse => "reverse", VisualConnectorDirection::Both => "both",
+            }.into());
+        }
+        let fields = values.iter().map(|value| {
+            let field = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4));
+            field.update(cx, |field, cx| field.set_value(value.clone(), window, cx));
+            field
+        }).collect();
+        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values });
+    }
+
+    fn apply_visual_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(properties) = self.visual.properties.as_ref() else { return; };
+        if self.visual.selected.len() != 1 || !self.visual.selected.contains(&properties.id) { return; }
+        let Some(document) = self.document.as_ref() else { return; };
+        if document.visual_revision() != Some(properties.revision) { return; }
+        if properties.fields.iter().any(|field| field.read(cx).has_active_composition()) { return; }
+        let values: Vec<_> = properties.fields.iter().map(|field| field.read(cx).value().to_string()).collect();
+        let numbers: Option<Vec<f64>> = values[..5].iter().map(|value| value.trim().parse::<f64>().ok().filter(|n| n.is_finite())).collect();
+        let Some(numbers) = numbers else {
+            self.message = Some("Enter finite numbers for position, size and rotation.".into());
+            cx.notify();
+            return;
+        };
+        let Some(fill) = parse_color(&values[5]) else { self.message = Some("Use #RRGGBBAA for fill.".into()); cx.notify(); return; };
+        let Some(border) = parse_color(&values[6]) else { self.message = Some("Use #RRGGBBAA for border.".into()); cx.notify(); return; };
+        let Some(border_width) = values[8].trim().parse::<f64>().ok().filter(|n| n.is_finite()) else {
+            self.message = Some("Enter a finite border width.".into()); cx.notify(); return;
+        };
+        let Some(opacity) = values[9].trim().parse::<f64>().ok().filter(|n| n.is_finite()) else {
+            self.message = Some("Enter a finite opacity.".into()); cx.notify(); return;
+        };
+        let Some(mut object) = document.visual_scene().and_then(|scene| scene.objects.iter().find(|object| object.id == properties.id)).cloned() else { return; };
+        object.transform = VisualTransform {
+            x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3], rotation_degrees: numbers[4],
+        };
+        object.style.fill = fill;
+        object.style.border = border;
+        object.style.border_width = border_width;
+        object.style.opacity = opacity;
+        match &mut object.kind {
+            VisualObjectKind::Text { text } => *text = values[7].clone(),
+            VisualObjectKind::Container { label } | VisualObjectKind::Swimlane { label, .. } => *label = values[7].clone(),
+            VisualObjectKind::Connector { connector } => {
+                let route = match values[10].trim().to_ascii_lowercase().as_str() {
+                    "straight" => VisualConnectorRoute::Straight, "elbow" => VisualConnectorRoute::Elbow,
+                    "curved" => VisualConnectorRoute::Curved,
+                    _ => { self.message = Some("Choose straight, elbow or curved.".into()); cx.notify(); return; }
+                };
+                let direction = match values[11].trim().to_ascii_lowercase().as_str() {
+                    "none" => VisualConnectorDirection::None, "forward" => VisualConnectorDirection::Forward,
+                    "reverse" => VisualConnectorDirection::Reverse, "both" => VisualConnectorDirection::Both,
+                    _ => { self.message = Some("Choose none, forward, reverse or both.".into()); cx.notify(); return; }
+                };
+                if connector.route != route { connector.manual_route = None; }
+                connector.route = route;
+                connector.direction = direction;
+                connector.label = values[7].clone();
+            }
+            VisualObjectKind::Primitive { .. } => {
+                object.owned_label = (!values[7].is_empty()).then(|| VisualOwnedLabel {
+                    text: values[7].clone(),
+                    style: object.owned_label.as_ref().map_or_else(|| object.style.clone(), |label| label.style.clone()),
+                });
+            }
+            _ => {}
+        }
+        let _ = window;
+        self.visual_apply(&[VisualOperation::ReplaceObject(object)]);
+        cx.notify();
+    }
+
+    fn visual_connect_selected(&mut self, selection: &BTreeSet<VisualObjectId>) {
+        let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
+        if let Some(draft) = connector_draft(scene, selection) {
+            self.visual_apply(&[VisualOperation::AddObject(draft)]);
+        }
+    }
+
+    fn visual_group_selected(&mut self, selection: &BTreeSet<VisualObjectId>) {
+        let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
+        let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, selection) else { return; };
+        if membership.roots.len() < 2 || membership.roots.contains(&TITLE_OBJECT_ID) || membership.roots.len() != selection.len() { return; }
+        let Ok(projection) = project_visual_scene(scene) else { return; };
+        let Some(bounds) = multi_launcher::diagram::visual_canvas_selection_bounds(scene, &projection, selection, projection.items.len()) else { return; };
+        let frame = VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID,
+            transform: VisualTransform {
+                x: (bounds.min.x + bounds.max.x) / 2.0, y: (bounds.min.y + bounds.max.y) / 2.0,
+                width: (bounds.width() + 40.0).max(40.0), height: (bounds.height() + 64.0).max(64.0), rotation_degrees: 0.0,
+            },
+            style: VisualStyle { fill: VisualColor::rgba(84, 130, 176, 48), ..VisualStyle::default() },
+            kind: VisualObjectKind::Container { label: "Group".into() },
+        };
+        self.visual_apply(&[VisualOperation::Group { frame, members: membership.roots }]);
+    }
+
     fn visual_current(&self, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.mount.matches(mount) && self.identity == *identity && !self.busy() && !self.pending()
             && self.input_owner_current(window, cx)
@@ -191,6 +468,7 @@ impl DiagramStudio {
             .flex_1().min_h_0().w_full().child(canvas)
             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
+                if !studio.settle_visual_properties(cx) { return; }
                 let Some(bounds) = down_bounds.get() else { return; };
                 let Some(scene) = down_scene.as_ref() else { return; };
                 let Ok(projection) = project_visual_scene(scene) else { return; };
@@ -198,8 +476,14 @@ impl DiagramStudio {
                 let screen = point(event.position);
                 studio.visual.cancel_drag();
                 let hit = visual_canvas_hit_test(&projection, projection.items.len(), &[], map, screen, 0.0);
-                studio.visual.selected.clear();
+                studio.visual.properties = None;
+                if !event.modifiers.shift { studio.visual.selected.clear(); }
                 if let CanvasHit::Object(id) = hit {
+                    if event.modifiers.shift && studio.visual.selected.contains(&id) {
+                        studio.visual.selected.remove(&id);
+                        cx.notify();
+                        return;
+                    }
                     studio.visual.selected.insert(id);
                     let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, &studio.visual.selected) else { return; };
                     let objects = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)).cloned().collect();
@@ -267,6 +551,64 @@ impl DiagramStudio {
             }
         }));
         let mut tools = div().flex().flex_wrap().gap_1();
+        for (label, dx, dy, factor) in [
+            ("←", -80.0, 0.0, 1.0), ("→", 80.0, 0.0, 1.0),
+            ("↑", 0.0, -80.0, 1.0), ("↓", 0.0, 80.0, 1.0),
+            ("Zoom in", 0.0, 0.0, 1.25), ("Zoom out", 0.0, 0.0, 0.8),
+        ] {
+            let mount = mount.clone();
+            let identity = identity.clone();
+            tools = tools.child(Button::new(label).label(label).disabled(locked)
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    if !studio.visual_current(&mount, &identity, revision, window, cx) { return; }
+                    studio.visual.cancel_drag();
+                    studio.visual.center.x += dx / studio.visual.zoom;
+                    studio.visual.center.y += dy / studio.visual.zoom;
+                    studio.visual.zoom = (studio.visual.zoom * factor).clamp(0.000001, 8.0);
+                    cx.notify();
+                })));
+        }
+        let selection = self.visual.selected.clone();
+        let can_connect = selection.len() == 2;
+        for (label, action, enabled) in [
+            ("Connect", 0, can_connect),
+            ("Group", 1, selection.len() >= 2),
+            ("Ungroup", 2, selection.len() == 1),
+            ("Properties", 3, selection.len() == 1),
+            ("Delete selection", 4, !selection.is_empty()),
+        ] {
+            let mount = mount.clone();
+            let identity = identity.clone();
+            let selection = selection.clone();
+            tools = tools.child(Button::new(label).label(label).disabled(locked || !enabled)
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    if !studio.visual_current(&mount, &identity, revision, window, cx)
+                        || studio.visual.selected != selection { return; }
+                    if !studio.settle_visual_properties(cx) { return; }
+                    match action {
+                        0 => studio.visual_connect_selected(&selection),
+                        1 => studio.visual_group_selected(&selection),
+                        2 => {
+                            if let Some(id) = selection.first().copied() {
+                                let is_frame = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                                    .and_then(|scene| scene.objects.iter().find(|object| object.id == id))
+                                    .is_some_and(|object| matches!(object.kind, VisualObjectKind::Container { .. } | VisualObjectKind::Swimlane { .. }));
+                                if is_frame { studio.visual_apply(&[VisualOperation::Ungroup(id)]); }
+                            }
+                        }
+                        3 => { if let Some(id) = selection.first().copied() { studio.open_visual_properties(id, window, cx); } }
+                        4 => {
+                            let ids: Vec<_> = selection.iter().copied().filter(|id| *id != TITLE_OBJECT_ID).collect();
+                            if !ids.is_empty() {
+                                studio.visual_apply(&[VisualOperation::DeleteSelection(ids)]);
+                                studio.visual.selected.clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                })));
+        }
         let fit_mount = mount.clone();
         let fit_identity = identity.clone();
         tools = tools.child(Button::new("diagram-visual-fit").label("Fit view").disabled(locked)
@@ -297,21 +639,75 @@ impl DiagramStudio {
             let mount = mount.clone();
             let identity = identity.clone();
             tools = tools.child(Button::new(label).label(label).disabled(locked).on_click(cx.listener(move |studio, _, window, cx| {
+                if !studio.settle_visual_properties(cx) { return; }
                 studio.add_visual_object(VisualObjectKind::Primitive { shape }, &mount, &identity, revision, window, cx);
             })));
         }
         let text_mount = mount.clone();
         let text_identity = identity.clone();
         tools = tools.child(Button::new("diagram-visual-add-text").label("Add text").disabled(locked).on_click(cx.listener(move |studio, _, window, cx| {
+            if !studio.settle_visual_properties(cx) { return; }
             studio.add_visual_object(VisualObjectKind::Text { text: "New text".into() }, &text_mount, &text_identity, revision, window, cx);
         })));
-        div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools).child(surface)
+        div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools)
+            .when_some(self.visual_properties_view(locked, cx), |view, properties| {
+                view.child(div().id("diagram-visual-properties").max_h(px(240.)).overflow_y_scroll().child(properties))
+            })
+            .child(surface)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn visual_property_draft_requires_settlement_until_applied_or_cancelled() {
+        assert!(!property_changed("10", "10", false));
+        assert!(property_changed("20", "10", false));
+        assert!(property_changed("10", "10", true));
+        assert!(!property_changed("10", "10", false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_connector_group_and_property_values() {
+        let mut document = DiagramDocumentController::new();
+        document.request_new_visual().unwrap();
+        let draft = |x| VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID,
+            transform: VisualTransform { x, ..VisualTransform::default() },
+            style: VisualStyle::default(),
+            kind: VisualObjectKind::Primitive { shape: VisualPrimitiveShape::Rectangle },
+        };
+        let added = document.apply_visual_transaction(&[
+            VisualOperation::AddObject(draft(0.0)), VisualOperation::AddObject(draft(400.0)),
+        ]).unwrap().created_objects;
+        let selected = added.iter().copied().collect();
+        let connector = connector_draft(document.visual_scene().unwrap(), &selected).unwrap();
+        let VisualObjectKind::Connector { connector: link } = &connector.kind else { panic!("expected connector"); };
+        assert_eq!(link.from.object_id, added[0]);
+        assert_eq!(link.from.anchor, VisualAnchor::East);
+        assert_eq!(link.to.anchor, VisualAnchor::West);
+        document.apply_visual_transaction(&[VisualOperation::AddObject(connector)]).unwrap();
+        let grouped = document.apply_visual_transaction(&[VisualOperation::Group {
+            frame: VisualObjectDraft {
+                layer_id: DEFAULT_LAYER_ID,
+                transform: VisualTransform { x: 200.0, width: 700.0, ..VisualTransform::default() },
+                style: VisualStyle::default(), kind: VisualObjectKind::Container { label: "Group".into() },
+            },
+            members: added,
+        }]).unwrap();
+        let frame = grouped.created_objects[0];
+        assert!(matches!(
+            document.visual_scene().unwrap().objects.iter().find(|object| object.id == frame).map(|object| &object.kind),
+            Some(VisualObjectKind::Container { .. })
+        ));
+        document.apply_visual_transaction(&[VisualOperation::Ungroup(frame)]).unwrap();
+        assert!(document.undo().unwrap());
+        assert_eq!(parse_color("#12345678").map(color_text).as_deref(), Some("#12345678"));
+        assert!(parse_color("#1234").is_none());
+        assert!(parse_color("#é234567").is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn visual_creation_drag_history_and_stale_release() {

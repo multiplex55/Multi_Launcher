@@ -7,15 +7,17 @@ use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, Clipb
 use chrono::{Datelike as _, Months, Weekday};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Between,
     Offset,
     Zones,
+    Schedule,
 }
 
 fn field_visible(mode: Mode, index: usize, include_time: bool) -> bool {
     match mode {
         Mode::Between => false,
+        Mode::Schedule => (8..=11).contains(&index),
         Mode::Offset => matches!(index, 0 | 1 | 7) || (index == 2 && include_time),
         Mode::Zones => (3..=6).contains(&index),
     }
@@ -36,15 +38,16 @@ const UNITS: [(DateOffsetUnit, &str); 10] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Draft {
-    mode: Mode,
+    pub(super) mode: Mode,
     // Anchor, amount, anchor time, zone date, zone time, source, targets, anchor date.
-    fields: [String; 8],
+    pub(super) fields: [String; 12],
     include_time: bool,
     subtract: bool,
     unit: DateOffsetUnit,
     fold: Option<FoldChoice>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     calendar: Option<(usize, NaiveDate)>,
+    pub(super) schedule: super::schedule::Draft,
 }
 
 impl Draft {
@@ -55,6 +58,7 @@ impl Draft {
                 "now".into(), "1".into(), format_time(reference.time()),
                 reference.date().to_string(), format_time(reference.time()),
                 "UTC".into(), "Europe/London".into(), reference.date().to_string(),
+                reference.date().to_string(), format_time(reference.time()), "UTC".into(), "7".into(),
             ],
             include_time: true,
             subtract: false,
@@ -62,14 +66,16 @@ impl Draft {
             fold: None,
             error: None,
             calendar: None,
+            schedule: super::schedule::Draft::default(),
         }
     }
 
-    fn edit(&mut self, index: usize, value: String, reference: NaiveDateTime) {
+    pub(super) fn edit(&mut self, index: usize, value: String, reference: NaiveDateTime) {
         if self.fields[index] == value {
             return;
         }
         self.fields[index] = value;
+        if index >= 8 { self.schedule.clear_selection(); }
         if index == 0 {
             self.sync_anchor(reference);
         } else if index == 2 || index == 7 {
@@ -149,7 +155,7 @@ impl Draft {
 }
 
 pub(super) struct Inputs {
-    fields: Vec<Entity<InputState>>,
+    pub(super) fields: Vec<Entity<InputState>>,
 }
 
 impl Inputs {
@@ -166,6 +172,7 @@ impl Inputs {
             Mode::Between => None,
             Mode::Offset => Some(0),
             Mode::Zones => Some(3),
+            Mode::Schedule => Some(8),
         });
         if let Some(input) = index.and_then(|index| self.fields.get(index)) {
             input.focus_handle(cx).focus(window, cx);
@@ -210,7 +217,7 @@ impl Inputs {
 }
 
 impl BetweenPresenter {
-    fn sync_extra_inputs(&self, edited: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_extra_inputs(&self, edited: usize, window: &mut Window, cx: &mut Context<Self>) {
         let fields = self.session.lock().ok().map(|s| s.extra.fields.clone());
         if let Some(fields) = fields {
             for (index, value) in fields.into_iter().enumerate() {
@@ -225,13 +232,14 @@ impl BetweenPresenter {
     pub(super) fn studio_mode_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.session.lock().map(|s| s.extra.mode).unwrap_or(Mode::Between);
         let mut row = div().flex().gap_2();
-        for (target, label) in [(Mode::Between, "Between"), (Mode::Offset, "Add / Subtract"), (Mode::Zones, "Time zones")] {
+        for (target, label) in [(Mode::Between, "Between"), (Mode::Offset, "Add / Subtract"), (Mode::Zones, "Time zones"), (Mode::Schedule, "Schedule preview")] {
             let owner = cx.weak_entity();
             row = row.child(Button::new(format!("date-studio-mode-{label}")).small()
                 .label(label).on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if view.current(window, cx) && let Ok(mut session) = view.session.lock()
                             && session.extra.mode == mode {
+                            if target != mode { session.extra.schedule.invalidate(); }
                             session.extra.mode = target;
                             session.extra.error = None;
                         }
@@ -242,7 +250,7 @@ impl BetweenPresenter {
         row
     }
 
-    fn extra_change(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft)) {
+    pub(super) fn extra_change(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft)) {
         if self.current(window, cx) && let Ok(mut session) = self.session.lock()
             && session.extra.mode == mode {
             change(&mut session.extra);
@@ -255,6 +263,9 @@ impl BetweenPresenter {
         let mode = draft.mode;
         if mode == Mode::Between {
             return None;
+        }
+        if mode == Mode::Schedule {
+            return Some(self.render_schedule(cx));
         }
         let mut body = div().flex().flex_col().gap_2().p_2().w_full()
             .child(self.studio_mode_buttons(cx))

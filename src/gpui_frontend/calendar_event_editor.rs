@@ -163,12 +163,28 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<CalendarView>,
     ) -> Self {
+        Self::new_at(snapshot, day, mode, mount, source, occurrence, scope, None, window, cx)
+    }
+
+    pub(super) fn new_at(
+        snapshot: Arc<CheckedCalendarSnapshot>,
+        day: NaiveDate,
+        mode: AgendaMode,
+        mount: utility_mount::MountReceipt,
+        source: Option<CalendarEvent>,
+        occurrence: Option<EventInstance>,
+        scope: RecurrenceScope,
+        prepared_start: Option<NaiveDateTime>,
+        window: &mut Window,
+        cx: &mut Context<CalendarView>,
+    ) -> Self {
         let now = Local::now().naive_local();
         let start = if scope != RecurrenceScope::All {
             occurrence.as_ref().map(|i| i.start)
         } else {
             source.as_ref().map(|e| e.start)
         }
+        .or(prepared_start)
         .unwrap_or_else(|| {
             day.and_time(
                 now.time()

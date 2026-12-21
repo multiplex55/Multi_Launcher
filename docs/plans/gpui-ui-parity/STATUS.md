@@ -524,3 +524,7 @@ Macro package and template workflows use checked review and application. Gesture
 ## G16/G17 date arithmetic and visual diagram authoring
 
 Date modes retain typed anchors and frozen now across remount. Visual diagram authoring supports basic creation, drag and file operations. Schedule Preview and Calendar handoff, advanced diagram editing and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)
+
+## G16/G17 schedule preparation and advanced visual editing
+
+Schedule Preview and checked Calendar draft preparation are implemented. Advanced Visual editing adds multiselection, grouping, properties and viewport controls. Deferred Calendar loading, manual routing, layers, presets and images remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)

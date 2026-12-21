@@ -79,6 +79,9 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !self.settle_visual_properties(cx) {
+            return Err("Apply or cancel object properties first.".into());
+        }
         if !self.mounted(window.window_handle().window_id(), self.popout)
             || self.busy() || self.pending() || self.admission.is_fenced()
             || checked_native_window(window).ok().flatten() != self.native
@@ -308,6 +311,7 @@ impl DiagramStudio {
         self.source = replacement;
         self.host = host;
         self.visual.cancel_drag();
+        self.rebind_visual_properties(window, cx);
         self.native = native;
         self.mount = self.mount_owner.attach();
     }
@@ -370,6 +374,11 @@ impl DiagramStudio {
         if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() {
             return;
         }
+        if self.visual_properties_dirty(cx) {
+            self.message = Some("Apply or cancel object properties before moving Diagram Studio.".into());
+            cx.notify();
+            return;
+        }
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -392,6 +401,7 @@ impl DiagramStudio {
         if !self.sync_source(cx) {
             return;
         }
+        self.set_visual_properties_readonly(true, cx);
         self.rehosting = true;
 
         let mount = self.mount.clone();
@@ -451,6 +461,7 @@ impl DiagramStudio {
         self.open
             && (self.busy()
                 || self.pending()
+                || self.visual_properties_dirty(cx)
                 || self.document.as_ref().is_some_and(|document| {
                     document.is_dirty()
                         || document.session().is_some_and(|session| {
@@ -476,7 +487,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy() || self.pending() || !self.sync_source(cx) {
+        if self.busy() || self.pending() || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
             return false;
         }
         let Some(document) = &mut self.document else {
@@ -529,6 +540,7 @@ impl DiagramStudio {
         if !self.input_owner_current(window, cx)
             || self.busy()
             || self.pending()
+            || !self.settle_visual_properties(cx)
             || !self.sync_source(cx)
         {
             return;
@@ -536,7 +548,7 @@ impl DiagramStudio {
         let Some(document) = &mut self.document else {
             return;
         };
-        self.visual.cancel_drag();
+        self.visual.cancel_edit();
         match if redo {
             document.redo()
         } else {
@@ -555,6 +567,7 @@ impl DiagramStudio {
         if !self.input_owner_current(window, cx)
             || self.busy()
             || self.pending()
+            || !self.settle_visual_properties(cx)
             || !self.sync_source(cx)
         {
             return;
@@ -585,6 +598,9 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.visual_property_focused(window, cx) {
+            return;
+        }
         if !self.owns_focus(window, cx) {
             return;
         }
@@ -620,7 +636,7 @@ impl DiagramStudio {
     }
 
     fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.input_owner_current(window, cx) || !self.sync_source(cx) {
+        if self.busy() || !self.input_owner_current(window, cx) || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
             return;
         }
         let Some(native) = self.native else {
@@ -742,6 +758,7 @@ fn run_file_action(
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.busy() || self.pending();
+        self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
             .document
             .as_ref()

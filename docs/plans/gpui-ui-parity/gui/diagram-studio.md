@@ -20,3 +20,5 @@ Select `diagram_studio_has_one_exact_typed_route`, `diagram_document_source_copy
 The same G17 owner still delivers the Note caller, native Visual editing, viewer and companion surfaces, and the remaining Diagram file, export and windowing criteria. [Markdown Studio handoff](markdown-studio.md) · [G17 goal](../goals/G17-diagram-studio.md) · [Windowing contract](../DAILY_DRIVER_WINDOWING.md)
 
 Visual authoring supports basic creation, guarded drag, file operations, undo/redo and Fit view. Advanced editing, pan/zoom and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)
+
+Visual editing adds multiselection, connectors, grouping, properties and viewport controls with guarded rehost. Manual routing, layers, presets, images and full properties remain pending. [Verification](../VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)

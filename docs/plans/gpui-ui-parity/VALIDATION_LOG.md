@@ -5961,3 +5961,13 @@ Run 465a6c2e-8765-4c20-bf04-3d8761733180 passed 269/269, 11562 skipped. Build 53
 Date modes retain exact typed anchors and explicit frozen now refresh. Named timezone search, fold and gap, copy stale guards and visibility fields are covered. Schedule Preview and Calendar handoff remain pending.
 
 Diagram Visual supports New, Open, Save, Save As, basic creation and hit-test drag with gesture, revision, mount and focus retirement. Shared undo/redo, Fit view and exact save/open are covered. Advanced connectors, properties, grouping, pan/zoom and rapid pointer transitions remain pending, alongside native, visual and formal acceptance.
+
+## Schedule preparation and advanced visual editing
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(date_time_studio) | test(date_arithmetic::studio) | test(date_arithmetic::zones) | test(calendar_view) | test(calendar_event_editor) | test(diagram_studio) | test(visual_canvas) | test(diagram::document)'`
+
+Run e2eaaffa-659a-4213-90e7-969f23f56472 passed 285/285, 11552 skipped. Build 53.02s, tests 23.907s, exit 0. Log gpui-schedule-advanced-visual-verification-group-fixture.log. E0308 Window/App mutability and E0624 edit visibility were corrected. The 284/285 run required correcting the fixture to use Group.created_objects. Reviews cleared corrections.
+
+Schedule Preview supports stock daily and weekly recurrence with default 7, resolved, gap and repeated statuses, selected copy and exact focus, native and source receipts. Calendar preparation creates an unsaved draft at the selected local minute using the current actionable loaded owner, preserving existing editor, details and conflicts. Deferred loading remains pending.
+
+Visual editing supports Shift multiselect, connector, group, ungroup and delete, geometry, fill, border, opacity, text, label, connector route and direction properties, pan, zoom and Fit. Apply and Cancel are explicit. Dirty or composing state blocks rehost. Clean rehost preserves selection and rebinds, with read-only protection before rehost. Manual connector routing, layers, presets, image authoring and full properties remain pending, alongside native, visual and formal acceptance.

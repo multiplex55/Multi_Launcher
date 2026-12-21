@@ -8,6 +8,8 @@ use multi_launcher::date_arithmetic::{
 };
 
 mod offset_zones;
+mod schedule;
+pub(super) use schedule::ScheduleReceipt;
 
 const DESCRIPTION: &str = "Compare two calendar dates or local date-times. The calendar span uses clipped complete months plus an exact remainder.";
 const BETWEEN_BODY: &str = "date-time-studio-between";

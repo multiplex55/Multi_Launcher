@@ -1265,6 +1265,68 @@ impl Render for CalendarView {
 }
 
 impl RootWindow {
+    pub(super) fn prepare_studio_calendar(
+        &mut self,
+        receipt: date_time_studio::ScheduleReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !receipt.current(self, window, cx) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+        {
+            return;
+        }
+        if self.calendar_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.editor.is_some() || view.details.is_some() || view.busy
+                || view.pending_open.is_some() || view.mutation_lease.is_some()
+        }) {
+            receipt.report_error(self, cx, "Close the open Calendar editor or details before preparing an entry.".into());
+            return;
+        }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        let owner = self.calendar_owner.lock().ok().and_then(|slot| slot.clone());
+        let Some(Ok(owner)) = owner else {
+            receipt.report_error(self, cx, "Calendar is unavailable or still loading.".into());
+            return;
+        };
+        let snapshot = owner.snapshot();
+        if !snapshot.actionable {
+            receipt.report_error(self, cx, "Calendar is unavailable for editing.".into());
+            return;
+        }
+        let local = receipt.local();
+        let now = Local::now().naive_local();
+        let view = if let Some(view) = &self.calendar_view {
+            view.clone()
+        } else {
+            let root = cx.entity().downgrade();
+            let owner = self.calendar_owner.clone();
+            let view = cx.new(|cx| CalendarView::new(root, owner, now, window, cx));
+            self.calendar_view = Some(view.clone());
+            view
+        };
+        view.update(cx, |view, cx| {
+            if !view.open || !view.mount.is_current() {
+                view.revoke_open();
+                let mount = view.mount_owner.attach();
+                view.mount = mount.clone();
+                let (selector, subscription) = CalendarView::mode_selector(&mount, view.mode, window, cx);
+                view.mode_select = selector;
+                view._mode_subscription = subscription;
+                view.open = true;
+            }
+            view.day = local.date();
+            view.editor = Some(Editor::new_at(snapshot, view.day, view.mode, view.mount.clone(),
+                None, None, RecurrenceScope::All, Some(local), window, cx));
+            view.feedback = None;
+            view.editor.as_ref().unwrap().focus(window, cx);
+            cx.notify();
+        });
+        let index = self.todo_scroll_item(window.window_handle().window_id(), cx);
+        self.root_scroll.scroll_to_top_of_item(index);
+        cx.notify();
+    }
     pub(super) fn start_calendar_wake(&mut self, cx: &mut Context<Self>) {
         let wake = self.calendar_wake.clone();
         cx.spawn(async move |root, cx| {
