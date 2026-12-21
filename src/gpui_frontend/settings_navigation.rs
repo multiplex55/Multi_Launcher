@@ -62,6 +62,7 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     NetworkRefresh,
     NetworkUnit,
@@ -173,6 +174,7 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "plugin.shell.open_in_wezterm" => Self::ShellOpenInWezTerm,
             "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
             "plugin.network.refresh_rate" => Self::NetworkRefresh,
             "plugin.network.units" => Self::NetworkUnit,
@@ -244,6 +246,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::ShellOpenInWezTerm => Some(MainSection::Shell),
             Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
             Self::NetworkRefresh | Self::NetworkUnit => Some(MainSection::Network),
             Self::VirtualTimeout | Self::VirtualEnabled | Self::VirtualExecutable | Self::VirtualPath | Self::VirtualTitle | Self::VirtualClass | Self::VirtualTarget => Some(MainSection::VirtualDesktop),
@@ -373,6 +376,7 @@ impl SettingsNavigation {
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        shell: Option<Entity<settings_shell::ShellSettings>>,
         browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
         radial: Option<Entity<settings_radial::RadialSettings>>,
         file_search: Option<Entity<settings_file_search::FileSearchSection>>,
@@ -402,6 +406,7 @@ impl SettingsNavigation {
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(shell) = shell { watchers.push(cx.observe(&shell, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(radial) = radial { watchers.push(cx.observe(&radial, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
@@ -1057,6 +1062,7 @@ impl NavigationDelivery {
                 MainSection::VirtualDesktop => root.settings_virtual_desktop.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(self.target, window, cx))),
                 MainSection::Network => root.settings_network.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(self.target, window, cx))),
                 MainSection::BrowserTabs => root.settings_browser_tabs.as_ref().is_some_and(|view| { view.update(cx, |view, cx| view.focus_control(window, cx)) }),
+                MainSection::Shell => root.settings_shell.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx))),
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
@@ -1111,6 +1117,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Network) => root.settings_network.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::BrowserTabs) => root.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Shell) => root.settings_shell.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
         Some(MainSection::Mouse) => root.settings_section_present(MainSection::Mouse),
@@ -1567,6 +1574,16 @@ mod tests {
             .expect("the stock Calculator Settings search entry is registered");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
         assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[test]
+    fn shell_wezterm_search_routes_to_its_mounted_control() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog.search("shell open commands in wezterm").into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.shell.open_in_wezterm")
+            .expect("Shell setting is searchable");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::ShellOpenInWezTerm));
+        assert_eq!(Target::ShellOpenInWezTerm.main_section(), Some(MainSection::Shell));
     }
 
     #[::core::prelude::v1::test]

@@ -9,3 +9,5 @@ G06 owns `shell-command-editor`. Bare `sh` opens the saved-command authoring for
 Select `enter_inserts_newline`, `shift_enter_inserts_newline`, `opening_error_and_pinned_close_preserve_draft_until_reopen` and `invalid_reload_and_commit_keep_last_good_and_read_only`. `G06-EGUI-FAVORITES-SHELL-DRAFTS` verifies multiline draft and Cancel.
 
 Save and GPUI remain pending.
+
+The checked preset editor supports browse, Add, Edit and confirmed Remove with asynchronous ownership. [Verification](../VALIDATION_LOG.md#shell-presets-and-wezterm-settings)

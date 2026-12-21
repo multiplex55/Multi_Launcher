@@ -208,6 +208,7 @@ pub enum ScopedSetting {
 
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     VirtualDesktopTimeout,
     VirtualDesktopRules,
@@ -414,6 +415,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::ShellOpenInWezTerm => ("plugin_settings", Some("shell")),
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
             Self::NetworkRefresh | Self::NetworkUnit => ("plugin_settings", Some("network")),
@@ -491,6 +493,7 @@ impl ScopedSetting {
             Self::ClipboardModifySplitRatio => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().source_preview_split_ratio),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
+            Self::ShellOpenInWezTerm => Bool(settings.plugin_settings.get("shell").and_then(|value| value.get("open_in_wezterm")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::BrowserTabsRecalculate => Bool(settings.plugin_settings.get("browser_tabs").and_then(|value| value.get("recalc_each_query")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::VirtualDesktopTimeout => Milliseconds(settings.plugin_settings.get("virtual_desktop")
@@ -586,6 +589,7 @@ impl ScopedSetting {
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
+                | Self::ShellOpenInWezTerm
                 | Self::BrowserTabsRecalculate
                 | Self::NoteSaveOnClose
                 | Self::NoteConfirmDiscard
@@ -801,6 +805,20 @@ fn file_search_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, R
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid File Search settings: {error}")))?;
     }
     Ok((plugins, config))
+}
+
+fn shell_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let shell = plugins.get("shell").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid Shell settings: {error}")))?
+        .unwrap_or_default();
+    if let Some(value) = shell.get("open_in_wezterm") {
+        serde_json::from_str::<bool>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Shell open_in_wezterm: {error}")))?;
+    }
+    Ok((plugins, shell))
 }
 
 fn calculator_objects(
@@ -1490,6 +1508,7 @@ impl Settings {
             .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
+        let shell_group = seen.contains(&ScopedSetting::ShellOpenInWezTerm);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
         let specialized_field = [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
@@ -1515,7 +1534,7 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1528,6 +1547,8 @@ impl Settings {
             changes.iter().find(|change| change.field.clipboard_key().is_some()).unwrap().field
         } else if color_picker_group {
             ScopedSetting::ColorPickerColor
+        } else if shell_group {
+            ScopedSetting::ShellOpenInWezTerm
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
         } else if browser_group {
@@ -1611,7 +1632,7 @@ impl Settings {
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             color_picker_objects(&root)?;
         }
-        if (calculator_group || file_search_group || specialized_field.is_some()) && !bytes.iter().all(u8::is_ascii_whitespace) {
+        if (calculator_group || shell_group || file_search_group || specialized_field.is_some()) && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root = if let Some(root) = &positional_root { root.clone() }
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
@@ -1643,6 +1664,7 @@ impl Settings {
                 }
             }
             if calculator_group { calculator_objects(&root)?; }
+            if shell_group { shell_objects(&root)?; }
             if file_search_group { file_search_objects(&root)?; }
         }
         if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
@@ -1829,6 +1851,13 @@ impl Settings {
                     config.insert(key, value);
                 }
                 plugins.insert("file_search".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::ShellOpenInWezTerm {
+                let (mut plugins, mut shell) = shell_objects(&root)?;
+                shell.insert("open_in_wezterm".into(), change.desired.raw()?);
+                plugins.insert("shell".into(), raw_value(&shell).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -3256,5 +3285,61 @@ mod virtual_network_preferences_tests {
         assert_eq!(rows[0]["future"], "second");
         assert_eq!(rows[1]["executable"], "new.exe");
         assert!(rows[1].get("future").is_none());
+    }
+}
+
+#[cfg(test)]
+mod shell_preferences_tests {
+    use super::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, Settings};
+
+    #[test]
+    fn shell_wezterm_save_preserves_siblings_and_legacy_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"shell":{"future":{"keep":1}},"other":{"keep":true}},"opaque":7}"#).unwrap();
+        let baseline = Field::ShellOpenInWezTerm.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Bool(false));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field: Field::ShellOpenInWezTerm, baseline, desired: Value::Bool(true),
+        }]).unwrap();
+        assert_eq!(ack.values, vec![(Field::ShellOpenInWezTerm, Value::Bool(true))]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::ShellOpenInWezTerm.value(&saved), Value::Bool(true));
+        assert_eq!(saved.plugin_settings.get("shell"), Some(&serde_json::json!({"future":{"keep":1},"open_in_wezterm":true})));
+        assert_eq!(saved.plugin_settings.get("other"), Some(&serde_json::json!({"keep":true})));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw.get("opaque"), Some(&serde_json::json!(7)));
+    }
+
+    #[test]
+    fn shell_wezterm_rejects_malformed_and_preserves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for malformed in [
+            br#"{"plugin_settings":{"shell":{"open_in_wezterm":"yes"}}}"#.as_slice(),
+            br#"{"plugin_settings":{"shell":{"open_in_wezterm":false,"open_in_wezterm":true}}}"#.as_slice(),
+            br#"{"plugin_settings":{"shell":[]}}"#.as_slice(),
+            br#"{"plugin_settings":{"shell":{},"shell":{}}}"#.as_slice(),
+        ] {
+            std::fs::write(&path, malformed).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, &[Change {
+                field: Field::ShellOpenInWezTerm, baseline: Value::Bool(false), desired: Value::Bool(true),
+            }]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), malformed);
+        }
+    }
+
+    #[test]
+    fn shell_wezterm_already_saved_is_acknowledged_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bytes = br#"{"plugin_settings":{"shell":{"open_in_wezterm":true}}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field: Field::ShellOpenInWezTerm, baseline: Value::Bool(false), desired: Value::Bool(true),
+        }]).unwrap();
+        assert!(!ack.persisted);
+        assert_eq!(ack.values, vec![(Field::ShellOpenInWezTerm, Value::Bool(true))]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

@@ -224,6 +224,7 @@ pub(super) enum MainSection {
     Screenshot,
     ColorPicker,
     Calculator,
+    Shell,
     BrowserTabs,
     VirtualDesktop,
     Network,
@@ -235,10 +236,10 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 17] = [
+    pub(super) const ORDER: [Self; 18] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network,
+        Self::Calculator, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network,
     ];
 
     fn index(self) -> usize {
@@ -256,6 +257,7 @@ impl MainSection {
             Self::Screenshot => "Screenshot",
             Self::ColorPicker => "Color Picker",
             Self::Calculator => "Calculator",
+            Self::Shell => "Shell",
             Self::BrowserTabs => "Browser Tabs",
             Self::VirtualDesktop => "Virtual Desktop",
             Self::Network => "Network",
@@ -275,7 +277,7 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Radial
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Shell | Self::Radial
             | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
@@ -552,6 +554,7 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::Shell => self.settings_shell.is_some(),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.is_some(),
             MainSection::Network => self.settings_network.is_some(),
             MainSection::BrowserTabs => self.settings_browser_tabs.is_some(),
@@ -778,6 +781,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -818,6 +822,7 @@ impl RootWindow {
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
             calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
+            shell: visible.then(|| self.settings_shell.clone()).flatten(),
             virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
             network: visible.then(|| self.settings_network.clone()).flatten(),
             browser_tabs: visible.then(|| self.settings_browser_tabs.clone()).flatten(),
@@ -968,6 +973,7 @@ pub(super) struct SettingsEditorPanel {
     pub screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+    pub shell: Option<Entity<settings_shell::ShellSettings>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
     pub virtual_desktop: Option<Entity<settings_virtual_network::Section>>,
     pub network: Option<Entity<settings_virtual_network::Section>>,
@@ -1088,6 +1094,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
             self.calculator.map(IntoElement::into_any_element),
+            self.shell.map(IntoElement::into_any_element),
             self.browser_tabs.map(IntoElement::into_any_element),
             self.radial.map(IntoElement::into_any_element),
             self.gestures.map(IntoElement::into_any_element),

@@ -560,3 +560,7 @@ Todo Clear Completed uses checked asynchronous confirmation. Markdown Studio sup
 ## G15/G12 Programmer Inspector and Note Graph
 
 Programmer Inspector supports checked result inspection and editing. Note Graph supports attached View and checked note navigation. Full inspector controls, independent hosts and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#programmer-inspector-and-note-graph)
+
+## G13/G06/G24 Shell presets and WezTerm settings
+
+Shell preset editing and WezTerm preferences use checked source and acknowledgement ownership. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#shell-presets-and-wezterm-settings)

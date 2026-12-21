@@ -84,6 +84,147 @@ pub fn update_shell_cmds(
     })
 }
 
+/// A typed view alongside the original JSON, including fields unknown to this
+/// version of the application.
+#[derive(Clone, Debug, Default)]
+pub struct ShellCmdSnapshot {
+    entries: Vec<ShellCmdEntry>,
+    raw: Vec<serde_json::Value>,
+}
+
+impl ShellCmdSnapshot {
+    pub fn entries(&self) -> &[ShellCmdEntry] {
+        &self.entries
+    }
+}
+
+pub fn load_shell_cmd_snapshot(path: &str) -> anyhow::Result<ShellCmdSnapshot> {
+    let raw: Vec<serde_json::Value> = match load_json(path)? {
+        LoadState::Missing | LoadState::Empty => Vec::new(),
+        LoadState::Loaded(raw) => raw,
+    };
+    let entries = raw
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<ShellCmdEntry>, _>>()?;
+    anyhow::ensure!(
+        raw.iter().all(serde_json::Value::is_object),
+        "Expected command objects"
+    );
+    Ok(ShellCmdSnapshot { entries, raw })
+}
+
+/// A reviewed row and its original ordering. Duplicate legacy entries can only
+/// be changed while the original list is still intact.
+#[derive(Clone, Debug)]
+pub struct ShellCmdBaseline {
+    snapshot: ShellCmdSnapshot,
+    index: usize,
+}
+
+impl ShellCmdBaseline {
+    pub fn new(snapshot: &ShellCmdSnapshot, index: usize) -> Option<Self> {
+        snapshot.entries.get(index)?;
+        Some(Self {
+            snapshot: snapshot.clone(),
+            index,
+        })
+    }
+
+    pub fn entry(&self) -> &ShellCmdEntry {
+        &self.snapshot.entries[self.index]
+    }
+
+    fn locate(&self, current: &ShellCmdSnapshot) -> anyhow::Result<usize> {
+        if current.raw == self.snapshot.raw {
+            return Ok(self.index);
+        }
+        let expected = &self.snapshot.raw[self.index];
+        let unique_index = |entries: &[serde_json::Value]| {
+            let mut matches = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| *entry == expected);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        };
+        anyhow::ensure!(
+            unique_index(&self.snapshot.raw).is_some(),
+            "The command list changed. Refresh and review the command again."
+        );
+        unique_index(&current.raw).ok_or_else(|| {
+            anyhow::anyhow!("The command changed or was removed. Refresh and review it again.")
+        })
+    }
+}
+
+/// Apply one reviewed editor operation against the latest persisted commands.
+/// An absent baseline adds a command. A missing replacement removes the row.
+pub fn apply_shell_cmd_edit(
+    path: &str,
+    baseline: Option<&ShellCmdBaseline>,
+    replacement: Option<ShellCmdEntry>,
+) -> anyhow::Result<ShellCmdSnapshot> {
+    apply_shell_cmd_edit_checked(path, baseline, replacement, || true)
+}
+
+/// Recheck the editor's operation authority while holding the transaction lock
+/// immediately before writing.
+pub fn apply_shell_cmd_edit_checked(
+    path: &str,
+    baseline: Option<&ShellCmdBaseline>,
+    replacement: Option<ShellCmdEntry>,
+    authorized: impl Fn() -> bool,
+) -> anyhow::Result<ShellCmdSnapshot> {
+    if let Some(entry) = &replacement {
+        anyhow::ensure!(
+            !entry.name.trim().is_empty() && !entry.args.trim().is_empty(),
+            "Both fields required"
+        );
+    }
+    let _transaction = shell_transaction_guard();
+    anyhow::ensure!(
+        authorized(),
+        "The shell command editor is no longer active."
+    );
+    let mut current = load_shell_cmd_snapshot(path)?;
+    match (baseline, replacement) {
+        (Some(baseline), Some(entry)) => {
+            let index = baseline.locate(&current)?;
+            if current.entries[index] == entry {
+                return Ok(current);
+            }
+            let updated = serde_json::to_value(&entry)?;
+            let fields = updated
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("Expected command object"))?;
+            current.raw[index]
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("Expected command object"))?
+                .extend(fields.clone());
+            current.entries[index] = entry;
+        }
+        (Some(baseline), None) => {
+            let index = baseline.locate(&current)?;
+            current.raw.remove(index);
+            current.entries.remove(index);
+        }
+        (None, Some(entry)) => {
+            current.raw.push(serde_json::to_value(&entry)?);
+            current.entries.push(entry);
+        }
+        (None, None) => anyhow::bail!("No command selected"),
+    }
+    anyhow::ensure!(
+        authorized(),
+        "The shell command editor is no longer active."
+    );
+    save_json_atomic(path, &current.raw)?;
+    SHELL_VERSION.fetch_add(1, Ordering::Release);
+    Ok(current)
+}
+
 fn update_shell_cmds_with_save(
     path: &str,
     mutate: impl FnOnce(&mut Vec<ShellCmdEntry>) -> anyhow::Result<bool>,
@@ -336,6 +477,113 @@ mod persistence_tests {
             autocomplete: true,
             keep_open: false,
         }
+    }
+
+    #[test]
+    fn reviewed_edits_preserve_unrelated_changes_and_flags() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        let original = ShellCmdEntry {
+            name: "旧 command".into(),
+            args: "echo café\nsecond line".into(),
+            autocomplete: false,
+            keep_open: true,
+        };
+        save_shell_cmds(path, &[original.clone()]).unwrap();
+        let baseline = ShellCmdBaseline::new(&load_shell_cmd_snapshot(path).unwrap(), 0).unwrap();
+        append_shell_cmd(path, "other", "echo other").unwrap();
+        let replacement = ShellCmdEntry {
+            name: "新 command".into(),
+            ..original.clone()
+        };
+        let version = shell_version();
+        let committed =
+            apply_shell_cmd_edit(path, Some(&baseline), Some(replacement.clone())).unwrap();
+        assert_eq!(shell_version(), version + 1);
+        assert_eq!(committed.entries()[0], replacement);
+        assert_eq!(committed.entries()[1], command("other"));
+        let bytes = std::fs::read(path).unwrap();
+        let version = shell_version();
+        assert!(apply_shell_cmd_edit(path, Some(&baseline), None).is_err());
+        assert!(apply_shell_cmd_edit(path, Some(&baseline), Some(original)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(shell_version(), version);
+    }
+
+    #[test]
+    fn reviewed_operations_handle_missing_malformed_and_ambiguous_rows() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        let row = command("duplicate");
+        assert!(load_shell_cmds(path).unwrap().is_empty());
+        apply_shell_cmd_edit(path, None, Some(row.clone())).unwrap();
+        apply_shell_cmd_edit(path, None, Some(row.clone())).unwrap();
+        let baseline = ShellCmdBaseline::new(&load_shell_cmd_snapshot(path).unwrap(), 0).unwrap();
+        append_shell_cmd(path, "other", "echo other").unwrap();
+        let version = shell_version();
+        assert!(apply_shell_cmd_edit(path, Some(&baseline), None).is_err());
+        assert_eq!(shell_version(), version);
+        let current = ShellCmdBaseline::new(&load_shell_cmd_snapshot(path).unwrap(), 1).unwrap();
+        let remaining = apply_shell_cmd_edit(path, Some(&current), None).unwrap();
+        assert_eq!(remaining.entries(), &[row, command("other")]);
+        std::fs::write(path, b"{ invalid").unwrap();
+        let version = shell_version();
+        assert!(apply_shell_cmd_edit(path, None, Some(command("new"))).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{ invalid");
+        assert_eq!(shell_version(), version);
+    }
+
+    #[test]
+    fn reviewed_operations_preserve_unknown_fields_and_reject_changed_raw_rows() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, r#"[{"name":"旧","args":"echo old","future":{"x":1}},{"name":"other","args":"echo other","extra":42}]"#).unwrap();
+        let snapshot = load_shell_cmd_snapshot(path).unwrap();
+        assert!(snapshot.entries()[0].autocomplete);
+        assert!(!snapshot.entries()[0].keep_open);
+        let baseline = ShellCmdBaseline::new(&snapshot, 0).unwrap();
+        let replacement = ShellCmdEntry {
+            args: "echo 新".into(),
+            ..baseline.entry().clone()
+        };
+        apply_shell_cmd_edit(path, Some(&baseline), Some(replacement)).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(raw[0]["future"]["x"], 1);
+        assert_eq!(raw[1]["extra"], 42);
+        assert!(raw[1].get("autocomplete").is_none());
+        let baseline = ShellCmdBaseline::new(&load_shell_cmd_snapshot(path).unwrap(), 0).unwrap();
+        raw[0]["future"]["x"] = 2.into();
+        std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert!(apply_shell_cmd_edit(path, Some(&baseline), None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn reviewed_operation_rechecks_authority_before_write() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        save_shell_cmds(path, &[command("saved")]).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let version = shell_version();
+        let calls = std::cell::Cell::new(0);
+        let result = apply_shell_cmd_edit_checked(path, None, Some(command("new")), || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(shell_version(), version);
     }
 
     #[test]

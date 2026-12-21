@@ -873,6 +873,28 @@ impl multi_launcher::plugin::Plugin for ClipboardModifyBare {
     fn commands(&self) -> Vec<Action> { multi_launcher::plugins::clipboard_modify::admitted_modify_commands() }
 }
 
+struct ShellBare;
+impl multi_launcher::plugin::Plugin for ShellBare {
+    fn name(&self) -> &str { "shell" }
+    fn description(&self) -> &str { "Edit saved shell commands" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["sh"] }
+    fn search(&self, query: &str) -> Vec<Action> {
+        if !query.trim().eq_ignore_ascii_case("sh") { return Vec::new(); }
+        multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::shell::ShellPlugin, query)
+            .into_iter().filter(|action| action.action == "shell:dialog").collect()
+    }
+    fn commands(&self) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::shell::ShellPlugin)
+            .into_iter().filter(|action| action.action == "query:sh").collect()
+    }
+}
+
+pub(super) fn shell_rows(query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Vec<Action> {
+    search_routed([&ShellBare as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
+        .into_iter().map(|(_, action)| action).collect()
+}
+
 struct TempfileBare;
 impl multi_launcher::plugin::Plugin for TempfileBare {
     fn name(&self) -> &str { "tempfile" }
@@ -1093,6 +1115,7 @@ pub(super) struct InstalledLauncherProviders {
     mouse_gestures: MouseGestureEdit,
     clipboard: ClipboardBare,
     snippets: SnippetsBare,
+    shell: ShellBare,
     tempfile: TempfileBare,
     clipboard_modify: ClipboardModifyBare,
     paste_sequences: PasteSequenceCatalogProvider,
@@ -1278,7 +1301,7 @@ impl InstalledLauncherProviders {
             // The remaining installed adapters route by explicit prefix.
             "notes" | "screenshot" | "pinboard" | "screen_draw" | "timer"
             | "calendar" | "todo" | "mouse_gestures" | "clipboard"
-            | "snippets" | "tempfile" | "browser_tabs" | "sysinfo" | "processes"
+            | "snippets" | "shell" | "tempfile" | "browser_tabs" | "sysinfo" | "processes"
             | "network" | "clipboard_modify" | "paste_sequence" | "file_search"
             | "mkmacro" | "macros" | "diff" | "random" | "windows"
             | "recording" | "image_compare" | "brightness" | "volume"
@@ -1541,6 +1564,7 @@ impl InstalledLauncherProviders {
             mouse_gestures: MouseGestureEdit,
             clipboard: ClipboardBare,
             snippets: SnippetsBare::default(),
+            shell: ShellBare,
             tempfile: TempfileBare,
             clipboard_modify: ClipboardModifyBare {
                 catalog: multi_launcher::clipboard_modify::runtime::shared_default_catalog(),
@@ -1682,6 +1706,7 @@ impl InstalledLauncherProviders {
             Some(&self.mouse_gestures as &dyn multi_launcher::plugin::Plugin),
             Some(&self.clipboard as &dyn multi_launcher::plugin::Plugin),
             Some(&self.snippets as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.shell as &dyn multi_launcher::plugin::Plugin),
             Some(&self.tempfile as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::recycle::RecyclePlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.browser_tabs as &dyn multi_launcher::plugin::Plugin),
@@ -2626,6 +2651,27 @@ mod tests {
         let commands = provider.cached_commands(Some(&enabled));
         assert!(commands.contains(&multi_launcher::plugins::missing::command_action()));
         assert!(!provider.cached_commands(Some(&HashSet::new())).contains(&multi_launcher::plugins::missing::command_action()));
+    }
+
+    #[test]
+    fn shell_bare_provider_admits_only_stock_dialog_with_search_capability() {
+        use multi_launcher::plugin::Plugin;
+        let enabled = HashSet::from(["shell".to_owned()]);
+        for query in ["sh", " SH "] {
+            let rows = super::shell_rows(query, Some(&enabled), None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "shell:dialog");
+            assert_eq!(rows, multi_launcher::plugins::shell::ShellPlugin.search(query));
+        }
+        for query in ["sh echo hello", "sh add name echo", "sh rm name", "shfoo"] {
+            assert!(super::shell_rows(query, Some(&enabled), None).is_empty());
+        }
+        assert!(super::shell_rows("sh", Some(&HashSet::new()), None).is_empty());
+        let no_search = HashMap::from([("shell".to_owned(), Vec::new())]);
+        assert!(super::shell_rows("sh", Some(&enabled), Some(&no_search)).is_empty());
+        let commands = super::ShellBare.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].action, "query:sh");
     }
 
     #[test]

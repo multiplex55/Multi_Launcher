@@ -6051,3 +6051,13 @@ Run 17ca13cc-ec1d-469e-9f05-a2267995644b passed 199/199, 11688 skipped. Build 31
 Inspector Tools and integer-result Inspect Bits share width, toggles, NOT, shift, rotate and format. Dirty candidates persist locally until explicit refresh. Copy and insert check source mutation, caret, fold, focus, recovery and undo. Typed entry, arbitrary counts, annotations, field operations and full independent host and preferences remain pending.
 
 Note Graph preserves typed raw/JSON query and guidance order. Attached View shares engine, canvas, search, selection, pin, pan and zoom, global/local depth, tags and Details. Open checks exact current note version and mount. Close is deferred and exact. Settings are scoped. Full tuning controls, independent popout, native, visual and formal acceptance remain pending.
+
+## Shell presets and WezTerm settings
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(shell_commands) | test(plugins::shell) | test(shell_preferences) | test(settings_shell) | test(shell_wezterm) | test(shell_acknowledgement) | test(shell_live_apply) | test(settings_navigation) | test(scoped_preferences)'`
+
+Run 84d7ea73-6616-4e4e-8192-cc87296085ea passed 104/104, 11797 skipped. Build 15m43s, tests 7.422s, exit 0. Log gpui-shell-preset-settings-verification.log. Review corrections cleared.
+
+Bare sh opens the exact provider modal for browse, Add, Edit and confirmed Remove. Flags, Unicode originals and unknown fields are preserved. Reviewed rows check prewrite authority under the existing lock, with exact render revision, draft and mutation lease. Pending implicit dismissal is disabled. Local cancel and close retire stale effects. Failed async saves retain drafts and refresh version. Shell execution is unchanged.
+
+WezTerm uses canonical exact navigation and typed sparse settings preserving unrelated JSON. Live preferences update only after exact acknowledgement and session checks. Failure retains draft, with restart, close and host gates. Native, visual and formal acceptance remain pending.
