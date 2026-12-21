@@ -588,3 +588,7 @@ Data Backup uses serialized acknowledgement and refresh. Data Folder and Virtual
 ## Process Kill and System Search
 
 Stock process and system actions use checked one-shot effect ownership. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#process-kill-and-system-search)
+
+## G12/G15 Note Graph pointer ownership and Programmer Inspector
+
+Note Graph supports guarded window-level dragging. Programmer Inspector adds checked variable bit operations, casts and field ranges. Native visual, focus and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)

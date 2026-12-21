@@ -17,3 +17,5 @@ Select `calc_pad_is_an_exact_opener_and_inline_calculator_behavior_is_preserved`
 [The stock two-line Windows capture](../evidence/visual/calculation-pad/README.md) records the Source and Results layout and exact values.
 
 Inline Compare supports typed inputs and result references with frozen shared context and guarded output. Bit and format companions remain pending. [Verification](../VALIDATION_LOG.md#downloads-handoff-and-calculation-comparison)
+
+Programmer Inspector adds checked variable shifts, rotates, casts and annotated field ranges. [Verification](../VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)

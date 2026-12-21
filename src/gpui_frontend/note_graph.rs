@@ -118,6 +118,12 @@ impl Default for Camera {
     }
 }
 impl Camera {
+    fn world_at(&self, screen: [f32; 2]) -> [f32; 2] {
+        [(screen[0] - self.pan[0]) / self.zoom, (screen[1] - self.pan[1]) / self.zoom]
+    }
+    fn screen_at(&self, world: [f32; 2]) -> [f32; 2] {
+        [self.pan[0] + world[0] * self.zoom, self.pan[1] + world[1] * self.zoom]
+    }
     fn zoom_at(&mut self, factor: f32, anchor: [f32; 2]) {
         let zoom = (self.zoom * factor).clamp(0.2, 4.);
         for (i, a) in anchor.into_iter().enumerate() {
@@ -128,6 +134,46 @@ impl Camera {
     fn center(&mut self, world: [f32; 2]) {
         self.pan = [-world[0] * self.zoom, -world[1] * self.zoom];
     }
+}
+
+#[derive(Clone, Debug)]
+enum GraphDrag {
+    Pan { previous: [f32; 2] },
+    Node { id: String, offset: [f32; 2], start: [f32; 2], moved: bool },
+}
+
+impl GraphDrag {
+    fn click_target(self, current: bool, inside: bool) -> Option<String> {
+        match self {
+            Self::Node { id, moved: false, .. } if current && inside => Some(id),
+            _ => None,
+        }
+    }
+}
+
+fn drag_allowed(button: Option<MouseButton>, current: bool) -> bool {
+    button == Some(MouseButton::Left) && current
+}
+
+fn pin_dragged_node(node: &mut multi_launcher::graph::note_graph::NodePhysics, position: [f32; 2]) {
+    node.position = position;
+    node.pinned = true;
+    node.velocity = [0., 0.];
+}
+
+fn centered_pointer(position: gpui::Point<Pixels>, rect: gpui::Bounds<Pixels>) -> [f32; 2] {
+    let p = screen_point(position - rect.origin);
+    [p[0] - rect.size.width.as_f32() / 2., p[1] - rect.size.height.as_f32() / 2.]
+}
+
+fn node_drag(camera: Camera, id: String, position: [f32; 2], pointer: [f32; 2]) -> GraphDrag {
+    let world = camera.world_at(pointer);
+    GraphDrag::Node { id, offset: [position[0] - world[0], position[1] - world[1]], start: pointer, moved: false }
+}
+
+fn dragged_position(camera: Camera, pointer: [f32; 2], offset: [f32; 2]) -> [f32; 2] {
+    let world = camera.world_at(pointer);
+    [world[0] + offset[0], world[1] + offset[1]]
 }
 
 pub(super) struct View {
@@ -149,7 +195,8 @@ pub(super) struct View {
     paused: bool,
     details: bool,
     camera: Camera,
-    drag: Option<[f32; 2]>,
+    drag: Option<GraphDrag>,
+    drag_watch: Option<(Rc<()>, gpui::Subscription)>,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     search: Entity<InputState>,
     include: Entity<InputState>,
@@ -267,6 +314,7 @@ impl View {
             details: true,
             camera: Camera::default(),
             drag: None,
+            drag_watch: None,
             bounds: Rc::new(Cell::new(None)),
             search: cx.new(|cx| InputState::new(window, cx)),
             include: cx.new(|cx| InputState::new(window, cx)),
@@ -283,7 +331,55 @@ impl View {
     pub(super) fn shutdown(&mut self) {
         self.open = false;
         self.owner.retire();
+        self.cancel_drag();
+    }
+    fn cancel_drag(&mut self) {
         self.drag = None;
+        self.drag_watch = None;
+    }
+    fn drag_current(&self, window: &Window) -> bool {
+        self.current(&self.mount) && window.is_window_active() && !window.has_active_prompt()
+    }
+    fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.drag.is_none() { return; }
+        if !drag_allowed(event.pressed_button, self.drag_current(window)) {
+            self.cancel_drag();
+            cx.notify();
+            return;
+        }
+        match self.drag.take() {
+            Some(GraphDrag::Pan { previous }) => {
+                let now = screen_point(event.position);
+                self.camera.pan[0] += now[0] - previous[0];
+                self.camera.pan[1] += now[1] - previous[1];
+                self.drag = Some(GraphDrag::Pan { previous: now });
+            }
+            Some(GraphDrag::Node { id, offset, start, mut moved }) => {
+                let Some(rect) = self.bounds.get() else { self.cancel_drag(); return; };
+                let pointer = centered_pointer(event.position, rect);
+                moved |= (pointer[0] - start[0]).hypot(pointer[1] - start[1]) > 0.5;
+                if let Some(node) = self.engine.layout.nodes.get_mut(&id) {
+                    if moved {
+                        pin_dragged_node(node, dragged_position(self.camera, pointer, offset));
+                    }
+                    self.drag = Some(GraphDrag::Node { id, offset, start, moved });
+                }
+            }
+            None => return,
+        }
+        cx.notify();
+    }
+    fn finish_drag(&mut self, position: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if self.drag.is_none() { return; }
+        let current = self.drag_current(window);
+        let inside = self.bounds.get().is_some_and(|rect| rect.contains(&position));
+        let drag = self.drag.take();
+        self.drag_watch = None;
+        if let Some(id) = drag.and_then(|drag| drag.click_target(current, inside))
+            && self.engine.layout.nodes.contains_key(&id) {
+            self.choose(id, false, cx);
+        }
+        cx.notify();
     }
     fn refresh(&mut self) {
         let version = note::note_version();
@@ -326,6 +422,7 @@ impl View {
             ..Default::default()
         };
         if self.engine.rebuild_if_needed(&notes, version, &filter) {
+            self.cancel_drag();
             self.settle_frames = 120;
         }
         if self.pending_center {
@@ -591,10 +688,32 @@ impl Render for View {
         let selected = self.selected.clone();
         let labels =
             self.settings.show_labels && self.camera.zoom >= self.settings.label_zoom_threshold;
+        let drag_view = cx.weak_entity();
         let canvas = gpui::canvas(
             |_, _, _| (),
             move |rect, _, window, app| {
                 paint_bounds.set(Some(rect));
+                // Window listeners continue receiving events outside the canvas hitbox.
+                let view = drag_view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let _ = view.update(cx, |view, cx| view.move_drag(event, window, cx));
+                    }
+                });
+                let view = drag_view.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = view.update(cx, |view, cx| view.finish_drag(event.position, window, cx));
+                    }
+                });
+                let view = drag_view.clone();
+                window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let _ = view.update(cx, |view, cx| {
+                            if view.drag.is_some() { view.cancel_drag(); cx.notify(); }
+                        });
+                    }
+                });
                 let offset = [
                     rect.size.width.as_f32() / 2.,
                     rect.size.height.as_f32() / 2.,
@@ -617,56 +736,48 @@ impl Render for View {
         .h_full();
         let hit_nodes = primitives.clone();
         let down_bounds = bounds.clone();
-        let mut graph = div()
+        let graph = div()
             .id("note-graph-canvas")
             .w_full()
             .h(px(360.))
             .child(canvas)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if !view.drag_current(window) { view.cancel_drag(); return; }
+                    view.cancel_drag();
                     let Some(rect) = down_bounds.get() else {
                         return;
                     };
-                    let p = screen_point(event.position - rect.origin);
-                    let p = [
-                        p[0] - rect.size.width.as_f32() / 2.,
-                        p[1] - rect.size.height.as_f32() / 2.,
-                    ];
+                    let p = centered_pointer(event.position, rect);
                     let hit = hit_nodes
                         .nodes
                         .iter()
                         .filter_map(|n| {
-                            let d = (n.screen[0] - p[0]).hypot(n.screen[1] - p[1]);
-                            (d <= 12.).then_some((d, n.id.clone()))
+                            let position = view.engine.layout.nodes.get(&n.id)?.position;
+                            let screen = view.camera.screen_at(position);
+                            let d = (screen[0] - p[0]).hypot(screen[1] - p[1]);
+                            (d <= 12.).then_some((d, n.id.clone(), position))
                         })
                         .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((_, id)) = hit {
-                        view.choose(id, false, cx);
+                    if let Some((_, id, position)) = hit {
+                        view.drag = Some(node_drag(view.camera, id, position, p));
                     } else {
                         view.selected = None;
-                        view.drag = Some(screen_point(event.position));
-                        cx.notify();
+                        view.drag = Some(GraphDrag::Pan { previous: screen_point(event.position) });
                     }
-                }),
-            );
-        graph = graph
-            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    view.drag = None;
-                    return;
-                }
-                if let Some(previous) = view.drag {
-                    let now = screen_point(event.position);
-                    view.camera.pan[0] += now[0] - previous[0];
-                    view.camera.pan[1] += now[1] - previous[1];
-                    view.drag = Some(now);
+                    let token = Rc::new(());
+                    let watch_token = token.clone();
+                    let activation = cx.observe_window_activation(window, move |view, window, cx| {
+                        if !window.is_window_active() && view.drag_watch.as_ref()
+                            .is_some_and(|(current, _)| Rc::ptr_eq(current, &watch_token)) {
+                            view.cancel_drag();
+                            cx.notify();
+                        }
+                    });
+                    view.drag_watch = Some((token, activation));
                     cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _, _, _| view.drag = None),
+                }),
             );
         let mut panel =
             div()
@@ -710,6 +821,7 @@ impl Render for View {
                         )
                         .child(Button::new("graph-reset").label("Reset layout").on_click(
                             cx.listener(|v, _, _, cx| {
+                                v.cancel_drag();
                                 for node in v.engine.layout.nodes.values_mut() {
                                     node.velocity = [0., 0.];
                                     node.pinned = false;
@@ -1002,6 +1114,40 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn drag_pins_shared_physics_and_click_requires_a_current_unmoved_node() {
+        let mut node = multi_launcher::graph::note_graph::NodePhysics { position: [1., 2.], velocity: [3., 4.], pinned: false };
+        pin_dragged_node(&mut node, [8., 9.]);
+        assert_eq!(node.position, [8., 9.]);
+        assert_eq!(node.velocity, [0., 0.]);
+        assert!(node.pinned);
+        let drag = node_drag(Camera::default(), "node".into(), [0., 0.], [0., 0.]);
+        assert_eq!(drag.clone().click_target(true, true).as_deref(), Some("node"));
+        assert!(drag.clone().click_target(false, true).is_none());
+        assert!(drag.clone().click_target(true, false).is_none());
+        let GraphDrag::Node { id, offset, start, .. } = drag else { unreachable!() };
+        assert!(GraphDrag::Node { id, offset, start, moved: true }.click_target(true, true).is_none());
+        assert!(GraphDrag::Pan { previous: [0., 0.] }.click_target(true, true).is_none());
+        assert!(drag_allowed(Some(MouseButton::Left), true));
+        assert!(!drag_allowed(None, true));
+        assert!(!drag_allowed(Some(MouseButton::Left), false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn node_drag_preserves_pointer_offset_in_world_space() {
+        let camera = Camera { pan: [20., -10.], zoom: 2. };
+        let position = [10., 15.];
+        let pointer = [37., 16.];
+        let GraphDrag::Node { offset, moved, .. } = node_drag(camera, "node".into(), position, pointer)
+            else { panic!("expected node drag") };
+        assert!(!moved);
+        assert_eq!(dragged_position(camera, pointer, offset), position);
+        assert_eq!(dragged_position(camera, [57., 6.], offset), [20., 10.]);
+        let moved_camera = Camera { pan: [-5., 8.], zoom: 4. };
+        let screen = moved_camera.screen_at(position);
+        assert_eq!(moved_camera.world_at(screen), position);
+    }
     #[::core::prelude::v1::test]
     fn open_click_rejects_changed_selection_or_mount() {
         assert!(selection_current(true, Some("alpha"), Some(4), "alpha", 4));

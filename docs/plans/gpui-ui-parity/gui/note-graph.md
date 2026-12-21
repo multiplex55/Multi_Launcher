@@ -12,3 +12,5 @@ G12 owns `note-graph`. The Notes plugin accepts `note graph` or `notes graph` wi
 Select `note_graph_returns_dialog_action`, `note_graph_tag_prefilter_parses_hash_and_at`, `note_graph_dialog_action_opens_dialog`, `open_with_args_queues_prefilter_and_root_mode`, `search_ranks_slug_and_alias_matches`, `local_scope_depth_traversal_limits_nodes`, `long_details_scroll_keeps_actions_reachable_and_state_stable` and `settings_deserialize_backward_compatible_for_note_graph_fields`. `G12-EGUI-GRAPH-ASSETS` covers actual tag/root prefill, two-node Details navigation and opening the exact linked note with unchanged sources. Canvas gestures, other options and GPUI remain pending.
 
 Attached View shares graph state and checks exact current note navigation. Full tuning and independent popout remain pending. [Verification](../VALIDATION_LOG.md#programmer-inspector-and-note-graph)
+
+Capture-phase window listeners support guarded outside-canvas drag and cancel on exit, deactivation or rebuild. [Verification](../VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)

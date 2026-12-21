@@ -6117,3 +6117,13 @@ Explicit backup serializes snapshot acknowledgement and refresh. Data Folder che
 Run 5d2e13ce-6b5d-4c4e-a388-6a9d351f8a97 passed 75/75, 11873 skipped. Build 7m08s, tests 4.399s, exit 0. Log gpui-process-system-search-verification-test-attr.log. Fully qualifying the core test marker corrected recursive attribute expansion.
 
 Stock ps, psk and pss rows use same-handle birth validation and termination with RAII and no PID fallback. System sys shutdown, reboot, lock and logoff use guarded one-shot effects. Source, membership, modal, visibility and epoch checks preserve stock completion. Stock confirmation excludes these actions. Tests use fake effects. Native and formal acceptance remain pending.
+
+## Note Graph pointer ownership and Programmer Inspector
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(note_graph) | test(calculation_pad_inspector) | test(calculation_pad::inspector)'`
+
+Run c49d447b-fd4a-49d5-821c-bf4f1e66d28e passed 35/35, 11917 skipped. Build 1m53s, tests 2.043s, exit 0. Log gpui-note-graph-inspector-verification-range-fix.log. GPUI core test attribute and explicit range closure Result corrections preceded the pass.
+
+Note Graph capture-phase window listeners check current mount, active state and left button. Outside-canvas dragging uses inverse camera and offset, pins velocity to zero, and supports click selection and release. Window exit, deactivation and rebuild cancel ownership.
+
+Inspector supports variable shifts and rotates, checked casts and explicit reinterpretation, field mask and extract, and checked half-open annotated ranges. Local drafts and errors remain available. Stale insert and undo are guarded. Native visual, focus and formal acceptance remain pending.

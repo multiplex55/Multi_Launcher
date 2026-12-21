@@ -10,23 +10,61 @@ pub(super) struct Panel {
     line: Option<LineId>,
     epoch: u64,
     error: Option<String>,
+    inputs: Option<[Entity<InputState>; 4]>,
+    target_mode: Option<IntegerMode>,
 }
 
 #[derive(Clone, Copy)]
 enum Operation {
     Toggle(u32),
     Mode(IntegerMode),
+    Reinterpret,
+    ShiftLeft(i128),
+    ShiftRight(i128),
+    RotateLeftBy(i128),
+    RotateRightBy(i128),
+    Mask(u32, u32),
+    Extract(u32, u32),
     Not,
-    Left,
-    Right,
-    RotateLeft,
-    RotateRight,
     Refresh,
     Prefix,
     Pad,
 }
 
+#[derive(Clone, Copy)]
+enum DraftAction { Left, Right, RotateLeft, RotateRight, Mask, Extract, Annotate }
+
+fn draft_operation(action: DraftAction, fields: &[String; 4]) -> Result<Option<Operation>, String> {
+    let count = || fields[0].trim().parse::<i128>().map_err(|_| "Enter a valid shift or rotate count.".to_owned());
+    let range = || -> Result<(u32, u32), String> {
+        let start = fields[1].trim().parse::<u32>().map_err(|_| "Enter a valid bit range.".to_owned())?;
+        let end = fields[2].trim().parse::<u32>().map_err(|_| "Enter a valid bit range.".to_owned())?;
+        if start >= end || end > 128 { return Err("Enter a valid bit range.".into()); }
+        Ok((start, end - start))
+    };
+    Ok(Some(match action {
+        DraftAction::Left => Operation::ShiftLeft(count()?),
+        DraftAction::Right => Operation::ShiftRight(count()?),
+        DraftAction::RotateLeft => Operation::RotateLeftBy(count()?),
+        DraftAction::RotateRight => Operation::RotateRightBy(count()?),
+        DraftAction::Mask => { let (start, count) = range()?; Operation::Mask(start, count) }
+        DraftAction::Extract => { let (start, count) = range()?; Operation::Extract(start, count) }
+        DraftAction::Annotate => { range()?; return Ok(None); }
+    }))
+}
+
 impl Panel {
+    fn apply_draft(&mut self, action: DraftAction, fields: [String; 4]) {
+        match draft_operation(action, &fields) {
+            Err(error) => self.error = Some(error),
+            Ok(Some(operation)) => self.operate(operation),
+            Ok(None) => {
+                let start = fields[1].trim().parse::<u32>().unwrap();
+                let end = fields[2].trim().parse::<u32>().unwrap();
+                self.error = self.model.set_annotation(start..end, fields[3].clone()).err().map(|error| format!("{error:?}"));
+            }
+        }
+    }
     fn observe(&mut self, session: Option<&CalculationPadSession>) {
         let candidate = self.line.and_then(|line| session?.inspector_source(line));
         self.model.observe(candidate);
@@ -46,18 +84,29 @@ impl Panel {
         let result = match operation {
             Operation::Toggle(bit) => self.model.toggle_bit(bit),
             Operation::Mode(mode) => {
-                self.model.reinterpret_bits(mode);
+                let result = self.model.checked_cast(mode);
+                self.target_mode = result.is_err().then_some(mode);
+                result
+            }
+            Operation::Reinterpret => {
+                if let Some(mode) = self.target_mode.take() { self.model.reinterpret_bits(mode); }
                 Ok(())
             }
+            Operation::ShiftLeft(count) => self.model.shift_left(count),
+            Operation::ShiftRight(count) => self.model.shift_right(count),
+            Operation::RotateLeftBy(count) => self.model.rotate_left(count),
+            Operation::RotateRightBy(count) => self.model.rotate_right(count),
+            Operation::Mask(start, count) => self.model.field_mask(start, count),
+            Operation::Extract(start, count) => self.model.extract_bits(start, count),
             Operation::Not => {
                 self.model.bit_not();
                 Ok(())
             }
-            Operation::Left => self.model.shift_left(1),
-            Operation::Right => self.model.shift_right(1),
-            Operation::RotateLeft => self.model.rotate_left(1),
-            Operation::RotateRight => self.model.rotate_right(1),
-            Operation::Refresh => self.model.refresh(),
+            Operation::Refresh => {
+                let result = self.model.refresh();
+                if result.is_ok() { self.target_mode = None; }
+                result
+            }
             Operation::Prefix | Operation::Pad => {
                 let mut options = self.model.format_options();
                 if matches!(operation, Operation::Prefix) {
@@ -94,6 +143,11 @@ impl CalculationPadView {
         self.inspector.line = line;
         self.inspector.observe(self.session.as_ref());
         self.inspector.open = true;
+        if self.inspector.inputs.is_none() {
+            self.inspector.inputs = Some(std::array::from_fn(|index| cx.new(|cx| {
+                InputState::new(window, cx).default_value(["1", "0", "1", ""][index].to_owned())
+            })));
+        }
         self.inspector.epoch = self.inspector.epoch.wrapping_add(1);
         self.inspector.error = None;
         self.revoke_copy();
@@ -194,10 +248,7 @@ impl CalculationPadView {
         }
         let mut operations = vec![
             ("NOT".to_owned(), Operation::Not),
-            ("Shift left".into(), Operation::Left),
-            ("Shift right".into(), Operation::Right),
-            ("Rotate left".into(), Operation::RotateLeft),
-            ("Rotate right".into(), Operation::RotateRight),
+            ("Reinterpret bits".into(), Operation::Reinterpret),
             ("Prefix".into(), Operation::Prefix),
             ("Pad".into(), Operation::Pad),
         ];
@@ -248,6 +299,48 @@ impl CalculationPadView {
             );
         }
         body = body.child(controls);
+        if let Some(mode) = panel.target_mode {
+            body = body.child(Label::new(format!("Pending target: {}. Use Reinterpret bits to apply the bit pattern.", mode.type_name())));
+        }
+        if let Some(inputs) = &panel.inputs {
+            for (index, label) in ["Shift or rotate count", "Range start", "Range end (exclusive)", "Label"].into_iter().enumerate() {
+                body = body.child(div().flex().items_center().gap_2()
+                    .child(Label::new(label))
+                    .child(Input::new(&inputs[index]).small().aria_label(label)));
+            }
+            let mut actions = div().flex().flex_wrap().gap_1();
+            for (index, (label, action)) in [
+                ("Shift left", DraftAction::Left), ("Shift right", DraftAction::Right),
+                ("Rotate left", DraftAction::RotateLeft), ("Rotate right", DraftAction::RotateRight),
+                ("Field mask", DraftAction::Mask), ("Extract bits", DraftAction::Extract),
+                ("Add or update label", DraftAction::Annotate),
+            ].into_iter().enumerate() {
+                actions = actions.child(Button::new(("inspector-draft-action", index)).label(label).small()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                        let Some(inputs) = &view.inspector.inputs else { return; };
+                        let fields = std::array::from_fn(|i| inputs[i].read(cx).value().to_string());
+                        view.inspector.observe(view.session.as_ref());
+                        view.inspector.apply_draft(action, fields);
+                        view.revoke_copy();
+                        cx.notify();
+                    })));
+            }
+            body = body.child(actions);
+        }
+        for annotation in panel.model.annotations() {
+            let range = annotation.range.clone();
+            let label = format!("[{}, {}) {}{}", range.start, range.end, annotation.label,
+                if panel.model.annotation_is_valid(annotation) { "" } else { " (outside width)" });
+            body = body.child(div().flex().items_center().gap_2().child(Label::new(label))
+                .child(Button::new(format!("inspector-remove-label-{}-{}", range.start, range.end)).label("Remove").small()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                        view.inspector.model.remove_annotation(range.clone());
+                        view.revoke_copy();
+                        cx.notify();
+                    }))));
+        }
         if let Some(error) = &panel.error {
             body = body.child(Label::new(error.clone()));
         }
@@ -297,6 +390,48 @@ impl CalculationPadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn advanced_drafts_validate_before_changing_working_value() {
+        let mut panel = Panel::default();
+        let before = panel.model.value();
+        let fields = |count: &str, start: &str, end: &str, label: &str|
+            [count.into(), start.into(), end.into(), label.into()];
+        panel.apply_draft(DraftAction::Left, fields("invalid", "0", "1", ""));
+        assert_eq!(panel.model.value(), before);
+        assert!(panel.error.is_some());
+        panel.apply_draft(DraftAction::Mask, fields("1", "4", "2", ""));
+        assert_eq!(panel.model.value(), before);
+        panel.apply_draft(DraftAction::Annotate, fields("1", "0", "1", "first"));
+        assert_eq!(panel.model.annotations().len(), 1);
+        panel.apply_draft(DraftAction::Annotate, fields("1", "0", "1", "updated"));
+        assert_eq!(panel.model.annotations().len(), 1);
+        assert_eq!(panel.model.annotations()[0].label, "updated");
+        panel.apply_draft(DraftAction::Annotate, fields("1", "0", "2", "overlap"));
+        assert_eq!(panel.model.annotations().len(), 2);
+        panel.apply_draft(DraftAction::Annotate, fields("1", "1", "129", "bad"));
+        assert_eq!(panel.model.annotations().len(), 2);
+        assert!(panel.error.is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_cast_failure_preserves_value_until_explicit_reinterpretation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("u16(511)").unwrap();
+        session.evaluation();
+        let mut panel = Panel::default();
+        panel.line = session.line_id(0);
+        panel.observe(Some(&session));
+        let before = panel.model.value();
+        panel.operate(Operation::Mode(IntegerMode::unsigned(IntegerWidth::Bits8)));
+        assert_eq!(panel.model.value(), before);
+        assert!(panel.error.is_some());
+        panel.operate(Operation::Reinterpret);
+        assert_eq!(panel.model.value().bit_pattern(), 255);
+        assert_eq!(panel.model.value().mode(), IntegerMode::unsigned(IntegerWidth::Bits8));
+    }
 
     #[::core::prelude::v1::test]
     fn inspector_keeps_local_bits_until_explicit_refresh() {
