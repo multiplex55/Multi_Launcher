@@ -1629,6 +1629,7 @@ fn hotkey_directory_source_snapshots(
         runtime_related_bindings: inputs.applied_shared_route.map_or(&[], |evidence| evidence.related.as_slice()),
         playback_bindings: &[],
         playback_generation: None,
+        runtime_receipts: None,
         runtime_generation: inputs.runtime_generation,
         sequence_runtime_acknowledged: inputs.sequence_runtime_acknowledged,
         route_pending: inputs.route_pending,

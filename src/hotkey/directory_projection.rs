@@ -58,7 +58,21 @@ pub struct DirectoryProjectionInputs<'a> {
     pub route_pending: bool,
     pub source_publication_revision: u64,
     pub macro_reservations: &'a [(String, String)],
+    pub runtime_receipts: Option<&'a DirectoryRuntimeReceipts<'a>>,
 }
+
+/// Additional owner-confirmed routes. The legacy publisher can omit this
+/// evidence and retain its existing projection.
+#[derive(Default)]
+pub struct DirectoryRuntimeReceipts<'a> {
+    pub screen_draw: &'a [AppliedRouteReceipt],
+    pub radial_generation: Option<u64>,
+    pub radial_items: &'a [crate::radial::item_input::ItemInputBinding],
+    pub radial_direct: &'a [RelatedBinding],
+    pub macros: &'a [crate::mkmacro::hotkeys::MacroHotkeyReceipt],
+}
+
+use crate::hotkey::directory::AppliedRouteReceipt;
 
 fn directory_source_snapshot(
     source: crate::hotkey::directory::Source,
@@ -96,6 +110,7 @@ pub fn project_directory_sources(
         playback_bindings,
         playback_generation,
         macro_reservations,
+        runtime_receipts,
         runtime_generation,
         sequence_runtime_acknowledged,
         route_pending,
@@ -441,6 +456,44 @@ pub fn project_directory_sources(
             }
         }
     }
+    if let Some(runtime) = runtime_receipts {
+        use crate::screen_draw::{ScreenDrawGlobalRoutes, ScreenDrawGlobalRoute, ScreenDrawRouteState};
+        let routes = ScreenDrawGlobalRoutes::from_settings(settings);
+        screen_draw_receipts.clear();
+        for candidate in &mut screen_draw_candidates {
+            let Some(route) = ScreenDrawGlobalRoute::ALL.into_iter()
+                .find(|route| route.id() == candidate.id.as_str()) else { continue; };
+            match routes.state(route) {
+                ScreenDrawRouteState::Configured(hotkey) => {
+                    let matching = runtime.screen_draw.iter().filter(|receipt|
+                        receipt.id == candidate.id && receipt.source_revision == candidate.source_revision
+                        && parse_hotkey(&receipt.chord) == Some(hotkey)
+                        && candidate.chord.as_deref().and_then(parse_hotkey) == Some(hotkey)
+                    ).collect::<Vec<_>>();
+                    if matching.len() == 1 {
+                        candidate.state = CandidateState::Configured;
+                        candidate.reason = None;
+                        candidate.expected_runtime_generation = Some(matching[0].generation);
+                        screen_draw_receipts.push(matching[0].clone());
+                    } else {
+                        candidate.reason = Some(Reason::RouteNotAcknowledged);
+                    }
+                }
+                ScreenDrawRouteState::Conflict(_) => {
+                    candidate.state = CandidateState::Conflict;
+                    candidate.reason = Some(Reason::ConflictsWithConfiguredRoute);
+                }
+                ScreenDrawRouteState::Invalid => {
+                    candidate.state = CandidateState::Invalid;
+                    candidate.reason = Some(Reason::InvalidChord);
+                }
+                ScreenDrawRouteState::Disabled => {
+                    candidate.state = CandidateState::Disabled;
+                    candidate.reason = None;
+                }
+            }
+        }
+    }
     let screen_draw_source = directory_source_snapshot(
         Source::ScreenDraw,
         source_publication_revision,
@@ -726,19 +779,24 @@ pub fn project_directory_sources(
                 }),
             )
         };
-        let exact_related = !local_scope
-            && related_acknowledged.iter().any(|binding| {
+        let direct = runtime_receipts.map_or(related_acknowledged, |runtime| runtime.radial_direct);
+        let exact_related = !local_scope && settings.radial.enabled
+            && direct.iter().filter(|binding| {
                 binding.action
                     == RelatedAction::DirectMenu {
                         trigger_id: trigger.id.as_str().to_owned(),
                         menu_id: trigger.menu_id.clone(),
                     }
                     && parse_hotkey(&chord) == Some(binding.hotkey)
-            });
+            }).count() == 1;
         if exact_related && !route_pending {
             state = CandidateState::Configured;
             reason = None;
-            radial_receipts.push(receipt(&id, &chord, radial_document.revision.0));
+            let mut applied = receipt(&id, &chord, radial_document.revision.0);
+            if let Some(generation) = runtime_receipts.and_then(|runtime| runtime.radial_generation) {
+                applied.generation = generation;
+            }
+            radial_receipts.push(applied);
         }
         let scope = if local_scope {
             Scope::MenuLocal(trigger.menu_id.as_str().to_owned())
@@ -754,7 +812,8 @@ pub fn project_directory_sources(
             route: RouteKind::Radial,
             scope,
             source_revision: radial_document.revision.0,
-            expected_runtime_generation: Some(runtime_generation),
+            expected_runtime_generation: runtime_receipts.and_then(|runtime| runtime.radial_generation)
+                .or(Some(runtime_generation)),
             state,
             reason,
             edit: Some(EditDestination::RadialTrigger {
@@ -768,7 +827,7 @@ pub fn project_directory_sources(
             for shortcut in &cell.shortcuts {
                 let chord = shortcut.chord.trim().to_owned();
                 let local_scope = shortcut.scope == crate::radial::model::TriggerScope::MenuLocal;
-                let (state, reason) = if !settings.radial.enabled
+                let (mut state, mut reason) = if !settings.radial.enabled
                     || (shortcut.scope == crate::radial::model::TriggerScope::Global
                         && !settings.radial.global_item_inputs)
                 {
@@ -785,8 +844,32 @@ pub fn project_directory_sources(
                 } else {
                     (CandidateState::Unknown, Some(Reason::RouteNotAcknowledged))
                 };
+                let installed = runtime_receipts.is_some_and(|runtime| {
+                    let matches = |binding: &&crate::radial::item_input::ItemInputBinding| {
+                        binding.menu_id == menu.id && binding.cell_id == cell.id
+                            && binding.gesture == shortcut.gesture && binding.scope == shortcut.scope
+                            && matches!(binding.trigger, crate::radial::item_input::ItemInputTrigger::Shortcut(key)
+                                if Some(key) == parse_hotkey(&chord))
+                    };
+                    let same = cell.shortcuts.iter().filter(|other| other.gesture == shortcut.gesture
+                        && other.scope == shortcut.scope && parse_hotkey(&other.chord) == parse_hotkey(&chord)).count();
+                    same == 1 && runtime.radial_items.iter().filter(matches).count() == 1
+                });
+                let id = format!("radial.shortcut.{}", shortcut.id.as_str());
+                let mut expected_generation = Some(runtime_generation);
+                if installed && state == CandidateState::Unknown
+                    && let Some(generation) = runtime_receipts.and_then(|runtime| runtime.radial_generation)
+                {
+                    state = CandidateState::Configured;
+                    reason = None;
+                    expected_generation = Some(generation);
+                    radial_receipts.push(AppliedRouteReceipt {
+                        id: EntryId::new(&id), chord: chord.clone(),
+                        source_revision: radial_document.revision.0, generation,
+                    });
+                }
                 radial_candidates.push(Candidate {
-                    id: EntryId::new(format!("radial.shortcut.{}", shortcut.id.as_str())),
+                    id: EntryId::new(id),
                     owner: Owner::Radial,
                     owner_label: "Radial".into(),
                     action_label: format!("Shortcut for {}", cell.label),
@@ -798,7 +881,7 @@ pub fn project_directory_sources(
                         Scope::Global
                     },
                     source_revision: radial_document.revision.0,
-                    expected_runtime_generation: Some(runtime_generation),
+                    expected_runtime_generation: expected_generation,
                     state,
                     reason,
                     edit: Some(EditDestination::RadialShortcut {
@@ -819,7 +902,7 @@ pub fn project_directory_sources(
     );
 
     let mut macro_candidates = Vec::new();
-    let macro_receipts = Vec::new();
+    let mut macro_receipts = Vec::new();
     let mkmacro_enabled = settings
         .enabled_plugins
         .as_ref()
@@ -947,12 +1030,70 @@ pub fn project_directory_sources(
             edit: None,
         });
     }
-    let macro_source = SourceSnapshot::new(
+    let mut macro_pending = None;
+    if let (Some(document), Some(runtime)) = (macro_document, runtime_receipts) {
+        use crate::mkmacro::hotkeys::{MacroHotkeyAction, MacroRouteState};
+        use crate::mkmacro::recorder_hotkeys::RecorderControlAction;
+        for candidate in &mut macro_candidates {
+            let action = match &candidate.edit {
+                Some(EditDestination::MacroPlayback { macro_id }) => MacroHotkeyAction::Playback(*macro_id),
+                Some(EditDestination::MacroRecorder(setting)) => MacroHotkeyAction::Recorder(match setting {
+                    MacroRecorderSetting::RecordToggle => RecorderControlAction::Toggle,
+                    MacroRecorderSetting::PauseResume => RecorderControlAction::PauseResume,
+                    MacroRecorderSetting::Marker => RecorderControlAction::Marker,
+                }),
+                _ => continue,
+            };
+            if !mkmacro_enabled || candidate.chord.is_none()
+                || matches!(candidate.state, CandidateState::Disabled | CandidateState::Invalid | CandidateState::Conflict)
+            { continue; }
+            let matching = runtime.macros.iter()
+                .filter(|receipt| std::ptr::eq(receipt.document.as_ref(), document))
+                .flat_map(|receipt| receipt.routes.iter().map(move |route| (receipt.generation, route)))
+                .filter(|(_, route)| route.action == action
+                    && route.chord.as_deref().and_then(parse_hotkey).is_some()
+                    && route.chord.as_deref().and_then(parse_hotkey)
+                        == candidate.chord.as_deref().and_then(parse_hotkey))
+                .collect::<Vec<_>>();
+            if matching.len() != 1 { continue; }
+            let (generation, route) = matching[0];
+            candidate.expected_runtime_generation = Some(generation);
+            match route.state {
+                MacroRouteState::Active => {
+                    candidate.state = CandidateState::Configured;
+                    candidate.reason = None;
+                    macro_receipts.push(AppliedRouteReceipt {
+                        id: candidate.id.clone(), chord: candidate.chord.clone().unwrap_or_default(),
+                        source_revision: candidate.source_revision, generation,
+                    });
+                }
+                MacroRouteState::Pending => {
+                    candidate.state = CandidateState::Pending { generation };
+                    candidate.reason = None;
+                    macro_pending = Some(generation);
+                }
+                MacroRouteState::Disabled => { candidate.state = CandidateState::Disabled; }
+                MacroRouteState::InvalidChord | MacroRouteState::InvalidScope => {
+                    candidate.state = CandidateState::Invalid;
+                    candidate.reason = Some(if route.state == MacroRouteState::InvalidScope { Reason::InvalidScope } else { Reason::InvalidChord });
+                }
+                MacroRouteState::OmittedByReservation | MacroRouteState::OmittedByAmbiguity => {
+                    candidate.state = CandidateState::Conflict;
+                    candidate.reason = Some(Reason::ConflictsWithConfiguredRoute);
+                }
+                MacroRouteState::Unavailable => { candidate.state = CandidateState::Unavailable; }
+            }
+        }
+    }
+    let mut macro_source = SourceSnapshot::new(
         Source::Macros,
         source_publication_revision,
         macro_candidates,
         macro_receipts,
     );
+    if let Some(generation) = macro_pending {
+        macro_source = macro_source.with_pending_generation(generation);
+    }
 
     vec![
         main_source,

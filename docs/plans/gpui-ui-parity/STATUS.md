@@ -500,3 +500,7 @@ Source now connects checked directory publication and editor routing, including 
 ## G06/G24 hosted directory and authoring
 
 Hotkey Directory retains dock and popout lifecycle. Checked authoring covers Main Quit, Help, RecordingStop, macro playback hotkeys and radial triggers. Actual macro, radial and Screen Draw registration receipts and live radial document reconciliation remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#hosted-directory-and-authoring)
+
+## G24 live radial, macro and Screen Draw receipts
+
+GPUI retains radial store and observer handoff, instance-owned macro playback and recorder receipts, and Screen Draw global route lifecycle. Directory acceptance checks live observer health and exact document, action, chord and generation. Package replacement, audition, gallery and live preview transport remain pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)

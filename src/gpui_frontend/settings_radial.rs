@@ -715,6 +715,12 @@ impl RadialSettings {
                 }
             };
             workers_done.acknowledge_boolean_preference_save(token.id());
+            #[cfg(windows)]
+            if matches!(&result, Ok(ack) if ack.values == expected) {
+                if let Some(root) = root.upgrade() {
+                    root.update(cx, |root, _| root.radial_runtime.request_radial_settings_reload());
+                }
+            }
             let Some(entity) = weak.upgrade() else { return; };
             let _ = update_kit_window_content(host_window, &entity, cx, |view, window, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
@@ -731,7 +737,7 @@ impl RadialSettings {
                         view.baseline = Some(desired.clone());
                         view.delay_input.update(cx, |input, cx| input.set_value(desired.delay.to_string(), window, cx));
                         view.threshold_input.update(cx, |input, cx| input.set_value(desired.threshold.to_string(), window, cx));
-                        view.status = Some("Radial Settings saved. Restart to apply changes.".into());
+                        view.status = Some("Radial Settings saved. Applying to the running launcher.".into());
 
                     }
                     Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {

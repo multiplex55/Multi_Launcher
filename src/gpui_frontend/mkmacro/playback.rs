@@ -4,6 +4,7 @@ use multi_launcher::mkmacro::{
     PlaybackRecorderPair, PlaybackRecorderRestartReservation,
     MkInvocationSubset,
 };
+mod hotkeys;
 
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct Services {
@@ -13,6 +14,7 @@ pub(in crate::gpui_frontend) struct Services {
     pub(super) prompts: Arc<multi_launcher::mkmacro::PromptBroker>,
     prompt_wake: Arc<AtomicBool>,
     pub(super) shortcuts: recording_controls::Shortcuts,
+    hotkeys: hotkeys::Owner,
 }
 
 impl Services {
@@ -23,6 +25,7 @@ impl Services {
     pub(in crate::gpui_frontend) fn bind_wake(&self, wake: std::sync::mpsc::Sender<()>) {
         self.source.bind(wake.clone());
         self.shortcuts.bind(wake.clone());
+        self.hotkeys.bind(wake.clone());
         let prompt_wake = self.prompt_wake.clone();
         let prompt_tx = wake.clone();
         self.prompts.set_repaint(Arc::new(move || {
@@ -76,8 +79,9 @@ pub(in crate::gpui_frontend) fn shutdown_for_restart(
 ) -> Result<(), String> {
     match reservation {
         Some((lifetime, pair, reservation)) => {
+            let playback_poller = lifetime.hotkeys.shutdown();
             let poller = lifetime.shortcuts.shutdown();
-            poller.and(pair.shutdown_for_frontend_restart(&reservation))
+            playback_poller.and(poller).and(pair.shutdown_for_frontend_restart(&reservation))
         }
         None => Ok(()),
     }
@@ -255,8 +259,9 @@ pub(super) fn start_review(
 }
 
 pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), String> {
+    let playback_poller = lifetime.hotkeys.shutdown();
     let poller = lifetime.shortcuts.shutdown();
-    poller.and(lifetime.get().map_or(Ok(()), |pair| pair.shutdown_checked()))
+    playback_poller.and(poller).and(lifetime.get().map_or(Ok(()), |pair| pair.shutdown_checked()))
 }
 
 pub(in crate::gpui_frontend) struct Owner {

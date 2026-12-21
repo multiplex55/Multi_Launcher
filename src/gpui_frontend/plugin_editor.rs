@@ -840,7 +840,7 @@ impl PluginEditorView {
                 root.configure_multi_manager_hotkeys();
             }
             root.revoke_data_health(cx);
-            root.renew_plugin_membership_projection(cx);
+            root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); }
             Ok((
                 permit,
                 root.settings_save_workers.clone(),
@@ -893,12 +893,12 @@ impl PluginEditorView {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
                     if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); }
-                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
+                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let expected_membership = desired.clone();
                 let expected_dirs = baseline.plugin_dirs.clone();
@@ -969,7 +969,7 @@ impl PluginEditorView {
                                 }
                             }
                             root.revoke_data_health(cx);
-                            root.renew_plugin_membership_projection(cx); cx.notify();
+                            root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } cx.notify();
                             root.recover_plugin_editor_popup(cx);
                         }
                     });

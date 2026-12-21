@@ -180,6 +180,16 @@ pub(super) fn validate_route_reservations(
     crate::resolve_hotkey_route_reservations(settings, radial, macros.as_ref(), Some(bindings))
 }
 
+pub(super) fn document_route_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings: &Settings,
+    document: &crate::RadialDocument,
+) -> Result<Vec<crate::PasteSequenceHotkeyRoute>, String> {
+    let bindings = saved_bindings(root.path(), settings).map_err(|error| error.to_string())?;
+    validate_route_reservations(root, settings, document, &bindings)
+        .map(|(_, routes, _)| routes).map_err(|error| error.to_string())
+}
+
 fn read_radial_reservations(
     root: &multi_launcher::platform::app_data::AppDataRoot,
     settings: &Settings,
@@ -986,7 +996,9 @@ impl Runtime {
                     })?;
                     let candidate = self.listener(launcher, proposed_help, &proposed)?;
                     let fallback = self.listener(active.1, active.2, &current)?;
-                    self.owner.mark_directory_pending(generation);
+                    if !self.owner.mark_directory_pending(generation) {
+                        return Err(Error::RuntimeTransition("Another shortcut or Radial handoff is pending.".into()));
+                    }
                     let _ = self.wake.send(());
                     Ok(Prepared {
                         _directory_pending: DirectoryPending {

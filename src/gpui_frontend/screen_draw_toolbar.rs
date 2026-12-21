@@ -15,6 +15,10 @@ use multi_launcher::screen_draw::{
     CanvasBackground, DesktopPoint, ExportBackground, ExportDestination, RgbaColor,
     ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState, ScreenDrawTool, ToolbarOrientation,
 };
+use multi_launcher::screen_draw::hotkeys::{
+    LocalShortcutAction, LocalShortcutInput, LocalShortcutKey, LocalShortcutModifiers,
+    resolve_local_shortcut,
+};
 use std::time::Duration;
 
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -77,6 +81,7 @@ pub(super) enum Effect {
 pub(super) enum SessionAction {
     Finish,
     Resume,
+    Shortcut(LocalShortcutAction),
     Export {
         destination: ExportDestination,
         background: ExportBackground,
@@ -90,6 +95,7 @@ impl SessionAction {
             return false;
         }
         match self {
+            Self::Shortcut(_) => matches!(state, ScreenDrawState::Drawing { .. }),
             Self::Finish => matches!(
                 state,
                 ScreenDrawState::Drawing { .. } | ScreenDrawState::Ghost { .. }
@@ -885,6 +891,21 @@ impl Render for ScreenDrawToolbar {
         contents
             .track_focus(&self.focus)
             .key_context("ScreenDrawToolbar")
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.is_held || window.default_prevented()
+                    || !matches!(view.state, ScreenDrawState::Drawing { .. })
+                    || window.has_active_dialog(cx) || window.has_active_prompt()
+                    || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                {
+                    return;
+                }
+                let Some(generation) = active_generation(&view.state) else { return };
+                let Some(input) = toolbar_shortcut_input(&event.keystroke.key, event.keystroke.modifiers) else { return };
+                let Some(action) = resolve_local_shortcut(&view.settings, input) else { return };
+                window.prevent_default();
+                cx.stop_propagation();
+                view.lifecycle(Effect::Session(generation, SessionAction::Shortcut(action)), window, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -995,6 +1016,24 @@ impl Render for ScreenDrawToolbar {
     }
 }
 
+fn toolbar_shortcut_input(key: &str, modifiers: Modifiers) -> Option<LocalShortcutInput> {
+    let key = match key {
+        "[" | "openbracket" => LocalShortcutKey::OpenBracket,
+        "]" | "closebracket" => LocalShortcutKey::CloseBracket,
+        _ => LocalShortcutKey::Standard(multi_launcher::hotkey::parse_hotkey(key)?.key),
+    };
+    Some(LocalShortcutInput {
+        key,
+        modifiers: LocalShortcutModifiers {
+            ctrl: modifiers.control,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            win: modifiers.platform,
+        },
+        text_editing: false,
+    })
+}
+
 fn background_choice(background: CanvasBackground) -> Option<BackgroundChoice> {
     match background {
         CanvasBackground::FrozenDesktop => Some(BackgroundChoice::Frozen),
@@ -1047,6 +1086,23 @@ mod tests {
         Effect, ForegroundIdentity, NativeWindow, merge_acknowledged_settings, retain_failed_effect,
     };
     use multi_launcher::screen_draw::{DesktopPoint, ScreenDrawSettings, ScreenDrawTool};
+
+    #[test]
+    fn toolbar_keys_use_the_canvas_shortcut_table_and_exact_modifiers() {
+        use multi_launcher::screen_draw::hotkeys::{LocalShortcutAction, resolve_local_shortcut};
+        let settings = ScreenDrawSettings::default();
+        let resolve = |key, modifiers| {
+            let input = super::toolbar_shortcut_input(key, modifiers).unwrap();
+            resolve_local_shortcut(&settings, input)
+        };
+        assert_eq!(resolve("p", super::Modifiers::default()), Some(LocalShortcutAction::Tool(ScreenDrawTool::Pen)));
+        assert_eq!(resolve("[", super::Modifiers::default()), Some(LocalShortcutAction::DecreaseThickness));
+        assert_eq!(resolve("z", super::Modifiers { control: true, ..Default::default() }), Some(LocalShortcutAction::Undo));
+        assert_eq!(resolve("z", super::Modifiers { control: true, alt: true, ..Default::default() }), None);
+        assert!(!super::SessionAction::Shortcut(LocalShortcutAction::Undo).allowed(
+            &multi_launcher::screen_draw::ScreenDrawState::NoSession, false
+        ));
+    }
 
     #[test]
     fn screen_draw_export_actions_require_finish_or_original_capture() {

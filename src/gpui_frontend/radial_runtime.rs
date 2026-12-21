@@ -51,6 +51,7 @@ use std::{
 };
 
 mod sources;
+mod publication;
 pub(super) mod query;
 pub(super) mod todo_query;
 
@@ -109,6 +110,9 @@ impl Lease {
 }
 
 pub(super) struct Runtime {
+    publication: Option<publication::Publication>,
+    dashboard_source: Option<Arc<super::dashboard::Source>>,
+    macro_source: super::mkmacro::named::StoreSource,
     sources: sources::Sources,
     controller: RadialController,
     document: Arc<RadialDocument>,
@@ -147,7 +151,12 @@ impl Runtime {
         dashboard: Arc<super::dashboard::Source>,
         macros: super::mkmacro::named::StoreSource,
         wake: Sender<()>,
+        settings_path: std::path::PathBuf,
     ) -> Self {
+        let publication = match publication::Publication::start(root, settings_path, settings.clone(), wake.clone()) {
+            Ok(publication) => Some(publication),
+            Err(error) => { tracing::warn!(%error, "Radial authoring and watching unavailable"); None }
+        };
         let enabled = settings.radial.enabled;
         let mut available = enabled && sequences.is_some();
         let config = if let Some(routes) = sequences.filter(|_| enabled) {
@@ -168,11 +177,12 @@ impl Runtime {
         }
         let mut controller =
             RadialController::new(document.clone(), settings.debug_logging, wake.clone());
-        if available {
-            controller.configure_resources(root.path().to_path_buf());
-            let _ = controller.set_tooltip_preferences(TooltipPreferences::from(&settings.radial));
-        }
+        controller.configure_resources(root.path().to_path_buf());
+        let _ = controller.set_tooltip_preferences(TooltipPreferences::from(&settings.radial));
         Self {
+            publication,
+            dashboard_source: Some(dashboard.clone()),
+            macro_source: macros.clone(),
             sources: sources::Sources::start(enabled, dashboard, macros, root.path(), wake.clone()),
             controller,
             document,
@@ -232,7 +242,8 @@ impl Runtime {
         self.external.clear();
         let controller = self.controller.shutdown_checked();
         let sources = self.sources.shutdown();
-        controller.and(sources)
+        let publication = self.publication.as_mut().map_or(Ok(()), |publication| publication.shutdown());
+        controller.and(sources).and(publication)
     }
 
     pub(super) fn drain(
@@ -244,14 +255,16 @@ impl Runtime {
         if !turn.current() {
             return (false, None);
         }
+        let publication_error = self.drain_publication(owner, turn);
         let mut hook_failed = false;
         let mut stock_notices = Vec::new();
         let (changed, mut error) = owner
             .with_service(|service| {
                 let mut changed = false;
                 let mut error = None;
-                while let Some(notice) = service.try_recv() {
+                while let Some(mut notice) = service.try_recv() {
                     changed = true;
+                    owner.publish_screen_draw_notice(&mut notice);
                     if let (Some(action), Some(generation)) = (notice.action, notice.related_generation) {
                         stock_notices.push((generation, action));
                     }
@@ -271,13 +284,13 @@ impl Runtime {
                             "The radial input hook failed. Restart to restore shortcuts.".into(),
                         );
                     }
-                    if self.available
+                    if self.available && owner.directory_pending().is_none()
                         && let Err(message) = self.apply(service, notice.intents, turn, visible)
                     {
                         error = Some(message);
                     }
                 }
-                if self.available {
+                if self.available && owner.directory_pending().is_none() {
                     let pending = std::mem::take(&mut self.pending);
                     if !pending.is_empty()
                         && let Err(message) = self.apply(service, pending, turn, visible)
@@ -309,7 +322,10 @@ impl Runtime {
                 "Could not restore the launcher shortcut: {message}"
             ));
         }
-        (changed, error)
+        if let Some(publication) = self.publication.as_mut() {
+            publication.finish_publication_turn();
+        }
+        (changed, error.or(publication_error))
     }
 
     fn apply(
@@ -2118,6 +2134,9 @@ mod tests {
         let default_menu = document.menus[0].id.clone();
         let (wake, receiver) = std::sync::mpsc::channel();
         let mut runtime = Runtime {
+            publication: None,
+            dashboard_source: None,
+            macro_source: Default::default(),
             sources: sources::Sources::default(),
             controller: RadialController::new(document.clone(), false, wake.clone()),
             document,

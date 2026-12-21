@@ -1486,6 +1486,16 @@ impl InvocationRetirement {
 }
 
 impl LauncherInvocationService {
+    /// Nonblocking health check for receipts owned by the live hook worker.
+    pub fn is_running(&self) -> bool {
+        #[cfg(all(windows, not(test)))]
+        {
+            ServiceLifecycle::load(&self.lifecycle) == ServiceLifecycle::Running
+                && self.join.as_ref().is_some_and(|worker| !worker.is_finished())
+        }
+        #[cfg(any(not(windows), test))]
+        { false }
+    }
     pub fn start(
         config: InvocationConfig,
         related: Vec<RelatedBinding>,

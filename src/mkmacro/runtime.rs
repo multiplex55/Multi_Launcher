@@ -988,6 +988,14 @@ impl MacroRuntime {
         target: Option<crate::active_window::ExternalKeyboardTarget>,
         current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ExecResult<ExplicitRun> {
+        self.start_explicit_with_source(prepared, target, current, InvocationSource::MacroDialog)
+    }
+
+    pub fn start_explicit_with_source(self: &Arc<Self>, prepared: PreparedExplicitRun,
+        target: Option<crate::active_window::ExternalKeyboardTarget>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        source: InvocationSource,
+    ) -> ExecResult<ExplicitRun> {
         if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The runtime prompt presenter is unavailable."));
@@ -996,7 +1004,9 @@ impl MacroRuntime {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The launcher query consumer is unavailable."));
         }
-        let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, current)?;
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
+        let keyboard_current = current.clone();
+        let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
         let command = match (prepared.mode, &prepared.subset) {
@@ -1009,7 +1019,7 @@ impl MacroRuntime {
         };
         let (result, run_id) = self.submit_command_with_owner(
             command, Some(prepared.program), Some(vec![prepared.expected]),
-            Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), keyboard, InvocationSource::MacroDialog,
+            Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), keyboard, Some(current), source,
         );
         command_result(result)?;
         let run_id = run_id.ok_or_else(|| ExecutionDiagnostic::new(DiagnosticKind::RuntimeUnavailable, "Macro worker returned no run identity."))?;
@@ -1309,7 +1319,7 @@ impl MacroRuntime {
         let ticket = NEXT_PREVIEW_TICKET.fetch_add(1, Ordering::Relaxed);
         let (result, _) = self.submit_command_with_owner(
             RuntimeCommand::RecordingPreview { macro_id, ticket },
-            Some(prepared.program), None, None, None, None, keyboard,
+            Some(prepared.program), None, None, None, None, keyboard, None,
             InvocationSource::RecordingPreview,
         );
         command_result(result)?;
@@ -1342,7 +1352,7 @@ impl MacroRuntime {
         program: Option<super::MkCompiledProgram>,
         invocation_source: InvocationSource,
     ) -> CommandResult {
-        self.submit_command_with_owner(c, program, None, None, None, None, None, invocation_source)
+        self.submit_command_with_owner(c, program, None, None, None, None, None, None, invocation_source)
             .0
     }
 
@@ -1355,6 +1365,7 @@ impl MacroRuntime {
         owned_start_gate: Option<Arc<OwnedRunStartGate>>,
         expected_authoring: Option<super::MkMacroAuthoringBaseline>,
         keyboard: Option<ExplicitKeyboardRun>,
+        claim_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         invocation_source: InvocationSource,
     ) -> (CommandResult, Option<u64>) {
         #[cfg(test)]
@@ -1381,6 +1392,11 @@ impl MacroRuntime {
         // Admission serializes terminal publication with control commands and
         // new-run claims. Lock order is admission -> control/snapshot/operations.
         let mut admission = self.shared.admission.lock().unwrap();
+        if claim_current.as_ref().is_some_and(|current| !current()) {
+            return (CommandResult::Rejected(ExecutionDiagnostic::new(
+                DiagnosticKind::InvalidTarget, "macro route changed before admission",
+            )), None);
+        }
         if !self.available.load(Ordering::Acquire) {
             return (
                 CommandResult::Rejected(ExecutionDiagnostic::new(
@@ -1793,6 +1809,7 @@ impl MacroRuntime {
             Some(expected_macros),
             Some(completion_tx),
             Some(start_gate.clone()),
+            None,
             None,
             None,
             InvocationSource::HotFolder,
@@ -2728,6 +2745,38 @@ static DOCUMENT_PUBLICATION_OBSERVER: Lazy<
 > = Lazy::new(|| RwLock::new(None));
 static RECORDER_HOTKEYS: Lazy<RwLock<Option<Arc<super::recorder_hotkeys::RecorderHotkeyService>>>> =
     Lazy::new(|| RwLock::new(None));
+static HOTKEY_ROUTE_OBSERVER: Lazy<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> =
+    Lazy::new(|| RwLock::new(None));
+
+/// The observer only schedules a fresh read. It must not synchronously query
+/// or replace services, since shutdown may be holding their owner locks.
+pub fn observe_shared_hotkey_routes(observer: Arc<dyn Fn() + Send + Sync>) -> Result<(), String> {
+    *HOTKEY_ROUTE_OBSERVER.write().map_err(|_| "macro route observer is poisoned".to_owned())? = Some(observer);
+    Ok(())
+}
+
+pub fn notify_shared_hotkey_routes_changed() {
+    let observer = HOTKEY_ROUTE_OBSERVER.read().ok().and_then(|observer| observer.clone());
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
+/// Read the actual playback and recorder polling owners. Each receipt retains
+/// its own document and generation so a concurrent publication cannot be
+/// mistaken for an applied route.
+pub fn shared_hotkey_route_receipts() -> Result<Vec<super::hotkeys::MacroHotkeyReceipt>, String> {
+    let playback = HOTKEYS.read().map_err(|_| "macro hotkey owner is poisoned".to_owned())?.clone();
+    let recorder = RECORDER_HOTKEYS.read().map_err(|_| "recorder hotkey owner is poisoned".to_owned())?.clone();
+    let mut receipts = Vec::new();
+    if let Some(playback) = playback {
+        receipts.push(playback.route_receipt()?);
+    }
+    if let Some(recorder) = recorder {
+        receipts.push(recorder.route_receipt()?);
+    }
+    Ok(receipts)
+}
 
 /// An owned playback and recording runtime over one store and one operation
 /// guard. Frontends that need instance-scoped ownership can use this pair
@@ -3505,6 +3554,7 @@ fn set_shared_store_components(
     if let Some(observer) = publication_observer {
         (observer.after)();
     }
+    notify_shared_hotkey_routes_changed();
 }
 fn global() -> Result<Arc<MacroRuntime>> {
     RUNTIME
@@ -7880,6 +7930,21 @@ mod run_mode_tests {
         assert!(current.respond(crate::mkmacro::LauncherCommandResponse::Activated));
         assert_eq!(wait_for_terminal_after(&runtime, stopped.run_id).state, RuntimeState::Completed);
         assert_ne!(run.id(), replacement.id());
+    }
+
+    #[test]
+    fn explicit_claim_rejects_a_retired_route_after_preparation() {
+        let target = test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload::default()))]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target]);
+        let runtime = Arc::new(runtime);
+        let prepared = PreparedExplicitRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).unwrap();
+        let generation = Arc::new(AtomicU64::new(1));
+        let expected = generation.load(Ordering::Acquire);
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert!(runtime.start_explicit_with_source(prepared, None,
+            move || generation.load(Ordering::Acquire) == expected, InvocationSource::Hotkey).is_err());
+        assert!(runtime.shared.admission.lock().unwrap().is_none());
+        assert!(backend.events().is_empty());
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn key_to_virtual_key(key: Key) -> Option<u32> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum LocalShortcutAction {
+pub enum LocalShortcutAction {
     Tool(ScreenDrawTool),
     Undo,
     Redo,
@@ -133,14 +133,14 @@ pub(crate) enum LocalShortcutAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalShortcutKey {
+pub enum LocalShortcutKey {
     Standard(Key),
     OpenBracket,
     CloseBracket,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct LocalShortcutModifiers {
+pub struct LocalShortcutModifiers {
     pub alt: bool,
     pub ctrl: bool,
     pub shift: bool,
@@ -148,7 +148,7 @@ pub(crate) struct LocalShortcutModifiers {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LocalShortcutInput {
+pub struct LocalShortcutInput {
     pub key: LocalShortcutKey,
     pub modifiers: LocalShortcutModifiers,
     pub text_editing: bool,
@@ -176,7 +176,7 @@ impl LocalShortcutInput {
 /// Resolves all focused Screen Draw shortcuts through one platform-neutral
 /// boundary. Native canvas and egui toolbar events are adapted before they
 /// reach this table.
-pub(crate) fn resolve_local_shortcut(
+pub fn resolve_local_shortcut(
     settings: &ScreenDrawSettings,
     input: LocalShortcutInput,
 ) -> Option<LocalShortcutAction> {

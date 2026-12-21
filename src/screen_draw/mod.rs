@@ -9,8 +9,9 @@ pub mod controller;
 pub mod document;
 pub mod export;
 pub mod geometry;
+mod global_routes;
 pub mod hit_test;
-pub(crate) mod hotkeys;
+pub mod hotkeys;
 
 pub mod model;
 mod native_canvas;
@@ -34,6 +35,7 @@ pub use export::{ExportOutcome, ExportSource};
 pub use geometry::{
     CropPlan, DesktopPoint, DesktopRect, DesktopSize, LocalPoint, clamp_toolbar_position, plan_crop,
 };
+pub use global_routes::{ScreenDrawGlobalRoute, ScreenDrawGlobalRoutes, ScreenDrawRouteState};
 pub use hit_test::{annotation_hit_test, kind_hit_test, stroke_hit_test};
 pub use model::{
     AnnotationId, AnnotationKind, AnnotationObject, ArrowAnnotation, CanvasBackground,

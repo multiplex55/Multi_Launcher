@@ -16,3 +16,5 @@ Shared projection preserves egui evidence and reservations. GPUI broader publica
 GPUI now checks source publication and routes supported destinations with receipt, rehost and asynchronous loading guards. Registration evidence and authoring coverage remain incomplete for the cases recorded in the [verification](../VALIDATION_LOG.md#directory-publications-and-destinations). Docking and native acceptance remain pending.
 
 The directory retains dock and popout lifecycle. Registration receipts and live radial document reconciliation remain open as recorded in the [verification](../VALIDATION_LOG.md#hosted-directory-and-authoring).
+
+Directory acceptance checks exact document, action, chord, generation and live observer health. [Verification](../VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)

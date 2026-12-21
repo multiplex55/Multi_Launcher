@@ -5901,3 +5901,13 @@ Focused locked fast-dev Nextest selected `test(hotkey_directory)|test(directory_
 Run 558bb179-5a75-4863-9a3c-767b827ec6ae passed 423/423, 11360 skipped. Build 15m51s, tests 25.352s, exit 0. Log gpui-directory-host-stock-shortcuts-authoring-verification-stamped.log.
 
 Compile retries and review corrections covered generation capture and rollback, host close and reopen, and shared, polling and recording bridge receipts. Checked forms support macro playback hotkeys and radial triggers with draft save and reveal. Actual macro, radial and Screen Draw registration and live radial document reconciliation remain pending. Native, visual and formal acceptance remain pending.
+
+## Live radial, macro and Screen Draw receipts
+
+Focused locked fast-dev Nextest selected `test(hotkey_directory)|test(directory_projection)|test(directory_view)|test(invocation)|test(radial_runtime)|test(radial_designer)|test(radial::store)|test(radial::controller)|test(settings_radial)|test(mkmacro::hotkeys)|test(recorder_hotkeys)|test(playback::hotkeys)|test(screen_draw)`.
+
+Run 4e5119be-2ed7-45ba-9c1e-c7ac54c78a29 passed 719/719, 11090 skipped. Build 14m31s, tests 51.968s, exit 0. Log gpui-runtime-radial-macro-screen-draw-directory-verification-imports.log. Earlier compile failures and independent review corrections preceded this result.
+
+Coverage includes radial store/client publication, watcher and native observer handoff rollback and fencing, direct item and trigger receipts, macro instance-owned playback and recorder receipts, checked context, target, held state, membership and reservations. Screen Draw covers global startup, reconfiguration and recovery, and local toolbar receipts. Directory acceptance checks exact document, action, chord, generation and live observer health.
+
+Radial package replacement, audition, gallery and live-runtime preview transport remain pending. Macro parameter and output prompts lack an available path in the explicit runner, and keyboard capabilities remain conditional. Screen Draw local entries do not establish global receipts. Native, visual and formal acceptance remain pending.

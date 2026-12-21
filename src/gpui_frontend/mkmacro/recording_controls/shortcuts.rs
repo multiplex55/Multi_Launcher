@@ -68,6 +68,25 @@ struct Edge {
 }
 
 impl Shortcuts {
+    pub(in crate::gpui_frontend::mkmacro) fn route_receipt(
+        &self,
+    ) -> Result<Option<multi_launcher::mkmacro::hotkeys::MacroHotkeyReceipt>, String> {
+        use multi_launcher::mkmacro::hotkeys::{MacroHotkeyAction, MacroRouteState};
+        let Some(service) = self.service.get() else { return Ok(None); };
+        let mut receipt = service.route_receipt()?;
+        let inbox = self.inbox.lock().map_err(|_| "Recorder shortcut owner is unavailable".to_owned())?;
+        let arm = inbox.arm.as_ref().filter(|arm| arm.mount.is_current());
+        let mut routes = receipt.routes.to_vec();
+        for route in &mut routes {
+            if route.state == MacroRouteState::Active && arm.is_none_or(|arm| {
+                (arm.annotation && matches!(route.action, MacroHotkeyAction::Recorder(Action::PauseResume | Action::Marker)))
+                    || (route.action == MacroHotkeyAction::Recorder(Action::Toggle) && arm.active.is_none() && arm.target.is_none())
+            }) { route.state = MacroRouteState::Unavailable; }
+        }
+        receipt.routes = routes.into();
+        Ok(Some(receipt))
+    }
+
     pub(in crate::gpui_frontend::mkmacro) fn bind(&self, wake: Sender<()>) {
         let _ = self.wake.set(wake);
     }
@@ -112,6 +131,8 @@ impl Shortcuts {
         {
             inbox.arm = None;
             inbox.pending.clear();
+            drop(inbox);
+            multi_launcher::mkmacro::runtime::notify_shared_hotkey_routes_changed();
         }
     }
 
@@ -237,6 +258,8 @@ impl Manager {
                 .is_some_and(|(old, next)| old.matches(next))
             {
                 inbox.arm = arm.map(Arc::new);
+                drop(inbox);
+                multi_launcher::mkmacro::runtime::notify_shared_hotkey_routes_changed();
             }
         }
     }

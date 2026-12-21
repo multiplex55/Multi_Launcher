@@ -1,7 +1,8 @@
 //! One global polling worker for all recorder controls.
 use super::{
     MkHotkey, MkKey, MkMacroDocument, MkMacroStore,
-    hotkeys::{KeyStateBackend, compile_hotkey},
+    hotkeys::{KeyStateBackend, MacroHotkeyAction, MacroHotkeyReceipt, MacroHotkeyRoute,
+        MacroRouteState, canonical_hotkey, compile_hotkey, next_route_generation},
 };
 use std::{
     collections::BTreeSet,
@@ -41,8 +42,11 @@ impl Binding {
 struct State {
     snapshot: Arc<MkMacroDocument>,
     bindings: [Option<Binding>; 3],
+    generation: u64,
 }
 pub struct RecorderHotkeyService {
+    store: Arc<MkMacroStore>,
+    state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     shutdown_receipt: super::checked_shutdown::CheckedShutdown,
@@ -84,19 +88,25 @@ impl RecorderHotkeyService {
     ) -> Self {
         let snapshot = store.snapshot();
         let bindings = compile_bindings(&snapshot, backend.as_ref());
-        let state = Arc::new(Mutex::new(State { snapshot, bindings }));
+        let state = Arc::new(Mutex::new(State { snapshot, bindings, generation: next_route_generation() }));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_store = store.clone();
+        let worker_state = state.clone();
         let worker = thread::Builder::new()
             .name("mkmacro-recorder-hotkeys".into())
             .spawn(move || {
                 while !worker_stop.load(Ordering::SeqCst) {
-                    tick(&store, &state, backend.as_ref(), callback.as_ref());
+                    if tick(&worker_store, &worker_state, backend.as_ref(), callback.as_ref()) {
+                        super::runtime::notify_shared_hotkey_routes_changed();
+                    }
                     thread::sleep(Duration::from_millis(20));
                 }
             })
             .expect("spawn recorder hotkey service");
         Self {
+            store,
+            state,
             stop,
             worker: Mutex::new(Some(worker)),
             shutdown_receipt: super::checked_shutdown::CheckedShutdown::default(),
@@ -108,6 +118,37 @@ impl RecorderHotkeyService {
             Arc::new(super::hotkeys::SystemKeyStateBackend),
             Arc::new(super::runtime::recorder_control),
         )
+    }
+    pub fn route_receipt(&self) -> Result<MacroHotkeyReceipt, String> {
+        let document = self.store.snapshot();
+        let state = self.state.lock().map_err(|_| "recorder hotkey state is poisoned".to_owned())?;
+        let current = Arc::ptr_eq(&document, &state.snapshot);
+        let stopped = self.stop.load(Ordering::SeqCst);
+        let routes = [
+            (RecorderControlAction::Toggle, Some(&document.settings.record_toggle_hotkey)),
+            (RecorderControlAction::PauseResume, document.settings.recorder.pause_resume_hotkey.as_ref()),
+            (RecorderControlAction::Marker, document.settings.recorder.marker_hotkey.as_ref()),
+        ].into_iter().enumerate().map(|(index, (action, hotkey))| {
+            let status = if stopped {
+                MacroRouteState::Unavailable
+            } else if hotkey.is_none() {
+                MacroRouteState::Disabled
+            } else if hotkey.and_then(compile_hotkey).is_none() {
+                MacroRouteState::InvalidChord
+            } else if !current {
+                MacroRouteState::Pending
+            } else if state.bindings[index].is_some() {
+                MacroRouteState::Active
+            } else {
+                MacroRouteState::OmittedByAmbiguity
+            };
+            MacroHotkeyRoute {
+                action: MacroHotkeyAction::Recorder(action),
+                chord: hotkey.map(canonical_hotkey),
+                state: status,
+            }
+        }).collect::<Vec<_>>();
+        Ok(MacroHotkeyReceipt { document, generation: state.generation, routes: routes.into() })
     }
     pub fn shutdown(&self) {
         if let Err(error) = self.shutdown_checked() {
@@ -131,6 +172,7 @@ impl RecorderHotkeyService {
                         "MkMacro recorder hotkey poller panicked during shutdown".to_owned(),
                     );
                 }
+                super::runtime::notify_shared_hotkey_routes_changed();
                 Ok(())
             },
         )
@@ -176,9 +218,10 @@ fn tick(
     state: &Mutex<State>,
     backend: &dyn KeyStateBackend,
     callback: &EdgeCallback<'_>,
-) {
+) -> bool {
     let snapshot = store.snapshot();
     let mut fired = Vec::new();
+    let mut refreshed = false;
     {
         let mut s = state.lock().unwrap();
         if !Arc::ptr_eq(&snapshot, &s.snapshot) {
@@ -193,6 +236,8 @@ fn tick(
                 }
             }
             s.snapshot = snapshot.clone();
+            s.generation = next_route_generation();
+            refreshed = true;
         }
         for (index, binding) in s.bindings.iter_mut().enumerate() {
             if let Some(binding) = binding {
@@ -211,6 +256,7 @@ fn tick(
     for action in fired {
         callback(action, &snapshot)
     }
+    refreshed
 }
 fn chord_down(
     primary: &MkKey,
@@ -249,6 +295,7 @@ mod tests {
         let state = Mutex::new(State {
             bindings: compile_bindings(&snapshot, &fake),
             snapshot,
+            generation: next_route_generation(),
         });
         let seen = Mutex::new(Vec::new());
         fake.0.write().unwrap().push(MkKey::Function(9));
@@ -282,6 +329,27 @@ mod tests {
     }
 
     #[test]
+    fn recorder_receipt_reports_only_compiled_controls_and_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let mut document = (*store.snapshot()).clone();
+        document.settings.recorder.pause_resume_hotkey = Some(document.settings.record_toggle_hotkey.clone());
+        document.settings.recorder.marker_hotkey = Some(MkHotkey { key: MkKey::Function(8), modifiers: vec![] });
+        store.save(document).unwrap();
+        let store = Arc::new(store);
+        let service = RecorderHotkeyService::with_edges(
+            store.clone(), Arc::new(Fake(RwLock::new(vec![]))), Arc::new(|_, _| {}),
+        );
+        let receipt = service.route_receipt().unwrap();
+        assert!(Arc::ptr_eq(&receipt.document, &store.snapshot()));
+        assert_eq!(receipt.routes[0].state, MacroRouteState::Active);
+        assert_eq!(receipt.routes[1].state, MacroRouteState::OmittedByAmbiguity);
+        assert_eq!(receipt.routes[2].state, MacroRouteState::Active);
+        service.shutdown_checked().unwrap();
+        assert!(service.route_receipt().unwrap().routes.iter().all(|route| route.state == MacroRouteState::Unavailable));
+    }
+
+    #[test]
     fn duplicate_recorder_controls_are_not_armed_twice() {
         let mut doc = MkMacroDocument::default();
         doc.settings.recorder.pause_resume_hotkey = Some(doc.settings.record_toggle_hotkey.clone());
@@ -307,6 +375,7 @@ mod tests {
         let state = Mutex::new(State {
             bindings: compile_bindings(&snapshot, &fake),
             snapshot,
+            generation: next_route_generation(),
         });
         let seen = Mutex::new(Vec::new());
 

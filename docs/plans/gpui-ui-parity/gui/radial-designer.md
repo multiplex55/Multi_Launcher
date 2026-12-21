@@ -109,3 +109,5 @@ Designer Timer cancel/remove and Stopwatch operations now use checked occurrence
 Contextual Designer Test captures pre-open foreground and pointer, including the actual prior radial LastExternal target. Unavailable targets and cursor failures reject admission. Checked switch and close bind native identity including process birth, explicit exact-target confirmation and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)
 
 GPUI checked trigger authoring supports draft save and reveal. Live radial document reconciliation and registration receipts remain pending. [Verification](../VALIDATION_LOG.md#hosted-directory-and-authoring)
+
+GPUI retains radial publication and observer handoff with rollback and fencing. Package replacement, audition, gallery and live-runtime preview transport remain pending. [Verification](../VALIDATION_LOG.md#live-radial-macro-and-screen-draw-receipts)

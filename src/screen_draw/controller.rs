@@ -345,7 +345,7 @@ impl ScreenDrawController {
         }
     }
 
-    pub(crate) fn set_recovery_bridge(&mut self, bridge: Arc<ScreenDrawRecoveryBridge>) {
+    pub fn set_recovery_bridge(&mut self, bridge: Arc<ScreenDrawRecoveryBridge>) {
         self.recovery_bridge.set_active(false);
         self.recovery_bridge = bridge;
         self.recovery_bridge
@@ -377,7 +377,7 @@ impl ScreenDrawController {
         self.state = state;
     }
 
-    pub(crate) fn begin_launcher_repark(&self) -> Result<(), String> {
+    pub fn begin_launcher_repark(&self) -> Result<(), String> {
         self.recovery_bridge.advance_active_lifetime()
     }
 
@@ -708,7 +708,7 @@ impl ScreenDrawController {
     /// Reconciles the GUI model after the process-wide emergency bridge has
     /// already delivered a native pause. Repeated native/UI notifications are
     /// intentionally harmless.
-    pub(crate) fn reconcile_emergency_pause(&mut self) {
+    pub fn reconcile_emergency_pause(&mut self) {
         let Some(generation) = self.state.generation() else {
             return;
         };

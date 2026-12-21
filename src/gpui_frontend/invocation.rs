@@ -20,6 +20,8 @@ use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
 #[derive(Default)]
 pub(super) struct Owner {
     recording_stop_bridge: Arc<multi_launcher::recording::RecordingStopHotkeyBridge>,
+    screen_draw_bridge: std::sync::OnceLock<Arc<multi_launcher::screen_draw::ScreenDrawRecoveryBridge>>,
+    screen_draw_notice: Mutex<Option<(u64, ScreenDrawNotice)>>,
     #[cfg(windows)]
     observer_routes: Mutex<Option<ObserverRoutes>>,
     #[cfg(windows)]
@@ -35,6 +37,11 @@ pub(super) struct Owner {
     shared_launcher: AtomicBool,
     #[cfg(windows)]
     shared_hotkey: Mutex<Option<Hotkey>>,
+}
+
+pub(super) enum ScreenDrawNotice {
+    Launch,
+    Recovery(multi_launcher::screen_draw::ScreenDrawRecoveryIntent),
 }
 
 #[cfg(windows)]
@@ -88,15 +95,25 @@ pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
 
 #[cfg(windows)]
 fn stock_related(settings: &Settings, shared: bool) -> Vec<RelatedBinding> {
-    if !shared { return Vec::new(); }
-    let mut related = Vec::new();
-    if let Some(hotkey) = settings.quit_hotkey() {
+    let mut related = multi_launcher::screen_draw::ScreenDrawGlobalRoutes::from_settings(settings).bindings();
+    if shared && let Some(hotkey) = settings.quit_hotkey() {
         related.push(RelatedBinding { hotkey, action: RelatedAction::Quit });
     }
-    if let Some(hotkey) = settings.recording_stop_hotkey.as_deref().and_then(parse_hotkey) {
+    if shared && let Some(hotkey) = settings.recording_stop_hotkey.as_deref().and_then(parse_hotkey) {
         related.push(RelatedBinding { hotkey, action: RelatedAction::RecordingStop });
     }
     related
+}
+
+#[cfg(windows)]
+fn radial_related(settings: &Settings, document: &crate::RadialDocument) -> Vec<RelatedBinding> {
+    document.custom_triggers.iter().filter(|trigger| settings.radial.enabled
+        && trigger.scope == multi_launcher::radial::model::TriggerScope::Global)
+        .filter_map(|trigger| parse_hotkey(&trigger.chord).map(|hotkey| RelatedBinding {
+            hotkey, action: RelatedAction::DirectMenu {
+                trigger_id: trigger.id.as_str().to_owned(), menu_id: trigger.menu_id.clone(),
+            },
+        })).collect()
 }
 
 #[cfg(windows)]
@@ -106,7 +123,8 @@ fn candidate_observer_routes(
     shared: bool,
 ) -> Result<ObserverRoutes, String> {
     let mut next = previous.clone();
-    next.related = stock_related(settings, shared);
+    next.related.retain(|binding| !matches!(binding.action, RelatedAction::Quit | RelatedAction::RecordingStop | RelatedAction::RecordingStopGeneration(_) | RelatedAction::ScreenDrawLaunch | RelatedAction::ScreenDrawEmergency));
+    next.related.extend(stock_related(settings, shared));
     next.config.hotkey = settings.hotkey();
     // The accepted document owns radial identities. Only installed playback
     // routes reserve keys in the new hook policy.
@@ -165,7 +183,7 @@ pub(super) struct Installed {
     pub stock: StockTriggers,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StockTriggers {
     pub quit: Option<Arc<HotkeyTrigger>>,
     pub recording_stop: Option<Arc<HotkeyTrigger>>,
@@ -209,6 +227,132 @@ pub(super) struct Turn {
 }
 
 impl Owner {
+    pub(super) fn install_screen_draw_bridge(&self, bridge: Arc<multi_launcher::screen_draw::ScreenDrawRecoveryBridge>) {
+        let _ = self.screen_draw_bridge.set(bridge);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn publish_screen_draw_notice(&self, notice: &mut multi_launcher::hotkey::launcher_invocation::ServiceNotice) {
+        let Some(bridge) = self.screen_draw_bridge.get() else { return; };
+        let Ok(installed) = self.installed.lock() else { return; };
+        let Some(active) = installed.as_ref() else { return; };
+        let confirmed = self.observer_routes.lock().ok()
+            .and_then(|routes| routes.as_ref().map(|routes| routes.config.generation));
+        let valid = notice.related_generation.is_some() && notice.related_generation == confirmed;
+        let event = if let Some(intent) = notice.take_screen_draw_recovery(bridge) {
+            if intent.kind == multi_launcher::screen_draw::ScreenDrawRecoveryKind::Emergency {
+                if let Err(error) = bridge.emergency_pause(intent) { tracing::warn!(%error, "Screen Draw emergency pause failed"); }
+            }
+            ScreenDrawNotice::Recovery(intent)
+        } else if valid && self.directory_pending().is_none() && matches!(notice.action, Some(RelatedAction::ScreenDrawLaunch)) {
+            ScreenDrawNotice::Launch
+        } else { return; };
+        if let Ok(mut slot) = self.screen_draw_notice.lock() { *slot = Some((active.revision, event)); }
+    }
+    #[cfg(windows)]
+    pub(super) fn begin_radial_handoff(
+        &self, settings: &Settings, document: Arc<crate::RadialDocument>,
+        sequences: &[crate::PasteSequenceHotkeyRoute], ready: bool,
+    ) -> Result<(multi_launcher::hotkey::launcher_invocation::RouteHandoff, ObserverRoutes, ObserverRoutes), String> {
+        let routes = self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")?;
+        let previous = routes.as_ref().ok_or("Observer routes unavailable.")?;
+        let generation = previous.config.generation.checked_add(1).ok_or("Observer configuration generation exhausted.")?;
+        let installed = self.playback_installation().map(|(_, installation)| installation.routes).unwrap_or_default();
+        let active = sequences.iter().filter(|route| {
+            use multi_launcher::hotkey::launcher_invocation::PasteSequenceHotkeyAction as A;
+            use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut as S;
+            let shortcut = match &route.action { A::Next => S::Next, A::Cancel => S::Cancel, A::Start(id) => S::Start(*id) };
+            installed.iter().any(|installed| installed.shortcut == shortcut && installed.hotkey == route.hotkey)
+        }).cloned().collect::<Vec<_>>();
+        let shared = ready && settings.radial.enabled && settings.radial.shared_tap_hold;
+        let config = if ready && settings.radial.enabled {
+            crate::radial_invocation_config(settings, &document, shared, generation, &active)
+        } else { crate::inert_invocation_config(settings, &document, generation) };
+        let mut next = previous.clone();
+        next.config = config;
+        next.document = document;
+        next.radial_ready = ready && settings.radial.enabled;
+        // Keep independently owned related routes while replacing the stock shared bindings.
+        next.related.retain(|binding| !matches!(binding.action, RelatedAction::Quit | RelatedAction::RecordingStop | RelatedAction::RecordingStopGeneration(_) | RelatedAction::DirectMenu { .. } | RelatedAction::ScreenDrawLaunch | RelatedAction::ScreenDrawEmergency));
+        next.related.extend(stock_related(settings, shared));
+        if next.radial_ready { next.related.extend(radial_related(settings, &next.document)); }
+        let receipt = self.with_service(|service| service.begin_route_handoff(
+            next.config.clone(), next.related.clone(), multi_launcher::radial::invocation::LifecycleCancellation::SettingsReload,
+        )).ok_or("Observer unavailable.")??;
+        Ok((receipt, previous.clone(), next))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn radial_route_receipt(routes: &ObserverRoutes) -> (u64, Vec<multi_launcher::radial::item_input::ItemInputBinding>) {
+        (routes.config.generation, routes.config.item_inputs.clone())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn accepted_radial_receipt(&self) -> Option<(
+        u64, Arc<crate::RadialDocument>, Vec<multi_launcher::radial::item_input::ItemInputBinding>, Vec<RelatedBinding>,
+    )> {
+        let routes = self.live_observer_routes()?;
+        if !routes.radial_ready { return None; }
+        let direct = routes.related.iter().filter(|binding| matches!(binding.action, RelatedAction::DirectMenu { .. })).cloned().collect();
+        Some((routes.config.generation, routes.document.clone(), routes.config.item_inputs.clone(), direct))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn accepted_screen_draw_receipts(
+        &self, settings: &Settings, source_revision: u64,
+    ) -> Vec<multi_launcher::hotkey::directory::AppliedRouteReceipt> {
+        let Some(routes) = self.live_observer_routes() else { return Vec::new(); };
+        multi_launcher::screen_draw::ScreenDrawGlobalRoutes::from_settings(settings)
+            .applied_receipts(&routes.related, source_revision, routes.config.generation)
+    }
+
+    #[cfg(windows)]
+    fn live_observer_routes(&self) -> Option<ObserverRoutes> {
+        if self.directory_pending().is_some() { return None; }
+        // Do not hold the route lock across the worker lock. Native notice
+        // delivery can already hold the worker lock while reading routes.
+        let routes = self.observer_routes.lock().ok()?.as_ref()?.clone();
+        let live = self.with_service(LauncherInvocationService::is_running).unwrap_or(false);
+        if !live || self.directory_pending().is_some() { return None; }
+        let current = self.observer_routes.lock().ok()?;
+        if current.as_ref().is_none_or(|current| current.config.generation != routes.config.generation)
+            || self.directory_pending().is_some() { return None; }
+        Some(routes)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn switch_radial_listener(&self, settings: &Settings, shared: bool, wake: Sender<()>) -> Result<(), String> {
+        let old_shared = self.shared_launcher();
+        let (revision, launcher, help, old_stock) = {
+            let installed = self.installed.lock().map_err(|_| "Hotkey owner unavailable.")?;
+            let active = installed.as_ref().ok_or("Hotkey listener unavailable.")?;
+            (active.revision, active.launcher.clone(), active.quick_help.clone(), active.stock.clone())
+        };
+        let prepare = |shared, stock: StockTriggers| -> Result<Installed, String> {
+            let mut triggers = if shared { Vec::new() } else { vec![launcher.clone()] };
+            triggers.extend(help.iter().cloned());
+            triggers.extend(stock.polling());
+            let listener = HotkeyTrigger::prepare_listener(triggers, "gpui-radial-listener", wake.clone())?;
+            Ok(Installed { revision, listener, launcher: launcher.clone(), quick_help: help.clone(), stock })
+        };
+        let mut stock = self.stock_triggers(settings);
+        stock.shared = shared;
+        let mut candidate = Some(prepare(shared, stock)?);
+        let mut fallback = Some(prepare(old_shared, old_stock)?);
+        let result = self.replace(revision, &mut candidate, &mut fallback, |next| Some(next()))
+            .map_err(|(_, error)| error)?;
+        if result.is_none() { return Err("A shortcut is pending during Radial listener replacement.".into()); }
+        self.shared_launcher.store(shared, Ordering::Release);
+        *self.shared_hotkey.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = shared.then_some(launcher.hotkey());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn retire_radial_observer(&self, turn: &Turn, wake: Sender<()>) -> Result<(), String> {
+        self.stop_passive()?;
+        let current = turn.owner.turn().ok_or("Hotkey listener unavailable.")?;
+        self.restore_polling(&current, wake)
+    }
     pub(super) fn matches_shortcut_at(&self, generation: u64, snapshot: &multi_launcher::settings::ShortcutEditSnapshot) -> bool {
         use multi_launcher::settings::{ShortcutEditSnapshot, StockShortcut};
         let Ok(installed) = self.installed.lock() else { return false; };
@@ -314,8 +458,9 @@ impl Owner {
         }
     }
 
-    pub(super) fn mark_directory_pending(&self, generation: u64) {
-        self.directory_pending.store(generation, Ordering::Release);
+    pub(super) fn mark_directory_pending(&self, generation: u64) -> bool {
+        generation != 0 && generation != u64::MAX &&
+            self.directory_pending.compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     pub(super) fn clear_directory_pending(&self, generation: u64) {
@@ -454,8 +599,11 @@ impl Owner {
         let bridge = multi_launcher::paste_sequence::admission::physical_paste_bridge();
         bridge.suspend_route_policy();
         bridge.invalidate();
-        let owner = Arc::new(|| {
-            if exclusive_owners() == 0 {
+        let screen_draw = self.screen_draw_bridge.get().cloned();
+        let owner = Arc::new(move || {
+            if let Some(lifetime) = screen_draw.as_ref().and_then(|bridge| bridge.active_lifetime()) {
+                PriorityOwner::ScreenDrawRecovery(lifetime)
+            } else if exclusive_owners() == 0 {
                 PriorityOwner::Launcher
             } else {
                 PriorityOwner::ExclusiveTool
@@ -466,7 +614,8 @@ impl Owner {
         }).collect();
         // If the optional route set cannot be prepared, no worker was started
         // and ordinary passive observation is still safe to install.
-        let related = stock_related(settings, shared_launcher);
+        let mut related = stock_related(settings, shared_launcher);
+        if radial_ready { related.extend(radial_related(settings, &document)); }
         let saved = ObserverRoutes { config: config.clone(), related: related.clone(), document, radial_ready };
         let result = if PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok() {
             LauncherInvocationService::start_with_stock_and_playback_checked(
@@ -505,6 +654,9 @@ impl Owner {
 
     #[cfg(windows)]
     pub(super) fn restore_polling(&self, turn: &Turn, wake: Sender<()>) -> Result<(), String> {
+        // A failed hook cannot certify any cached radial or Screen Draw route,
+        // including when the launcher was already using the polling fallback.
+        *self.observer_routes.lock().map_err(|_| "Observer route owner unavailable.")? = None;
         let mut installed = self.installed.lock().map_err(|_| "Hotkey owner lock poisoned.")?;
         if !self.shared_launcher() { return Ok(()); }
         let active = installed.as_mut().filter(|active| active.revision == turn.revision && turn.current())
@@ -696,6 +848,18 @@ impl Owner {
     }
 }
 
+pub(super) struct RadialFence {
+    owner: Arc<Owner>,
+    wake: Sender<()>,
+}
+
+impl Drop for RadialFence {
+    fn drop(&mut self) {
+        self.owner.clear_directory_pending(u64::MAX);
+        let _ = self.wake.send(());
+    }
+}
+
 #[cfg(windows)]
 fn passive_playback_replacement_fenced(passive: &PassiveObserver) -> bool {
     match passive {
@@ -721,19 +885,35 @@ fn retire_workers(
 }
 
 impl Turn {
+    pub(super) fn take_screen_draw(&self) -> Option<ScreenDrawNotice> {
+        if !self.current() { return None; }
+        let mut slot = self.owner.screen_draw_notice.lock().ok()?;
+        let (revision, notice) = slot.take()?;
+        if revision != self.revision || !self.current() { return None; }
+        if matches!(notice, ScreenDrawNotice::Launch) && !self.admitted() { return None; }
+        Some(notice)
+    }
+    pub(super) fn reserve_radial_fence(&self, wake: Sender<()>) -> Option<RadialFence> {
+        if !self.current() || self.owner.directory_pending.compare_exchange(
+            0, u64::MAX, Ordering::AcqRel, Ordering::Acquire,
+        ).is_err() { return None; }
+        let fence = RadialFence { owner: self.owner.clone(), wake };
+        self.current().then_some(fence)
+    }
+    fn admitted(&self) -> bool { self.current() && self.owner.directory_pending().is_none() }
     pub(super) fn matches_shortcut(&self, snapshot: &multi_launcher::settings::ShortcutEditSnapshot) -> bool {
-        self.owner.matches_shortcut_at(self.revision, snapshot) && self.current()
+        self.admitted() && self.owner.matches_shortcut_at(self.revision, snapshot) && self.admitted()
     }
     pub(super) fn take_quit(&self) -> bool {
         #[cfg(windows)]
-        if self.current() && matches!(self.owner.take_stock_notice(self.revision, true), Some(RelatedAction::Quit)) {
+        if self.admitted() && matches!(self.owner.take_stock_notice(self.revision, true), Some(RelatedAction::Quit)) {
             return self.current();
         }
-        self.current() && self.stock_quit.as_ref().is_some_and(|trigger| trigger.take()) && self.current()
+        self.admitted() && self.stock_quit.as_ref().is_some_and(|trigger| trigger.take()) && self.admitted()
     }
 
     pub(super) fn take_recording_stop(&self) -> Option<u64> {
-        if !self.current() { return None; }
+        if !self.admitted() { return None; }
         #[cfg(windows)]
         if let Some(RelatedAction::RecordingStopGeneration(generation)) = self.owner.take_stock_notice(self.revision, false) {
             return self.current().then_some(generation);
@@ -743,7 +923,7 @@ impl Turn {
     }
     #[cfg(windows)]
     pub(super) fn publish_tap(&self) {
-        if let Ok(mut pending) = self.launcher.open.lock() && self.current() {
+        if let Ok(mut pending) = self.launcher.open.lock() && self.admitted() {
             *pending = true;
         }
     }
@@ -751,24 +931,24 @@ impl Turn {
     pub fn hotkey(&self) -> Option<Hotkey> { self.current().then(|| self.launcher.hotkey()) }
     pub fn current(&self) -> bool { self.owner.revision.load(Ordering::Acquire) == self.revision }
     pub fn pending(&self) -> bool {
-        if !self.current() { return true; }
-        self.launcher.open.lock().map(|pending| *pending || !self.current()).unwrap_or(true)
+        if !self.admitted() { return true; }
+        self.launcher.open.lock().map(|pending| *pending || !self.admitted()).unwrap_or(true)
     }
     pub fn help_pending(&self) -> bool {
-        if !self.current() { return true; }
-        self.quick_help.as_ref().is_some_and(|trigger| trigger.with_publication_guard(|pending| pending || !self.current()).unwrap_or(true))
+        if !self.admitted() { return true; }
+        self.quick_help.as_ref().is_some_and(|trigger| trigger.with_publication_guard(|pending| pending || !self.admitted()).unwrap_or(true))
     }
-    pub fn take(&self) -> bool { self.current() && self.launcher.take() && self.current() }
+    pub fn take(&self) -> bool { self.admitted() && self.launcher.take() && self.admitted() }
     pub fn quick_help(&self) -> Option<Option<u64>> {
-        if !self.current() { return None; }
+        if !self.admitted() { return None; }
         let stamp = self.quick_help.as_ref()?.take_scoped_stamp();
-        if self.current() { stamp } else { None }
+        if self.admitted() { stamp } else { None }
     }
     pub fn clear_quick_help(&self) {
         if self.current() && let Some(trigger) = &self.quick_help { trigger.clear_pending(); }
     }
     pub fn rollback(&self, visibility: &RootVisibility, revision: u64) -> bool {
-        if !self.current() { return false; }
+        if !self.admitted() { return false; }
         if let Ok(pending) = self.launcher.open.lock() {
             if !*pending && self.current() && visibility.is_current(revision, true) {
                 visibility.revert_if_current(revision, true);
@@ -793,6 +973,24 @@ mod tests {
     use super::{Owner, Turn, retire_workers};
     use multi_launcher::hotkey::{parse_hotkey, runtime::HotkeyTrigger};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[::core::prelude::v1::test]
+    fn radial_fence_excludes_shortcut_replacement_and_releases_only_its_owner() {
+        let (turn, _) = super::test_turn();
+        let (wake, receiver) = std::sync::mpsc::channel();
+        let fence = turn.reserve_radial_fence(wake).expect("current turn reserves fence");
+        assert!(!turn.owner.mark_directory_pending(2));
+        assert!(turn.reserve_radial_fence(std::sync::mpsc::channel().0).is_none());
+        assert!(!turn.admitted());
+        drop(fence);
+        assert!(receiver.try_recv().is_ok());
+        assert!(turn.owner.mark_directory_pending(2));
+        turn.owner.clear_directory_pending(3);
+        assert_eq!(turn.owner.directory_pending(), Some(2));
+        turn.owner.clear_directory_pending(2);
+        turn.owner.revision.store(2, Ordering::Release);
+        assert!(turn.reserve_radial_fence(std::sync::mpsc::channel().0).is_none());
+    }
 
     #[cfg(windows)]
     #[::core::prelude::v1::test]
@@ -880,6 +1078,20 @@ mod tests {
         assert_eq!(notices.take(8, false), None);
         notices.publish_checked(3, Some(3), false, 8, RelatedAction::RecordingStopGeneration(15));
         assert_eq!(notices.take(8, false), Some(RelatedAction::RecordingStopGeneration(15)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_routes_without_live_observer_cannot_issue_receipts() {
+        let owner = super::Owner::default();
+        let settings = multi_launcher::settings::Settings::default();
+        let document = Arc::new(crate::RadialDocument::starter());
+        let config = crate::radial_invocation_config(&settings, &document, false, 7, &[]);
+        *owner.observer_routes.lock().unwrap() = Some(super::ObserverRoutes {
+            config, related: super::stock_related(&settings, true), document, radial_ready: true,
+        });
+        assert!(owner.accepted_radial_receipt().is_none());
+        assert!(owner.accepted_screen_draw_receipts(&settings, 1).is_empty());
     }
 
     #[cfg(windows)]

@@ -13,7 +13,7 @@ use multi_launcher::{
     launcher_parking::LauncherParkingTransaction,
     screen_draw::{
         ScreenDrawController, ScreenDrawGeneration, ScreenDrawParkingRequest, ScreenDrawState,
-        ToolbarWindowInfo,
+        ScreenDrawRecoveryIntent, ScreenDrawRecoveryKind, ToolbarWindowInfo,
     },
 };
 
@@ -61,6 +61,29 @@ pub(super) enum Progress {
         toolbar: ToolbarDisposition,
         diagnostic: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryProgress {
+    Stale,
+    Deferred,
+    Restored,
+}
+
+/// A completed retirement may reveal only the same still-current launcher.
+pub(super) struct DeferredRecovery {
+    root: Mount,
+    visibility: RootVisibility,
+    revision: u64,
+    was_visible: bool,
+}
+
+impl DeferredRecovery {
+    pub(super) fn is_current(&self, root: Option<Mount>) -> bool {
+        root == Some(self.root)
+            && native_window_is_valid(self.root.1)
+            && self.visibility.is_current(self.revision, self.was_visible)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -223,7 +246,7 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn checked_screen_draw_root(&self, window: &Window) -> Option<Mount> {
+    pub(super) fn checked_screen_draw_root(&self, window: &Window) -> Option<Mount> {
         let id = window.window_handle().window_id();
         let native = self.native_window?;
         (self.root_window?.window_id() == id
@@ -232,7 +255,7 @@ impl RootWindow {
         .then_some((id, native))
     }
 
-    fn begin_screen_draw(
+    pub(super) fn begin_screen_draw(
         &mut self,
         source: Option<Mount>,
         window: &mut Window,
@@ -298,6 +321,12 @@ impl RootWindow {
                     }
                     let diagnostic = match &progress {
                         Progress::Finished { diagnostic, .. } => {
+                            #[cfg(windows)]
+                            if root.screen_draw_host.take_deferred_recovery(mount)
+                                && let Some((_, native)) = mount
+                            {
+                                root.reveal_deferred_screen_draw_launcher(native);
+                            }
                             if recovery_error.is_some()
                                 && root.launcher_search_error == recovery_error
                             {
@@ -367,6 +396,80 @@ impl RootWindow {
 }
 
 impl Session {
+    /// Recover the exact live session without releasing its native ownership.
+    /// The parked launcher is restored through the same transaction used at
+    /// retirement, so a newer visibility request retains authority.
+    pub(super) fn recover(
+        &mut self,
+        intent: ScreenDrawRecoveryIntent,
+        controller: &mut ScreenDrawController,
+        root: Option<Mount>,
+    ) -> Result<RecoveryProgress, String> {
+        if self.closing || self.retired || controller.state().generation() != Some(self.generation) {
+            return Ok(RecoveryProgress::Stale);
+        }
+        match controller.state().clone() {
+            ScreenDrawState::AwaitingLauncherParking { .. } | ScreenDrawState::Capturing { .. } => {
+                self.restore_idle_toolbar = true;
+                self.stop();
+                return Ok(RecoveryProgress::Deferred);
+            }
+            ScreenDrawState::AwaitingNativeTeardown { .. } => {
+                self.request_close();
+                return Ok(RecoveryProgress::Deferred);
+            }
+            ScreenDrawState::SelectingRegion { .. } => {
+                self.cancel_picker();
+                controller.cancel_region_selection(self.generation, None)
+                    .map_err(|error| error.to_string())?;
+                if intent.kind == ScreenDrawRecoveryKind::Emergency {
+                    controller.reconcile_emergency_pause();
+                }
+            }
+            ScreenDrawState::Drawing { .. } => {
+                if intent.kind == ScreenDrawRecoveryKind::Emergency {
+                    controller.reconcile_emergency_pause();
+                } else if let Err(error) = controller.enter_ghost() {
+                    self.request_close();
+                    return Err(error.to_string());
+                }
+            }
+            ScreenDrawState::Ghost { .. } | ScreenDrawState::Finish { .. }
+            | ScreenDrawState::DisplayChanged { .. } => {
+                if intent.kind == ScreenDrawRecoveryKind::Emergency {
+                    controller.reconcile_emergency_pause();
+                }
+            }
+            ScreenDrawState::NoSession | ScreenDrawState::Failed { .. } => {
+                return Ok(RecoveryProgress::Stale);
+            }
+        }
+        self.wake.notify();
+        if root != Some(self.root) || !native_window_is_valid(self.root.1)
+            || !self.current_intent() || self.parking.is_none()
+        {
+            return Ok(RecoveryProgress::Stale);
+        }
+        self.restore(root)?;
+        if !self.current_intent() || !native_window_is_valid(self.root.1) {
+            if let Some(parking) = self.parking.as_mut() {
+                parking.restore_if_still_parked()?;
+            }
+            return Ok(RecoveryProgress::Stale);
+        }
+        Ok(RecoveryProgress::Restored)
+    }
+
+    pub(super) fn completed_recovery(&self, root: Option<Mount>) -> Option<DeferredRecovery> {
+        let receipt = DeferredRecovery {
+            root: self.root,
+            visibility: self.visibility.clone(),
+            revision: self.revision,
+            was_visible: self.was_visible,
+        };
+        receipt.is_current(root).then_some(receipt)
+    }
+
     pub(super) fn start(
         controller: &mut ScreenDrawController,
         root: Mount,
@@ -449,7 +552,28 @@ impl Session {
         self.sync_toolbar(controller, Some(toolbar))?;
         match action {
             SessionAction::Finish => controller.finish(),
-            SessionAction::Resume => controller.resume_drawing(),
+            SessionAction::Shortcut(action) => {
+                use multi_launcher::screen_draw::hotkeys::LocalShortcutAction;
+                let result = match action {
+                    LocalShortcutAction::Tool(tool) => controller.set_tool(tool),
+                    LocalShortcutAction::Undo => controller.undo(),
+                    LocalShortcutAction::Redo => controller.redo(),
+                    LocalShortcutAction::Color(color) => controller.set_color(color),
+                    LocalShortcutAction::IncreaseThickness | LocalShortcutAction::DecreaseThickness => {
+                        let thickness = controller.runtime_state()
+                            .ok_or("Screen Draw has no active canvas.")?.thickness;
+                        let delta = if action == LocalShortcutAction::IncreaseThickness { 1.0 } else { -1.0 };
+                        controller.set_thickness((thickness + delta).clamp(0.5, 64.0))
+                    }
+                };
+                result.map_err(|error| error.to_string())?;
+                self.wake.notify();
+                return Ok(());
+            }
+            SessionAction::Resume => {
+                self.resume(controller)?;
+                Ok(())
+            }
             SessionAction::Export {
                 destination,
                 background,
@@ -484,6 +608,43 @@ impl Session {
         if let (Some(overlay), Some(id)) = (&self.overlay, self.picker.take()) {
             overlay.cancel(id);
         }
+    }
+
+    fn resume(&mut self, controller: &mut ScreenDrawController) -> Result<(), String> {
+        if !self.current_intent() || !native_window_is_valid(self.root.1) {
+            return Err("The launcher changed before Screen Draw resume.".into());
+        }
+        let desktop = controller.session_snapshot()
+            .ok_or("Screen Draw has no retained desktop for resume.")?
+            .virtual_desktop();
+        controller.begin_launcher_repark()?;
+        let already_parked = match self.parking.as_ref() {
+            Some(parking) => parking.verify()?,
+            None => false,
+        };
+        if !already_parked {
+            // The restored launcher may have moved since recovery. Capture its
+            // current geometry for the next restoration.
+            if let Some(parking) = self.parking.as_mut() {
+                parking.restore()?;
+            }
+            self.parking = Some(LauncherParkingTransaction::begin(
+                self.generation, self.root.1.identity.hwnd, desktop,
+            )?);
+        }
+        let result = (|| {
+            if !self.parking.as_ref().ok_or("Screen Draw lost its parking receipt.")?.verify()? {
+                return Err("The launcher did not reach the capture-safe position.".into());
+            }
+            set_native_window_visible(self.root.1, false)?;
+            controller.resume_drawing().map_err(|error| error.to_string())
+        })();
+        if result.is_err() {
+            self.restore(Some(self.root))?;
+        } else if let Some(parking) = self.parking.as_mut() {
+            parking.commit_hidden();
+        }
+        result
     }
 
     fn poll_region(&mut self, controller: &mut ScreenDrawController) -> Result<(), String> {

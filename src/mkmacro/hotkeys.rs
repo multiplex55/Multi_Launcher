@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -18,6 +18,47 @@ use std::{
 /// The deliberately small boundary between hotkey polling and the operating system.
 pub trait KeyStateBackend: Send + Sync {
     fn is_down(&self, key: &MkKey) -> bool;
+}
+
+/// Identity and outcome of a route at the polling owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroHotkeyAction {
+    Playback(u64),
+    Recorder(super::recorder_hotkeys::RecorderControlAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroRouteState {
+    Active,
+    Pending,
+    Disabled,
+    InvalidChord,
+    InvalidScope,
+    OmittedByReservation,
+    OmittedByAmbiguity,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroHotkeyRoute {
+    pub action: MacroHotkeyAction,
+    pub chord: Option<String>,
+    pub state: MacroRouteState,
+}
+
+/// Evidence from one polling owner. The document is the exact published Arc
+/// against which these routes were assessed. Active routes belong to generation.
+#[derive(Clone)]
+pub struct MacroHotkeyReceipt {
+    pub document: Arc<MkMacroDocument>,
+    pub generation: u64,
+    pub routes: Arc<[MacroHotkeyRoute]>,
+}
+
+static ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_route_generation() -> u64 {
+    ROUTE_GENERATION.fetch_add(1, Ordering::AcqRel)
 }
 
 /// Error returned when the foreground-window snapshot cannot be obtained.
@@ -590,8 +631,65 @@ struct PollState {
     snapshot: Arc<MkMacroDocument>,
     groups: Vec<HotkeyGroup>,
     reserved: Vec<(String, String)>,
+    generation: u64,
 }
-type Trigger = dyn Fn(u64) + Send + Sync;
+
+fn seed_held_groups(groups: &mut [HotkeyGroup], backend: &dyn KeyStateBackend) {
+    let ctrl = backend.is_down(&MkKey::Control);
+    let shift = backend.is_down(&MkKey::Shift);
+    let alt = backend.is_down(&MkKey::Alt);
+    let meta = backend.is_down(&MkKey::Meta);
+    for group in groups {
+        group.triggered = backend.is_down(&group.primary)
+            && (!group.modifiers.contains("CONTROL") || ctrl)
+            && (!group.modifiers.contains("SHIFT") || shift)
+            && (!group.modifiers.contains("ALT") || alt)
+            && (!group.modifiers.contains("META") || meta);
+    }
+}
+
+// Consult the compiled groups, including candidates retained solely for
+// diagnostics. A contextual route is armed only if it can resolve uniquely.
+fn playback_group_state(groups: &[HotkeyGroup], id: u64) -> MacroRouteState {
+    for group in groups {
+        if group.unarmed_candidates.iter().any(|candidate| candidate.macro_id == id) {
+            return MacroRouteState::InvalidScope;
+        }
+        if group.unrestricted_candidates.iter().any(|candidate| candidate.macro_id == id) {
+            return if group.unrestricted_candidates.len() == 1 {
+                MacroRouteState::Active
+            } else {
+                MacroRouteState::OmittedByAmbiguity
+            };
+        }
+        if let Some(candidate) = group.contextual_candidates.iter().find(|candidate| candidate.macro_id == id) {
+            let MkHotkeyScope::ActiveWindow(matcher) = &candidate.scope else { unreachable!() };
+            let identical = group.contextual_candidates.iter().filter(|other| {
+                matches!(&other.scope, MkHotkeyScope::ActiveWindow(other_matcher) if receipt_matchers_equal(other_matcher, matcher))
+            }).count();
+            return if identical > 1 {
+                MacroRouteState::OmittedByAmbiguity
+            } else {
+                MacroRouteState::Active
+            };
+        }
+    }
+    // A valid, enabled candidate absent from the compiled groups was reserved.
+    MacroRouteState::OmittedByReservation
+}
+
+// Match the equality-relevant parts of candidate_matches without changing
+// dispatch. A regex supersedes the title substring, and process and class
+// comparisons are ASCII case insensitive.
+fn receipt_matchers_equal(a: &MkWindowMatcher, b: &MkWindowMatcher) -> bool {
+    let process = |value: &Option<String>| value.as_ref().map(|value|
+        value.replace('/', "\\").to_ascii_lowercase());
+    let class = |value: &Option<String>| value.as_ref().map(|value| value.to_ascii_lowercase());
+    process(&a.process) == process(&b.process) && class(&a.class) == class(&b.class)
+        && a.title_regex == b.title_regex
+        && (a.title_regex.is_some() || a.title == b.title)
+}
+type Trigger = dyn Fn(u64, &Arc<MkMacroDocument>, u64, Option<Option<usize>>) + Send + Sync;
 
 pub struct MkMacroHotkeyService {
     store: Arc<MkMacroStore>,
@@ -652,7 +750,7 @@ impl MkMacroHotkeyService {
             key_state_backend,
             active_window_backend,
             reserved,
-            Arc::new(|id| {
+            Arc::new(|id, _, _, _| {
                 if let Err(error) = crate::mkmacro::runtime::run_with_source(
                     id,
                     crate::mkmacro::InvocationSource::Hotkey,
@@ -666,6 +764,21 @@ impl MkMacroHotkeyService {
             }),
         )
     }
+    /// Creates an instance-owned poller. The callback receives the exact
+    /// document used to resolve the edge and must recheck it before dispatch.
+    pub fn with_document_trigger(
+        store: Arc<MkMacroStore>,
+        reserved: &[(&str, &str)],
+        trigger: Arc<dyn Fn(u64, &Arc<MkMacroDocument>, u64, Option<Option<usize>>) + Send + Sync>,
+    ) -> Self {
+        Self::start(
+            store,
+            Arc::new(SystemKeyStateBackend),
+            Arc::new(SystemActiveWindowBackend),
+            reserved.iter().map(|(name, chord)| ((*name).to_owned(), (*chord).to_owned())).collect(),
+            trigger,
+        )
+    }
     fn start(
         store: Arc<MkMacroStore>,
         key_state_backend: Arc<dyn KeyStateBackend>,
@@ -675,10 +788,15 @@ impl MkMacroHotkeyService {
     ) -> Self {
         let snapshot = store.snapshot();
         let normalized_reserved = normalize_reserved_chords(&snapshot, reserved.iter().cloned());
+        let mut groups = compile_hotkey_groups_with_reserved(&snapshot, &normalized_reserved);
+        // A replacement poller must wait for release before accepting a chord
+        // already held when it was installed.
+        seed_held_groups(&mut groups, key_state_backend.as_ref());
         let state = Arc::new(Mutex::new(PollState {
-            groups: compile_hotkey_groups_with_reserved(&snapshot, &normalized_reserved),
+            groups,
             snapshot,
             reserved,
+            generation: next_route_generation(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (
@@ -700,13 +818,15 @@ impl MkMacroHotkeyService {
             .name("mkmacro-hotkeys".into())
             .spawn(move || {
                 while !worker_stop.load(Ordering::SeqCst) {
-                    tick(
+                    if tick_with_document(
                         &worker_store,
                         &worker_state,
                         worker_key_state_backend.as_ref(),
                         worker_active_window_backend.as_ref(),
                         worker_trigger.as_ref(),
-                    );
+                    ) {
+                        super::runtime::notify_shared_hotkey_routes_changed();
+                    }
                     thread::sleep(Duration::from_millis(20));
                 }
             })
@@ -727,6 +847,7 @@ impl MkMacroHotkeyService {
         replace_reserved_poll_state(
             &self.store,
             &self.state,
+            self.key_state_backend.as_ref(),
             reserved
                 .iter()
                 .map(|(name, chord)| ((*name).to_string(), (*chord).to_string()))
@@ -745,6 +866,46 @@ impl MkMacroHotkeyService {
     }
     pub fn document_snapshot(&self) -> Arc<MkMacroDocument> {
         self.store.snapshot()
+    }
+
+    pub fn uses_store(&self, store: &Arc<MkMacroStore>) -> bool {
+        Arc::ptr_eq(&self.store, store)
+    }
+
+    /// Re-resolve a contextual edge against the foreground that will receive
+    /// the invocation. The caller also fences native identity around this read.
+    pub fn matches_foreground_route(&self, id: u64, handle: usize) -> bool {
+        let Ok(Some(foreground)) = self.active_window_backend.active_window() else { return false; };
+        if foreground.handle != handle { return false; }
+        let Ok(state) = self.state.lock() else { return false; };
+        let Some(group) = state.groups.iter().find(|group| group.contextual_candidates.iter()
+            .chain(&group.unrestricted_candidates).any(|candidate| candidate.macro_id == id)) else { return false; };
+        matches!(resolve_hotkey_group(group, Some(&foreground)), HotkeyResolution::Run(found) if found == id)
+    }
+
+    pub fn route_receipt(&self) -> Result<MacroHotkeyReceipt, String> {
+        let document = self.store.snapshot();
+        let state = self.state.lock().map_err(|_| "macro hotkey state is poisoned".to_owned())?;
+        let current = Arc::ptr_eq(&document, &state.snapshot);
+        let stopped = self.stop.load(Ordering::SeqCst);
+        let routes = document.macros.iter().map(|entry| {
+            let chord = entry.hotkey.as_ref().map(canonical_hotkey);
+            let status = if stopped {
+                MacroRouteState::Unavailable
+            } else if !entry.enabled || entry.hotkey.is_none() {
+                MacroRouteState::Disabled
+            } else if entry.hotkey.as_ref().and_then(compile_hotkey).is_none() {
+                MacroRouteState::InvalidChord
+            } else if validate_hotkey_scope(&entry.hotkey_scope).is_err() {
+                MacroRouteState::InvalidScope
+            } else if !current {
+                MacroRouteState::Pending
+            } else {
+                playback_group_state(&state.groups, entry.id)
+            };
+            MacroHotkeyRoute { action: MacroHotkeyAction::Playback(entry.id), chord, state: status }
+        }).collect::<Vec<_>>();
+        Ok(MacroHotkeyReceipt { document, generation: state.generation, routes: routes.into() })
     }
 
     pub fn shutdown(&self) {
@@ -768,6 +929,7 @@ impl MkMacroHotkeyService {
                 {
                     return Err("MkMacro hotkey poller panicked during shutdown".to_owned());
                 }
+                super::runtime::notify_shared_hotkey_routes_changed();
                 Ok(())
             },
         )
@@ -777,6 +939,7 @@ impl MkMacroHotkeyService {
 fn replace_reserved_poll_state(
     store: &MkMacroStore,
     state: &Mutex<PollState>,
+    backend: &dyn KeyStateBackend,
     reserved: Vec<(String, String)>,
 ) -> Result<(), String> {
     let snapshot = store.snapshot();
@@ -784,18 +947,23 @@ fn replace_reserved_poll_state(
     let mut state = state
         .lock()
         .map_err(|_| "macro hotkey reservation state is poisoned".to_string())?;
-    let previously_triggered = state
+    let previous = state
         .groups
         .iter()
-        .filter(|group| group.triggered)
-        .map(|group| group.canonical_chord.clone())
-        .collect::<BTreeSet<_>>();
+        .map(|group| (group.canonical_chord.clone(), group.triggered))
+        .collect::<BTreeMap<_, _>>();
     state.groups = compile_hotkey_groups_with_reserved(&snapshot, &normalized);
+    seed_held_groups(&mut state.groups, backend);
     for group in &mut state.groups {
-        group.triggered = previously_triggered.contains(&group.canonical_chord);
+        if let Some(triggered) = previous.get(&group.canonical_chord) {
+            group.triggered = *triggered;
+        }
     }
     state.snapshot = snapshot;
     state.reserved = reserved;
+    state.generation = next_route_generation();
+    drop(state);
+    super::runtime::notify_shared_hotkey_routes_changed();
     Ok(())
 }
 impl Drop for MkMacroHotkeyService {
@@ -804,32 +972,37 @@ impl Drop for MkMacroHotkeyService {
     }
 }
 
-fn tick<F>(
+fn tick_with_document<F>(
     store: &MkMacroStore,
     state: &Mutex<PollState>,
     key_state_backend: &dyn KeyStateBackend,
     active_window_backend: &dyn ActiveWindowBackend,
     trigger: &F,
-) where
-    F: Fn(u64) + ?Sized,
+) -> bool where
+    F: Fn(u64, &Arc<MkMacroDocument>, u64, Option<Option<usize>>) + ?Sized,
 {
     let snapshot = store.snapshot();
-    let edge_groups = {
+    let mut refreshed = false;
+    let (edge_groups, generation) = {
         let mut state = state.lock().unwrap();
         if !Arc::ptr_eq(&snapshot, &state.snapshot) {
             let normalized_reserved =
                 normalize_reserved_chords(&snapshot, state.reserved.iter().cloned());
-            let previously_triggered = state
+            let previous = state
                 .groups
                 .iter()
-                .filter(|group| group.triggered)
-                .map(|group| group.canonical_chord.clone())
-                .collect::<BTreeSet<_>>();
+                .map(|group| (group.canonical_chord.clone(), group.triggered))
+                .collect::<BTreeMap<_, _>>();
             state.groups = compile_hotkey_groups_with_reserved(&snapshot, &normalized_reserved);
+            seed_held_groups(&mut state.groups, key_state_backend);
             for group in &mut state.groups {
-                group.triggered = previously_triggered.contains(&group.canonical_chord);
+                if let Some(triggered) = previous.get(&group.canonical_chord) {
+                    group.triggered = *triggered;
+                }
             }
-            state.snapshot = snapshot;
+            state.snapshot = snapshot.clone();
+            state.generation = next_route_generation();
+            refreshed = true;
         }
         let ctrl = key_state_backend.is_down(&MkKey::Control);
         let shift = key_state_backend.is_down(&MkKey::Shift);
@@ -867,34 +1040,38 @@ fn tick<F>(
             group.triggered = true;
             edge_groups.push(group.clone());
         }
-        edge_groups
+        (edge_groups, state.generation)
     };
 
     let resolutions = edge_groups
         .into_iter()
         .map(|group| {
+            let mut foreground_handle = None;
             let resolution = if group
                 .contextual_candidates
                 .iter()
                 .any(|candidate| matches!(candidate.scope, MkHotkeyScope::ActiveWindow(_)))
             {
                 match active_window_backend.active_window() {
-                    Ok(foreground) => resolve_hotkey_group(&group, foreground.as_ref()),
+                    Ok(foreground) => {
+                        foreground_handle = Some(foreground.as_ref().map(|window| window.handle));
+                        resolve_hotkey_group(&group, foreground.as_ref())
+                    },
                     Err(error) => HotkeyResolution::BackendFailure(error),
                 }
             } else {
                 resolve_hotkey_group(&group, None)
             };
-            (group.canonical_chord, resolution)
+            (group.canonical_chord, resolution, foreground_handle)
         })
         .collect::<Vec<_>>();
 
     // The state lock is released before resolving external effects, logging,
     // or admitting a macro to the runtime. Each of these operations may
     // re-enter the service or store.
-    for (chord, resolution) in resolutions {
+    for (chord, resolution, foreground_handle) in resolutions {
         match resolution {
-            HotkeyResolution::Run(macro_id) => trigger(macro_id),
+            HotkeyResolution::Run(macro_id) => trigger(macro_id, &snapshot, generation, foreground_handle),
             HotkeyResolution::NoMatch => {}
             HotkeyResolution::Ambiguous(candidates) => {
                 report_ambiguity(&chord, &candidates);
@@ -904,6 +1081,18 @@ fn tick<F>(
             }
         }
     }
+    refreshed
+}
+
+#[cfg(test)]
+fn tick<F>(
+    store: &MkMacroStore,
+    state: &Mutex<PollState>,
+    keys: &dyn KeyStateBackend,
+    windows: &dyn ActiveWindowBackend,
+    trigger: &F,
+) -> bool where F: Fn(u64) + ?Sized {
+    tick_with_document(store, state, keys, windows, &|id, _, _, _| trigger(id))
 }
 
 fn report_ambiguity(chord: &str, candidates: &[CandidateSummary]) {
@@ -1682,6 +1871,37 @@ mod tests {
     }
 
     #[test]
+    fn fresh_and_reenabled_groups_wait_for_release_of_held_chords() {
+        let harness = TickHarness::new(vec![mac(18, true)], None);
+        harness.keys.press_ctrl_k();
+        seed_held_groups(&mut harness.state.lock().unwrap().groups, &harness.keys);
+        harness.tick();
+        assert!(harness.fired.ids().is_empty());
+        harness.replace_reserved(vec![("launcher".into(), "Ctrl+K".into())]);
+        harness.replace_reserved(vec![]);
+        harness.tick();
+        assert!(harness.fired.ids().is_empty());
+        harness.release();
+        harness.press();
+        assert_eq!(harness.fired.ids(), [18]);
+    }
+
+    #[test]
+    fn saved_enable_waits_for_release_of_already_held_chord() {
+        let harness = TickHarness::new(vec![mac(18, false)], None);
+        harness.keys.press_ctrl_k();
+        harness.tick();
+        let mut document = (*harness.store.snapshot()).clone();
+        document.macros[0].enabled = true;
+        harness.store.save(document).unwrap();
+        harness.tick();
+        assert!(harness.fired.ids().is_empty());
+        harness.release();
+        harness.press();
+        assert_eq!(harness.fired.ids(), [18]);
+    }
+
+    #[test]
     fn service_constructor_applies_caller_reserved_chords() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = MkMacroStore::open(dir.path()).unwrap();
@@ -1700,6 +1920,83 @@ mod tests {
         );
         assert!(service.state.lock().unwrap().groups.is_empty());
         service.shutdown();
+    }
+
+    #[test]
+    fn route_receipts_follow_compiled_reservations_and_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        store.save(validation_document(vec![mac(16, true), mac(17, false)])).unwrap();
+        let store = Arc::new(store);
+        let service = MkMacroHotkeyService::with_backend_and_reserved(
+            store.clone(), Arc::new(FakeKeyStateBackend::default()), &[],
+        );
+        let first = service.route_receipt().unwrap();
+        assert!(Arc::ptr_eq(&first.document, &store.snapshot()));
+        assert_eq!(first.routes[0].state, MacroRouteState::Active);
+        assert_eq!(first.routes[1].state, MacroRouteState::Disabled);
+        assert_eq!(first.routes[0].chord.as_deref(), Some("CONTROL+K"));
+        service.replace_reserved(&[("launcher", "Ctrl+Shift+K")]).unwrap();
+        let reserved = service.route_receipt().unwrap();
+        assert!(reserved.generation > first.generation);
+        assert_eq!(reserved.routes[0].state, MacroRouteState::OmittedByReservation);
+        service.replace_reserved(&[]).unwrap();
+        assert_eq!(service.route_receipt().unwrap().routes[0].state, MacroRouteState::Active);
+        service.shutdown_checked().unwrap();
+        assert_eq!(service.route_receipt().unwrap().routes[0].state, MacroRouteState::Unavailable);
+    }
+
+    #[test]
+    fn receipt_group_state_matches_unresolvable_candidates() {
+        let document = validation_document(vec![mac(1, true), mac(2, true),
+            process_mac(3, "firefox.exe"), process_mac(4, "firefox.exe"),
+            process_mac(5, "devenv.exe")]);
+        let groups = compile_hotkey_groups(&document);
+        for id in [1, 2, 3, 4] {
+            assert_eq!(playback_group_state(&groups, id), MacroRouteState::OmittedByAmbiguity);
+        }
+        assert_eq!(playback_group_state(&groups, 5), MacroRouteState::Active);
+    }
+
+    #[test]
+    fn receipt_ambiguity_uses_runtime_matcher_comparisons() {
+        let a = MkWindowMatcher { process: Some("C:/Apps/FIREFOX.exe".into()),
+            class: Some("MozillaWindowClass".into()), title: Some("ignored".into()),
+            title_regex: Some("^Inbox".into()) };
+        let b = MkWindowMatcher { process: Some("c:\\apps\\firefox.EXE".into()),
+            class: Some("mozillawindowclass".into()), title: Some("also ignored".into()),
+            title_regex: Some("^Inbox".into()) };
+        let groups = compile_hotkey_groups(&validation_document(vec![
+            contextual_mac(1, a.clone()), contextual_mac(2, b.clone()),
+        ]));
+        assert_eq!(playback_group_state(&groups, 1), MacroRouteState::OmittedByAmbiguity);
+        assert_eq!(playback_group_state(&groups, 2), MacroRouteState::OmittedByAmbiguity);
+        let mut different = b;
+        different.title_regex = Some("^inbox".into());
+        assert!(!receipt_matchers_equal(&a, &different));
+    }
+
+    #[test]
+    fn contextual_route_revalidation_rejects_foreground_and_matcher_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        store.save(validation_document(vec![scoped_mac(1, "Editor"), scoped_mac(2, "Terminal")])).unwrap();
+        let foreground = Arc::new(FakeActiveWindowBackend::with_result(Ok(Some(window("Editor")))));
+        let service = MkMacroHotkeyService::with_backends(
+            Arc::new(store), Arc::new(FakeKeyStateBackend::default()), foreground.clone(),
+        );
+        assert!(service.matches_foreground_route(1, 1));
+        assert!(!service.matches_foreground_route(2, 1));
+        let mut changed = window("Terminal");
+        changed.handle = 2;
+        foreground.set_result(Ok(Some(changed.clone())));
+        assert!(!service.matches_foreground_route(1, 1));
+        assert!(!service.matches_foreground_route(1, 2));
+        assert!(service.matches_foreground_route(2, 2));
+        changed.handle = 1;
+        foreground.set_result(Ok(Some(changed)));
+        assert!(!service.matches_foreground_route(1, 1), "reused handle must still match the selected action");
+        service.shutdown_checked().unwrap();
     }
     #[test]
     fn duplicate_recorder_reservation_has_one_diagnostic() {
@@ -1850,6 +2147,7 @@ mod tests {
                 groups: compile_hotkey_groups_with_reserved(&snapshot, &normalized),
                 snapshot,
                 reserved,
+                generation: next_route_generation(),
             });
             Self {
                 store,
@@ -1886,7 +2184,7 @@ mod tests {
         }
 
         fn replace_reserved(&self, reserved: Vec<(String, String)>) {
-            replace_reserved_poll_state(&self.store, &self.state, reserved).unwrap();
+            replace_reserved_poll_state(&self.store, &self.state, &self.keys, reserved).unwrap();
         }
     }
 
@@ -2292,6 +2590,7 @@ mod tests {
             groups: compile_hotkey_groups(&snapshot),
             snapshot,
             reserved: Vec::new(),
+            generation: next_route_generation(),
         });
         let fired = TriggerRecorder::default();
         let trigger = |id| fired.record(id);

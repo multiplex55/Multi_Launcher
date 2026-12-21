@@ -310,6 +310,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_session_revokes_queued_recovery_before_a_replacement_starts() {
+        let bridge = ScreenDrawRecoveryBridge::default();
+        bridge.stage_start();
+        let lifetime = bridge.active_lifetime().unwrap();
+        let admission = ScreenDrawRecoveryAdmission {
+            serial: 1,
+            lifetime,
+            kind: ScreenDrawRecoveryKind::Emergency,
+        };
+        let intent = bridge.admit(admission.kind, Some(admission)).unwrap();
+        bridge.set_active(false);
+        assert!(bridge.active_lifetime().is_none());
+        assert!(!bridge.emergency_pause(intent).unwrap());
+        bridge.stage_start();
+        assert_ne!(bridge.active_lifetime(), Some(lifetime));
+        assert!(bridge.admit(admission.kind, Some(admission)).is_none());
+        assert!(!bridge.emergency_pause(intent).unwrap());
+        bridge.set_active(false);
+    }
+
+    #[test]
     fn emergency_delivery_rejects_replaced_worker_lifetime_and_delivers_current_intent_once() {
         let bridge = ScreenDrawRecoveryBridge::default();
         let (a, a_commands) = super::super::NativeSessionHandle::test_stub();

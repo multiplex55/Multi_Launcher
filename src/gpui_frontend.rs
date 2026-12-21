@@ -22319,6 +22319,66 @@ impl RootVisibilityRequest {
     }
 }
 
+#[cfg(windows)]
+impl RootWindow {
+    fn reveal_deferred_screen_draw_launcher(&mut self, native: NativeWindow) {
+        let visibility = &self.root_visibility;
+        if self.native_window != Some(native) || !native_window_is_valid(native)
+            || self.restart_admission.is_fenced() || visibility.has_current_visibility_request()
+        {
+            return;
+        }
+        let revision = if visibility.visible.load(Ordering::Acquire) {
+            visibility.request_revision.load(Ordering::Acquire)
+        } else {
+            visibility.set_visible(true).0
+        };
+        if visibility.is_current(revision, true) {
+            let _ = set_native_window_visible(native, true);
+        }
+    }
+
+    fn present_screen_draw_launcher(
+        &mut self,
+        native: NativeWindow,
+        turn: &invocation::Turn,
+    ) -> Result<(), String> {
+        let visibility = &self.root_visibility;
+        if self.native_window != Some(native) || !native_window_is_valid(native)
+            || !turn.current() || self.restart_admission.is_fenced()
+            || visibility.has_current_visibility_request()
+        {
+            return Err("The Screen Draw launcher changed.".into());
+        }
+        let previously_visible = visibility.visible.load(Ordering::Acquire);
+        let (revision, _) = if previously_visible {
+            (visibility.request_revision.load(Ordering::Acquire), true)
+        } else {
+            visibility.set_visible(true)
+        };
+        let result = (|| {
+            set_native_window_visible(native, true)?;
+            let source = current_foreground_identity();
+            let request = activate_displayed_root(native, source, || {
+                turn.current() && visibility.is_current(revision, true)
+                    && !visibility.has_current_visibility_request()
+                    && !self.restart_admission.is_fenced()
+            });
+            if request == ForegroundRequest::Denied || current_foreground_identity() != Some(native.identity)
+                || !visibility.is_current(revision, true)
+            {
+                return Err("Could not activate the Screen Draw launcher.".into());
+            }
+            Ok(())
+        })();
+        if result.is_err() && !previously_visible && visibility.is_current(revision, true) {
+            visibility.set_visible(false);
+            let _ = set_native_window_visible(native, false);
+        }
+        result
+    }
+}
+
 impl RootVisibility {
     #[cfg(windows)]
     fn has_current_visibility_request(&self) -> bool {
@@ -23264,11 +23324,20 @@ pub(crate) fn run_foundation_window(
     #[cfg(windows)]
     mkmacro_runtime_lifetime.bind_wake(event_tx.clone());
     #[cfg(windows)]
+    {
+        let wake = event_tx.clone();
+        let _ = multi_launcher::mkmacro::runtime::observe_shared_hotkey_routes(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let _ = event_tx.send(());
+    }
+    #[cfg(windows)]
     let mkmacro_commands = mkmacro_runtime_lifetime.clone();
     #[cfg(windows)]
     let radial_runtime = radial_runtime::Runtime::start(
         &invocation, startup_settings, radial_document, &app_data_root,
         startup_sequences.as_deref(), dashboard_source.clone(), mkmacro_runtime_lifetime.source.clone(), event_tx.clone(),
+        settings_path_for_hotkey.clone().into(),
     );
     application().with_assets(LauncherAssets).run(move |cx| {
         init(cx);
@@ -23487,6 +23556,8 @@ pub(crate) fn run_foundation_window(
             settings_path_for_root.clone(),
             multi_launcher::screen_draw::ScreenDrawSettings::default(),
         );
+        #[cfg(windows)]
+        invocation_for_root.install_screen_draw_bridge(screen_draw_host_for_root.recovery_bridge());
         let (root_window, root_view) = match open_window(options, cx, move |window, cx| {
             if appearance::should_observe_system(&theme_settings_for_root) {
                 let settings = theme_settings_for_root.clone();
@@ -24818,6 +24889,10 @@ pub(crate) fn run_foundation_window(
                     if mkmacro_commands.take_prompt_wake() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.drain_mkmacro_prompt(cx));
                     }
+                    let _ = root_view.update(&mut *cx, |root, cx| {
+                        root.reconcile_mkmacro_hotkeys(cx);
+                        root.drain_mkmacro_hotkey(cx);
+                    });
                     if mkmacro_commands.source.take_publication() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.refresh_named_mkmacro_publication(cx));
                     }
@@ -24838,6 +24913,39 @@ pub(crate) fn run_foundation_window(
                     });
                     if turn.take_quit() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.request_quit(cx));
+                    }
+                    #[cfg(windows)]
+                    if let Some(notice) = turn.take_screen_draw() {
+                        let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                            if !turn.current() || root.restart_admission.is_fenced()
+                                || root.root_visibility.has_current_visibility_request() {
+                                return;
+                            }
+                            let mount = root.checked_screen_draw_root(window);
+                            let Some((_, native)) = mount else { return; };
+                            let result = match notice {
+                                invocation::ScreenDrawNotice::Recovery(intent) => {
+                                    root.screen_draw_host.recover(intent, mount).and_then(|progress| {
+                                        if progress == screen_draw_capture::RecoveryProgress::Restored {
+                                            root.present_screen_draw_launcher(native, &turn)?;
+                                        }
+                                        Ok(())
+                                    })
+                                }
+                                invocation::ScreenDrawNotice::Launch => {
+                                    if root.screen_draw_host.is_busy() {
+                                        root.screen_draw_host.focus_current(cx)
+                                    } else {
+                                        root.present_screen_draw_launcher(native, &turn)
+                                            .and_then(|_| root.begin_screen_draw(None, window, cx))
+                                    }
+                                }
+                            };
+                            if let Err(error) = result {
+                                root.launcher_search_error = Some(error);
+                                cx.notify();
+                            }
+                        });
                     }
                     if let Some(generation) = turn.take_recording_stop() {
                         let _ = root_view.update(&mut *cx, |root, cx| {

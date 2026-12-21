@@ -68,8 +68,8 @@ impl DirectorySourceCheck {
         match self {
             Self::Sequence(path, _) => *path == root.app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
             Self::Playback(path, _) => path.as_path() == std::path::Path::new(&root.settings_path),
-            Self::Macro(expected) => multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot()
-                .ok().flatten().as_ref() == Some(expected),
+            Self::Macro(expected) => root.mkmacro_playback.lifetime.source.snapshot()
+                .is_some_and(|current| Arc::ptr_eq(&current, expected)),
             Self::Runtime => true,
         }
     }
@@ -295,7 +295,24 @@ fn navigation_mount_current(owner: u64, generation: u64, mount: &utility_mount::
     mount.is_current() && mount.owner_identity() == owner && mount.generation() == generation
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
+struct MacroReceipts(Vec<multi_launcher::mkmacro::hotkeys::MacroHotkeyReceipt>);
+
+impl std::fmt::Debug for MacroReceipts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("MacroReceipts").field(&self.0.len()).finish()
+    }
+}
+
+impl PartialEq for MacroReceipts {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(left, right)|
+            Arc::ptr_eq(&left.document, &right.document) && left.generation == right.generation
+                && left.routes == right.routes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Evidence {
     radial_revision: u64,
     routes: Option<(u64, Option<Hotkey>, Vec<Hotkey>)>,
@@ -308,6 +325,9 @@ struct Evidence {
     gestures: SourceSnapshot,
     playback_pending: bool,
     launcher_pending: Option<u64>,
+    radial: Option<(u64, Arc<crate::RadialDocument>, Vec<multi_launcher::radial::item_input::ItemInputBinding>,
+        Vec<multi_launcher::hotkey::launcher_invocation::RelatedBinding>)>,
+    macros: MacroReceipts,
 }
 
 #[derive(Default)]
@@ -322,7 +342,12 @@ pub(super) struct Publisher {
 impl Publisher {
     fn publish(&mut self, evidence: Evidence, sources: Vec<SourceSnapshot>,
         macros: Option<Arc<multi_launcher::mkmacro::MkMacroDocument>>) -> Option<Snapshot> {
-        if self.evidence.as_ref() != Some(&evidence) || self.sources != sources || self.macro_document != macros {
+        let same_macro = match (self.macro_document.as_ref(), macros.as_ref()) {
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.evidence.as_ref() != Some(&evidence) || self.sources != sources || !same_macro {
             self.revision = self.revision.checked_add(1)?;
             let mut stamped = sources.clone();
             for source in &mut stamped {
@@ -332,6 +357,9 @@ impl Publisher {
                 if source.source == Source::Macros {
                     for candidate in Arc::make_mut(&mut source.candidates) {
                         candidate.source_revision = self.revision;
+                    }
+                    for receipt in Arc::make_mut(&mut source.applied_routes) {
+                        receipt.source_revision = self.revision;
                     }
                 }
             }
@@ -365,6 +393,11 @@ fn evidence(root: &RootWindow) -> Evidence {
     let (related, recording_stop) = (Vec::new(), None);
     let playback = root.invocation.playback_installation().filter(|_| !root.invocation.playback_edit_blocked())
         .map(|(_, installed)| (installed.generation, installed.routes));
+    #[cfg(windows)]
+    let radial = root.invocation.accepted_radial_receipt();
+    #[cfg(not(windows))]
+    let radial = None;
+    let macros = MacroReceipts(root.mkmacro_playback.lifetime.hotkey_receipts().unwrap_or_default());
     Evidence {
         radial_revision: root.radial_runtime.directory_document().revision.0,
         routes, playback,
@@ -372,6 +405,8 @@ fn evidence(root: &RootWindow) -> Evidence {
         gestures: multi_launcher::plugins::mouse_gestures::hotkey_directory_source(),
         playback_pending: root.invocation.playback_edit_blocked(),
         launcher_pending: root.invocation.directory_pending(),
+        radial,
+        macros,
     }
 }
 
@@ -398,8 +433,9 @@ struct Loaded {
 }
 
 fn project(settings: &Settings, document: &multi_launcher::radial::model::RadialDocument,
-    evidence: &Evidence, loaded: &Loaded) -> Vec<SourceSnapshot> {
-    use multi_launcher::hotkey::directory_projection::{project_directory_sources, DirectoryProjectionInputs};
+    evidence: &Evidence, loaded: &Loaded,
+    screen_draw: &[multi_launcher::hotkey::directory::AppliedRouteReceipt]) -> Vec<SourceSnapshot> {
+    use multi_launcher::hotkey::directory_projection::{project_directory_sources, DirectoryProjectionInputs, DirectoryRuntimeReceipts};
     let generation = evidence.routes.as_ref().map_or(0, |(generation, _, _)| *generation);
     let shared = evidence.routes.as_ref().and_then(|(_, shared, _)| *shared)
         .filter(|hotkey| settings.radial.enabled && settings.radial.shared_tap_hold && *hotkey == settings.hotkey());
@@ -427,6 +463,14 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
     if settings.radial.enabled {
         reserved.extend(crate::radial_global_hotkey_reservations(settings, document));
     }
+    let radial = evidence.radial.as_ref().filter(|(_, current, _, _)| std::ptr::eq(current.as_ref(), document));
+    let runtime = DirectoryRuntimeReceipts {
+        screen_draw,
+        radial_generation: radial.map(|(generation, ..)| *generation),
+        radial_items: radial.map_or(&[], |(_, _, items, _)| items.as_slice()),
+        radial_direct: radial.map_or(&[], |(_, _, _, direct)| direct.as_slice()),
+        macros: &evidence.macros.0,
+    };
     let mut sources = project_directory_sources(DirectoryProjectionInputs {
         settings, configured_recording_stop_hotkey: None, radial_document: document,
         sequence_snapshot: loaded.sequences.as_ref(), sequence_routes: &routes,
@@ -438,6 +482,7 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
         playback_generation: evidence.playback.as_ref().map(|(generation, _)| generation.routes),
         runtime_generation: generation, sequence_runtime_acknowledged: evidence.playback.is_some(),
         route_pending: evidence.launcher_pending.is_some(), source_publication_revision: 0, macro_reservations: &reserved,
+        runtime_receipts: Some(&runtime),
     });
     for source in &mut sources {
         if source.source == Source::MainSettings {
@@ -667,6 +712,7 @@ impl DirectoryView {
         let path = root.read(cx).settings_path.clone();
         let settings_path = path.clone();
         let profile = root.read(cx).app_data_root.clone();
+        let macro_source = root.read(cx).mkmacro_playback.lifetime.source.clone();
         let current_evidence = evidence(root.read(cx));
         let document = root.read(cx).radial_runtime.directory_document();
         let validation_document = document.clone();
@@ -701,7 +747,7 @@ impl DirectoryView {
                 let (routes, omissions) = super::invocation_reconfigure::validate_route_reservations(
                     &profile, &settings, &validation_document, &bindings)
                     .map(|(_, routes, omissions)| (routes, omissions)).unwrap_or_default();
-                let macros = multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot().ok().flatten();
+                let macros = macro_source.snapshot();
                 Ok(Loaded { settings, sequences, routes, omissions, macros, playback_chords })
             }).await;
             let _ = view.update(cx, |view, cx| {
@@ -726,7 +772,11 @@ impl DirectoryView {
                 };
                 if evidence(root.read(cx)) != current_evidence
                     || root.read(cx).settings_path != settings_path
-                    || multi_launcher::mkmacro::runtime::shared_hotkey_document_snapshot().ok().flatten() != loaded.macros
+                    || match (root.read(cx).mkmacro_playback.lifetime.source.snapshot(), loaded.macros.as_ref()) {
+                        (Some(current), Some(loaded)) => !Arc::ptr_eq(&current, loaded),
+                        (None, None) => false,
+                        _ => true,
+                    }
                 {
                     view.snapshot = None;
                     view.status = Some("Shortcut sources changed. Refresh to continue.".into());
@@ -734,7 +784,12 @@ impl DirectoryView {
                     view.refresh(None, cx);
                     return;
                 }
-                let sources = project(&loaded.settings, &document, &current_evidence, &loaded);
+                #[cfg(windows)]
+                let screen_draw = root.read(cx).invocation.accepted_screen_draw_receipts(
+                    &loaded.settings, current_evidence.routes.as_ref().map_or(0, |(generation, ..)| *generation));
+                #[cfg(not(windows))]
+                let screen_draw = Vec::new();
+                let sources = project(&loaded.settings, &document, &current_evidence, &loaded, &screen_draw);
                 let snapshot = root.update(cx, |root, _| root.hotkey_directory_publication.publish(current_evidence.clone(), sources, loaded.macros.clone()));
                 view.snapshot = snapshot;
                 view.publication = Some(current_evidence);
@@ -1135,7 +1190,8 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{directory_activation_allowed, navigation_current, navigation_mount_current, preserve_directory_navigation, project, DirectorySourceCheck, Evidence, ForegroundIdentity, Loaded, Publisher};
+    use super::{directory_activation_allowed, navigation_current, navigation_mount_current, preserve_directory_navigation, project, DirectorySourceCheck, Evidence, ForegroundIdentity, Loaded, MacroReceipts, Publisher};
+    use std::sync::Arc;
     use super::super::utility_mount::MountOwner;
     use multi_launcher::hotkey::{parse_hotkey, directory::{Source, SourceSnapshot, Status}};
     use multi_launcher::settings::Settings;
@@ -1225,24 +1281,126 @@ mod tests {
             gestures,
             playback_pending: false,
             launcher_pending: None,
+            radial: None,
+            macros: MacroReceipts(Vec::new()),
         };
         let loaded = Loaded {
             settings: settings.clone(), sequences: None, routes: Vec::new(),
             omissions: Vec::new(), macros: None, playback_chords: None,
         };
         let mut publisher = Publisher::default();
-        let sources = project(&settings, &document, &evidence, &loaded);
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
         let current = publisher.publish(evidence.clone(), sources, None).unwrap();
         assert_eq!(current.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status,
             Status::Active { generation: 7 });
         evidence.routes = Some((8, None, vec![parse_hotkey("F3").unwrap()]));
-        let sources = project(&settings, &document, &evidence, &loaded);
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
         let changed = publisher.publish(evidence.clone(), sources, None).unwrap();
         assert_eq!(changed.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status, Status::Unknown);
         assert_ne!(current.publication(), changed.publication());
         evidence.routes = None;
-        let sources = project(&settings, &document, &evidence, &loaded);
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
         let missing = publisher.publish(evidence, sources, None).unwrap();
         assert_eq!(missing.entries().iter().find(|entry| entry.id.as_str() == "main.launcher").unwrap().status, Status::Unknown);
+    }
+
+    #[test]
+    fn macro_receipts_require_the_exact_published_document() {
+        use multi_launcher::mkmacro::hotkeys::{MacroHotkeyAction, MacroHotkeyReceipt, MacroHotkeyRoute, MacroRouteState};
+        use multi_launcher::mkmacro::recorder_hotkeys::RecorderControlAction;
+        let settings = Settings::default();
+        let document = multi_launcher::radial::model::RadialDocument::starter();
+        let macros = Arc::new(multi_launcher::mkmacro::MkMacroDocument::default());
+        let chord = multi_launcher::mkmacro::hotkeys::canonical_hotkey(&macros.settings.record_toggle_hotkey);
+        let receipt = MacroHotkeyReceipt {
+            document: macros.clone(), generation: 17,
+            routes: vec![MacroHotkeyRoute {
+                action: MacroHotkeyAction::Recorder(RecorderControlAction::Toggle),
+                chord: Some(chord), state: MacroRouteState::Active,
+            }].into(),
+        };
+        let evidence = Evidence {
+            radial_revision: document.revision.0, routes: None, related: Vec::new(), recording_stop: None,
+            playback: None, gestures: SourceSnapshot::new(Source::MouseGestures, 1, Vec::new(), Vec::new()),
+            playback_pending: false, launcher_pending: None, radial: None, macros: MacroReceipts(vec![receipt]),
+        };
+        let mut loaded = Loaded {
+            settings: settings.clone(), sequences: None, routes: Vec::new(), omissions: Vec::new(),
+            macros: Some(macros.clone()), playback_chords: None,
+        };
+        let mut publisher = Publisher::default();
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
+        let active = publisher.publish(evidence.clone(), sources, loaded.macros.clone()).unwrap();
+        assert_eq!(active.entries().iter().find(|entry| entry.id.as_str() == "macro.recorder.toggle").unwrap().status,
+            Status::Active { generation: 17 });
+        loaded.macros = Some(Arc::new((*macros).clone()));
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
+        let replaced = publisher.publish(evidence.clone(), sources, loaded.macros.clone()).unwrap();
+        assert_ne!(replaced.entries().iter().find(|entry| entry.id.as_str() == "macro.recorder.toggle").unwrap().status,
+            Status::Active { generation: 17 });
+    }
+
+    #[test]
+    fn screen_draw_receipts_require_matching_source_and_chord() {
+        use multi_launcher::screen_draw::ScreenDrawGlobalRoutes;
+        let mut settings = Settings::default();
+        settings.plugin_settings.insert("screen_draw".into(), serde_json::json!({"launch_hotkey": "Alt+F11"}));
+        let document = multi_launcher::radial::model::RadialDocument::starter();
+        let evidence = Evidence {
+            radial_revision: document.revision.0, routes: Some((7, None, Vec::new())),
+            related: Vec::new(), recording_stop: None, playback: None,
+            gestures: SourceSnapshot::new(Source::MouseGestures, 1, Vec::new(), Vec::new()),
+            playback_pending: false, launcher_pending: None, radial: None, macros: MacroReceipts(Vec::new()),
+        };
+        let loaded = Loaded { settings: settings.clone(), sequences: None, routes: Vec::new(),
+            omissions: Vec::new(), macros: None, playback_chords: None };
+        let routes = ScreenDrawGlobalRoutes::from_settings(&settings);
+        let mut receipts = routes.applied_receipts(&routes.bindings(), 7, 9);
+        let mut publisher = Publisher::default();
+        let sources = project(&settings, &document, &evidence, &loaded, &receipts);
+        let active = publisher.publish(evidence.clone(), sources, None).unwrap();
+        assert_eq!(active.entries().iter().find(|entry| entry.id.as_str() == "screen_draw.launch").unwrap().status,
+            Status::Active { generation: 9 });
+        receipts[0].source_revision = 6;
+        let sources = project(&settings, &document, &evidence, &loaded, &receipts);
+        let stale = publisher.publish(evidence, sources, None).unwrap();
+        assert_ne!(stale.entries().iter().find(|entry| entry.id.as_str() == "screen_draw.launch").unwrap().status,
+            Status::Active { generation: 9 });
+    }
+
+    #[test]
+    fn disabled_global_radial_inputs_do_not_reuse_an_old_receipt() {
+        use multi_launcher::radial::{item_input::compile_item_inputs, model::{
+            ClickGesture, ItemShortcut, ShortcutId, TriggerScope,
+        }};
+        let mut document = multi_launcher::radial::model::RadialDocument::starter();
+        document.menus[0].rings[0].cells[0].shortcuts.push(ItemShortcut {
+            id: ShortcutId::new("global-test"), chord: "Ctrl+K".into(),
+            gesture: ClickGesture::Secondary, scope: TriggerScope::Global,
+        });
+        let document = Arc::new(document);
+        let items = compile_item_inputs(&document, true, &[]);
+        let mut settings = Settings::default();
+        settings.radial.enabled = true;
+        settings.radial.global_item_inputs = false;
+        let evidence = Evidence {
+            radial_revision: document.revision.0, routes: Some((7, None, Vec::new())),
+            related: Vec::new(), recording_stop: None, playback: None,
+            gestures: SourceSnapshot::new(Source::MouseGestures, 1, Vec::new(), Vec::new()),
+            playback_pending: false, launcher_pending: None,
+            radial: Some((11, document.clone(), items, Vec::new())), macros: MacroReceipts(Vec::new()),
+        };
+        let loaded = Loaded { settings: settings.clone(), sequences: None, routes: Vec::new(),
+            omissions: Vec::new(), macros: None, playback_chords: None };
+        let mut publisher = Publisher::default();
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
+        let snapshot = publisher.publish(evidence.clone(), sources, None).unwrap();
+        assert_eq!(snapshot.entries().iter().find(|entry| entry.id.as_str() == "radial.shortcut.global-test").unwrap().status,
+            Status::Disabled);
+        settings.radial.global_item_inputs = true;
+        let sources = project(&settings, &document, &evidence, &loaded, &[]);
+        let enabled = publisher.publish(evidence, sources, None).unwrap();
+        assert_eq!(enabled.entries().iter().find(|entry| entry.id.as_str() == "radial.shortcut.global-test").unwrap().status,
+            Status::Active { generation: 11 });
     }
 }

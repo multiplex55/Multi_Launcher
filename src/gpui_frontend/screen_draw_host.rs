@@ -4,12 +4,14 @@
 //! The native canvas belongs to that controller. The toolbar can request a
 //! session through the root's admission hook, never by spawning its own worker.
 
-use super::screen_draw_capture::{Mount, Progress, Session, ToolbarDisposition};
+use super::screen_draw_capture::{
+    DeferredRecovery, Mount, Progress, RecoveryProgress, Session, ToolbarDisposition,
+};
 use super::screen_draw_toolbar::{Effect, EffectHandler, ScreenDrawToolbar};
 use super::*;
 use multi_launcher::screen_draw::{
     DesktopPoint, ScreenDrawController, ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState,
-    ToolbarOrientation,
+    ScreenDrawRecoveryBridge, ScreenDrawRecoveryIntent, ToolbarOrientation,
 };
 use multi_launcher::settings::{
     NativeWindowGeometry, PreferredWindowSize, SavedWindowPosition, Settings,
@@ -24,6 +26,15 @@ const TOOLBAR_POSITION_DEFAULT: DesktopPoint = DesktopPoint::new(24, 24);
 const TOOLBAR_VERTICAL_CLIENT_SIZE: (f32, f32) = (264.0, 700.0);
 const TOOLBAR_HORIZONTAL_CLIENT_SIZE: (f32, f32) = (700.0, 264.0);
 
+fn recovery_receipt_current(
+    receipt_epoch: u64,
+    current_epoch: u64,
+    active: bool,
+    has_session: bool,
+) -> bool {
+    receipt_epoch == current_epoch && !active && !has_session
+}
+
 /// One canonical controller with a separately addressable native toolbar.
 /// Construct once in the launcher owner and keep it for the owner's lifetime.
 pub(super) struct ScreenDrawHost {
@@ -36,6 +47,10 @@ struct ScreenDrawOwner {
     controller: ScreenDrawController,
     session: Option<Session>,
     start: Option<StartHandler>,
+    recovery: Arc<ScreenDrawRecoveryBridge>,
+    last_recovery: Option<u64>,
+    deferred_generation: Option<ScreenDrawGeneration>,
+    completed_recovery: Option<(u64, DeferredRecovery)>,
 }
 
 pub(super) type StartHandler = Rc<dyn Fn(Mount, &mut App) -> Result<(), String>>;
@@ -121,12 +136,18 @@ impl ScreenDrawHost {
         settings.normalize();
         let mut controller = ScreenDrawController::default();
         controller.update_settings(settings);
+        let recovery = Arc::new(ScreenDrawRecoveryBridge::default());
+        controller.set_recovery_bridge(Arc::clone(&recovery));
         Self {
             owner: Rc::new(RefCell::new(ScreenDrawOwner {
                 settings_path: settings_path.into(),
                 controller,
                 session: None,
                 start: None,
+                recovery,
+                last_recovery: None,
+                deferred_generation: None,
+                completed_recovery: None,
             })),
             toolbar: Rc::new(RefCell::new(None)),
         }
@@ -139,6 +160,70 @@ impl ScreenDrawHost {
 
     pub(super) fn is_busy(&self) -> bool {
         self.owner.borrow().session.is_some()
+    }
+
+    pub(super) fn focus_current(&self, app: &mut App) -> Result<(), String> {
+        let (handle, view, native, retiring) = self.current_toolbar()
+            .ok_or("The Screen Draw toolbar is unavailable.")?;
+        if retiring.get() || !native_window_is_valid(native) {
+            return Err("The Screen Draw toolbar changed.".into());
+        }
+        handle.update(app, |_, window, app| -> Result<(), String> {
+            if checked_native_window(window)? != Some(native) {
+                return Err("The Screen Draw toolbar changed.".into());
+            }
+            set_native_window_visible(native, true)?;
+            activate_native_window(native)?;
+            view.update(app, |view, cx| view.focus(window, cx));
+            Ok(())
+        }).map_err(|error| format!("Could not focus Screen Draw: {error}"))?
+    }
+
+    /// The input service and controller must share this exact lifetime owner.
+    pub(super) fn recovery_bridge(&self) -> Arc<ScreenDrawRecoveryBridge> {
+        Arc::clone(&self.owner.borrow().recovery)
+    }
+
+    /// Reduce a hook admission only for the currently owned capture. The
+    /// parking receipt remains with the session until restoration succeeds.
+    pub(super) fn recover(
+        &self,
+        intent: ScreenDrawRecoveryIntent,
+        root: Option<Mount>,
+    ) -> Result<RecoveryProgress, String> {
+        let mut owner = self.owner.borrow_mut();
+        if owner.recovery.active_lifetime().is_none_or(|lifetime| {
+            lifetime.get() != intent.activity_epoch()
+        }) || owner.last_recovery.is_some_and(|last| last >= intent.id())
+            || owner.session.is_none()
+        {
+            return Ok(RecoveryProgress::Stale);
+        }
+        // Emergency delivery may already have happened on the input thread.
+        // Repeating it here is harmless and also covers queued GUI delivery.
+        if intent.kind == multi_launcher::screen_draw::ScreenDrawRecoveryKind::Emergency {
+            owner.recovery.emergency_pause(intent)?;
+        }
+        let ScreenDrawOwner { controller, session, last_recovery, deferred_generation, .. } = &mut *owner;
+        let Some(session) = session.as_mut() else { return Ok(RecoveryProgress::Stale) };
+        let progress = session.recover(intent, controller, root)?;
+        if progress != RecoveryProgress::Stale {
+            *last_recovery = Some(intent.id());
+        }
+        if progress == RecoveryProgress::Deferred {
+            *deferred_generation = Some(session.driver().0);
+        }
+        Ok(progress)
+    }
+
+    /// Consume only after poll has acknowledged native retirement and restored
+    /// the exact launcher. A newer visibility request revokes the receipt.
+    pub(super) fn take_deferred_recovery(&self, root: Option<Mount>) -> bool {
+        let mut owner = self.owner.borrow_mut();
+        let Some((epoch, receipt)) = owner.completed_recovery.take() else { return false };
+        recovery_receipt_current(
+            epoch, owner.recovery.activity_epoch(), owner.recovery.is_active(), owner.session.is_some(),
+        ) && receipt.is_current(root)
     }
 
     pub(super) fn request_close(&self) {
@@ -213,6 +298,8 @@ impl ScreenDrawHost {
                 .filter(|mount| source.is_none_or(|source| source == *mount))
                 .ok_or("The Screen Draw toolbar changed before Start.")?;
             let mut owner = self.owner.borrow_mut();
+            owner.deferred_generation = None;
+            owner.completed_recovery = None;
             let session = Session::start(
                 &mut owner.controller,
                 root,
@@ -303,7 +390,14 @@ impl ScreenDrawHost {
                 Some(error.clone())
             }
             Progress::Finished { diagnostic, .. } => {
-                if let Some(mut session) = self.owner.borrow_mut().session.take() {
+                let mut owner = self.owner.borrow_mut();
+                if owner.deferred_generation == Some(expected) {
+                    owner.deferred_generation = None;
+                    owner.completed_recovery = owner.session.as_ref()
+                        .and_then(|session| session.completed_recovery(root))
+                        .map(|receipt| (owner.recovery.activity_epoch(), receipt));
+                }
+                if let Some(mut session) = owner.session.take() {
                     *editor = session.take_editor(root);
                 }
                 diagnostic.clone()
@@ -1160,6 +1254,13 @@ fn controller_is_idle(controller: &ScreenDrawController) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_recovery_requires_the_retired_lifetime_and_no_live_session() {
+        assert!(super::recovery_receipt_current(4, 4, false, false));
+        assert!(!super::recovery_receipt_current(4, 5, false, false));
+        assert!(!super::recovery_receipt_current(4, 4, true, false));
+        assert!(!super::recovery_receipt_current(4, 4, false, true));
+    }
     use super::super::{ForegroundIdentity, NativeWindow, NativeWindowMetrics, NativeWindowRect};
     use super::{
         ToolbarMoveSlot, WindowBounds, WindowId, geometry_at_physical_position,
