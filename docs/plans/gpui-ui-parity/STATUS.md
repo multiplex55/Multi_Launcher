@@ -484,3 +484,7 @@ Focused Nextest db064b49-2039-4746-94fc-3f5b7d3837d8 passed 344 tests, with 11,3
 ## G22 live Pinboard and coordinate commands
 
 Focused elevated Nextest passed 701 tests. Shared live pin ownership, frame leases, wake, selection exclusion, first-frame staging, restore and drain, pause/resume and exports are implemented. Stock coordinate commands share the controller and guard worker authority and clipboard publication after restoration. Capture exclusion and cancellation are covered in focused tests. Hidden and native input, overlay, visual and formal acceptance remain pending. Coordinator review and acceptance are pending. [Verification](VALIDATION_LOG.md#live-pinboard-and-coordinate-commands)
+
+## G06/G24 Hotkey Directory and specialized settings
+
+The source checkpoint adds a shared directory view and a standalone GPUI directory with checked Main Settings launcher navigation. Other owner publications, editor destinations and docking remain pending. Virtual Desktop settings preserve legacy rule identity and opaque fields. The live rule runtime remains pending. Network settings adopt the complete canonical effective pair after checked save. Native acceptance remains pending, with stable executable PID 28184 still present. Coordinator acceptance remains pending. [Verification](VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)

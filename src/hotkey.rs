@@ -1,4 +1,5 @@
 pub mod directory;
+ pub mod directory_view;
 pub mod launcher_invocation;
 pub mod parse;
 pub mod reconfiguration;

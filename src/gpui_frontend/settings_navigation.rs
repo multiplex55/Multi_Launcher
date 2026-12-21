@@ -60,6 +60,15 @@ pub(super) enum Target {
     ColorPickerColor,
     CalculatorSaveOnEnter,
     BrowserTabsRecalculate,
+    NetworkRefresh,
+    NetworkUnit,
+    VirtualTimeout,
+    VirtualEnabled,
+    VirtualExecutable,
+    VirtualPath,
+    VirtualTitle,
+    VirtualClass,
+    VirtualTarget,
     RadialScope,
     RadialDelay,
     RadialDiagnostics,
@@ -159,6 +168,15 @@ impl Target {
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
             "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
+            "plugin.network.refresh_rate" => Self::NetworkRefresh,
+            "plugin.network.units" => Self::NetworkUnit,
+            "plugin.virtual_desktop.launch_timeout" => Self::VirtualTimeout,
+            "plugin.virtual_desktop.rule.enabled" => Self::VirtualEnabled,
+            "plugin.virtual_desktop.rule.executable" => Self::VirtualExecutable,
+            "plugin.virtual_desktop.rule.process_path" => Self::VirtualPath,
+            "plugin.virtual_desktop.rule.window_title" => Self::VirtualTitle,
+            "plugin.virtual_desktop.rule.window_class" => Self::VirtualClass,
+            "plugin.virtual_desktop.rule.target_desktop" => Self::VirtualTarget,
             "radial.tooltip_scope" => Self::RadialScope,
             "radial.tooltip_delay" => Self::RadialDelay,
             "radial.expected_layout_diagnostics" => Self::RadialDiagnostics,
@@ -221,6 +239,8 @@ impl Target {
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
+            Self::NetworkRefresh | Self::NetworkUnit => Some(MainSection::Network),
+            Self::VirtualTimeout | Self::VirtualEnabled | Self::VirtualExecutable | Self::VirtualPath | Self::VirtualTitle | Self::VirtualClass | Self::VirtualTarget => Some(MainSection::VirtualDesktop),
             Self::RadialScope | Self::RadialDelay | Self::RadialDiagnostics | Self::RadialEnabled
             | Self::RadialShared | Self::RadialThreshold | Self::RadialMenu | Self::RadialInteraction
             | Self::RadialSubmenu | Self::RadialRestoreSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
@@ -1022,6 +1042,8 @@ impl NavigationDelivery {
                 MainSection::FileSearch => root.settings_file_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                MainSection::VirtualDesktop => root.settings_virtual_desktop.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(self.target, window, cx))),
+                MainSection::Network => root.settings_network.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(self.target, window, cx))),
                 MainSection::BrowserTabs => root.settings_browser_tabs.as_ref().is_some_and(|view| { view.update(cx, |view, cx| view.focus_control(window, cx)) }),
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
@@ -1073,6 +1095,8 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::VirtualDesktop) => root.settings_virtual_desktop.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Network) => root.settings_network.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::BrowserTabs) => root.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),

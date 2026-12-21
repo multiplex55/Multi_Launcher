@@ -745,6 +745,7 @@ pub(super) enum InputSlot {
     LauncherHotkey,
     ScreenshotDirectory,
     ColorPickerChannel(u8),
+    VirtualNetwork(u8),
     FileSearch(settings_file_search::Control),
     FileSearchRow(settings_file_search::Control, u64),
 }
@@ -786,7 +787,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-fn fixed_slots() -> [InputSlot; 20 + settings_file_search::INPUTS.len()] {
+fn fixed_slots() -> [InputSlot; 26 + settings_file_search::INPUTS.len()] {
     let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -808,6 +809,8 @@ fn fixed_slots() -> [InputSlot; 20 + settings_file_search::INPUTS.len()] {
         InputSlot::ColorPickerChannel(1),
         InputSlot::ColorPickerChannel(2),
         InputSlot::ColorPickerChannel(3),
+        InputSlot::VirtualNetwork(0), InputSlot::VirtualNetwork(1), InputSlot::VirtualNetwork(2),
+        InputSlot::VirtualNetwork(3), InputSlot::VirtualNetwork(4), InputSlot::VirtualNetwork(5),
     ];
     std::array::from_fn(|index| existing.get(index).copied().unwrap_or_else(|| {
         InputSlot::FileSearch(settings_file_search::INPUTS[index - existing.len()])
@@ -1089,6 +1092,8 @@ impl RootWindow {
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || [&self.settings_virtual_desktop, &self.settings_network].into_iter()
+                .any(|view| view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)))
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
     }
 
@@ -2527,7 +2532,9 @@ impl RootWindow {
                 .read(cx)
                 .native_transfer_controls(cx),
         );
-        controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
+        controls.extend(self.settings_virtual_desktop.as_ref()?.read(cx).transfer_controls(cx));
+    controls.extend(self.settings_network.as_ref()?.read(cx).transfer_controls(cx));
+    controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
         Some(controls)
     }
 
@@ -2561,6 +2568,8 @@ impl RootWindow {
         controls.extend(color_picker.update(cx, |view, cx| {
             view.stage_native_transfer_controls(window, cx)
         }));
+        controls.extend(self.settings_virtual_desktop.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
+        controls.extend(self.settings_network.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         controls.extend(self.settings_file_search.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         Some(controls)
     }
@@ -2652,6 +2661,7 @@ impl RootWindow {
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
+            || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -2685,7 +2695,9 @@ impl RootWindow {
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
         screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         color_picker_owner.update(cx, |view, _| view.install_native_transfer_controls(color_picker_controls))?;
-        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[20..], cx));
+        self.settings_virtual_desktop.clone().ok_or_else(|| "Virtual Desktop Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[20..25], cx));
+        self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[25..26], cx));
+        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[26..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
@@ -2699,7 +2711,8 @@ impl RootWindow {
             && self.settings_hotkey.is_some()
             && self.settings_screenshot.is_some()
             && self.settings_color_picker.is_some()
-            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[20..]))
+            && self.settings_virtual_desktop.is_some() && self.settings_network.is_some()
+            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[26..]))
     }
 }
 
@@ -2717,11 +2730,12 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 28);
+        assert_eq!(slots.len(), 34);
         for index in 0..12 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
-        assert_eq!(&slots[20..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(&slots[20..26], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
+        assert_eq!(&slots[26..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

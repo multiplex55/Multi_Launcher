@@ -723,6 +723,13 @@ impl Render for SettingsHotkey {
             .flex()
             .flex_col()
             .gap_2()
+            .child(
+                Button::new("settings-hotkey-directory")
+                    .label("Open Hotkey Directory")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let _ = view.root.update(cx, |root, cx| root.open_hotkey_directory(window, cx));
+                    })),
+            )
             .child(Label::new("Launcher hotkey"))
             .child(
                 Input::new(&self.input)

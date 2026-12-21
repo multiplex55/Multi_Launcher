@@ -8,3 +8,5 @@ G24 owns `plugin-settings-virtual-desktop`. Settings → Plugins → Virtual Des
 | VD-SETTINGS-02 | Empty or disabled rules start no worker. Applied valid settings and enabled plugin reconcile one runtime. Native effect commands revalidate desktop or workspace identity. Use a fake desktop source for effect tests. |
 
 Select `settings_desktop_dropdown_is_on_demand_not_polled_each_frame`, `rule_runtime_requires_plugin_enablement_and_stops_on_disable_and_drop`, `workspace_binding_actions_use_stable_workspace_id_and_resolved_desktop_guid` and `stale_binding_never_retargets_by_cached_name`. Native and GPUI remain pending.
+
+GPUI source adds checked sparse settings, on-demand desktop snapshots and stable legacy rule identity preservation. Live rule runtime reconciliation and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)

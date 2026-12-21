@@ -24,6 +24,27 @@ pub struct VirtualDesktopRule {
     pub target: Option<VirtualDesktopBinding>,
 }
 
+/// Allocate an ID absent from the supplied rules.
+pub fn next_rule_id(rules: &[VirtualDesktopRule]) -> String {
+    (1u64..)
+        .map(|n| format!("vd-rule-{n}"))
+        .find(|id| rules.iter().all(|rule| rule.id != *id))
+        .unwrap_or_default()
+}
+
+/// Assign stable IDs to legacy rules without IDs or with duplicate IDs.
+/// The same baseline ordering must be used when matching raw persisted rows.
+pub fn normalize_rule_ids(rules: &mut [VirtualDesktopRule]) {
+    let mut used = std::collections::HashSet::new();
+    for index in 0..rules.len() {
+        if rules[index].id.trim().is_empty() || !used.insert(rules[index].id.clone()) {
+            let id = next_rule_id(rules);
+            used.insert(id.clone());
+            rules[index].id = id;
+        }
+    }
+}
+
 impl VirtualDesktopRule {
     pub fn matches(&self, window: &WindowDescriptor) -> bool {
         if !self.enabled || self.executable.trim().is_empty() {

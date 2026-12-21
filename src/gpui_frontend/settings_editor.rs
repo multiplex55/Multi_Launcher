@@ -225,6 +225,8 @@ pub(super) enum MainSection {
     ColorPicker,
     Calculator,
     BrowserTabs,
+    VirtualDesktop,
+    Network,
     Radial,
     MouseGestures,
     Notes,
@@ -233,10 +235,10 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 15] = [
+    pub(super) const ORDER: [Self; 17] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse,
+        Self::Calculator, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network,
     ];
 
     fn index(self) -> usize {
@@ -255,6 +257,8 @@ impl MainSection {
             Self::ColorPicker => "Color Picker",
             Self::Calculator => "Calculator",
             Self::BrowserTabs => "Browser Tabs",
+            Self::VirtualDesktop => "Virtual Desktop",
+            Self::Network => "Network",
             Self::Radial => "Radial",
             Self::FileSearch => "File Search",
             Self::MouseGestures => "mouse_gestures settings",
@@ -272,7 +276,7 @@ impl MainSection {
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Radial
-            | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
+            | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
 
@@ -548,6 +552,8 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::VirtualDesktop => self.settings_virtual_desktop.is_some(),
+            MainSection::Network => self.settings_network.is_some(),
             MainSection::BrowserTabs => self.settings_browser_tabs.is_some(),
             MainSection::Radial => self.settings_radial.is_some(),
             MainSection::FileSearch => self.settings_file_search.is_some(),
@@ -772,6 +778,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy());
@@ -811,6 +818,8 @@ impl RootWindow {
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
             calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
+            virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
+            network: visible.then(|| self.settings_network.clone()).flatten(),
             browser_tabs: visible.then(|| self.settings_browser_tabs.clone()).flatten(),
             radial: visible.then(|| self.settings_radial.clone()).flatten(),
             file_search: visible.then(|| self.settings_file_search.clone()).flatten(),
@@ -960,6 +969,8 @@ pub(super) struct SettingsEditorPanel {
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
+    pub virtual_desktop: Option<Entity<settings_virtual_network::Section>>,
+    pub network: Option<Entity<settings_virtual_network::Section>>,
     pub radial: Option<Entity<settings_radial::RadialSettings>>,
     pub file_search: Option<Entity<settings_file_search::FileSearchSection>>,
     pub hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
@@ -1083,6 +1094,8 @@ impl RenderOnce for SettingsEditorPanel {
             notes,
             self.file_search.map(IntoElement::into_any_element),
             self.mouse.map(IntoElement::into_any_element),
+            self.virtual_desktop.map(IntoElement::into_any_element),
+            self.network.map(IntoElement::into_any_element),
         ];
         let sections: Vec<_> = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
             let body = body?;

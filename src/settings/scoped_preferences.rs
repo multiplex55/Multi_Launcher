@@ -209,6 +209,10 @@ pub enum ScopedSetting {
     ColorPickerColor,
     CalculatorSaveOnEnter,
     BrowserTabsRecalculate,
+    VirtualDesktopTimeout,
+    VirtualDesktopRules,
+    NetworkRefresh,
+    NetworkUnit,
     FileSearchConfiguration,
     NoteSaveOnClose,
     NoteConfirmDiscard,
@@ -269,6 +273,8 @@ impl PartialEq for FileSearchConfiguration {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopedSettingValue {
+    VirtualDesktopRules(Vec<crate::virtual_desktop::rules::VirtualDesktopRule>),
+    NetworkUnit(crate::settings::NetUnit),
     FileSearch(FileSearchConfiguration),
     Bool(bool),
     Float(f32),
@@ -409,6 +415,8 @@ impl ScopedSetting {
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
+            Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
+            Self::NetworkRefresh | Self::NetworkUnit => ("plugin_settings", Some("network")),
             Self::FileSearchConfiguration => ("plugin_settings", Some("file_search")),
             Self::NoteSaveOnClose => ("note_save_on_close", None),
             Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
@@ -485,6 +493,18 @@ impl ScopedSetting {
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::BrowserTabsRecalculate => Bool(settings.plugin_settings.get("browser_tabs").and_then(|value| value.get("recalc_each_query")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::VirtualDesktopTimeout => Milliseconds(settings.plugin_settings.get("virtual_desktop")
+                .and_then(|v| serde_json::from_value::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(v.clone()).ok())
+                .unwrap_or_default().launch_timeout_ms),
+            Self::VirtualDesktopRules => VirtualDesktopRules(settings.plugin_settings.get("virtual_desktop")
+                .and_then(|v| serde_json::from_value::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(v.clone()).ok())
+                .unwrap_or_default().auto_switch_rules),
+            Self::NetworkRefresh => Float(settings.plugin_settings.get("network")
+                .and_then(|v| serde_json::from_value::<crate::plugins::network::NetworkPluginSettings>(v.clone()).ok())
+                .map_or(settings.net_refresh, |v| v.refresh_rate)),
+            Self::NetworkUnit => NetworkUnit(settings.plugin_settings.get("network")
+                .and_then(|v| serde_json::from_value::<crate::plugins::network::NetworkPluginSettings>(v.clone()).ok())
+                .map_or(settings.net_unit, |v| v.unit)),
             Self::FileSearchConfiguration => {
                 // The search window owns ui_preferences, including changes during editing.
                 let mut config = settings.plugin_settings.get("file_search")
@@ -533,6 +553,13 @@ impl ScopedSetting {
     fn valid(self, value: &ScopedSettingValue) -> bool {
         use ScopedSettingValue::*;
         match (self, value) {
+            (Self::VirtualDesktopTimeout, Milliseconds(v)) => (1_000..=30_000).contains(v),
+            (Self::VirtualDesktopRules, VirtualDesktopRules(rules)) => {
+                let mut ids = HashSet::new();
+                rules.iter().all(|rule| !rule.id.trim().is_empty() && ids.insert(rule.id.clone()))
+            }
+            (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
+            (Self::NetworkUnit, NetworkUnit(_)) => true,
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
             (Self::FuzzyWeight | Self::UsageWeight, Float(v)) => {
                 v.is_finite() && (0.0..=5.0).contains(v)
@@ -626,6 +653,8 @@ impl ScopedSetting {
 impl ScopedSettingValue {
     fn raw(&self) -> Result<Box<serde_json::value::RawValue>, ScopedSettingsError> {
         let text = match self {
+            Self::VirtualDesktopRules(value) => serde_json::to_string(value),
+            Self::NetworkUnit(value) => serde_json::to_string(value),
             Self::Bool(value) => serde_json::to_string(value),
             Self::FileSearch(value) => serde_json::to_string(&value.0),
             Self::Float(value) => serde_json::to_string(value),
@@ -1463,6 +1492,8 @@ impl Settings {
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
+        let specialized_field = [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
+            ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit].into_iter().find(|field| seen.contains(field));
         let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
@@ -1484,11 +1515,13 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
+        } else if let Some(field) = specialized_field {
+            field
         } else if let Some(field) = radial_field {
             field
         } else if clipboard_group {
@@ -1578,10 +1611,37 @@ impl Settings {
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             color_picker_objects(&root)?;
         }
-        if (calculator_group || file_search_group) && !bytes.iter().all(u8::is_ascii_whitespace) {
+        if (calculator_group || file_search_group || specialized_field.is_some()) && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root = if let Some(root) = &positional_root { root.clone() }
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            if specialized_field.is_some() {
+                let plugins = root.get("plugin_settings").map(|v| super::omni_preferences::unique_object(v.get()))
+                    .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
+                for (key, fields) in [("virtual_desktop", [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules]),
+                    ("network", [ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit])] {
+                    if fields.iter().any(|field| seen.contains(field)) {
+                        if let Some(raw) = plugins.get(key) {
+                            super::omni_preferences::unique_object(raw.get()).map_err(|e| ScopedSettingsError::Store(format!("Invalid {key} settings: {e}")))?;
+                            if key == "virtual_desktop" {
+                                serde_json::from_str::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(raw.get())
+                                    .map_err(|e| ScopedSettingsError::Store(format!("Invalid Virtual Desktop settings: {e}")))?;
+                            } else {
+                                let network = super::omni_preferences::unique_object(raw.get())
+                                    .map_err(|e| ScopedSettingsError::Store(e.to_string()))?;
+                                if let Some(rate) = network.get("refresh_rate") {
+                                    serde_json::from_str::<f32>(rate.get())
+                                        .map_err(|e| ScopedSettingsError::Store(format!("Invalid Network refresh rate: {e}")))?;
+                                }
+                                if let Some(unit) = network.get("unit") {
+                                    serde_json::from_str::<crate::settings::NetUnit>(unit.get())
+                                        .map_err(|e| ScopedSettingsError::Store(format!("Invalid Network unit: {e}")))?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if calculator_group { calculator_objects(&root)?; }
             if file_search_group { file_search_objects(&root)?; }
         }
@@ -1641,6 +1701,100 @@ impl Settings {
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
         }};
         for change in pending {
+            if matches!(change.field, ScopedSetting::VirtualDesktopTimeout | ScopedSetting::VirtualDesktopRules
+                | ScopedSetting::NetworkRefresh | ScopedSetting::NetworkUnit) {
+                let plugin = if matches!(change.field, ScopedSetting::VirtualDesktopTimeout | ScopedSetting::VirtualDesktopRules) {
+                    "virtual_desktop"
+                } else { "network" };
+                let mut plugins = root.get("plugin_settings").map(|v| super::omni_preferences::unique_object(v.get()))
+                    .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
+                let mut config = plugins.get(plugin).map(|v| super::omni_preferences::unique_object(v.get()))
+                    .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
+                if plugin == "network" {
+                    config.entry("refresh_rate".into()).or_insert(ScopedSetting::NetworkRefresh.value(&settings).raw()?);
+                    config.entry("unit".into()).or_insert(ScopedSetting::NetworkUnit.value(&settings).raw()?);
+                }
+                let key = match change.field {
+                    ScopedSetting::VirtualDesktopTimeout => "launch_timeout_ms",
+                    ScopedSetting::VirtualDesktopRules => "auto_switch_rules",
+                    ScopedSetting::NetworkRefresh => "refresh_rate",
+                    _ => "unit",
+                };
+                if let ScopedSettingValue::VirtualDesktopRules(rules) = &change.desired {
+                    let old: Vec<Box<serde_json::value::RawValue>> = config.get(key)
+                        .map(|v| serde_json::from_str(v.get())).transpose()
+                        .map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
+                    let ScopedSettingValue::VirtualDesktopRules(baseline) = &change.baseline else {
+                        return Err(ScopedSettingsError::Invalid(change.field));
+                    };
+                    if baseline.len() != old.len() {
+                        return Err(ScopedSettingsError::Conflict(change.field));
+                    }
+                    let mut identified = baseline.clone();
+                    crate::virtual_desktop::rules::normalize_rule_ids(&mut identified);
+                    let old_by_id: std::collections::BTreeMap<_, _> = identified.iter()
+                        .zip(old.iter()).map(|(rule, raw)| (rule.id.as_str(), raw)).collect();
+                    let mut merged = Vec::new();
+                    for rule in rules {
+                        let mut object = old_by_id.get(rule.id.as_str())
+                            .map(|raw| super::omni_preferences::unique_object(raw.get()))
+                            .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?
+                            .unwrap_or_default();
+                        let previous = serde_json::from_str::<crate::virtual_desktop::rules::VirtualDesktopRule>(
+                            &serde_json::to_string(&object).map_err(|e| ScopedSettingsError::Store(e.to_string()))?
+                        ).ok();
+                        let typed = raw_value(rule).map_err(|e| ScopedSettingsError::Store(e.to_string()))?;
+                        let fields = super::omni_preferences::unique_object(typed.get()).map_err(|e| ScopedSettingsError::Store(e.to_string()))?;
+                        for (name, value) in fields {
+                            let unchanged = previous.as_ref().is_some_and(|old| match name.as_str() {
+                                "id" => old.id == rule.id,
+                                "enabled" => old.enabled == rule.enabled,
+                                "executable" => old.executable == rule.executable,
+                                "process_path" => old.process_path == rule.process_path,
+                                "title" => old.title == rule.title,
+                                "class_name" => old.class_name == rule.class_name,
+                                "target" => old.target == rule.target,
+                                _ => false,
+                            });
+                            let has_alias = match name.as_str() {
+                                "executable" => object.contains_key("process") || object.contains_key("application"),
+                                "process_path" => object.contains_key("path"),
+                                "title" => object.contains_key("window_title"),
+                                "class_name" => object.contains_key("window_class"),
+                                _ => false,
+                            };
+                            if unchanged && !object.is_empty() && !has_alias { continue; }
+                            match name.as_str() {
+                                "executable" => { object.remove("process"); object.remove("application"); }
+                                "process_path" => { object.remove("path"); }
+                                "title" => { object.remove("window_title"); }
+                                "class_name" => { object.remove("window_class"); }
+                                "target" => {
+                                    if let (Some(old), Some(target)) = (object.get("target"), &rule.target) {
+                                        if let Ok(mut binding) = super::omni_preferences::unique_object(old.get()) {
+                                            binding.insert("id".into(), raw_value(&target.id).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                                            if let Some(name) = &target.cached_name {
+                                                binding.insert("cached_name".into(), raw_value(name).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                                            } else { binding.remove("cached_name"); }
+                                            object.insert("target".into(), raw_value(&binding).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            object.insert(name, value);
+                        }
+                        merged.push(raw_value(&object).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                    }
+                    config.insert(key.into(), raw_value(&merged).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                } else {
+                    config.insert(key.into(), change.desired.raw()?);
+                }
+                plugins.insert(plugin.into(), raw_value(&config).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|e| ScopedSettingsError::Store(e.to_string()))?);
+                continue;
+            }
             if let Some(key) = change.field.clipboard_key() {
                 let (mut plugins, mut clipboard) = clipboard_objects(&root)?;
                 clipboard.insert(key.into(), change.desired.raw()?);
@@ -2981,5 +3135,126 @@ mod browser_tabs_preferences_tests {
         std::fs::write(&path, malformed).unwrap();
         assert!(Settings::save_scoped_preferences_checked(&path, &[change]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), malformed);
+    }
+}
+
+#[cfg(test)]
+mod virtual_network_preferences_tests {
+    use super::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, ScopedSettingsError, Settings, SettingsBooleanSaveToken};
+    use crate::settings::NetUnit;
+    use crate::virtual_desktop::rules::VirtualDesktopRule;
+
+    #[test]
+    fn defaults_bounds_and_units_are_typed() {
+        let settings = Settings::default();
+        assert_eq!(Field::VirtualDesktopTimeout.value(&settings), Value::Milliseconds(10_000));
+        assert_eq!(Field::VirtualDesktopRules.value(&settings), Value::VirtualDesktopRules(vec![]));
+        assert_eq!(Field::NetworkRefresh.value(&settings), Value::Float(1.0));
+        assert_eq!(Field::NetworkUnit.value(&settings), Value::NetworkUnit(NetUnit::Auto));
+        for rate in [0.1, 1.0, 60.0] {
+            assert!(Field::NetworkRefresh.valid(&Value::Float(rate)));
+        }
+        for rate in [0.0, 60.1, f32::NAN, f32::INFINITY] {
+            assert!(!Field::NetworkRefresh.valid(&Value::Float(rate)));
+        }
+        for unit in [NetUnit::Auto, NetUnit::B, NetUnit::Kb, NetUnit::Mb] {
+            assert!(Field::NetworkUnit.valid(&Value::NetworkUnit(unit)));
+        }
+        let rule = VirtualDesktopRule { id: "one".into(), ..Default::default() };
+        assert!(!Field::VirtualDesktopRules.valid(&Value::VirtualDesktopRules(vec![rule.clone(), rule])));
+    }
+
+    #[test]
+    fn sparse_save_preserves_unknown_rules_and_siblings_and_detects_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"plugin_settings":{"virtual_desktop":{"launch_timeout_ms":10000,"auto_switch_rules":[{"id":"one","enabled":false,"process":"app.exe","future":123456789012345678901},{"id":"two","enabled":false,"executable":"other.exe"}],"future":7},"network":{"refresh_rate":2.0,"unit":"kb","future":9}},"other":42}"#;
+        std::fs::write(&path, original).unwrap();
+        let settings = Settings::read_current(&path).unwrap();
+        let baseline = Field::VirtualDesktopRules.value(&settings);
+        let Value::VirtualDesktopRules(mut rules) = baseline.clone() else { panic!() };
+        rules[0].enabled = true;
+        let change = Change { field: Field::VirtualDesktopRules, baseline, desired: Value::VirtualDesktopRules(rules) };
+        let token = SettingsBooleanSaveToken::new(501);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, std::slice::from_ref(&change), &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert!(ack.persisted);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("123456789012345678901"));
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::VirtualDesktopRules.value(&saved), change.desired);
+        assert_eq!(saved.plugin_settings["network"], settings.plugin_settings["network"]);
+        assert_eq!(saved.plugin_settings["virtual_desktop"]["future"], 7);
+        let mut external = saved.clone();
+        external.plugin_settings.get_mut("virtual_desktop").unwrap()["auto_switch_rules"][0]["enabled"] = false.into();
+        external.plugin_settings.get_mut("virtual_desktop").unwrap()["auto_switch_rules"][0]["executable"] = "changed.exe".into();
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]), Err(ScopedSettingsError::Conflict(Field::VirtualDesktopRules)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn network_merges_independent_fields_and_keeps_legacy_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"net_unit":"kb","net_refresh":3.0,"plugin_settings":{"other":{"x":1}}}"#).unwrap();
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::NetworkUnit.value(&settings), Value::NetworkUnit(NetUnit::Kb));
+        let change = Change { field: Field::NetworkRefresh, baseline: Field::NetworkRefresh.value(&settings), desired: Value::Float(4.0) };
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        assert!(ack.persisted);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::NetworkRefresh.value(&saved), Value::Float(4.0));
+        assert_eq!(Field::NetworkUnit.value(&saved), Value::NetworkUnit(NetUnit::Kb));
+        assert_eq!(saved.plugin_settings["other"]["x"], 1);
+    }
+
+    #[test]
+    fn network_refresh_save_keeps_concurrently_changed_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"network":{"refresh_rate":1.0,"unit":"b","future":7}}}"#).unwrap();
+        let baseline = Settings::read_current(&path).unwrap();
+        let change = Change {
+            field: Field::NetworkRefresh,
+            baseline: Field::NetworkRefresh.value(&baseline),
+            desired: Value::Float(4.0),
+        };
+        std::fs::write(&path, br#"{"plugin_settings":{"network":{"refresh_rate":1.0,"unit":"mb","future":7}}}"#).unwrap();
+        Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::NetworkRefresh.value(&saved), Value::Float(4.0));
+        assert_eq!(Field::NetworkUnit.value(&saved), Value::NetworkUnit(NetUnit::Mb));
+        assert_eq!(saved.plugin_settings["network"]["future"], 7);
+    }
+
+    #[test]
+    fn legacy_rule_delete_and_add_preserves_only_the_surviving_raw_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"virtual_desktop":{"auto_switch_rules":[{"process":"first.exe","future":"first"},{"process":"second.exe","future":"second"}]}}}"#).unwrap();
+        let settings = Settings::read_current(&path).unwrap();
+        let baseline = Field::VirtualDesktopRules.value(&settings);
+        let Value::VirtualDesktopRules(mut rules) = baseline.clone() else { panic!() };
+        crate::virtual_desktop::rules::normalize_rule_ids(&mut rules);
+        let reserved = rules.clone();
+        rules.remove(0);
+        rules.push(VirtualDesktopRule {
+            id: crate::virtual_desktop::rules::next_rule_id(&reserved),
+            executable: "new.exe".into(),
+            ..Default::default()
+        });
+        let change = Change { field: Field::VirtualDesktopRules, baseline, desired: Value::VirtualDesktopRules(rules) };
+        Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        let rows = saved.plugin_settings["virtual_desktop"]["auto_switch_rules"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["executable"], "second.exe");
+        assert_eq!(rows[0]["future"], "second");
+        assert_eq!(rows[1]["executable"], "new.exe");
+        assert!(rows[1].get("future").is_none());
     }
 }

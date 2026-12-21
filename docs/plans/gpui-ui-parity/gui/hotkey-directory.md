@@ -8,3 +8,5 @@ G24 owns `hotkey-directory`. Settings → Hotkeys opens the retained directory. 
 | HOTKEY-DIR-02 | An accepted Edit validates source publication, row revision, owner, exact unique target and current host. Route to the correct Settings, Paste Sequence, macro, radial or gesture editor without dispatching a hotkey or replacing dirty state. Keep unavailable and unsupported targets explicit. |
 
 Select `hotkey_directory_ui_opens_from_settings_and_edits_only_after_fresh_activation`, `hotkey_directory_ui_revalidates_owner_revision_and_current_edit_target`, `hotkey_directory_accepted_source_updates_without_retargeting_selection` and `hosted_directory_native_sort_popup_keeps_owned_input_after_discard`. Native and GPUI remain pending.
+
+GPUI source now shares filtering and sorting and retains a standalone directory with checked Main Settings launcher navigation. Other owner publications, editor destinations and hosted presentation remain pending. [Verification](../VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)

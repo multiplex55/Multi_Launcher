@@ -282,6 +282,16 @@ impl Snapshot {
             .map(|current| current.revision)
     }
 
+    /// Count owner rows before the display model collapses duplicate identities.
+    pub fn identity_count(&self, source: Source, id: &EntryId) -> usize {
+        self.sources
+            .iter()
+            .filter(|snapshot| snapshot.source == source)
+            .flat_map(|snapshot| snapshot.candidates.iter())
+            .filter(|candidate| &candidate.id == id)
+            .count()
+    }
+
     /// Replaces one source only when its revision is strictly newer. Equal
     /// revisions are duplicates or conflicting stale deliveries and cannot
     /// replace the retained source.

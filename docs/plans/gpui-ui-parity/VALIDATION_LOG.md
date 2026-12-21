@@ -5869,3 +5869,13 @@ Elevated run ff7c282d-8047-4d49-8cd4-8c4c26615bfe passed 701 tests, 11045 skippe
 An earlier 700/701 run exposed Screen Draw fixture iteration starvation. The fixture now unparks on actual repaint with a bounded five-second deadline and unchanged assertions. A retry passed 700/701 with a screenshot invalid-handle error (0xc0000008). Isolated elevated run c6f71a51-2c19-403b-a68d-6acdd8f8e384 passed 1, skipped 11745, build 1.51s, tests 2.480s. The full elevated run above passed.
 
 Coverage includes shared live pin reservation, backend and frame leases, wake and selection exclusion, first-frame staging, restoration and drain, pause/resume and exports. Coordinate stock commands use the shared controller. Worker authority is checked before clipboard publication after restoration, with cancellation and mutual capture exclusion. Hidden and native input, overlay, visual and formal acceptance remain pending.
+
+## Hotkey Directory and specialized settings
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(hotkey_directory) | test(hotkey::directory) | test(directory_view) | test(launcher_hotkey) | test(settings_hotkey) | test(settings_virtual_network) | test(scoped_preferences) | test(settings_navigation) | test(settings_host) | test(settings_editor) | test(virtual_desktop) | test(network)'`
+
+Run e96053f6-074e-4feb-ad45-2e070027e9fc passed 288/288, with 11470 skipped. Build 9m13s, tests 20.230s, exit 0. Log gpui-hotkey-directory-virtual-network-settings-verification-legacy-identity.log.
+
+Prior run 58a2cc19-1c7f-4844-9594-a22d3441b630 passed 287/287, build 8m08s, tests 21.566s. Compile corrections addressed import visibility, callback signatures and owner receiver types. The failed run exposed alias collisions and the expanded transfer inventory. Review also identified positional ownership of legacy raw rules. Stable baseline IDs now preserve opaque fields through deletion and addition, with regression coverage.
+
+Directory source coverage currently includes Main Settings and checked launcher navigation. Other source publications, editor destinations and hosting remain pending. Virtual Desktop runtime reconciliation remains pending. Network adopts the canonical effective refresh and unit pair. Native, visual and formal acceptance remain pending.
