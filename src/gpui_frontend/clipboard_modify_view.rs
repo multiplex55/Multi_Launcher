@@ -3586,7 +3586,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced() {
+        if self.restart_admission.is_fenced()
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "clipboard_modify")
+        {
             return;
         }
         if self.external_launch.clipboard_effect_pending()

@@ -26,6 +26,19 @@ pub(super) const WAIT: &str = "Wait for Actions and Feedback settings to finish.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveSection { Actions, Playback, Notes }
 
+const CLIPBOARD_LAYOUT_FIELDS: [Field; 4] = [Field::ClipboardModifyWidth, Field::ClipboardModifyHeight, Field::ClipboardModifyNavigationWidth, Field::ClipboardModifySplitRatio];
+
+fn clipboard_layout_number(index: usize, text: &str) -> Result<f32, &'static str> {
+    let value = text.trim().parse::<f32>().ok().filter(|value| match index {
+        0 => (320.0..=2400.0).contains(value),
+        1 => (240.0..=1600.0).contains(value),
+        2 => (80.0..=500.0).contains(value),
+        3 => (0.1..=0.9).contains(value),
+        _ => false,
+    });
+    value.ok_or("Enter a valid Clipboard Modify layout value within the displayed range.")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
     note_show_details: bool,
@@ -53,6 +66,7 @@ struct Values {
     hide: bool,
     require_confirm_destructive: bool,
     clipboard_hide: bool,
+    clipboard_layout: [String; 4],
     paste_keep_visible: bool,
     paste_escape: bool,
     paste_next_chord: Option<String>,
@@ -182,6 +196,10 @@ impl Values {
             hide: settings.hide_after_run,
             require_confirm_destructive: settings.require_confirm_destructive,
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
+            clipboard_layout: CLIPBOARD_LAYOUT_FIELDS.map(|field| match field.value(settings) {
+                Value::Float(value) => value.to_string(),
+                _ => String::new(),
+            }),
             paste_keep_visible: settings.paste_sequence.keep_dialog_visible_during_playback,
             paste_escape: settings.paste_sequence.escape_cancel_enabled,
             paste_next_chord: settings.paste_sequence.next_hotkey.clone(),
@@ -261,6 +279,13 @@ impl Values {
             desired,
         })
         .collect();
+        for (index, field) in CLIPBOARD_LAYOUT_FIELDS.into_iter().enumerate() {
+            if let (Ok(before), Ok(after)) = (self.clipboard_layout[index].trim().parse::<f32>(), desired.clipboard_layout[index].trim().parse::<f32>())
+                && before != after
+            {
+                changes.push(Change { field, baseline: Value::Float(before), desired: Value::Float(after) });
+            }
+        }
         if let (Ok(before), Ok(after)) = (self.note_outline_depth.trim().parse::<usize>(), resolve_outline_depth(&self.note_outline_depth, &desired.note_outline_depth))
             && before != after
         {
@@ -659,6 +684,7 @@ impl ActionsSettings {
                 0 => draft.note_more_limit = text,
                 1 => draft.note_panel_width = text,
                 2 => draft.note_panel_height = text,
+                3..=6 => draft.clipboard_layout[index - 3] = text,
                 _ => return,
             }
             view.status = None;
@@ -823,6 +849,7 @@ impl ActionsSettings {
             | NoteMoreLimit | NotePanelWidth | NotePanelHeight => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             NoteExternalOpen => draft.note_external_open.is_some(),
+            ClipboardWidth | ClipboardHeight | ClipboardNavigationWidth | ClipboardSplitRatio => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -878,6 +905,17 @@ impl ActionsSettings {
             NoteMoreLimit | NotePanelWidth | NotePanelHeight => {
                 let index = match target { NoteMoreLimit => 0, NotePanelWidth => 1, _ => 2 };
                 (0, self.note_number_controls.get(&index)
+                    .filter(|control| control.window == window.window_handle().window_id())
+                    .map(|control| control.input.focus_handle(cx)))
+            }
+            ClipboardWidth | ClipboardHeight | ClipboardNavigationWidth | ClipboardSplitRatio => {
+                let index = match target {
+                    ClipboardWidth => 3,
+                    ClipboardHeight => 4,
+                    ClipboardNavigationWidth => 5,
+                    _ => 6,
+                };
+                (4, self.note_number_controls.get(&index)
                     .filter(|control| control.window == window.window_handle().window_id())
                     .map(|control| control.input.focus_handle(cx)))
             }
@@ -1400,6 +1438,15 @@ impl ActionsSettings {
             }
         }
         if section == SaveSection::Actions {
+            for index in 0..CLIPBOARD_LAYOUT_FIELDS.len() {
+                if !same_note_number::<f32>(&baseline.clipboard_layout[index], &desired.clipboard_layout[index])
+                    && let Err(error) = clipboard_layout_number(index, &desired.clipboard_layout[index])
+                {
+                    self.status = Some(error.into());
+                    cx.notify();
+                    return;
+                }
+            }
             let text = self.duration.read(cx).value().to_string();
             desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
                 Ok(duration) => duration,
@@ -1640,6 +1687,17 @@ impl ActionsSettings {
                             && current.read(cx).attempt_is_current(attempt)
                     })
                     {
+                        for (field, value) in &ack.values {
+                            if let Value::Float(value) = value {
+                                match field {
+                                    Field::ClipboardModifyWidth => root.clipboard_modify_preferences.dialog_width = *value,
+                                    Field::ClipboardModifyHeight => root.clipboard_modify_preferences.dialog_height = *value,
+                                    Field::ClipboardModifyNavigationWidth => root.clipboard_modify_preferences.navigation_width = *value,
+                                    Field::ClipboardModifySplitRatio => root.clipboard_modify_preferences.source_preview_split_ratio = *value,
+                                    _ => {}
+                                }
+                            }
+                        }
                         if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
                             if root.require_confirm_destructive != value {
                                 root.radial_runtime.invalidate_query_configuration();
@@ -2046,10 +2104,21 @@ impl Render for ActionsSettings {
                         ),
                 );
             }
+            let clipboard_layout = draft.clipboard_layout.clone();
             if draft.toasts {
                 panel = panel
                     .child(Label::new("Toast duration (seconds)"))
                     .child(Input::new(&self.duration).aria_label("Toast duration in seconds"));
+            }
+            panel = panel.child(Label::new("Clipboard Modify layout"));
+            for (index, label) in [
+                "Dialog width (320–2400)",
+                "Dialog height (240–1600)",
+                "Navigation width (80–500)",
+                "Source/preview split (0.1–0.9)",
+            ].into_iter().enumerate() {
+                let input = self.note_number_input(index + 3, clipboard_layout[index].clone(), window, cx);
+                panel = panel.child(Label::new(label)).child(Input::new(&input).aria_label(label));
             }
             panel = panel.child(
                 Button::new("settings-actions-save")
@@ -2494,6 +2563,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_layout_input_accepts_stock_bounds() {
+        for (index, min, max) in [
+            (0, "320", "2400"),
+            (1, "240", "1600"),
+            (2, "80", "500"),
+            (3, "0.1", "0.9"),
+        ] {
+            assert!(super::clipboard_layout_number(index, min).is_ok());
+            assert!(super::clipboard_layout_number(index, max).is_ok());
+            for invalid in ["", "NaN", "inf", "-1", "99999"] {
+                assert!(super::clipboard_layout_number(index, invalid).is_err());
+            }
+        }
+    }
+
     use super::{
         Values, ack_matches, acknowledged_confirmation_policy, acknowledged_escape_preference,
         apply_if_acknowledged, playback_binding_status, resolve_duration,

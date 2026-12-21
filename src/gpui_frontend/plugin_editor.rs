@@ -749,6 +749,22 @@ impl PluginEditorView {
             {
                 return Err("Plugin membership changed or another action is pending.".to_owned());
             }
+            let provider_busy = match plugin {
+                PluginMembershipTarget::Snippets => root.snippets_search.pending
+                    || root.snippets_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
+                    || root.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).pending),
+                PluginMembershipTarget::ClipboardModify => root.clipboard_modify_startup.pending
+                    || root.clipboard_modify_startup.refresh_pending
+                    || root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).open),
+                _ => false,
+            };
+            if provider_busy {
+                return Err("Close the provider editor and wait for its operations before changing membership.".to_owned());
+            }
+            if plugin == PluginMembershipTarget::Snippets {
+                root.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
+                root.snippets_search.membership_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             let host = self.effect_host(root, window, cx, owner_id, false)
                 .ok_or_else(|| "Plugin Settings window is no longer current.".to_owned())?;
             let permit = root
@@ -1730,7 +1746,7 @@ mod tests {
 
     #[test]
     fn membership_edit_admits_only_supported_installed_ids() {
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "snippets", "clipboard_modify"] {
             assert_eq!(editable_membership(name).unwrap().id(), name);
         }
         assert!(editable_membership("uninstalled_plugin").is_none());
@@ -1835,5 +1851,36 @@ mod tests {
         );
         assert!(before.iter().any(|(name, _)| name == "hash_generator"));
         assert!(!fenced.iter().any(|(name, _)| name == "hash_generator"));
+    }
+
+    #[test]
+    fn pending_stateful_membership_hides_only_its_provider() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let canonical = HashSet::from(["snippets".to_owned(), "clipboard_modify".to_owned(), "custom".to_owned()]);
+        for plugin in [PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify] {
+            let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
+            assert!(!pending.contains(plugin.id()));
+            assert!(pending.contains("custom"));
+            assert_eq!(pending.len(), 2);
+            assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
+        }
+    }
+
+    #[test]
+    fn stateful_membership_refreshes_the_same_query() {
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (plugin, query) in [
+            (multi_launcher::settings::PluginMembershipTarget::Snippets, "cs"),
+            (multi_launcher::settings::PluginMembershipTarget::ClipboardModify, "cm"),
+        ] {
+            let canonical = HashSet::from([plugin.id().to_owned()]);
+            let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
+            let search = |enabled: &HashSet<String>| {
+                super::super::search_providers::search_routed(providers.plugins(), query, Some(enabled), None)
+            };
+            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()));
+            assert!(!search(&pending).iter().any(|(id, _)| id == plugin.id()));
+            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()));
+        }
     }
 }

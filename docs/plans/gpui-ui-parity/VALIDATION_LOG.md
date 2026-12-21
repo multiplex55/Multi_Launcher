@@ -1,5 +1,13 @@
 # Validation log
 
+## Clipboard Modify preferences and plugin membership
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(snippets) | test(clipboard_modify) | test(scoped_preferences) | test(settings_actions) | test(settings_navigation) | test(utility_host) | test(radial_runtime) | test(external_launch)'`
+
+Run `fdc19e36-0031-4205-8b4b-6192f1d445ae` exited 0 with 587 passed and 11119 skipped across three binaries. Build took 1m29s and tests 40.566s. Log `gpui-plugin-membership-clipboard-layout-verification-final.log`, VERIFY_EXIT 0.
+
+The initial build required an explicit startup settings type. The next run passed 585/587. Two baseline fixtures were corrected after review confirmed stock negation uses `!id:` and the transfer mismatch must supply a different editor mode. Native, visual and formal acceptance remain pending.
+
 ## Designer Missing and Dashboard Volume
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(missing_search) | test(action_sheet) | test(master_volume) | test(volume_data) | test(volume_host) | test(dashboard::volume) | test(dashboard_editor) | test(dashboard::checked_editor)'`

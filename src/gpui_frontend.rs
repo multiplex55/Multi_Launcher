@@ -3440,6 +3440,7 @@ struct RootWindow {
     app_data_root: multi_launcher::platform::app_data::AppDataRoot,
     placement_preferences: Arc<Mutex<root_placement::RootPlacement>>,
     file_search_settings: multi_launcher::file_search::settings::FileSearchSettings,
+    clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings,
     hash_window: HashWindowState,
     hash_return: Option<HashReturnReceipt>,
     hash_window_revision: Arc<AtomicU64>,
@@ -22816,6 +22817,8 @@ pub(crate) fn run_foundation_window(
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
     let screenshot_history_limit_for_root = startup_settings.history_limit;
+    let clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings = startup_settings.plugin_settings.get("clipboard_modify")
+        .and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     let table_resources = startup_settings.table_utility_resources;
     let generator_preferences = startup_settings.password_generator.clone();
     let screenshot_editor_enabled_for_root = startup_settings.screenshot_use_editor;
@@ -23713,6 +23716,7 @@ pub(crate) fn run_foundation_window(
                 app_data_root: app_data_root.clone(),
                 placement_preferences: placement_for_root.clone(),
                 file_search_settings: file_search_settings.clone(),
+                clipboard_modify_preferences: clipboard_modify_preferences.clone(),
                 hash_window: HashWindowState::Closed,
                 hash_return: None,
                 hash_window_revision: window_revision_for_root,

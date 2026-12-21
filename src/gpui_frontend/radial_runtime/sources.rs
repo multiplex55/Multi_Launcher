@@ -122,7 +122,7 @@ impl RootWindow {
                 })
             }
             (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version, requires_launcher })) => {
-                self.search_catalog.providers.snippets_owner().is_some_and(|owner| {
+                self.snippets_membership_enabled() && self.search_catalog.providers.snippets_owner().is_some_and(|owner| {
                     let snapshot = owner.snapshot();
                     snapshot.healthy && snapshot.generation == *catalog_version
                         && super::super::snippets::exact_named_index(&snapshot.entries, &snapshot.entries, alias)
@@ -240,7 +240,9 @@ impl RootWindow {
                 candidate
             }).collect()
         }).unwrap_or_default();
-        if let Some(owner) = self.search_catalog.providers.snippets_owner() {
+        if !self.snippets_membership_enabled() {
+            // A retained store remains available to other owners while its provider is disabled.
+        } else if let Some(owner) = self.search_catalog.providers.snippets_owner() {
             let snapshot = owner.snapshot();
             if snapshot.healthy {
                 snapshots.snippets = snapshot.entries.iter().map(|snippet| {

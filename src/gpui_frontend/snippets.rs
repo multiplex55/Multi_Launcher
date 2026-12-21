@@ -18,10 +18,43 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 #[derive(Default)]
 pub(super) struct SearchState {
     pub pending: bool,
+    pub membership_epoch: Arc<AtomicU64>,
     pub wake: Arc<HashWakeSignal>,
     pub projection: Option<(String, String, snippets::SnippetSearchSnapshot)>,
     pub published: Option<(String, String, u64, snippets::SnippetSearchSnapshot)>,
     pub request_epoch: Arc<AtomicU64>,
+}
+
+impl RootWindow {
+    pub(super) fn snippets_membership_enabled(&self) -> bool {
+        !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("snippets"))
+    }
+
+    pub(super) fn snippet_membership_guard(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        membership_guard(self.snippets_search.membership_epoch.clone(), self.snippets_membership_enabled())
+    }
+}
+
+fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let expected = epoch.load(Ordering::Acquire);
+    Arc::new(move || enabled && epoch.load(Ordering::Acquire) == expected)
+}
+
+#[cfg(test)]
+mod membership_tests {
+    #[test]
+    fn membership_change_revokes_retained_snippet_effects() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        let epoch = Arc::new(AtomicU64::new(0));
+        let active = super::membership_guard(epoch.clone(), true);
+        let disabled = super::membership_guard(epoch.clone(), false);
+        assert!(active());
+        assert!(!disabled());
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!active());
+        assert!(super::membership_guard(epoch, true)());
+    }
 }
 
 pub(super) fn search_snapshot_current(owner: &snippets::SnippetSearchOwner, expected: &snippets::SnippetSearchSnapshot) -> bool {
@@ -331,6 +364,12 @@ pub(super) struct SnippetsView {
 }
 
 impl SnippetsView {
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.open || self.loading || self.pending || self.rehosting || self.preview_pending
+            || self.preview_child.is_some() || self.edit.is_some() || self.removal.is_some()
+            || self.pending_named.is_some() || self.cold_origin.is_some()
+            || self.pending_editor_transfer.is_some()
+    }
     pub(super) fn has_pending_named(&self) -> bool { self.pending_named.is_some() }
     pub(super) fn has_cold_origin(&self) -> bool { self.cold_origin.is_some() }
     pub(super) fn has_pending_host_focus(&self) -> bool { self.post_transition_focus.is_some() }
@@ -2274,7 +2313,8 @@ impl RootWindow {
 
     pub(super) fn start_named_snippet(&mut self, alias: String, query: String, generation: u64,
         snapshot: snippets::SnippetSearchSnapshot, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) || !window.is_window_active()
+        if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
+            || window.has_active_dialog(cx) || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || self.snippets_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
@@ -2392,7 +2432,10 @@ impl RootWindow {
     }
 
     pub(super) fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() { return; }
+        if self.restart_admission.is_fenced()
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("snippets"))
+        { return; }
         if self.snippets_popup.is_some() { self.activate_snippets_popup(None, window, cx); return; }
         #[cfg(windows)]
         let path = self.app_data_root.path().join(snippets::SNIPPETS_FILE);

@@ -2708,6 +2708,7 @@ impl RootWindow {
             Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(selected))) = (binding, command)
         else { anyhow::bail!("The radial snippet target changed."); };
         anyhow::ensure!(alias == selected && *catalog_version == snippet.snapshot.generation
+            && self.snippets_membership_enabled()
             && self.search_catalog.providers.snippets_owner().is_some_and(|owner| Arc::ptr_eq(&owner, &snippet.owner))
             && super::snippets::search_snapshot_current(&snippet.owner, &snippet.snapshot)
             && turn_current() && !self.restart_admission.is_fenced(), "The radial snippet changed.");
@@ -2732,8 +2733,9 @@ impl RootWindow {
         let worker_snapshot = snapshot.clone();
         let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_lease = lease.clone();
+        let membership = self.snippet_membership_guard();
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
-            worker_lease.load(Ordering::Acquire) && turn_current() && !admission.is_fenced()
+            membership() && worker_lease.load(Ordering::Acquire) && turn_current() && !admission.is_fenced()
             && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
             && super::snippets::search_snapshot_current(&worker_owner, &worker_snapshot));
@@ -2778,7 +2780,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.clipboard_modify_startup.pending
+        if !self.snippets_membership_enabled() || self.clipboard_modify_startup.pending
             || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
             || self.snippets_view.as_ref().is_some_and(|view| view.read(cx).blocks_snippet_run())
             || self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open)
@@ -2800,7 +2802,8 @@ impl RootWindow {
         let worker_owner = owner.clone();
         let worker_snapshot = snapshot.clone();
         let worker_dashboard = dashboard.clone();
-        let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+        let membership = self.snippet_membership_guard();
+        let current = Arc::new(move || membership() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
             && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
             && super::snippets::search_snapshot_current(&worker_owner, &worker_snapshot)

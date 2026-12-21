@@ -61,3 +61,6 @@ Checked editor transfer has focused evidence. Native caret, Undo and Redo, scrol
 ## Visual reference
 
 The [stock Windows Uppercase scenario](../evidence/visual/clipboard-modify/README.md) records the attached layout, synthetic source and result. The paired GPUI replay reproduced the uppercase result after the render fix and records the remaining structural differences.
+# Layout preference evidence
+
+Fresh popouts use acknowledged dimensions under stock size preference rules. Retained geometry takes precedence. Native clipboard and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)

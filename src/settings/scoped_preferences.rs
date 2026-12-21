@@ -201,6 +201,11 @@ pub enum ScopedSetting {
     MouseGesturesWheelCycleGate,
     MouseGesturesIgnoreTitles,
     ClipboardModifyHideAfterApply,
+    ClipboardModifyWidth,
+    ClipboardModifyHeight,
+    ClipboardModifyNavigationWidth,
+    ClipboardModifySplitRatio,
+
     ColorPickerColor,
     CalculatorSaveOnEnter,
     BrowserTabsRecalculate,
@@ -396,6 +401,10 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => ("static_location_enabled", None),
             Self::StaticPosition => ("static_pos", None),
             Self::StaticSize => ("static_size", None),
+            Self::ClipboardModifyWidth => ("plugin_settings", Some("dialog_width")),
+            Self::ClipboardModifyHeight => ("plugin_settings", Some("dialog_height")),
+            Self::ClipboardModifyNavigationWidth => ("plugin_settings", Some("navigation_width")),
+            Self::ClipboardModifySplitRatio => ("plugin_settings", Some("source_preview_split_ratio")),
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
@@ -468,6 +477,10 @@ impl ScopedSetting {
             Self::StaticSize => OptionalPair(settings.static_size),
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::ClipboardModifyWidth => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().dialog_width),
+            Self::ClipboardModifyHeight => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().dialog_height),
+            Self::ClipboardModifyNavigationWidth => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().navigation_width),
+            Self::ClipboardModifySplitRatio => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().source_preview_split_ratio),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
@@ -566,6 +579,10 @@ impl ScopedSetting {
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
                 Bool(_),
             ) => true,
+            (Self::ClipboardModifyWidth, Float(value)) => (320.0..=2400.0).contains(value),
+            (Self::ClipboardModifyHeight, Float(value)) => (240.0..=1600.0).contains(value),
+            (Self::ClipboardModifyNavigationWidth, Float(value)) => (80.0..=500.0).contains(value),
+            (Self::ClipboardModifySplitRatio, Float(value)) => (0.1..=0.9).contains(value),
             (Self::ColorPickerColor, Color(_)) => true,
             (Self::FileSearchConfiguration, FileSearch(FileSearchConfiguration(config))) => {
                 config.validate_max_values().is_empty()
@@ -816,6 +833,19 @@ pub(super) fn note_external_open_from_raw(settings: &Settings, bytes: &[u8]) -> 
         super::omni_preferences::unique_object(std::str::from_utf8(bytes).ok()?).ok()?
     };
     note_external_objects(&root).ok().map(|(_, _, choice)| choice)
+}
+
+impl ScopedSetting {
+    fn clipboard_key(self) -> Option<&'static str> {
+        match self {
+            Self::ClipboardModifyHideAfterApply => Some("hide_launcher_after_apply"),
+            Self::ClipboardModifyWidth => Some("dialog_width"),
+            Self::ClipboardModifyHeight => Some("dialog_height"),
+            Self::ClipboardModifyNavigationWidth => Some("navigation_width"),
+            Self::ClipboardModifySplitRatio => Some("source_preview_split_ratio"),
+            _ => None,
+        }
+    }
 }
 
 fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
@@ -1429,7 +1459,7 @@ impl Settings {
         let grouped = placement.iter().any(|field| seen.contains(field));
         let branding_field = [ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
             .into_iter().find(|field| seen.contains(field));
-        let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
+        let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
@@ -1462,7 +1492,7 @@ impl Settings {
         } else if let Some(field) = radial_field {
             field
         } else if clipboard_group {
-            ScopedSetting::ClipboardModifyHideAfterApply
+            changes.iter().find(|change| change.field.clipboard_key().is_some()).unwrap().field
         } else if color_picker_group {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
@@ -1568,9 +1598,9 @@ impl Settings {
             effective_mouse_gesture_settings(&settings)?;
         }
         let mut pending = Vec::new();
-        for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply) {
+        for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some()) {
             let actual = change.field.value(&settings);
-            if actual == change.desired && change.desired != change.baseline && change.field != ScopedSetting::ClipboardModifyHideAfterApply {
+            if actual == change.desired && change.desired != change.baseline && change.field.clipboard_key().is_none() {
                 continue;
             }
             if actual != change.baseline {
@@ -1589,7 +1619,7 @@ impl Settings {
             return Ok(ScopedSettingsAcknowledgement {
                 values: changes
                     .iter()
-                    .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+                    .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
                     .map(|change| (change.field, change.desired.clone()))
                     .collect(),
                 persisted: false,
@@ -1611,9 +1641,9 @@ impl Settings {
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
         }};
         for change in pending {
-            if change.field == ScopedSetting::ClipboardModifyHideAfterApply {
+            if let Some(key) = change.field.clipboard_key() {
                 let (mut plugins, mut clipboard) = clipboard_objects(&root)?;
-                clipboard.insert("hide_launcher_after_apply".into(), change.desired.raw()?);
+                clipboard.insert(key.into(), change.desired.raw()?);
                 plugins.insert("clipboard_modify".into(), raw_value(&clipboard).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
@@ -1756,7 +1786,7 @@ impl Settings {
         }
         if changes
             .iter()
-            .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+            .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
             .any(|change| change.field.value(&candidate_settings) != change.desired)
         {
             return Err(ScopedSettingsError::Store(
@@ -1805,7 +1835,7 @@ impl Settings {
                 let error = match read_exact_bytes(path) {
                     Ok(current) if current == bytes => if !committed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) { Some(ScopedSettingsError::Cancelled) } else { committed.set(true); None },
                     Ok(current) => match parse_effective_settings(path, &current) {
-                        Ok(settings) => changes.iter().find(|change| (placement.contains(&change.field) || change.field.mouse_key().is_some() || change.field == ScopedSetting::ClipboardModifyHideAfterApply) && change.field.value(&settings) != change.baseline).map(|change| ScopedSettingsError::Conflict(change.field)).or_else(|| Some(ScopedSettingsError::Store("Settings changed while saving; retry the save".into()))),
+                        Ok(settings) => changes.iter().find(|change| (placement.contains(&change.field) || change.field.mouse_key().is_some() || change.field.clipboard_key().is_some()) && change.field.value(&settings) != change.baseline).map(|change| ScopedSettingsError::Conflict(change.field)).or_else(|| Some(ScopedSettingsError::Store("Settings changed while saving; retry the save".into()))),
                         Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
                     },
                     Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
@@ -1821,7 +1851,7 @@ impl Settings {
         Ok(ScopedSettingsAcknowledgement {
             values: changes
                 .iter()
-                .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply)
+                .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
                 .map(|change| (change.field, change.desired.clone()))
                 .collect(),
             persisted: true,
@@ -2584,6 +2614,43 @@ mod tests {
         let change = Change { field, baseline: Value::Bool(false), desired: Value::Bool(true) };
         assert!(Settings::save_scoped_preferences_checked(&path, &[change]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn clipboard_layout_sparse_validation_and_conflicts() {
+        let fields = [
+            (Field::ClipboardModifyWidth, 320.0, 2400.0),
+            (Field::ClipboardModifyHeight, 240.0, 1600.0),
+            (Field::ClipboardModifyNavigationWidth, 80.0, 500.0),
+            (Field::ClipboardModifySplitRatio, 0.1, 0.9),
+        ];
+        for (field, minimum, maximum) in fields {
+            assert!(field.valid(&Value::Float(minimum)));
+            assert!(field.valid(&Value::Float(maximum)));
+            assert!(!field.valid(&Value::Float(f32::NAN)));
+            assert!(!field.valid(&Value::Float(f32::INFINITY)));
+            assert!(!field.valid(&Value::Float(minimum - 1.0)));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"plugin_settings":{"clipboard_modify":{"dialog_width":777.0,"navigation_width":123.0,"opaque":{"wide":123456789012345678901}},"other":{"v":1}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let change = Change {
+            field: Field::ClipboardModifyWidth,
+            baseline: Value::Float(777.0),
+            desired: Value::Float(888.0),
+        };
+        let token = SettingsBooleanSaveToken::new(778);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_scoped_preferences_cancellable(&path, &[change.clone()], &token), Err(ScopedSettingsError::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert_eq!(ack.values, vec![(Field::ClipboardModifyWidth, Value::Float(888.0))]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let parsed: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(parsed["plugin_settings"]["clipboard_modify"]["navigation_width"], 123.0);
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change]), Err(ScopedSettingsError::Conflict(Field::ClipboardModifyWidth)));
     }
 
     #[test]

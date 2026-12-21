@@ -52,10 +52,11 @@ pub(super) struct Owner {
 mod tests {
     #[test]
     fn refresh_matches_the_effective_clipboard_modify_query_head() {
-        assert!(super::is_clipboard_modify_search("-id:unrelated cm uppercase"));
+        assert!(super::is_clipboard_modify_search("!id:unrelated cm uppercase"));
         assert!(super::is_clipboard_modify_search(" CM template"));
         assert!(!super::is_clipboard_modify_search("cmother uppercase"));
-        assert!(!super::is_clipboard_modify_search("-id:unrelated other cm"));
+        assert!(!super::is_clipboard_modify_search("!id:unrelated other cm"));
+        assert!(!super::is_clipboard_modify_search("-id:unrelated cm uppercase"));
     }
 
     #[test]

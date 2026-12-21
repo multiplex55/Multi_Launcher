@@ -2822,6 +2822,32 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+fn clipboard_modify_initial_size(
+    preference: multi_launcher::settings::UtilitySizePreference,
+    settings: &multi_launcher::settings::ClipboardModifyPluginSettings,
+) -> (f32, f32) {
+    use multi_launcher::settings::UtilitySizePreference;
+    let default = (900.0, 640.0);
+    match preference {
+        UtilitySizePreference::Missing
+            if settings.dialog_width.is_finite() && settings.dialog_height.is_finite()
+                && settings.dialog_width > 0.0 && settings.dialog_height > 0.0 =>
+        {
+            (settings.dialog_width.max(520.0), settings.dialog_height.max(360.0))
+        }
+        UtilitySizePreference::Preferred(size) => (size.width.max(520.0), size.height.max(360.0)),
+        _ => default,
+    }
+}
+
+fn clipboard_modify_initial_geometry(
+    saved: Option<NativeWindowGeometry>,
+    size: (f32, f32),
+    metrics: impl FnOnce() -> Option<NativeWindowMetrics>,
+) -> Option<NativeWindowGeometry> {
+    saved.or_else(|| default_popup_geometry(metrics()?, size))
+}
+
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace) { return true; }
     #[cfg(windows)]
@@ -4350,14 +4376,22 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         let visibility = self.root_visibility.clone();
         let key = UtilityToolKey::parse(T::KEY).ok();
-        let geometry = key.and_then(|key| {
+        let (geometry, preference) = key.map_or((None, None), |key| {
             let mut store = self
                 .utility_size_store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.track_key(key);
-            store.effective_native_geometry(key)
+            (store.effective_native_geometry(key), Some(store.preference(key)))
         });
+        let initial_size = if T::KIND == utility_mount::UtilityKind::ClipboardModify {
+            clipboard_modify_initial_size(
+                preference.unwrap_or(multi_launcher::settings::UtilitySizePreference::Unsupported),
+                &self.clipboard_modify_preferences,
+            )
+        } else {
+            T::INITIAL
+        };
         let root_native = self.native_window;
         let (failed_popout_host, failed_popout_native) = if T::KIND
             == utility_mount::UtilityKind::MkMacroRecordingReview && popout
@@ -4390,7 +4424,7 @@ impl RootWindow {
                 let opened = cx.update(|app| {
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::centered(
-                            size(px(T::INITIAL.0), px(T::INITIAL.1)),
+                            size(px(initial_size.0), px(initial_size.1)),
                             app,
                         )),
                         window_min_size: Some(size(px(T::MINIMUM.0), px(T::MINIMUM.1))),
@@ -4584,9 +4618,15 @@ impl RootWindow {
                 if let Some(native) = native {
                     if mounted_receipt.is_current() && native_window_is_valid(native) {
                         if let Some(target) = checked_geometry_target(native) {
-                            let geometry = initial_native_popup_geometry::<T>(geometry, || {
-                                native_window_metrics(target, 1.0).ok().flatten()
-                            });
+                            let geometry = if T::KIND == utility_mount::UtilityKind::ClipboardModify {
+                                clipboard_modify_initial_geometry(geometry, initial_size, || {
+                                    native_window_metrics(target, 1.0).ok().flatten()
+                                })
+                            } else {
+                                initial_native_popup_geometry::<T>(geometry, || {
+                                    native_window_metrics(target, 1.0).ok().flatten()
+                                })
+                            };
                             if let Some(geometry) = geometry
                                 && let Err(error) = restore_native_window_geometry(
                                 target,
@@ -5151,6 +5191,32 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_modify_size_respects_utility_preference_and_retained_geometry() {
+        use multi_launcher::settings::{ClipboardModifyPluginSettings, PreferredWindowSize, UtilitySizePreference};
+        use super::{clipboard_modify_initial_geometry, clipboard_modify_initial_size, default_popup_geometry, NativeWindowMetrics, NativeWindowRect};
+
+        let settings = ClipboardModifyPluginSettings {
+            dialog_width: 777.0,
+            dialog_height: 555.0,
+            ..Default::default()
+        };
+        assert_eq!(clipboard_modify_initial_size(UtilitySizePreference::Missing, &settings), (777.0, 555.0));
+        assert_eq!(clipboard_modify_initial_size(UtilitySizePreference::Reset, &settings), (900.0, 640.0));
+        assert_eq!(clipboard_modify_initial_size(UtilitySizePreference::Unsupported, &settings), (900.0, 640.0));
+        let preferred = PreferredWindowSize::new(1000.0, 700.0).unwrap();
+        assert_eq!(clipboard_modify_initial_size(UtilitySizePreference::Preferred(preferred), &settings), (1000.0, 700.0));
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect { left: 0, top: 0, right: 1906, bottom: 1052 },
+            client_width: 1904,
+            client_height: 1020,
+            scale_factor: 1.0,
+        };
+        let saved = default_popup_geometry(metrics, (1100.0, 720.0)).unwrap();
+        assert_eq!(clipboard_modify_initial_geometry(Some(saved), (777.0, 555.0), || unreachable!()), Some(saved));
+        assert!(clipboard_modify_initial_geometry(None, (777.0, 555.0), || Some(metrics)).is_some());
+    }
+
     fn assert_file_popup_geometry<T: super::HostedUtility>(
         outer_size: (f32, f32),
         position: (f32, f32),

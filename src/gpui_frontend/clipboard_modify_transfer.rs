@@ -609,7 +609,7 @@ mod tests {
         ]));
         assert!(!slot_contract_matches(&source, &[
             source[0],
-            (source[1].0, EditorKind::Textarea),
+            (source[1].0, EditorKind::Input),
             source[2],
             source[3],
             source[4],

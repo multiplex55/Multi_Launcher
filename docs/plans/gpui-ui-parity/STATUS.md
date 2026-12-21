@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Clipboard Modify preferences and plugin membership
+
+P0.14 adds checked Snippets and Clipboard Modify membership. Exact typed IDs, persistence comparison, transition epochs and prompt and effect guards prevent pending changes from reviving stale operations. Busy hidden editors and prompts refuse membership changes. P0.07 adds sparse Clipboard Modify layout preferences and fresh popout sizing. Retained geometry wins, and size preference states preserve stock behavior. Navigation and split values remain stored without runtime consumers in stock.
+
+Focused Nextest passed 587/587 after correcting startup type inference and two baseline test fixtures. Native clipboard, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
+
 ## Designer Missing and Dashboard Volume
 
 G20 Designer Missing uses the isolated completed scan, exact canonical custom row and checked repair admission. Only a proven clean empty scan permits fallback. G23 Volume adds checked master adjustments, read-only process observations and sparse refresh settings. Relative adjustments reject changed observed levels. COM initialization is balanced and unavailable reads remain distinct from empty sessions.

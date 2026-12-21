@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+P0.14 Snippets and Clipboard Modify membership and P0.07 Clipboard Modify layout preferences have focused automated evidence. Native clipboard and visual replay remain open. [Verification](VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
+
 [The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
 
 Stage 3 requires ordinary structural parity and a representative actual comparison alongside essential functional and native evidence. Stage 4 and Stage 5 retain broader visual acceptance. [Visual parity directive](VISUAL_PARITY.md)

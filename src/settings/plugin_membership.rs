@@ -1,4 +1,4 @@
-//! Checked persistence for the currently supported stateless plugin membership edits.
+//! Checked persistence for supported plugin membership edits.
 use super::*;
 use crate::plugin::BuiltinIdentity;
 use std::collections::HashSet;
@@ -64,6 +64,8 @@ impl StatelessPlugin {
 pub enum PluginMembershipTarget {
     Stateless(StatelessPlugin),
     HotFolder,
+    Snippets,
+    ClipboardModify,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -75,11 +77,15 @@ impl PluginMembershipTarget {
         match self {
             Self::Stateless(plugin) => plugin.id(),
             Self::HotFolder => <crate::plugins::hotfolder::HotFolderPlugin as BuiltinIdentity>::ID,
+            Self::Snippets => <crate::plugins::snippets::SnippetsPlugin as BuiltinIdentity>::ID,
+            Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         if id == Self::HotFolder.id() { Some(Self::HotFolder) }
+        else if id == Self::Snippets.id() { Some(Self::Snippets) }
+        else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
 }
@@ -412,6 +418,30 @@ fn save_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stateful_membership_preserves_settings_and_requires_review() {
+        for (plugin, id) in [
+            (PluginMembershipTarget::Snippets, "snippets"),
+            (PluginMembershipTarget::ClipboardModify, "clipboard_modify"),
+        ] {
+            assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
+            assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, br#"{"plugin_settings":{"opaque":{"wide":123456789012345678901}}}"#).unwrap();
+            let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+            let mut request = PluginMembershipRequest { plugin, enabled: false, reviewed_all_to_explicit: false };
+            assert_eq!(baseline.propose(request), Err(PluginMembershipError::ReviewRequired));
+            request.reviewed_all_to_explicit = true;
+            let ack = Settings::save_plugin_membership_checked(&path, &baseline, request, || true).unwrap();
+            assert!(!ack.snapshot.enabled.as_ref().unwrap().contains(id));
+            assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+            let enabled = Settings::save_plugin_membership_checked(&path, &ack.snapshot, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+            assert!(enabled.snapshot.enabled.unwrap().contains(id));
+            assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        }
+    }
 
     fn disable(plugin: StatelessPlugin, reviewed: bool) -> PluginMembershipRequest {
         PluginMembershipRequest {

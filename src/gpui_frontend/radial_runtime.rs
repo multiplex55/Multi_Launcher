@@ -1116,6 +1116,8 @@ impl RootWindow {
             }
             (ActionTarget::Snippet { alias }, Some(RuntimeTargetIdentity::SnippetSnapshot { catalog_version, .. }), Command::Storage(StorageCommand::SnippetRun(selected)))
                 if *alias == selected => {
+                if !self.snippets_membership_enabled() { return; }
+                let membership = self.snippet_membership_guard();
                 let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
                 let snapshot = owner.snapshot();
                 if !snapshot.healthy || snapshot.generation != *catalog_version { return; }
@@ -1124,7 +1126,7 @@ impl RootWindow {
                 let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
                 Box::new(move || {
                     use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
-                    let guarded: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || current()
+                    let guarded: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || membership() && current()
                         && multi_launcher::plugins::snippets::SnippetSearchOwner::snapshot_is_current(&owner, &snapshot)
                         && foreground.is_some_and(|native| super::current_foreground_identity().is_some_and(|actual|
                             actual.hwnd == native.hwnd && actual.process_id == native.pid && actual.thread_id == native.tid)));

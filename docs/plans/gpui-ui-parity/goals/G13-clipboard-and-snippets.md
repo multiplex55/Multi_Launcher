@@ -66,3 +66,6 @@ Existing cases include `tests/clipboard_persistence.rs`, domain `clipboard_modif
 ## Exit and continuation
 
 All six Modify sections, history, snippets, prompts, temporary-file content, specialized settings, and host modes have complete owned evidence. The latest clipboard-read correction and existing privacy semantics remain protected. No egui prompt or dialog is opened by GPUI. Continue G14 and the remaining program; keep cross-feature routes and final live-session acceptance open until G25–G26.
+# Clipboard Modify layout checkpoint
+
+Layout preferences preserve stock bounds, sparse settings and retained geometry. Native clipboard and visual replay remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
