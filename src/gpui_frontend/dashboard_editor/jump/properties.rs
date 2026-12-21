@@ -26,13 +26,14 @@ enum Property {
     Recent,
     WidgetCount(CountWidget),
     HistoryToggle(HistoryToggle),
+    NotesShowCounts,
     Clipboard(ClipboardCount),
     ShowSystem,
     Reset,
 }
 
 impl Property {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::TimerCount,
         Self::Recent,
         Self::WidgetCount(CountWidget::CommandHistory),
@@ -41,6 +42,8 @@ impl Property {
         Self::WidgetCount(CountWidget::RecentCommands),
         Self::WidgetCount(CountWidget::FrequentCommands),
         Self::WidgetCount(CountWidget::ClipboardRecent),
+        Self::WidgetCount(CountWidget::NotesTags),
+        Self::NotesShowCounts,
         Self::Clipboard(ClipboardCount::Clipboard),
         Self::Clipboard(ClipboardCount::Snippets),
         Self::ShowSystem,
@@ -83,7 +86,7 @@ impl Owner {
             "timers" if editor.timers_config(token)?.is_ok() => {
                 Some(Counts::Timers(&editor.current_timers_fields()?.input))
             }
-            "command_history" | "recent_commands" | "frequent_commands" | "clipboard_recent" => {
+            "command_history" | "recent_commands" | "frequent_commands" | "clipboard_recent" | "notes_tags" => {
                 let fields = editor.current_count_fields()?;
                 (fields.kind.widget_name() == widget)
                     .then_some(Counts::Single(fields.kind, &fields.input))
@@ -138,6 +141,7 @@ impl Owner {
                 (Property::WidgetCount(kind), Some(Counts::Single(current, _))) => {
                     kind == *current && self.widget == kind.widget_name()
                 }
+                (Property::NotesShowCounts, Some(Counts::Single(CountWidget::NotesTags, _))) => self.widget == "notes_tags",
                 (
                     Property::HistoryToggle(_),
                     Some(Counts::Single(CountWidget::CommandHistory, _)),
@@ -172,6 +176,7 @@ impl Owner {
                     }
                     CountWidget::FrequentCommands => ("count", "Command count"),
                     CountWidget::ClipboardRecent => ("count", "Clipboard item count"),
+                    CountWidget::NotesTags => ("count", "Tag count"),
                 };
                 (
                     format!("slot/{token:?}/widget/{}/{path}", kind.widget_name()),
@@ -180,6 +185,10 @@ impl Owner {
                     1,
                 )
             }
+            Property::NotesShowCounts => (
+                format!("slot/{token:?}/widget/notes_tags/show-counts"),
+                "Show counts", TargetKind::Checkbox, 2,
+            ),
             Property::HistoryToggle(toggle) => {
                 let (path, label) = match toggle {
                     HistoryToggle::PinnedOnly => ("show-pinned-only", "Show pinned only"),
@@ -497,7 +506,7 @@ impl PropertyTargets {
                 .history_toggles
                 .as_ref()
                 .map(|targets| targets[toggle.index()].clone()),
-            (Property::Recent | Property::ShowSystem, _) => Some(self.toggle.clone()),
+            (Property::Recent | Property::ShowSystem | Property::NotesShowCounts, _) => Some(self.toggle.clone()),
             (Property::Reset, _) => Some(self.reset.clone()),
             _ => None,
         }
@@ -705,6 +714,12 @@ impl Editor {
             return input;
         };
         self.jump.wrap_property(targets, property, input, cx)
+    }
+
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_notes_show_counts(
+        &self, token: SlotToken, disabled: bool, checkbox: Checkbox, cx: &App,
+    ) -> AnyElement {
+        self.jump_property_toggle(token, "notes_tags", Property::NotesShowCounts, disabled, checkbox, cx)
     }
 
     pub(in crate::gpui_frontend::dashboard_editor) fn jump_timer_recent(

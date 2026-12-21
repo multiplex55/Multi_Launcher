@@ -2005,6 +2005,7 @@ impl Editor {
             "tempfiles" => tempfiles_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_query_results" => pinned_results_properties::Properties { editor, disabled }.into_any_element(),
             "query_list" => query_list_properties::Properties { editor, disabled }.into_any_element(),
+            "notes_tags" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "command_history" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),

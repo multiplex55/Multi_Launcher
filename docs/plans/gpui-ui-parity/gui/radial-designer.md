@@ -80,3 +80,7 @@ Checked File Search projection retains the pre-projection epoch, query and visib
 ## Windows actions
 
 Windows projection retains exact native identity. Direct switch and close recheck source, destination, modal and visibility authority after projection. Close uses the existing Cancel-first confirmation. Empty results retain the existing fallback. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)
+
+## Checked Timer dialog actions
+
+TimerBare opens the existing dialog through checked native admission. Start/AlarmSet use the checked lane and stale delivery restores prior visibility. Valid empty results retain the existing fallback. Other routes and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)

@@ -201,3 +201,7 @@ File Search projection captures the baseline epoch, query and visibility before 
 ## Designer Windows projection and checked actions
 
 Windows projection retains exact native identity. Switch and close recheck source and destination authority, modal and visibility state after projection. Close retains the existing Cancel-first confirmation, and empty results retain the existing fallback. Existing native fake tests provide scoped automated evidence. Independent source review cleared the direct dispatch guards. Other routes and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)
+
+## Designer Timer and checked dialog admission
+
+Terminal Pause/Resume retains exact occurrence authority. TimerBare opens the existing dialog through checked admission, with Start/AlarmSet using the checked lane. Stale delivery restores prior visibility and valid empty results retain the existing fallback. List/cancel/rm/stopwatch and other routes remain pending where applicable. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)

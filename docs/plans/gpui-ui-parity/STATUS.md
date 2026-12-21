@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Designer Timer and Dashboard Notes Tags checkpoint
+
+G20 adds checked Timer dialog admission and rollback on stale delivery. Terminal Pause/Resume retains exact occurrence authority. TimerBare opens the existing dialog, and Start/AlarmSet use the checked lane. Valid empty results retain the existing fallback. List/cancel/rm/stopwatch and other routes remain pending where applicable.
+
+G23 adds Notes Tags with stock case-sensitive tag occurrences and ranking, typed sparse count/show_counts properties, version/layout/visibility guards and exact query-only links. Independent visible-only state preserves Recent Notes prefetch compatibility. Independent source reviews cleared both corrections. Focused verification passed 387/387. Native, visual and formal acceptance remain pending, as does coordinator acceptance. Stable executable last observed as PID 28184. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)
+
 ## Designer File Search and Context Links checkpoint
 
 G20 Designer ExecuteFirst supports File Search with checked workspace Start/SetMode and scoped completion receipts. File Search and Calculator capture baseline authority before projection, including epoch, query and visibility. Valid empty results use the existing fallback. G23 Context Links shares Note and Todo owners, preserves tag counts, ordering and limits, and fills the exact tag query without execution. Version guards and visibility hooks protect delivery.

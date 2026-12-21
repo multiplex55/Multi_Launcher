@@ -100,6 +100,13 @@ pub(super) fn requires_owner(query: &str) -> bool {
     search_request(query).is_some()
 }
 
+/// Identify the stock dialog/create queries without admitting TimerPlugin's
+/// other commands or its foreground session mutations.
+pub(super) fn bare_query(query: &str) -> bool {
+    let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    !search_providers::TimerBare.search(&filtered).is_empty()
+}
+
 fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
     let Some((operation, id)) = search_request(raw) else {
         return Vec::new();
@@ -200,7 +207,9 @@ impl RadialProjection {
     }
 
     pub(super) fn root_current(&self, root: &RootWindow) -> bool {
-        root.timer_session.as_ref().is_some_and(|session| Arc::ptr_eq(session, &self.session)) && self.current()
+        root.enabled_plugins == self.plugins && root.enabled_capabilities == self.caps
+            && !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer")
+            && root.timer_session.as_ref().is_some_and(|session| Arc::ptr_eq(session, &self.session)) && self.current()
     }
 
     pub(super) fn rows(&self) -> Vec<(String, Action)> {
@@ -473,5 +482,51 @@ mod tests {
         assert_ne!(selected, project("timer resume 5", &replacement).remove(0));
         let resumed = [row(5, 4, TimerKind::Alarm, false)];
         assert!(project("timer resume", &resumed).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn designer_timer_projection_distinguishes_occurrence_and_rejects_forged_bindings() {
+        use super::{ActionTarget, FrozenBinding, action_ids};
+        let original = row(12, 7, TimerKind::Countdown, false);
+        let selected = project("timer pause 12", &[original.clone()]).remove(0);
+        let binding = FrozenBinding::Runtime {
+            target: ActionTarget::Generic { action: selected.action.clone() },
+            selected_action: selected.action.clone(),
+            action_id: action_ids::RESULT_EXECUTE,
+            identity: None,
+        };
+        assert!(selected.matches_binding(&binding));
+        for replacement in [
+            row(12, 8, TimerKind::Countdown, false),
+            row(12, 7, TimerKind::Alarm, false),
+            row(12, 7, TimerKind::Countdown, true),
+            row(13, 7, TimerKind::Countdown, false),
+        ] {
+            assert!(!project("timer pause 12", &[replacement]).contains(&selected));
+        }
+        let mut forged = binding.clone();
+        if let FrozenBinding::Runtime { action_id, .. } = &mut forged {
+            *action_id = action_ids::WINDOW_CLOSE;
+        }
+        assert!(!selected.matches_binding(&forged));
+        let mut forged = binding;
+        if let FrozenBinding::Runtime { target, .. } = &mut forged {
+            let mut action = selected.action.clone();
+            action.action = "timer:resume:12".into();
+            *target = ActionTarget::Generic { action };
+        }
+        assert!(!selected.matches_binding(&forged));
+        assert!(routed_rows("timer pause 12", &[original], Some(&HashSet::new()), None).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn bare_timer_queries_exclude_session_lists_and_mutations() {
+        assert!(super::bare_query("timer"));
+        assert!(super::bare_query("alarm"));
+        assert!(super::bare_query("timer add 5m tea"));
+        assert!(super::bare_query("alarm 12:00 meeting"));
+        for query in ["timer list", "alarm list", "timer cancel 12", "timer rm 12", "timer pause 12", "timer resume 12"] {
+            assert!(!super::bare_query(query), "{query}");
+        }
     }
 }

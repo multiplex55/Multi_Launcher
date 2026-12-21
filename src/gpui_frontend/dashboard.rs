@@ -21,6 +21,7 @@ mod calendar;
 pub(super) use calendar::OpenOrigin as CalendarOpenOrigin;
 mod todo;
 mod context_links;
+mod notes_tags;
 mod tempfiles;
 mod weather;
 pub(super) use weather::WeatherOrigin;
@@ -93,6 +94,7 @@ pub(super) enum Widget {
     ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
     RecentNotes(RecentNotesConfig),
+    NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
     RecentCommands(RecentCommandsConfig),
     CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
     PinnedCommands(PinnedCommandsConfig),
@@ -148,6 +150,7 @@ pub(super) struct UiState {
     recent_notes: Option<RecentNotesSnapshot>,
     todo: todo::UiState,
     context_links: context_links::UiState,
+    notes_tags: notes_tags::UiState,
     calendar: calendar::UiState,
     tempfiles: tempfiles::UiState,
     stopwatch: stopwatch::UiState,
@@ -341,6 +344,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
+                "notes_tags" => Widget::NotesTags(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
                 "recent_notes" => Widget::RecentNotes(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -788,12 +792,13 @@ impl RootWindow {
         self.dashboard_source.settings.enabled
             && self.dashboard_source.settings.show_when_query_empty
             && self.dashboard_source.snapshot().is_some_and(|layout| {
-                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::ContextLinks))
+                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::NotesTags(_) | Widget::ContextLinks))
             })
     }
 
     pub(super) fn refresh_dashboard_recent_notes(&mut self, force: bool, cx: &mut Context<Self>) {
         self.refresh_dashboard_context_links(cx);
+        self.refresh_dashboard_notes_tags(force, cx);
         let Some(layout) = self.dashboard_source.snapshot() else { return; };
         let configs: Vec<_> = layout.slots.iter().filter_map(|slot| match &slot.widget {
             Widget::RecentNotes(config) => Some((slot.identity.clone(), config.clone())),
@@ -969,6 +974,7 @@ impl RootWindow {
     pub(super) fn invalidate_dashboard_actions(&mut self) {
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         self.retire_dashboard_pinned_jump();
+        self.dashboard_ui.notes_tags.clear();
         self.dashboard_ui.todo.cancel_pending();
         self.dashboard_ui.calendar.cancel_pending();
         self.dashboard_ui.tempfiles.cancel_pending();
@@ -1307,6 +1313,12 @@ impl RootWindow {
                 Widget::Tempfiles(config) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(self.dashboard_tempfile_tile(slot, config, generation, epoch, revision, jump.clone(), window, cx));
+                }
+                Widget::NotesTags(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_notes_tags_tile(slot, config, snapshot.generation, epoch, revision, cx)));
                 }
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());

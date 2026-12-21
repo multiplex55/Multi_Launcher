@@ -80,3 +80,7 @@ Stock query projections retain checked file identity and invocation authority. S
 ## Designer query and Stopwatch checkpoint
 
 Designer first-result testing shares immediate projection and checked utility dispatch for Saved, CachedCommand, Help and Hash Generator. Async and contextual routes remain pending.
+
+## Timer dialog handoff
+
+Terminal Pause/Resume binds the exact occurrence. TimerBare and Start/AlarmSet use checked dialog admission. List/cancel/rm/stopwatch and other routes remain pending where applicable. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)

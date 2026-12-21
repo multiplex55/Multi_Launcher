@@ -1754,14 +1754,17 @@ impl RootWindow {
         .detach();
     }
     pub(super) fn open_timer(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced()
-            || (self.timer_view.is_some() && self.timer_busy.load(Ordering::Acquire))
-            || self.timer_view.as_ref().is_some_and(|view| {
-                let view = view.read(cx);
-                view.rehosting || view.recovery_pending()
-            })
-        {
-            return;
+        self.open_timer_checked(alarm, window, cx);
+    }
+
+    pub(super) fn open_timer_checked(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (rehosting, recovering) = self.timer_view.as_ref().map(|view| {
+            let view = view.read(cx);
+            (view.rehosting, view.recovery_pending())
+        }).unwrap_or_default();
+        if !timer_open_admitted(self.restart_admission.is_fenced(), self.timer_view.is_some(),
+            self.timer_busy.load(Ordering::Acquire), rehosting, recovering) {
+            return false;
         }
         let host_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let root_native = self.native_window;
@@ -1774,7 +1777,7 @@ impl RootWindow {
             if popout && popup.is_none() && self.timer_retiring.iter().any(|retiring| {
                 retiring.window.window_id() == view.read(cx).host.window_id()
             }) {
-                return;
+                return false;
             }
             if let Some((popup_window, popup_native)) = popup {
                 if let Some(native) = popup_native
@@ -1783,7 +1786,7 @@ impl RootWindow {
                     && view.read(cx).host.window_id() == popup_window.window_id()
                     && view.read(cx).host_native == Some(native)
                 {
-                    self.request_native_timer_fresh_open(
+                    return self.request_native_timer_fresh_open(
                         view,
                         popup_window,
                         native,
@@ -1793,11 +1796,10 @@ impl RootWindow {
                         alarm,
                         cx,
                     );
-                    return;
                 }
                 // A popup that has not completed its exact close/recovery path
                 // cannot be rebound from the launcher window.
-                return;
+                return false;
             }
             if popout {
                 view.update(cx, |view, cx| {
@@ -1814,7 +1816,7 @@ impl RootWindow {
             let Some(session) = self.timer_session.clone() else {
                 self.restart_status = Some("Timer notifications are unavailable.".into());
                 cx.notify();
-                return;
+                return false;
             };
             let preferred_size = UtilityToolKey::parse("timer")
                 .ok()
@@ -1896,7 +1898,12 @@ impl RootWindow {
             self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         }
         cx.notify();
+        true
     }
+}
+
+fn timer_open_admitted(fenced: bool, has_view: bool, busy: bool, rehosting: bool, recovering: bool) -> bool {
+    !fenced && !(has_view && busy) && !rehosting && !recovering
 }
 
 #[derive(IntoElement)]
@@ -1925,12 +1932,22 @@ impl RenderOnce for AttachedFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_provider, default_sound, displayed_rows, pause_button_id, TypedTimerLane};
+    use super::{current_provider, default_sound, displayed_rows, pause_button_id, timer_open_admitted, TypedTimerLane};
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::timer::TimerPlugin;
     use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[test]
+    fn timer_open_declines_busy_rehosting_recovery_and_restart() {
+        assert!(timer_open_admitted(false, false, true, false, false));
+        assert!(timer_open_admitted(false, true, false, false, false));
+        assert!(!timer_open_admitted(false, true, true, false, false));
+        assert!(!timer_open_admitted(false, true, false, true, false));
+        assert!(!timer_open_admitted(false, true, false, false, true));
+        assert!(!timer_open_admitted(true, false, false, false, false));
+    }
 
     #[test]
     fn typed_timer_rows_require_exact_stock_action_and_current_gates() {

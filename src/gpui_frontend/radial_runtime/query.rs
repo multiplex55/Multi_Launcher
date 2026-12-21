@@ -379,6 +379,37 @@ impl RootWindow {
         self.freeze_radial_projected_first(query, None, None, Some(calculator), None, None, None, None, None)
     }
 
+    pub(in crate::gpui_frontend) fn freeze_designer_timer_first(&self, query: &str,
+        projection: Option<&super::super::timer_search::RadialProjection>,
+    ) -> Result<(Option<super::super::timer_search::SearchRow>, LauncherSearchResult), String> {
+        if projection.is_some_and(|projection| !projection.root_current(self)) {
+            return Err("Timer query changed".into());
+        }
+        let row = self.radial_terminal_first(query, None, None, None, None, None, projection, None, None)?;
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer") {
+            return Err("The first result requires its own checked test destination".into());
+        }
+        if let Some(projection) = projection {
+            let selected = projection.select(&row).ok_or("Timer result changed")?;
+            let binding = FrozenBinding::Runtime { target: ActionTarget::Generic { action: row.action.clone() },
+                selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE, identity: None };
+            if !selected.matches_binding(&binding) { return Err("Timer occurrence is unavailable".into()); }
+            return Ok((Some(selected), row));
+        }
+        if !super::super::timer_view::current_provider(query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer") {
+            return Err("Timer result changed".into());
+        }
+        Ok((None, row))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_timer_projection_empty(&self, query: &str,
+        projection: &super::super::timer_search::RadialProjection,
+    ) -> bool {
+        projection.root_current(self) && terminal_provider_rows(self, query, None, None, None, None, None, Some(projection), None, None)
+            .is_ok_and(|projection| projection.rows.is_empty())
+    }
+
     pub(in crate::gpui_frontend) fn freeze_designer_file_first(&self, query: &str, scoped: &super::super::file_search::ScopedReceipt) -> Result<(ResolvedDeferredSelection, LauncherSearchResult), String> {
         self.freeze_radial_projected_first(query, None, Some(&Some(scoped.clone())), None, None, None, None, None, None)
     }

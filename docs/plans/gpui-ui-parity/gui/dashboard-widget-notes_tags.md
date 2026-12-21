@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-notes_tags`. The `NotesTagsWidget::settings_ui` callb
 Use generated tagged Notes. Select `note_cache_publishes_alias_title_body_tag_and_backlink_changes_once`, `note_list_supports_hash_and_at_tags` and `note_tag_lists_tags_and_drills_into_list`.
 
 Native and GPUI remain pending.
+
+## Checked Notes Tags
+
+Stock case-sensitive tag occurrences and ranking are preserved. Typed sparse count and show_counts settings retain unrelated configuration. Version, layout and visibility guard exact query-only links. Independent visible-only state preserves Recent Notes prefetch compatibility. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)

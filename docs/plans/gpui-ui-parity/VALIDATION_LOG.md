@@ -5747,3 +5747,13 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 Run 3243ae8f-830d-4a90-ae10-f8d7aaf05f20 passed 348/348 across three binaries, with 11,313 skipped. Build 8m23s, tests 26.636s, VERIFY_EXIT=0. Log gpui-radial-windows-dashboard-todo-focus-verification-fixed.log. The initial run exited 101 with E0422/E0433 from two missing test imports in query.rs. Log gpui-radial-windows-dashboard-todo-focus-verification.log.
 
 Independent source reviews cleared the post-projection direct native source, destination, modal and visibility guards and Todo Focus feedback corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Designer Timer and Dashboard Notes Tags
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(timer_search) | test(timer_view) | test(typed_creation_checks_effect_before_publish_and_preserves_alarm_bytes) | test(dashboard::notes_tags) | test(notes_tags) | test(dashboard_editor) | test(dashboard::checked_editor) | test(context_links)'
+```
+
+Run e5a803d0-e810-4ee7-877b-1a89686a8b1f passed 387/387 across three binaries, with 11,283 skipped. Build 16m22s, tests 26.083s, VERIFY_EXIT=0. Log gpui-radial-timer-dashboard-notes-tags-verification.log.
+
+Independent source reviews cleared checked Timer dialog admission and stale rollback, and Notes Tags independent visible-only state. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

@@ -102,3 +102,7 @@ Context Links uses shared Note and Todo owners, preserves tag counts, ordering a
 ## Todo Focus
 
 The widget uses stock normalized selection and preserves legacy configuration. Shared checked Toggle and Open operations retain exact row authority, including query overrides. Typed sparse Properties preserve unrelated settings. Action feedback corrections cleared source review. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus)
+
+## Notes Tags checkpoint
+
+Notes Tags preserves stock case-sensitive tag occurrences and ranking. Typed sparse count and show_counts properties preserve unrelated settings. Version, layout and visibility guard exact query-only links. Independent visible-only state preserves Recent Notes prefetch compatibility. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)

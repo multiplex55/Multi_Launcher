@@ -6,7 +6,7 @@ use super::placement::{
 };
 use super::widgets::{
     ClipboardRecentConfig, CommandHistoryConfig, FrequentCommandsConfig, NoteOpenMode,
-    PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig, QuickToolEntry,
+    NotesTagsConfig, PinnedCommandsConfig, PinnedLayout, RecentCommandsConfig, RecentNotesConfig, QuickToolEntry,
     QuickToolsConfig, TodoSort, TodoStatusFilter, TodoWidgetConfig, TodoFocusConfig,
     TodoFocusStatusFilter, parse_todo_focus_tags, WeatherSiteConfig,
     WidgetRegistry,
@@ -404,6 +404,13 @@ pub struct CalendarEdit {
     pub changed: bool,
     pub config: CalendarSettings,
     pub parse_error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum NotesTagsProperty {
+    Count(usize),
+    ShowCounts(bool),
+    Reset,
 }
 
 pub enum RecentNotesProperty {
@@ -1008,6 +1015,46 @@ impl DashboardDraft {
             config,
             parse_error,
         })
+    }
+
+    pub fn set_notes_tags_property(
+        &mut self, token: SlotToken, property: NotesTagsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "notes_tags", "Notes Tags slot changed");
+        let updated = match property {
+            NotesTagsProperty::Reset => to_raw_value(&NotesTagsConfig::default())?,
+            property => {
+                if !slot.slot.settings.is_null() {
+                    serde_json::from_value::<NotesTagsConfig>(slot.slot.settings.clone())?;
+                }
+                let mut settings = match slot.raw.get("settings", 6) {
+                    None => RawObject::new(),
+                    Some(value) if value.get().trim() == "null" => RawObject::new(),
+                    Some(value) => unique_object(value.get().as_bytes())?,
+                };
+                let (key, value) = match property {
+                    NotesTagsProperty::Count(count) => {
+                        anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 tags.");
+                        ("count", to_raw_value(&count)?)
+                    }
+                    NotesTagsProperty::ShowCounts(show) => ("show_counts", to_raw_value(&show)?),
+                    NotesTagsProperty::Reset => unreachable!(),
+                };
+                if settings.get(key).is_some_and(|current| current.get() == value.get()) {
+                    return Ok(false);
+                }
+                settings.insert(key.into(), value);
+                to_raw_value(&settings)?
+            }
+        };
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
     }
 
     pub fn set_recent_notes_property(
@@ -4004,6 +4051,35 @@ mod tests {
         assert_eq!(settings["show_done"], false);
     }
 
+    #[test]
+    fn notes_tags_sparse_fields_validate_and_reset() {
+        use super::NotesTagsProperty as Property;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original = r#"{"slots":[["tags","notes_tags",0,0,1,1,{"opaque":{ "x": [1,2] }}],{"widget":"notes_tags","row":1,"col":0,"settings":[1,2]}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let other = draft.slots()[1].token;
+        assert!(draft.set_notes_tags_property(token, Property::Count(0)).is_err());
+        assert!(draft.set_notes_tags_property(token, Property::Count(51)).is_err());
+        assert!(draft.set_notes_tags_property(other, Property::ShowCounts(false)).is_err());
+        assert!(draft.set_notes_tags_property(token, Property::Count(12)).unwrap());
+        assert!(draft.set_notes_tags_property(token, Property::ShowCounts(false)).unwrap());
+        assert!(!draft.set_notes_tags_property(token, Property::Count(12)).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#"{ "x": [1,2] }"#));
+        let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(value["slots"][0][6]["count"], 12);
+        assert_eq!(value["slots"][0][6]["show_counts"], false);
+        assert!(draft.set_notes_tags_property(token, Property::Reset).unwrap());
+        assert!(draft.slots()[0].slot.settings.get("opaque").is_none());
+        assert_eq!(draft.slots()[0].slot.settings["count"], 10);
+        assert_eq!(draft.slots()[0].slot.settings["show_counts"], true);
+        assert!(draft.set_notes_tags_property(other, Property::Reset).unwrap());
+    }
     #[test]
     fn recent_notes_fields_preserve_positional_slot_and_unknown_settings_until_reset() {
         let dir = tempfile::tempdir().unwrap();
