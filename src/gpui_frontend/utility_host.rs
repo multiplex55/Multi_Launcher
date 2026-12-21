@@ -3519,7 +3519,6 @@ impl RootWindow {
     pub(super) fn start_todo_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cold_origin: Option<ColdUtilityOrigin>, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<todo_view::TodoView>(popout, gesture, source, None, cold_origin, cx);
     }
-    pub(super) fn reveal_todo_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.reveal_hosted_popup::<todo_view::TodoView>(window, cx); }
 
     pub(super) fn reveal_todo_popup_checked(
         &mut self,

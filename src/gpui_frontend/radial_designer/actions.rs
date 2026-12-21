@@ -537,6 +537,17 @@ fn todo_navigation_result(accepted: bool, destination: &str) -> Result<(), Query
     accepted.then_some(()).ok_or_else(|| QueryDeliveryError::Stale(format!("The Todo {destination} declined the test.")))
 }
 
+fn relationship_result_matches(
+    fresh: &FrozenBinding, expected: &FrozenBinding, action: &Action, expected_action: &Action,
+    command: &Command, expected_command: &Command,
+) -> bool {
+    fresh == expected && action == expected_action && command == expected_command
+}
+
+fn relationship_probe_accepted(durable: bool, source: bool, foreground: bool) -> bool {
+    durable && source && foreground
+}
+
 pub(in crate::gpui_frontend) struct QueryReveal {
     pub(in crate::gpui_frontend) foreground: ForegroundIdentity,
     revision: u64,
@@ -554,6 +565,12 @@ pub(in crate::gpui_frontend) struct QueryReveal {
     window_test: Option<DesignerWindowTest>,
     timer_test: Option<DesignerTimerTest>,
     todo_test: Option<DesignerTodoTest>,
+    relationship_test: Option<DesignerRelationshipTest>,
+}
+
+struct DesignerRelationshipTest {
+    projection: Arc<super::super::search_providers::NoteRelationshipProjection>,
+    binding: Option<FrozenBinding>,
 }
 
 enum DesignerTodoTest {
@@ -725,7 +742,7 @@ impl RootWindow {
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query, action, command, permit,
                             calculator_fallback: None, file: None,
-                            timer_test: None, todo_test: None, window_test: Some(DesignerWindowTest { projection, close: None, current }) };
+                            timer_test: None, todo_test: None, relationship_test: None, window_test: Some(DesignerWindowTest { projection, close: None, current }) };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -757,7 +774,7 @@ impl RootWindow {
                         designer, host, receipt, configuration, epoch: destination.epoch,
                         previous_query: destination.previous_query, action: result.action, command, permit,
                         calculator_fallback: None, file: None,
-                        timer_test: None, todo_test: None, window_test: Some(DesignerWindowTest { projection, close: Some(close), current }) };
+                        timer_test: None, todo_test: None, relationship_test: None, window_test: Some(DesignerWindowTest { projection, close: Some(close), current }) };
                     if root.designer_query_current(&reveal, window, cx) {
                         root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                     }
@@ -853,7 +870,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: None, file: Some((None, scoped)), timer_test: None, todo_test: None, window_test: None };
+                            calculator_fallback: None, file: Some((None, scoped)), timer_test: None, todo_test: None, relationship_test: None, window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -870,7 +887,81 @@ impl RootWindow {
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
                     previous_query: destination.previous_query.clone(), action: row.action, command, permit,
-                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)), timer_test: None, todo_test: None, window_test: None };
+                    calculator_fallback: None, file: Some((Some(selection.binding), scoped)), timer_test: None, todo_test: None, relationship_test: None, window_test: None };
+                if root.designer_query_current(&reveal, window, cx) {
+                    root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                }
+            });
+        }).detach();
+    }
+
+    fn test_designer_relationship_query(
+        &mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !configuration.current() || current_foreground_identity() != Some(native.identity)
+            || !native_window_is_valid(native) || !self.designer_source_current(designer, host, &receipt, window, cx) { return; }
+        let destination = QueryDestination::capture(self, cx);
+        let effective = multi_launcher::common::query::split_action_filters(&query).0;
+        let Some(request) = self.search_catalog.providers.radial_note_relationship_request(&effective, &self.todo_owner) else {
+            self.launcher_search_error = Some("Note relationship source is unavailable.".into()); cx.notify(); return;
+        };
+        let live = receipt.live.clone();
+        let worker_configuration = configuration.clone();
+        let admission = self.restart_admission.clone();
+        let task = cx.background_executor().spawn(async move {
+            if !live.load(Ordering::Acquire) || !worker_configuration.current() || admission.is_fenced() { return None; }
+            request.project().map(Arc::new)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let projection = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !receipt.live.load(Ordering::Acquire) || !configuration.current()
+                    || current_foreground_identity() != Some(native.identity) || !native_window_is_valid(native)
+                    || root.restart_admission.is_fenced() || !destination.current(root, cx)
+                    || !root.designer_source_current(designer, host, &receipt, window, cx) { return; }
+                let Some(projection) = projection else {
+                    root.launcher_search_error = Some("Note relationship source changed.".into()); cx.notify(); return;
+                };
+                let (action, command, binding) = match root.freeze_designer_relationship_first(&query, &projection) {
+                    Ok((binding, row, command)) => (row.action, command, Some(binding)),
+                    Err(error) if error == "No executable first launcher result is available"
+                        && root.designer_relationship_empty(&query, &projection) => {
+                        let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                        (action, Command::Query(QueryCommand::Set { query, argument: None }), None)
+                    }
+                    Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
+                };
+                let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                    designer, host, receipt, configuration, epoch: destination.epoch,
+                    previous_query: destination.previous_query, action, command, permit,
+                    calculator_fallback: None, file: None, window_test: None, timer_test: None, todo_test: None,
+                    relationship_test: Some(DesignerRelationshipTest { projection, binding }) };
+                if matches!(&reveal.relationship_test, Some(test) if test.binding.is_some()
+                    && test.projection.mention_destination(&reveal.action)) {
+                    let projection = reveal.relationship_test.as_ref().unwrap().projection.clone();
+                    let live = reveal.receipt.live.clone();
+                    let configuration = reveal.configuration.clone();
+                    let admission = root.restart_admission.clone();
+                    let task = cx.background_executor().spawn(async move {
+                        projection.durable_mention_current(|| live.load(Ordering::Acquire)
+                            && configuration.current() && !admission.is_fenced())
+                    });
+                    let root = cx.entity().downgrade();
+                    cx.spawn_in(window, async move |_, cx| {
+                        let durable = task.await;
+                        let _ = root.update_in(cx, |root, window, cx| {
+                            let source = root.designer_query_current(&reveal, window, cx);
+                            let foreground = current_foreground_identity() == Some(native.identity) && native_window_is_valid(native);
+                            if relationship_probe_accepted(durable, source, foreground) {
+                                root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                            }
+                        });
+                    }).detach();
+                    return;
+                }
                 if root.designer_query_current(&reveal, window, cx) {
                     root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                 }
@@ -947,7 +1038,7 @@ impl RootWindow {
                     designer, host, receipt, configuration, epoch: destination.epoch,
                     previous_query: destination.previous_query, action, command, permit,
                     calculator_fallback: None, file: None, window_test: None, timer_test: None,
-                    todo_test: Some(todo_test) };
+                    todo_test: Some(todo_test), relationship_test: None };
                 if root.designer_query_current(&reveal, window, cx) {
                     root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                 }
@@ -1014,7 +1105,7 @@ impl RootWindow {
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query, action, command, permit,
                             calculator_fallback: None, file: None, window_test: None,
-                            timer_test: projection.map(DesignerTimerTest::Empty), todo_test: None };
+                            timer_test: projection.map(DesignerTimerTest::Empty), todo_test: None, relationship_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -1029,7 +1120,7 @@ impl RootWindow {
                         designer, host, receipt, configuration, epoch: destination.epoch,
                         previous_query: destination.previous_query, action: row.action, command, permit,
                         calculator_fallback: None, file: None, window_test: None,
-                        timer_test: Some(DesignerTimerTest::Dialog), todo_test: None };
+                        timer_test: Some(DesignerTimerTest::Dialog), todo_test: None, relationship_test: None };
                     if root.designer_query_current(&reveal, window, cx) {
                         root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                     }
@@ -1132,7 +1223,7 @@ impl RootWindow {
                         let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                             designer, host, receipt, configuration, epoch: destination.epoch,
                             previous_query: destination.previous_query.clone(), action, command, permit,
-                            calculator_fallback: Some(projection), file: None, timer_test: None, todo_test: None, window_test: None };
+                            calculator_fallback: Some(projection), file: None, timer_test: None, todo_test: None, relationship_test: None, window_test: None };
                         if root.designer_query_current(&reveal, window, cx) {
                             root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
                         }
@@ -1148,7 +1239,7 @@ impl RootWindow {
                 if !super::super::calculator_search::radial_command_matches(&identity, &row.action, &command) { return; }
                 let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
                     designer, host, receipt: receipt.clone(), configuration: configuration.clone(), epoch: destination.epoch,
-                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, window_test: None };
+                    previous_query: destination.previous_query.clone(), action: row.action.clone(), command: command.clone(), permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, relationship_test: None, window_test: None };
                 if !root.designer_query_current(&reveal, window, cx) { return; }
                 let admission = root.restart_admission.clone();
                 let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt.live.load(Ordering::Acquire)
@@ -1215,6 +1306,58 @@ impl RootWindow {
         if !self.designer_query_current(&reveal, window, cx) || !window.is_window_active()
             || checked_native_window(window).map_err(Stale)? != self.native_window {
             return Err(Stale("The Designer test destination changed.".into()));
+        }
+        if let Some(test) = &reveal.relationship_test {
+            let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
+                return Err(Stale("The Note relationship binding changed.".into()));
+            };
+            if let Some(binding) = &test.binding {
+                let (fresh, row, command) = self.freeze_designer_relationship_first(query, &test.projection).map_err(Stale)?;
+                if !relationship_result_matches(&fresh, binding, &row.action, &reveal.action, &command, &reveal.command) {
+                    return Err(Stale("The first Note relationship result changed.".into()));
+                }
+                let previous_epoch = self.search_command_epoch;
+                let epoch = previous_epoch.wrapping_add(1).max(1);
+                let signal = self.search_command_epoch_signal.clone();
+                let visibility = self.root_visibility.clone();
+                let admission = self.restart_admission.clone();
+                let revision = reveal.revision;
+                let live = reveal.receipt.live.clone();
+                let configuration = reveal.configuration.clone();
+                let projection = test.projection.clone();
+                let effective = multi_launcher::common::query::split_action_filters(query).0;
+                let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    let actual = signal.load(Ordering::Acquire);
+                    live.load(Ordering::Acquire) && configuration.current() && !admission.is_fenced()
+                        && (actual == previous_epoch || actual == epoch)
+                        && visibility.request_revision.load(Ordering::Acquire) == revision && projection.current()
+                });
+                if matches!(&row.origin, LauncherResultOrigin::Note { .. }) {
+                    let history = super::super::radial_saved_actions::NoteHistory {
+                        action: row.action, query: query.clone(), source: ActivationSource::RadialRelease,
+                        limit: self.external_launch_preferences.history_limit,
+                    };
+                    self.dispatch_radial_saved_action(binding, &command, None, current, Some(history), window, cx)
+                        .map_err(|error| Stale(error.to_string()))?;
+                    self.claim_search_command_epoch();
+                    return Ok(());
+                }
+                let mention = super::super::radial_saved_actions::MentionReveal {
+                    projection: test.projection.clone(), action: row.action, source: ActivationSource::RadialRelease,
+                };
+                if !self.search_catalog.providers.radial_note_relationship_current(&mention.projection, &effective) {
+                    return Err(Stale("The Note relationship source changed.".into()));
+                }
+                self.dispatch_radial_mention(binding, &command, &mention, current, window, cx)
+                    .map_err(|error| Stale(error.to_string()))?;
+                self.claim_search_command_epoch();
+                return Ok(());
+            }
+            if !self.designer_relationship_empty(query, &test.projection)
+                || !self.freeze_designer_relationship_first(query, &test.projection)
+                    .is_err_and(|error| error == "No executable first launcher result is available") {
+                return Err(Stale("The empty Note relationship result changed.".into()));
+            }
         }
         if let Some(test) = &reveal.todo_test {
             let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
@@ -1380,7 +1523,7 @@ impl RootWindow {
                 .map_err(|error| QueryDeliveryError::Dispatched(error.to_string()));
             }
         }
-        if reveal.file.is_none() && reveal.window_test.is_none() && reveal.timer_test.is_none() && reveal.todo_test.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
+        if reveal.file.is_none() && reveal.window_test.is_none() && reveal.timer_test.is_none() && reveal.todo_test.is_none() && reveal.relationship_test.is_none() && let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding {
             if let Some(projection) = &reveal.calculator_fallback {
                 let result = self.freeze_radial_calculator_first(query, projection);
                 if !result.is_err_and(|error| error == "No executable first launcher result is available") {
@@ -1418,6 +1561,16 @@ impl RootWindow {
         let configuration = QueryConfigurationWitness::capture(self);
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
             let effective = multi_launcher::common::query::split_action_filters(query).0;
+            if super::super::search_providers::note_relationship_query(&effective) {
+                if self.plugin_membership_pending.is_some_and(|p| p.id() == "notes")
+                    || self.enabled_plugins.as_ref().is_some_and(|p| !p.contains("notes"))
+                    || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+                { return Err("Note search is disabled.".into()); }
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_relationship_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
             let todo_navigation = ["todo", "todo view", "todo links"].iter()
                 .any(|q| effective.eq_ignore_ascii_case(q));
             if todo_navigation || super::super::todo_links::is_query(query)
@@ -1511,7 +1664,7 @@ impl RootWindow {
                 foreground: native.identity, revision: self.root_visibility.request_revision.load(Ordering::Acquire),
                 designer, host: designer_host, receipt: receipt.clone(), configuration,
                 epoch: self.search_command_epoch, previous_query: self.query.read(cx).value().to_string(),
-                action, command, permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, window_test: None,
+                action, command, permit, calculator_fallback: None, file: None, timer_test: None, todo_test: None, relationship_test: None, window_test: None,
             };
             return self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal))
                 .then_some(()).ok_or_else(|| "The launcher could not accept the test query.".into());
@@ -1529,6 +1682,31 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn failed_relationship_probe_never_queues_a_reveal() {
+        assert!(relationship_probe_accepted(true, true, true));
+        assert!(!relationship_probe_accepted(false, true, true));
+        assert!(!relationship_probe_accepted(true, false, true));
+        assert!(!relationship_probe_accepted(true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn relationship_first_requires_same_binding_action_and_command() {
+        let action = Action { label: "Mention".into(), desc: String::new(), action: "query:todo links id:one".into(), args: None };
+        let binding = FrozenBinding::Runtime { target: ActionTarget::Generic { action: action.clone() },
+            selected_action: action.clone(), action_id: multi_launcher::universal_actions::action_ids::RESULT_EXECUTE, identity: None };
+        let command = multi_launcher::commands::parse_action(&action).unwrap();
+        assert!(relationship_result_matches(&binding, &binding, &action, &action, &command, &command));
+        let mut changed = action.clone();
+        changed.action = "query:todo links id:two".into();
+        let other = multi_launcher::commands::parse_action(&changed).unwrap();
+        assert!(!relationship_result_matches(&binding, &binding, &changed, &action, &command, &command));
+        assert!(!relationship_result_matches(&binding, &binding, &action, &action, &other, &command));
+        let mut changed_binding = binding.clone();
+        if let FrozenBinding::Runtime { selected_action, .. } = &mut changed_binding { *selected_action = changed; }
+        assert!(!relationship_result_matches(&changed_binding, &binding, &action, &action, &command, &command));
+    }
 
     #[::core::prelude::v1::test]
     fn todo_navigation_rejection_preserves_stale_settlement() {

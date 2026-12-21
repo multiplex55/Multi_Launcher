@@ -110,3 +110,7 @@ The widget uses stock normalized selection and preserves legacy configuration. S
 ## Notes Tags checkpoint
 
 Notes Tags preserves stock case-sensitive tag occurrences and ranking. Typed sparse count and show_counts properties preserve unrelated settings. Version, layout and visibility guard exact query-only links. Independent visible-only state preserves Recent Notes prefetch compatibility. Source review cleared corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)
+
+## Gesture Health
+
+The dashboard uses shared gesture statistics and bounded visible refresh. Fixed editor destinations use checked admission. Embedded Add collects a cancellable name and checks current mount, native window, visibility and successful snapshot before mutation. Existing and remembered popout Add remain pending, along with native, visual and formal acceptance. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)

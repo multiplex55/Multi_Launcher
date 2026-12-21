@@ -128,6 +128,13 @@ struct GestureOperationReceipt {
     generation: u64,
 }
 
+#[derive(Clone)]
+struct AddOpenRequest {
+    mount: utility_mount::MountReceipt,
+    native: NativeWindow,
+    revision: u64,
+}
+
 impl GestureOperationReceipt {
     fn can_settle(&self, mount: &utility_mount::MountReceipt, transition: u64, active: Option<u64>) -> bool {
         self.host.mount.is_current()
@@ -215,6 +222,7 @@ pub(super) struct GestureEditor {
     selected_query: Option<usize>,
     selected_execute: Option<usize>,
     pending_bind_open: bool,
+    pending_add_open: Option<AddOpenRequest>,
     binding_child: Option<Entity<bind_action::BindAction>>,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
@@ -261,7 +269,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -288,6 +296,7 @@ impl GestureEditor {
     }
 
     fn attach_fresh_mount(&mut self) {
+        self.pending_add_open = None;
         self.mount = self.mount_owner.attach();
         self.effect_authority = Arc::new(AtomicBool::new(true));
         self.collapsed = false;
@@ -372,6 +381,7 @@ impl GestureEditor {
         let owned_focus = self.owns_floating_focus(window, cx);
         let focus_return = self.return_focus.take();
         self.open = false;
+        self.pending_add_open = None;
         self.recording_preview = None;
         self.mount_owner.retire();
         self.status = None;
@@ -591,6 +601,52 @@ impl GestureEditor {
         if self.mount.is_current() && self.current(window, cx) && window.has_active_dialog(cx) { self.name.focus_handle(cx).focus(window, cx); }
     }
 
+    fn add_open_current(&self, request: &AddOpenRequest, window: &Window, cx: &App) -> bool {
+        request.mount.is_current() && request.mount.matches(&self.mount)
+            && checked_native_window(window).ok().flatten() == Some(request.native)
+            && self.root.upgrade().is_some_and(|root|
+                root.read(cx).root_visibility.is_current(request.revision, true))
+            && self.current(window, cx)
+            && self.snapshot.as_ref().is_some_and(|snapshot| self.owner.editor_snapshot_is_current(snapshot))
+    }
+
+    fn present_add_name(&mut self, request: AddOpenRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.pending_projection.is_some() || self.dirty(cx)
+            || !self.add_open_current(&request, window, cx) || window.has_active_dialog(cx)
+        { return; }
+        let Some(snapshot) = &self.snapshot else { return; };
+        let name = format!("Gesture {}", snapshot.database.gestures.len() + 1);
+        self.name.update(cx, |input, cx| input.set_value(&name, window, cx));
+        let owner = cx.weak_entity();
+        let input = self.name.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let owner = owner.clone();
+            let request = request.clone();
+            alert.title(Label::new("Add gesture"))
+                .description(Input::new(&input).aria_label("Gesture name"))
+                .close_button(true).keyboard(true).confirm()
+                .on_ok(move |_, window, app| {
+                    let label = owner.update(app, |view, cx| {
+                        if !view.add_open_current(&request, window, cx) || view.busy || view.dirty(cx) {
+                            return None;
+                        }
+                        let label = view.name.read(cx).value().to_string();
+                        (!label.trim().is_empty()).then_some(label)
+                    }).ok().flatten();
+                    let Some(label) = label else { return false; };
+                    let owner = owner.clone();
+                    let request = request.clone();
+                    window.defer(app, move |window, app| { let _ = owner.update(app, |view, cx| {
+                        if view.add_open_current(&request, window, cx) && !view.busy && !view.dirty(cx) {
+                            view.run(Some(GestureEdit::AddNamed { label }), window, cx);
+                        }
+                    }); });
+                    true
+                })
+        });
+        if self.current(window, cx) && window.has_active_dialog(cx) { self.name.focus_handle(cx).focus(window, cx); }
+    }
+
     fn open_binding(&mut self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, basis: Option<BindingEditBasis>, window: &mut Window, cx: &mut Context<Self>) {
         if self.binding_child.is_some() || self.busy || self.dirty(cx) || !self.current(window, cx)
             || window.has_active_dialog(cx) || self.selected != Some(index)
@@ -654,7 +710,16 @@ impl GestureEditor {
     }
 
     pub(super) fn request_bind_open(&mut self, bind: bool, cx: &mut Context<Self>) {
+        self.pending_add_open = None;
         self.pending_bind_open = bind && self.binding_child.is_none();
+        cx.notify();
+    }
+
+    pub(super) fn request_add_open(&mut self, window: &Window, revision: u64, cx: &mut Context<Self>) {
+        self.pending_add_open = (|| {
+            let native = checked_native_window(window).ok().flatten()?;
+            Some(AddOpenRequest { mount: self.mount.clone(), native, revision })
+        })();
         cx.notify();
     }
 
@@ -763,7 +828,8 @@ impl GestureEditor {
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let owner = self.owner.clone();
         let snapshot = self.snapshot.clone();
-        let added = matches!(edit, Some(GestureEdit::Add));
+        let added = matches!(edit, Some(GestureEdit::Add | GestureEdit::AddNamed { .. }));
+        let named_add = matches!(edit, Some(GestureEdit::AddNamed { .. }));
         let deleted = matches!(edit, Some(GestureEdit::Delete { .. }));
         let removed_binding = match &edit {
             Some(GestureEdit::DeleteBinding { binding, .. }) => Some(*binding),
@@ -871,7 +937,7 @@ impl GestureEditor {
                                     view.selected_query = None;
                                     view.selected_execute = None;
                                     view.renaming = false;
-                                    add_rename = !view.pending_bind_open;
+                                    add_rename = !view.pending_bind_open && !named_add;
                                     Some(RowProjection::Selection)
                                 } else if let Some(removed) = removed_binding {
                                     view.adjust_binding_selection_after_removal(removed)
@@ -1035,6 +1101,20 @@ impl Render for GestureEditor {
         }
         panel = panel.child(self.recorder_pointer_capture(cx));
         self.observe_focus(window, cx);
+        if !self.busy && let Some(request) = self.pending_add_open.take() {
+            let weak = cx.weak_entity();
+            let mount = self.mount.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount)
+                        && !view.busy && !view.dirty(cx) && view.add_open_current(&request, window, cx)
+                        && !window.has_active_dialog(cx)
+                    {
+                        view.present_add_name(request, window, cx);
+                    }
+                });
+            });
+        }
         if self.pending_bind_open && !self.busy && self.snapshot.is_some() {
             let weak = cx.weak_entity();
             let mount = self.mount.clone();
@@ -2118,6 +2198,36 @@ fn floating_frame(
 }
 
 impl RootWindow {
+    pub(super) fn dashboard_gesture_add_available(&self, cx: &App) -> bool {
+        if self.restart_admission.is_fenced() || self.gesture_owner.is_none() || !self.gesture_retiring.is_empty() {
+            return false;
+        }
+        if self.gesture_editor.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.host_popout || view.busy || view.recovery_pending() || view.dirty(cx)
+        }) {
+            return false;
+        }
+        let prefers_popout = UtilityToolKey::parse(host::KEY).ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        !prefers_popout || self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open)
+    }
+
+    pub(super) fn open_dashboard_gesture_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dashboard_gesture_add_available(cx) {
+            return;
+        }
+        self.open_gesture_editor(false, window, cx);
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if let Some(view) = self.gesture_editor.clone() {
+            view.update(cx, |view, cx| {
+                if view.open && !view.rehosting && !view.host_popout {
+                    view.request_add_open(window, revision, cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn open_gesture_editor(&mut self, bind: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
         if let Some(view) = &self.gesture_editor {

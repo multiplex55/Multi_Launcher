@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 pub(super) fn enabled(slot: &Slot) -> bool {
     matches!(&slot.widget, Widget::ClipboardSnippets(config) if config.show_system)
-        || matches!(&slot.widget, Widget::SystemStatus(_))
+        || matches!(&slot.widget, Widget::SystemStatus(_) | Widget::GestureHealth)
 }
 
 #[derive(Default)]
 pub(super) struct Bridge {
     generation: AtomicU64,
     requests: AtomicU64,
+    gesture_requests: AtomicU64,
     visible: AtomicBool,
     cache: Mutex<Option<DashboardDataCache>>,
 }
@@ -26,6 +27,11 @@ impl Bridge {
 
     pub(super) fn refresh(&self, sender: &SyncSender<()>) {
         self.requests.fetch_add(1, Ordering::AcqRel);
+        let _ = sender.try_send(());
+    }
+
+    pub(super) fn refresh_gestures(&self, sender: &SyncSender<()>) {
+        self.gesture_requests.fetch_add(1, Ordering::AcqRel);
         let _ = sender.try_send(());
     }
 
@@ -45,10 +51,15 @@ pub(super) struct Worker {
     runtime: Option<DashboardRuntime>,
     slots: SystemSlots,
     requests: u64,
+    gesture_requests: u64,
+    gesture_sampled: HashSet<SlotIdentity>,
 }
 
 impl Worker {
     pub(super) fn remap_slots(&mut self, retained: Vec<(SlotIdentity, SlotIdentity)>) {
+        let previous = std::mem::take(&mut self.gesture_sampled);
+        self.gesture_sampled.extend(retained.iter().filter_map(|(before, after)|
+            previous.contains(before).then_some(after.clone())));
         self.slots.remap(retained);
     }
 
@@ -66,7 +77,16 @@ impl Worker {
         let requested = bridge.requests.load(Ordering::Acquire);
         let forced = self.requests != requested && dashboard_enabled && rendered;
         self.requests = requested;
-        if !self.slots.observe(slots, dashboard_enabled && rendered) && !forced {
+        let gesture_requests = bridge.gesture_requests.load(Ordering::Acquire);
+        let gesture_forced = self.gesture_requests != gesture_requests && dashboard_enabled && rendered;
+        self.gesture_requests = gesture_requests;
+        let gestures: HashSet<_> = slots.iter().filter(|slot| matches!(slot.widget, Widget::GestureHealth))
+            .map(|slot| slot.identity.clone()).collect();
+        self.gesture_sampled.retain(|id| gestures.contains(id));
+        let new_gestures = dashboard_enabled && rendered && !gestures.is_subset(&self.gesture_sampled);
+        if dashboard_enabled && rendered { self.gesture_sampled.extend(gestures.iter().cloned()); }
+        let system = self.slots.observe(slots, dashboard_enabled && rendered) || forced;
+        if !system && !new_gestures && !(gesture_forced && !gestures.is_empty()) {
             return;
         }
         let runtime = self.runtime.get_or_insert_with(|| {
@@ -80,7 +100,10 @@ impl Worker {
             *bridge.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime.cache());
             runtime
         });
-        runtime.cache().request_refresh(DashboardRefreshRequest::SystemStatus);
+        if system { runtime.cache().request_refresh(DashboardRefreshRequest::SystemStatus); }
+        if new_gestures || (gesture_forced && !gestures.is_empty()) {
+            runtime.cache().request_refresh(DashboardRefreshRequest::Gestures);
+        }
     }
 }
 

@@ -1,5 +1,12 @@
 # GPUI parity continuation status
 
+## Designer Note relationships and Dashboard Gesture Health
+
+G20 Designer Note backlinks and mentions use isolated stock projections, exact source binding and checked dispatch. Durable mention validation precedes reveal, and rejected delivery preserves stale visibility rollback. G23 Gesture Health uses the shared cache and bounded visible refresh. Embedded Add collects a cancellable name and checks mount, native window, visibility and successful snapshot through delivery. Existing and remembered popout Add remain pending.
+
+Independent reviews cleared the corrections. Focused Nextest passed 290/290. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
+
+
 ## Designer Todo and Dashboard System Status checkpoint
 
 G20 adds checked Designer Todo edit and exact Todo links, plus the existing dialog and query fallback. Snapshot and owner checks protect dispatch and visibility rollback. Mutating commands and other providers remain pending. G23 System Status adds six sparse visibility settings and per-slot refresh scheduling, preserving Clipboard sampling across visibility changes.

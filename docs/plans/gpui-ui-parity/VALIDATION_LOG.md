@@ -5765,3 +5765,13 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 Run e5a803d0-e810-4ee7-877b-1a89686a8b1f passed 387/387 across three binaries, with 11,283 skipped. Build 16m22s, tests 26.083s, VERIFY_EXIT=0. Log gpui-radial-timer-dashboard-notes-tags-verification.log.
 
 Independent source reviews cleared checked Timer dialog admission and stale rollback, and Notes Tags independent visible-only state. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Designer Note relationships and Dashboard Gesture Health
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(search_providers) | test(gesture_health) | test(gesture_stats) | test(dashboard::system_snapshot) | test(dashboard::tests) | test(mouse_gestures::editor) | test(gesture_editor)'
+```
+
+Run 8e5a8da7-883f-446f-8a98-1214e0884f86 passed 290/290 across three binaries, with 11,394 skipped. Build 11m42s, tests 19.601s, VERIFY_EXIT=0. Log gpui-radial-note-relationships-dashboard-gesture-health-verification-retry.log. Initial compilation exited 101 due to a shadowed test attribute macro, corrected by explicit imports.
+
+Independent reviews cleared durable validation before reveal and synchronous rejection rollback, and embedded Add name normalization and mount, native, visibility and snapshot checks. Existing and remembered popout Add remain pending. Native, visual and formal acceptance remain pending.

@@ -39,6 +39,7 @@ pub(super) use frequent_commands::SavedOrigin as FrequentSavedOrigin;
 mod clipboard_snippets;
 mod clipboard_history;
 mod system_snapshot;
+mod gesture_health;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
@@ -94,6 +95,7 @@ pub(super) enum Widget {
     ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
     SystemStatus(SystemStatusConfig),
+    GestureHealth,
     RecentNotes(RecentNotesConfig),
     NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
     RecentCommands(RecentCommandsConfig),
@@ -160,6 +162,7 @@ pub(super) struct UiState {
     command_history: command_history::UiState,
     pinned_results: pinned_query_results::UiState,
     system_status: system_snapshot::Schedule,
+    gesture_health: gesture_health::Schedule,
     quick_tool_echo: Option<quick_tools::SearchEcho>,
 }
 
@@ -348,6 +351,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "system_status" => Widget::SystemStatus(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "gesture_health" => Widget::GestureHealth,
                 "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
                 "notes_tags" => Widget::NotesTags(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
                 "recent_notes" => Widget::RecentNotes(
@@ -986,6 +990,7 @@ impl RootWindow {
         self.dashboard_ui.browser_tabs.cancel_pending();
         self.dashboard_ui.pinned_results.cancel_pending();
         self.dashboard_ui.system_status.clear();
+        self.dashboard_ui.gesture_health.clear();
         self.dashboard_source.system_snapshot.visibility(false, &self.dashboard_source.sender);
     }
 
@@ -1053,10 +1058,15 @@ impl RootWindow {
         self.dashboard_source.snapshot().and_then(|snapshot|
             self.dashboard_ui.system_status.heartbeat(&snapshot.slots, snapshot.generation, eligible, now)
         ).map_or(ordinary, |wait| ordinary.min(wait))
+            .min(self.dashboard_ui.gesture_health.heartbeat(eligible, now))
     }
 
     fn drive_dashboard_system(&mut self, snapshot: &Snapshot, visible: bool) {
         self.dashboard_source.system_snapshot.visibility(visible, &self.dashboard_source.sender);
+        if self.dashboard_ui.gesture_health.drive(&snapshot.slots, snapshot.generation, visible, std::time::Instant::now()) {
+            self.dashboard_source.system_snapshot.request(snapshot.generation, &self.dashboard_source.sender);
+            self.dashboard_source.system_snapshot.refresh_gestures(&self.dashboard_source.sender);
+        }
         if self.dashboard_ui.system_status.drive(&snapshot.slots, snapshot.generation, visible, std::time::Instant::now()) {
             self.dashboard_source.system_snapshot.request(snapshot.generation, &self.dashboard_source.sender);
             self.dashboard_source.system_snapshot.refresh(&self.dashboard_source.sender);
@@ -1350,6 +1360,20 @@ impl RootWindow {
                         }));
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(system_snapshot::status_tile(config, system_snapshot.as_deref(), refresh.into_any_element())));
+                }
+                Widget::GestureHealth => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    let add_available = self.dashboard_gesture_add_available(cx);
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(gesture_health::tile(system_snapshot.as_deref(), |target| {
+                            let identity = slot.identity.clone();
+                            Button::new(SharedString::from(format!("dashboard-gesture-{slot_index}-{}", target.label())))
+                                .label(target.label()).small().disabled(target == gesture_health::Target::Add && !add_available)
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.dispatch_dashboard_gesture(target, generation, &identity, epoch, revision, window, cx);
+                                })).into_any_element()
+                        })));
                 }
                 Widget::Todo(_) | Widget::TodoFocus(_) => {
                     live_slots.insert(slot.identity.clone());

@@ -329,6 +329,43 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn freeze_designer_relationship_first(
+        &self, query: &str, projection: &super::super::search_providers::NoteRelationshipProjection,
+    ) -> Result<(FrozenBinding, LauncherSearchResult, Command), String> {
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        if !projection.complete() || !self.search_catalog.providers.radial_note_relationship_current(projection, &effective)
+            || self.plugin_membership_pending.is_some_and(|p| p.id() == "notes")
+            || !self.enabled_plugins.as_ref().is_none_or(|p| p.contains("notes"))
+            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+        { return Err("Note relationship source changed".into()); }
+        let row = self.radial_terminal_first(query, None, None, None, Some(projection), None, None, None, None)?;
+        let command = parse_action(&row.action).map_err(|error| error.to_string())?;
+        let binding = match &row.origin {
+            LauncherResultOrigin::Note { version, note } if projection.source(&row.action)
+                .is_some_and(|(v, n)| v == *version && Arc::ptr_eq(&n, note))
+                && matches!(&command, Command::Note(multi_launcher::commands::NoteCommand::Open { slug }) if slug == &note.slug) =>
+                FrozenBinding::Runtime { target: ActionTarget::Note { slug: note.slug.clone() },
+                    selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE,
+                    identity: Some(RuntimeTargetIdentity::Note { catalog_version: *version }) },
+            LauncherResultOrigin::Provider(name) if name == "notes" && projection.mention_destination(&row.action)
+                && matches!(&command, Command::Query(QueryCommand::Set { query, argument: None })
+                    if super::super::todo_links::exact_destination_id(&row.action.action).is_some()
+                        && row.action.action == format!("query:{query}")) =>
+                FrozenBinding::Runtime { target: ActionTarget::Generic { action: row.action.clone() },
+                    selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE, identity: None },
+            _ => return Err("The first result requires its own checked test destination".into()),
+        };
+        Ok((binding, row, command))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_relationship_empty(
+        &self, query: &str, projection: &super::super::search_providers::NoteRelationshipProjection,
+    ) -> bool {
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        projection.complete() && self.search_catalog.providers.radial_note_relationship_current(projection, &effective)
+            && terminal_provider_rows(self, query, None, None, None, Some(projection), None, None, None, None)
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
     pub(in crate::gpui_frontend) fn freeze_designer_todo_navigation(
         &self, query: &str,
     ) -> Result<(LauncherSearchResult, Command), String> {

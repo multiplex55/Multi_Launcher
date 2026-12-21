@@ -76,6 +76,7 @@ impl BindingEditPayload {
 #[derive(Clone, Debug)]
 pub enum GestureEdit {
     Add,
+    AddNamed { label: String },
     Delete { index: usize, expected: GestureEntry },
     DeleteBinding { index: usize, expected: GestureEntry, binding: usize },
     MoveBinding { index: usize, expected: GestureEntry, binding: usize, destination: usize },
@@ -122,13 +123,20 @@ fn validate_direction_tokens(db: &GestureDb, index: usize, tokens: &str) -> anyh
 }
 
 fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
-    if matches!(edit, GestureEdit::Add) {
-        db.gestures.push(GestureEntry { label: format!("Gesture {}", db.gestures.len() + 1), tokens: String::new(), dir_mode: DirMode::Four, stroke: Vec::new(), enabled: true, bindings: Vec::new() });
+    if matches!(edit, GestureEdit::Add | GestureEdit::AddNamed { .. }) {
+        let label = match edit {
+            GestureEdit::AddNamed { label } => {
+                anyhow::ensure!(!label.trim().is_empty(), "Gesture name cannot be empty");
+                label.trim().to_owned()
+            }
+            _ => format!("Gesture {}", db.gestures.len() + 1),
+        };
+        db.gestures.push(GestureEntry { label, tokens: String::new(), dir_mode: DirMode::Four, stroke: Vec::new(), enabled: true, bindings: Vec::new() });
         return Ok(());
     }
     let (index, expected) = match &edit {
         GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::MoveBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::DirectionMode { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
-        GestureEdit::Add => unreachable!(),
+        GestureEdit::Add | GestureEdit::AddNamed { .. } => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
     match edit {
@@ -255,7 +263,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(super::gpui_binding_supported(entry), "This binding is read-only");
             entry.enabled = enabled;
         }
-        GestureEdit::Add => unreachable!(),
+        GestureEdit::Add | GestureEdit::AddNamed { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -334,6 +342,16 @@ mod tests {
     use super::{apply_edit, BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
+
+    #[test]
+    fn named_add_validates_before_modifying_database() {
+        let mut db = GestureDb::default();
+        assert!(apply_edit(&mut db, GestureEdit::AddNamed { label: "  ".into() }).is_err());
+        assert!(db.gestures.is_empty());
+        apply_edit(&mut db, GestureEdit::AddNamed { label: "  Circle  ".into() }).unwrap();
+        assert_eq!(db.gestures[0].label, "Circle");
+        assert!(db.gestures[0].bindings.is_empty());
+    }
 
     #[test]
     fn eight_direction_bindings_create_edit_and_enable_without_changing_gesture() {

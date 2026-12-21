@@ -84,3 +84,5 @@ Designer first-result testing shares immediate projection and checked utility di
 ## Timer dialog handoff
 
 Terminal Pause/Resume binds the exact occurrence. TimerBare and Start/AlarmSet use checked dialog admission. List/cancel/rm/stopwatch and other routes remain pending where applicable. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-timer-and-dashboard-notes-tags)
+
+Designer Note relationship commands reuse isolated stock projections. Durable mention validation precedes reveal and checked dispatch rejection restores visibility. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)

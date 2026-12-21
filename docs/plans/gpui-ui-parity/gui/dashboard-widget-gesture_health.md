@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-gesture_health`. `GestureHealthWidget` renders this r
 Select `gesture_stats_detects_unbound_and_duplicates` and `mouse_gestures_skip_history_and_generic_clear_hide_policy`. Use generated gestures and keep global capture disabled.
 
 Native and GPUI remain pending.
+
+## GPUI source checkpoint
+
+The widget uses shared gesture statistics with bounded visible refresh and checked editor destinations. Embedded Add opens a cancellable name draft and validates mount, native window, visibility and successful snapshot before mutation. Existing and remembered popout Add remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)

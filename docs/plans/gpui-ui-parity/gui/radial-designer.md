@@ -87,3 +87,7 @@ TimerBare opens the existing dialog through checked native admission. Start/Alar
 ## Checked Todo commands
 
 ExecuteFirst supports Todo edit and exact Todo links using shared Todo projections and checked navigation. Snapshot and owner validation protect delivery. Rejected navigation restores prior visibility. Mutating commands and fuzzy links remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)
+
+## Checked Note relationships
+
+Backlinks and mentions use isolated stock projections. Durable mention validation precedes reveal and rejected delivery restores visibility. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
