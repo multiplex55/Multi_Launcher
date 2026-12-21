@@ -6227,3 +6227,13 @@ Run c200e9b3-0e28-40f6-911f-cb47efe867e1 passed 169/169, 11834 skipped. Build 2m
 Table Utility uses generic HostedUtility and retains session, profile, source, filter, page and selection. Host editors flush and rebuild with exact native, mount and restart gates. Modal, picker, copy, save, overwrite, composition and rehost block unsafe transitions. Root and direct app quit track exact popup retirement and geometry. Profile switch retains mount and geometry observer. Stale editor callbacks are checked.
 
 Gesture Import trims and applies through the existing validated edit. Export uses the exact stored row. Clipboard checks host, selection, mount, modal, native, restart and blur. Root and popout revoke stale work. Failures preserve drafts. Native, visual and formal acceptance remain pending.
+
+## DateTime rehosting and Sensitivity Create/Remove
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(date_time_studio) | test(utility_host) | test(utility_mount) | test(calendar) | test(calculation_pad_sensitivity) | test(sensitivity)'`
+
+Run a9ce299d-a381-416c-b5b5-03d1821ed8ae passed 174/174, 11834 skipped. Build 2m05s, tests 12.106s, exit 0. Log gpui-datetime-calendar-sensitivity-verification-mount-fix.log. E0616 was corrected through the existing accepts_mount accessor.
+
+DateTime retains one Arc session, mode, frozen time and drafts. Editor flush and rebuild check identities and mounts. Native popup and Dock use staged acknowledgement and rollback with composition, modal, close, root quit, restart, geometry and retirement guards. Schedule Calendar handoff checks exact occurrence, revision and actual popup native source. Root logical and native show serialize without newer pending revisions. Rollback retires only the originating hidden reveal, with exact accepted delivery.
+
+Sensitivity Create defaults to the checked live literal and current value, Count 5 and first eight watches. Remove uses metadata with pending worker and result invalidation, preserving unrelated metadata and original lifecycle. Native, visual and formal acceptance remain pending.

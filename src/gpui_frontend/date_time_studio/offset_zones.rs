@@ -159,6 +159,20 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn flush(&self, session: &mut BetweenSession, cx: &App) {
+        let accepted = session.extra.fields.clone();
+        for (index, input) in self.fields.iter().enumerate() {
+            if field_visible(session.extra.mode, index, session.extra.include_time) {
+                let text = input.read(cx).value().to_string();
+                if accepted[index] != text {
+                    let reference = session.reference;
+                    session.reference_refreshed = false;
+                    session.extra.edit(index, text, reference);
+                }
+            }
+        }
+    }
+
     pub(super) fn between(&self, session: &BetweenSession) -> bool {
         session.extra.mode == Mode::Between
     }
@@ -191,7 +205,8 @@ impl Inputs {
     pub(super) fn subscribe(&self, window: &mut Window, cx: &mut Context<BetweenPresenter>) -> Vec<Subscription> {
         self.fields.iter().enumerate().map(|(index, input)| {
             cx.subscribe_in(input, window, move |view, editor, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || !view.mount.is_current() {
+                if !matches!(event, InputEvent::Change) || !editor_current(view.extra.fields.get(index), editor)
+                    || !view.mount.is_current() || view.host != window.window_handle().window_id() {
                     return;
                 }
                 let authorized = view.current(window, cx);

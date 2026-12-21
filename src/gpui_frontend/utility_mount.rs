@@ -32,6 +32,7 @@ pub(super) enum UtilityKind {
     BatchRename,
     ImageCompare,
     TableUtility,
+    DateTimeStudio,
     SearchReplace,
     FileLock,
     #[cfg(windows)]

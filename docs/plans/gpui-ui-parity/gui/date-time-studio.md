@@ -16,3 +16,5 @@ Date modes retain typed anchors and frozen now, with named timezone search and f
 Schedule Preview and checked Calendar draft preparation use current loaded owner receipts. Deferred loading remains pending. [Verification](../VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)
 
 Explicit Refresh updates the shared reference once while preserving drafts and dates. [Verification](../VALIDATION_LOG.md#datetime-refresh-and-image-comparison-docking)
+
+Native Pop Out and Dock retain the session and guard Calendar delivery. [Verification](../VALIDATION_LOG.md#datetime-rehosting-and-sensitivity-createremove)

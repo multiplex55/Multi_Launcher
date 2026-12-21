@@ -27,6 +27,14 @@ fn refresh_current(receipt: &utility_mount::MountReceipt, mounted: &utility_moun
     authorized && receipt.is_current() && receipt.matches(mounted)
 }
 
+fn editor_current<T: PartialEq>(current: Option<&T>, emitting: &T) -> bool {
+    current == Some(emitting)
+}
+
+fn close_window_ready(active: bool, prompt: bool, dialog: bool) -> bool {
+    active && !prompt && !dialog
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BetweenDraft {
     start_date: String,
@@ -142,6 +150,8 @@ pub(super) struct Host {
     owner: utility_mount::MountOwner,
     session: Option<Arc<Mutex<BetweenSession>>>,
     pub(super) view: Option<Entity<BetweenPresenter>>,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
 }
 
 impl Host {
@@ -154,13 +164,100 @@ impl Host {
         (session.clone(), self.owner.attach())
     }
 
-    fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
         self.owner.retire();
         self.view = None;
+        if let Some(popup) = self.popup.take() {
+            self.retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
     }
 }
 
+impl utility_host::HostedUtility for BetweenPresenter {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DateTimeStudio;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "date-time-studio";
+    const TITLE: &'static str = "Date & Time Studio";
+    const INITIAL: (f32, f32) = (900., 720.);
+    const MINIMUM: (f32, f32) = (460., 360.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.date_time_studio.view.clone() }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> { root.date_time_studio.popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> { &mut root.date_time_studio.popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.date_time_studio.retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.date_time_studio.view.clone() { view.update(cx, |view, cx| {
+            if let Ok(mut session) = view.session.lock() { session.extra.error = message; } cx.notify();
+        }); }
+    }
+    fn remember(root: &mut RootWindow, mode: multi_launcher::settings::RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout { root.floating_workspace.unmount(KEY); }
+        else { root.sync_date_studio_mount(cx); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.date_time_studio.view.as_ref().is_some_and(|view| destination.matches(&view.read(cx).mount))
+            && root.sync_date_studio_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.floating_workspace.unmount(KEY); cx.notify(); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_date_studio_mount(cx); cx.notify(); }
+    fn retire(root: &mut RootWindow, _: &mut Context<RootWindow>) { root.date_time_studio.retire(); root.floating_workspace.unmount(KEY); }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.mount.is_current() }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transfer_source.is_some_and(|(host, gesture, popout)| !modal && !self.composing(cx)
+            && !window.has_active_prompt() && host == window.window_handle().window_id()
+            && checked_native_window(window).ok().flatten() == Some(gesture.source)
+            && current_foreground_identity() == Some(gesture.source.identity)
+            && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
+            && !root.restart_admission.is_fenced())
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.popout && self.rehosting && self.mount.is_current()
+            && root.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == self.native)
+            && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }
+    fn close_blocked(&self, cx: &App) -> bool { self.rehosting || self.composing(cx) }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.date_time_studio.view.as_ref().is_some_and(|view| { let v = view.read(cx); v.mount.is_current() && v.popout && v.host == id })
+            && root.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.root.upgrade().is_none() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mount.is_current() && self.host == id && self.popout == popout }
+    fn replace(&mut self, _: AnyWindowHandle, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.transfer_source = None; }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { if let Ok(mut session) = self.session.lock() { session.extra.error = value; } }
+    fn set_geometry_error(&mut self, value: Option<String>) {
+        if let Ok(mut session) = self.session.lock() { session.extra.error = value; }
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.owner.retire(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl RootWindow {
+    pub(super) fn sync_date_studio_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let view = self.date_time_studio.view.as_ref()?.read(cx);
+        if view.popout { return None; }
+        let mount = view.mount()?;
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        }
+        Some(mount)
+    }
     pub(super) fn open_date_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self
@@ -176,12 +273,17 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return;
         };
+        if self.date_time_studio.popup.is_some() {
+            self.reveal_hosted_popup::<BetweenPresenter>(window, cx);
+            return;
+        }
         let view = if let Some(view) = &self.date_time_studio.view {
             view.clone()
         } else {
             let (session, receipt) = self.date_time_studio.begin_mount();
             let root = cx.weak_entity();
-            let view = cx.new(|cx| BetweenPresenter::new(root, session, receipt, window, cx));
+            let owner = self.date_time_studio.owner.clone();
+            let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, receipt, window, cx));
             self.date_time_studio.view = Some(view.clone());
             view
         };
@@ -192,15 +294,25 @@ impl RootWindow {
             .mount_at_initial_position(KEY, mount, Some((16., 16.)));
         self.floating_workspace.raise(KEY);
         view.update(cx, |view, cx| view.focus_start(window, cx));
+        let prefers_popup = UtilityToolKey::parse("date-time-studio").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if prefers_popup {
+            let weak = view.downgrade();
+            window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(window, cx)); });
+        }
         cx.notify();
     }
 
     pub(super) fn focus_date_studio(
-        &self,
+        &mut self,
         resize: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.date_time_studio.popup.is_some() {
+            self.reveal_hosted_popup::<BetweenPresenter>(window, cx);
+            return;
+        }
         if let Some(view) = &self.date_time_studio.view
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
@@ -221,14 +333,30 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !close_window_ready(window.is_window_active(), window.has_active_prompt(), window.has_active_dialog(cx)) {
+            return false;
+        }
         let Some(view) = self.date_time_studio.view.as_ref() else {
             return false;
         };
-        let presenter = view.read(cx);
-        if !presenter.accepts_mount(receipt)
-            || presenter.host != window.window_handle().window_id()
-            || !presenter
-                .mount()
+        let (popout, native, composing, rehosting, accepts, host, mount) = {
+            let presenter = view.read(cx);
+            (presenter.popout, presenter.native, presenter.composing(cx), presenter.rehosting,
+             presenter.accepts_mount(receipt), presenter.host, presenter.mount())
+        };
+        if popout {
+            if composing || rehosting || !accepts
+                || !self.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == window.window_handle().window_id() && popup.native == native)
+                || native.is_none_or(|native| checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity))
+            { return false; }
+            self.drain_host_geometry::<BetweenPresenter>(cx, false);
+            window.remove_window();
+            return true;
+        }
+        if !accepts
+            || composing || rehosting
+            || host != window.window_handle().window_id()
+            || !mount
                 .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
             || !self.floating_workspace_host_is_current()
             || !window.is_window_active()
@@ -288,11 +416,16 @@ impl RootWindow {
 
 pub(super) struct BetweenPresenter {
     root: WeakEntity<RootWindow>,
-    host: WindowId,
+    pub(super) host: WindowId,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     session: Arc<Mutex<BetweenSession>>,
+    owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     start_date: Entity<InputState>,
     end_date: Entity<InputState>,
     start_time: Entity<InputState>,
@@ -303,9 +436,53 @@ pub(super) struct BetweenPresenter {
 }
 
 impl BetweenPresenter {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        [&self.start_date, &self.end_date, &self.start_time, &self.end_time]
+            .iter().any(|input| input.read(cx).has_active_composition()) || self.extra.has_composition(cx)
+    }
+
+    fn flush_inputs(&self, cx: &App) -> bool {
+        let Ok(mut session) = self.session.lock() else { return false; };
+        for (field, input) in [(Field::StartDate, &self.start_date), (Field::EndDate, &self.end_date),
+            (Field::StartTime, &self.start_time), (Field::EndTime, &self.end_time)] {
+            if session.edit(field, input.read(cx).value().to_string(), true).is_some() { return false; }
+        }
+        self.extra.flush(&mut session, cx);
+        true
+    }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || self.composing(cx) || !self.current(window, cx) || !self.flush_inputs(cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(source) = self.native.filter(|native| native_window_is_valid(*native)
+            && current_foreground_identity() == Some(native.identity)) else { return; };
+        let gesture = hash_dock::Gesture { source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
+        let mount = self.mount.clone();
+        let target = !self.popout;
+        self.rehosting = true;
+        self.transfer_source = Some((self.host, gesture, self.popout));
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<BetweenPresenter>(target, Some(gesture), mount, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    fn replace_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (rehosting, transfer, popout) = (self.rehosting, self.transfer_source, self.popout);
+        let mount = self.owner.attach();
+        let mut next = Self::new(self.root.clone(), self.session.clone(), self.owner.clone(), mount, window, cx);
+        next.rehosting = rehosting;
+        next.transfer_source = transfer;
+        next.popout = popout;
+        *self = next;
+        cx.notify();
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         session: Arc<Mutex<BetweenSession>>,
+        owner: utility_mount::MountOwner,
         mount: utility_mount::MountReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -359,7 +536,12 @@ impl BetweenPresenter {
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             session,
+            owner,
             mount,
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
             start_date,
             end_date,
             start_time,
@@ -406,18 +588,23 @@ impl BetweenPresenter {
             return false;
         };
         self.host == window.window_handle().window_id()
+            && !self.rehosting
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.root_window
+                (if self.popout {
+                    root.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == self.native)
+                        && json_utility::native_host_current(&root.root_visibility, root.root_visibility.request_revision.load(Ordering::Acquire), self.native, true)
+                } else { root.root_window
                     .is_some_and(|host| host.window_id() == self.host)
-                    && !root.restart_admission.is_fenced()
                     && root.floating_workspace.is_mounted(KEY, mount)
                     && root.floating_workspace.focused_window() == Some(KEY)
                     && root.floating_workspace_host_is_current()
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx) })
+                    && !root.restart_admission.is_fenced()
+                    && root.date_time_studio.view.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
             })
     }
 
@@ -442,7 +629,11 @@ impl BetweenPresenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.mount.is_current() || self.host != window.window_handle().window_id() {
+        let current_editor = match field {
+            Field::StartDate => &self.start_date, Field::EndDate => &self.end_date,
+            Field::StartTime => &self.start_time, Field::EndTime => &self.end_time,
+        };
+        if !editor_current(Some(current_editor), editor) || !self.mount.is_current() || self.host != window.window_handle().window_id() {
             return;
         }
         let text = editor.read(cx).value().to_string();
@@ -462,8 +653,8 @@ impl BetweenPresenter {
     }
 }
 
-impl Render for BetweenPresenter {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl BetweenPresenter {
+    fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.mount.is_current() {
             return Empty.into_any_element();
         }
@@ -592,6 +783,17 @@ impl Render for BetweenPresenter {
             .overflow_y_scrollbar()
             .child(body)
             .into_any_element()
+    }
+}
+
+impl Render for BetweenPresenter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.render_body(cx);
+        div().size_full().min_h_0().min_w_0().flex().flex_col()
+            .when(self.popout, |element| element.track_focus(&self.focus).key_context("DateTimeStudioPane"))
+            .child(Button::new("date-studio-popout").small().label(if self.popout { "Dock" } else { "Pop Out" })
+                .disabled(self.rehosting).on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))))
+            .child(body)
     }
 }
 
@@ -898,6 +1100,44 @@ mod tests {
     };
     use chrono::{NaiveDate, NaiveTime};
     use std::sync::{Arc, Mutex};
+
+    #[::core::prelude::v1::test]
+    fn stale_editors_and_blocked_close_are_rejected() {
+        assert!(super::editor_current(Some(&2), &2));
+        assert!(!super::editor_current(Some(&2), &1));
+        assert!(!super::editor_current(None, &1));
+        assert!(super::close_window_ready(true, false, false));
+        assert!(!super::close_window_ready(false, false, false));
+        assert!(!super::close_window_ready(true, true, false));
+        assert!(!super::close_window_ready(true, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn transfer_and_rollback_keep_the_same_session_in_every_mode() {
+        use super::offset_zones::Mode;
+        let reference = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap().and_hms_opt(12, 34, 56).unwrap();
+        for mode in [Mode::Between, Mode::Offset, Mode::Zones, Mode::Schedule] {
+            let mut host = super::Host::default();
+            let (session, source) = host.begin_mount();
+            {
+                let mut draft = session.lock().unwrap();
+                *draft.draft.field(Field::StartDate) = "unfinished".into();
+                draft.extra.mode = mode;
+                draft.extra.fields[1] = "123".into();
+                draft.extra.fields[11] = "12".into();
+                draft.reference = reference;
+            }
+            let before = session.lock().unwrap().clone();
+            let destination = host.owner.attach();
+            assert!(!source.is_current());
+            let rollback = host.owner.attach();
+            assert!(!destination.is_current());
+            assert!(rollback.is_current());
+            let (retained, _) = host.begin_mount();
+            assert!(Arc::ptr_eq(&session, &retained));
+            assert_eq!(*retained.lock().unwrap(), before);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn refresh_changes_only_the_frozen_reference_across_modes() {

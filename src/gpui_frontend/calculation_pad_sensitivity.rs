@@ -33,6 +33,33 @@ fn resolve_input<'a>(
         .iter()
         .find(|(candidate, input)| candidate == id && input.name == *name)
 }
+
+fn default_definition(inputs: &[(LineId, LiteralInput)], watches: &[String]) -> Option<SensitivitySettings> {
+    let (id, input) = inputs.first()?;
+    Some(SensitivitySettings {
+        input_name: input.name.clone(),
+        definition: SensitivityDefinition {
+            input: *id, start: input.value.clone(), end: input.value.clone(),
+            sampling: Sampling::Count(5), outputs: watches.iter().take(8).cloned().collect(),
+        },
+    })
+}
+
+fn current_default_definition(session: &CalculationPadSession) -> Option<SensitivitySettings> {
+    let ids = session.line_ids()?;
+    let inputs = calculation_pad::literal_inputs(session.source()?).into_iter()
+        .filter_map(|input| ids.get(input.line).copied().map(|id| (id, input)))
+        .collect::<Vec<_>>();
+    default_definition(&inputs, &session.view_metadata()?.watches)
+}
+
+fn change_definition(session: &mut CalculationPadSession, settings: Option<SensitivitySettings>) -> Result<(), String> {
+    let mut view = session.view_metadata().cloned().ok_or("No document is open.")?;
+    view.sensitivity = settings;
+    // The metadata owner retires the matching worker and result authority when
+    // the definition changes or is removed.
+    session.set_view_metadata(view).map_err(str::to_owned)
+}
 const STALE: &str = "The Pad changed. Review the current sensitivity settings.";
 #[derive(Clone)]
 struct Runtime {
@@ -785,6 +812,18 @@ impl SensitivityView {
                     });
                 }
             }
+            Action::Create | Action::Remove => {
+                let create = matches!(action, Action::Create);
+                let result = self.with_session(cx, |session| {
+                    let present = session.view_metadata().ok_or("No document is open.")?.sensitivity.is_some();
+                    if present == create { return Err(STALE.into()); }
+                    let settings = if create {
+                        Some(current_default_definition(session).ok_or("Choose an eligible literal input to begin.")?)
+                    } else { None };
+                    change_definition(session, settings)
+                });
+                match result { Ok(()) => self.draft_identity = None, Err(e) => self.error = Some(e) }
+            }
             Action::Save | Action::Generate => match self.draft(cx) {
                 Err(e) => self.error = Some(e),
                 Ok(settings) => {
@@ -902,6 +941,59 @@ mod tests {
     use multi_launcher::platform::app_data::AppDataRoot;
     use std::{sync::mpsc, time::Duration};
 
+    #[::core::prelude::v1::test]
+    fn definition_lifecycle_preserves_metadata_and_retires_old_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("x = 1\ny = x * 2").unwrap();
+        let input = calculation_pad::literal_inputs(session.source().unwrap()).remove(0);
+        let inputs = vec![(session.line_id(input.line).unwrap(), input)];
+        let watches: Vec<_> = (0..10).map(|i| format!("w{i}")).collect();
+        assert!(super::default_definition(&[], &watches).is_none());
+        let settings = super::default_definition(&inputs, &watches).unwrap();
+        assert_eq!(settings.input_name, "x");
+        assert_eq!(settings.definition.start, settings.definition.end);
+        assert!(matches!(settings.definition.sampling, Sampling::Count(5)));
+        assert_eq!(settings.definition.outputs, watches[..8]);
+        let mut view = session.view_metadata().unwrap().clone();
+        view.watches = vec!["y".into()];
+        session.set_view_metadata(view).unwrap();
+        let mut settings = settings;
+        settings.definition.end = "3".into();
+        settings.definition.outputs = vec!["y".into()];
+        super::change_definition(&mut session, Some(settings.clone())).unwrap();
+        let basis = session.request_sensitivity(settings.definition.clone()).unwrap();
+        super::change_definition(&mut session, None).unwrap();
+        assert!(session.active_sensitivity_basis().is_none());
+        assert!(checked_export(&session, &basis, TableExport::Csv, |_| panic!("retired copy")).is_err());
+        assert_eq!(session.view_metadata().unwrap().watches, vec!["y"]);
+        super::change_definition(&mut session, Some(settings)).unwrap();
+        assert!(checked_export(&session, &basis, TableExport::Csv, |_| panic!("reopened copy")).is_err());
+        session.replace_source("x = 4\ny = x * 2").unwrap();
+        assert!(checked_export(&session, &basis, TableExport::Csv, |_| panic!("stale document")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn create_defaults_use_current_watches_not_the_rendered_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("x = 1\ny = x * 2").unwrap();
+        let mut view = session.view_metadata().unwrap().clone();
+        view.watches = vec!["old".into()];
+        session.set_view_metadata(view).unwrap();
+        let rendered = super::current_default_definition(&session).unwrap();
+        let mut view = session.view_metadata().unwrap().clone();
+        view.watches = vec!["new".into()];
+        session.set_view_metadata(view).unwrap();
+        let current = super::current_default_definition(&session).unwrap();
+        assert_eq!(rendered.definition.outputs, vec!["old"]);
+        assert_eq!(current.definition.outputs, vec!["new"]);
+        super::change_definition(&mut session, Some(current)).unwrap();
+        assert_eq!(session.view_metadata().unwrap().sensitivity.as_ref().unwrap().definition.outputs, vec!["new"]);
+    }
+
     #[test]
     fn selected_input_survives_reordering_and_rejects_removal_or_rename() {
         let directory = tempfile::tempdir().unwrap();
@@ -1006,6 +1098,8 @@ enum Action {
     Watches,
     PickWatch(String),
     Mode(bool),
+    Create,
+    Remove,
     Save,
     Generate,
     Cancel(SensitivityBasis),
@@ -1070,6 +1164,15 @@ impl Render for SensitivityView {
                     .id("sensitivity-unavailable"),
             );
         }
+        if self.runtime.settings.is_none() {
+            body = body.child(button("sensitivity-create", "Create table definition".into(), Action::Create));
+            if self.runtime.inputs.is_empty() {
+                body = body.child(Label::new("Choose an eligible literal input to begin."));
+            }
+            if let Some(error) = &self.error { body = body.child(Label::new(error.clone())); }
+            return body;
+        }
+        body = body.child(button("sensitivity-remove", "Remove table definition".into(), Action::Remove));
         let input = resolve_input(&self.runtime.inputs, self.selected_input.as_ref())
             .map_or("Input unavailable".into(), |(_, i)| {
                 format!("{} · line {}", i.name, i.line + 1)

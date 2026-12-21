@@ -5235,6 +5235,7 @@ enum RootCloseBlocker {
     ImageCropOperation,
     ImageCompare,
     TableUtility,
+    DateTimeStudio,
     ColorPick,
     CoordinatePick,
     Ocr,
@@ -10564,6 +10565,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
+        self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
@@ -10814,6 +10816,8 @@ impl RootWindow {
         if self.blocks_table_utility_root_close(cx) {
             return Err("Table Utility is busy or changing presentation.".into());
         }
+        if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Err("Date & Time Studio is busy or changing presentation.".into()); }
+        if let Some(popup) = &self.date_time_studio.popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("Date & Time Studio has no checked native handle.".into()); } }
         if let Some(popup) = &self.table_utility_popup {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
@@ -11521,6 +11525,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
@@ -18658,6 +18663,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::DateTimeStudio) => { self.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); }
             Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
@@ -18953,6 +18959,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
@@ -19054,6 +19061,9 @@ impl RootWindow {
         if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
+        retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
+        if let Some(popup) = self.date_time_studio.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        self.date_time_studio.retire();
         retiring_search.extend(std::mem::take(&mut self.table_utility_retiring));
         if let Some(popup) = self.table_utility_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.batch_rename_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -19152,6 +19162,7 @@ impl RootWindow {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
+        if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Some(RootCloseBlocker::DateTimeStudio); }
         if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
         if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
         if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
@@ -22469,6 +22480,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.host_mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::DateTimeStudio => self.date_time_studio.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                !view.popout && view.host == window && view.accepts_mount(receipt)
+            }),
             utility_mount::UtilityKind::TableUtility => self.table_utility_view.as_ref().is_some_and(|view| {
                 view.read(cx).is_mounted_in(window, false) && receipt.matches(&view.read(cx).receipt()) && receipt.is_current()
             }),
@@ -23720,6 +23735,9 @@ pub(crate) fn run_foundation_window(
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     root.screen_recorder.retire();
+                    root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
+                    root.date_time_studio.retire();
+                    table_windows.append(&mut root.date_time_studio.retiring);
                     root.image_compare.retire(None, cx);
                     root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     table_windows.append(&mut root.table_utility_retiring);
@@ -23755,6 +23773,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
                     root.drain_host_geometry::<image_compare::CompareView>(cx, true);
+                    root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
@@ -24891,6 +24910,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::DateTimeStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TableUtility) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCompare) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
@@ -25094,6 +25114,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
+                    root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
@@ -26015,6 +26036,7 @@ pub(crate) fn run_foundation_window(
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
+                                let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
@@ -26304,6 +26326,16 @@ pub(crate) fn run_foundation_window(
                                             && root.floating_workspace.is_mounted(search_replace::KEY, mount)
                                             && root.floating_workspace.focused_window() == Some(search_replace::KEY)
                                             && root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = date_studio_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::DateTimeStudio, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_date_studio_mount(cx)
+                                        && root.floating_workspace.raise(date_time_studio::KEY) {
+                                        root.focus_date_studio(false, window, cx);
+                                        utility_focus_delivered = root.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)) && receipt.is_current() && root.floating_workspace.is_mounted(date_time_studio::KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = table_receipt {

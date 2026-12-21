@@ -23,3 +23,5 @@ Programmer Inspector adds checked variable shifts, rotates, casts and annotated 
 Inspector labels support checked JSON import and atomic export with document and host ownership. [Verification](../VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)
 
 Inspector comparison uses frozen context with checked selection and copy leases. [Verification](../VALIDATION_LOG.md#programmer-inspector-comparison-and-retained-workspace)
+
+Sensitivity Create and Remove use checked metadata and invalidate pending results. [Verification](../VALIDATION_LOG.md#datetime-rehosting-and-sensitivity-createremove)
