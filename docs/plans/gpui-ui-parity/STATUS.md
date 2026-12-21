@@ -532,3 +532,7 @@ Schedule Preview and checked Calendar draft preparation are implemented. Advance
 ## G18/G11 QR clipboard and Downloads Triage
 
 QR clipboard actions and Downloads Triage Open, Reveal and Compare have checked source paths. Transfer review remains pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#qr-clipboard-and-downloads-triage)
+
+## G11/G15 Downloads handoff and calculation comparison
+
+Downloads prepares checked Copy/Move review in the docked File Operations Center. Calc Pad supports inline comparison with frozen context and guarded output. Broader comparison companions and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#downloads-handoff-and-calculation-comparison)

@@ -5,10 +5,10 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     file_operations::ScanCancellation,
     file_transfer::{
-        EntryKind, GroupChoice, ReviewChoice, ReviewGeneration, ReviewState, SourceNodeId,
+        EntryKind, EntrySnapshot, GroupChoice, ReviewChoice, ReviewGeneration, ReviewState, SourceNodeId,
         SourceObservation, TransferAction, TransferDraft, TransferLeaf, TransferReview, TransferJobId,
         TargetOccupancy, ApprovedTransferPlan, TransferQueueClient,
-        inspect_picked_source_tree, inspect_source_tree, recheck_source_metadata, review_transfer,
+        inspect_exact_source_tree, inspect_picked_source_tree, inspect_source_tree, recheck_source_metadata, review_transfer,
         PreparedReceiptRetry, PreparedReceiptUndo, ReceiptDetail, ReceiptEntryDetail,
         ReceiptEntryStatus, ReceiptEvidenceRole, ReceiptHealth, ReceiptObservation, ReceiptSummary,
         InterruptedTransfer, ReceiptTarget, TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferReceiptId,
@@ -70,6 +70,7 @@ enum PickerKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReviewRequest {
     sources: Vec<PathBuf>,
+    exact_sources: Option<Vec<EntrySnapshot>>,
     expected_kind: Option<EntryKind>,
     transfer: TransferDraft,
 }
@@ -227,9 +228,10 @@ impl HistoryState {
 
 fn review_draft(request: &ReviewRequest, cancel: &ScanCancellation) -> Result<TransferReview, String> {
     // File picks must not silently expand into trees. File Search can supply either kind.
-    let tree = match request.expected_kind {
-        Some(kind) => inspect_picked_source_tree(&request.sources, kind, cancel),
-        None => inspect_source_tree(&request.sources, cancel),
+    let tree = match (&request.exact_sources, request.expected_kind) {
+        (Some(entries), _) => inspect_exact_source_tree(entries, cancel),
+        (None, Some(kind)) => inspect_picked_source_tree(&request.sources, kind, cancel),
+        (None, None) => inspect_source_tree(&request.sources, cancel),
     }
     .map_err(|err| err.to_string())?;
     let review = review_transfer(Arc::new(tree), request.transfer.clone(), cancel)
@@ -252,6 +254,7 @@ struct Ticket {
 struct Draft {
     revision: u64,
     sources: Vec<PathBuf>,
+    exact_sources: Option<Vec<EntrySnapshot>>,
     expected_kind: Option<EntryKind>,
     action: ActionKind,
     destination: Option<PathBuf>,
@@ -284,8 +287,18 @@ impl Draft {
     }
     fn select(&mut self, source: PathBuf) {
         self.invalidate();
+        self.exact_sources = None;
         self.sources = vec![source];
         self.expected_kind = None;
+    }
+
+    fn select_downloads(&mut self, entries: Vec<EntrySnapshot>, moving: bool) {
+        self.invalidate();
+        self.sources = entries.iter().map(EntrySnapshot::path).collect();
+        self.exact_sources = Some(entries);
+        self.expected_kind = None;
+        self.action = if moving { ActionKind::Move } else { ActionKind::Copy };
+        self.destination = None;
     }
     fn edit(&mut self, action: ActionKind, verify: bool) {
         if self.action != action || self.verify != verify {
@@ -328,10 +341,12 @@ impl Draft {
         self.invalidate();
         match kind {
             PickerKind::Files => {
+                self.exact_sources = None;
                 self.sources = paths;
                 self.expected_kind = Some(EntryKind::File);
             }
             PickerKind::Folder => {
+                self.exact_sources = None;
                 self.sources = vec![paths[0].clone()];
                 self.expected_kind = Some(EntryKind::Directory);
             }
@@ -349,6 +364,7 @@ impl Draft {
         let request = ReviewRequest {
             transfer: self.transfer()?,
             sources: self.sources.clone(),
+            exact_sources: self.exact_sources.clone(),
             expected_kind: self.expected_kind,
         };
         self.invalidate();
@@ -365,6 +381,7 @@ impl Draft {
     ) {
         if ticket != self.ticket(mount)
             || self.sources != request.sources
+            || self.exact_sources != request.exact_sources
             || self.expected_kind != request.expected_kind
             || self.transfer().as_ref() != Some(&request.transfer)
             || self.pending.take().is_none()
@@ -1086,6 +1103,18 @@ impl Render for FileOperationsCenterView {
             .child(actions)
             .child(verification)
             .child(pickers)
+            .child(Button::new("file-operations-clear-draft").label("Clear draft")
+                .disabled(busy || self.draft.sources.is_empty())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.current(ticket, cx) && view.draft.pending.is_none() && view.draft.picker.is_none() {
+                        view.draft.invalidate();
+                        view.draft.sources.clear();
+                        view.draft.exact_sources = None;
+                        view.draft.expected_kind = None;
+                        view.draft.destination = None;
+                        cx.notify();
+                    }
+                })))
             .child(Label::new(format!("Sources: {}", self.draft.sources.len())));
         for (index, source) in self.draft.sources.iter().enumerate() {
             body = body.child(Label::new(source.display().to_string())
@@ -1560,6 +1589,52 @@ impl RootWindow {
     }
 
     #[inline(never)]
+    pub(super) fn open_downloads_transfer(
+        &mut self,
+        sources: Vec<EntrySnapshot>,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if sources.is_empty() || self.restart_admission.is_fenced()
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || self.file_operations_popup.is_some()
+            || self.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
+        {
+            return Err("File Operations is unavailable.".into());
+        }
+        let Some(_permit) = self.restart_admission.admit() else {
+            return Err("File Operations is unavailable.".into());
+        };
+        if self.file_operations_center_view.as_ref().is_some_and(|view| {
+            let state = view.read(cx);
+            state.close_blocked() || state.draft.pending.is_some() || !state.draft.sources.is_empty()
+                || (state.open() && !state.attached())
+        }) {
+            return Err("Clear the existing File Operations draft first.".into());
+        }
+        let view = self.retained_operations(window.window_handle(), cx);
+        let state = view.read(cx);
+        if state.close_blocked() || state.draft.pending.is_some() || !state.attached()
+            || (state.open() && !state.draft.sources.is_empty())
+        {
+            return Err("Finish or close the existing File Operations draft first.".into());
+        }
+        let mount = state.mount;
+        view.update(cx, |view, cx| {
+            view.draft.select_downloads(sources, moving);
+            cx.notify();
+        });
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+        }
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    #[inline(never)]
     pub(super) fn open_file_operations_center_view(
         &mut self,
         source: Option<PathBuf>,
@@ -1809,6 +1884,33 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn downloads_transfer_replaces_only_admitted_draft_with_explicit_operation() {
+        use super::{ActionKind, Draft};
+        use multi_launcher::file_transfer::inspect_source;
+        let mut draft = Draft::default();
+        let directory = tempfile::tempdir().unwrap();
+        let paths = [directory.path().join("first"), directory.path().join("second")];
+        for path in &paths { std::fs::write(path, b"test").unwrap(); }
+        let cancel = ScanCancellation::new();
+        let entries: Vec<_> = paths.iter().map(|path| inspect_source(path, &cancel).unwrap()).collect();
+        draft.destination = Some("old destination".into());
+        draft.select_downloads(entries.clone(), true);
+        assert_eq!(draft.sources, paths);
+        assert_eq!(draft.exact_sources.as_ref(), Some(&entries));
+        assert_eq!(draft.action, ActionKind::Move);
+        assert!(draft.destination.is_none());
+        let revision = draft.revision;
+        std::fs::remove_file(&paths[0]).unwrap();
+        std::fs::write(&paths[0], b"replacement").unwrap();
+        assert!(multi_launcher::file_transfer::inspect_exact_source_tree(&entries, &cancel).is_err());
+        draft.select_downloads(entries, false);
+        assert_eq!(draft.action, ActionKind::Copy);
+        assert!(draft.revision > revision);
+        draft.select(paths[0].clone());
+        assert!(draft.exact_sources.is_none());
+    }
+
     use super::{HistoryIntent, HistoryState, HistoryTicket, PreparedRecovery, RecoveryVerb, recovery_eligible};
     use multi_launcher::file_operations::ScanCancellation;
     use multi_launcher::file_transfer::{TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferJobs};

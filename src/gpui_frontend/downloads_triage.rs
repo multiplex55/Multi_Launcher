@@ -609,6 +609,67 @@ impl DownloadsTriageView {
         cx.notify();
     }
 
+    fn transfer_selection(&mut self, receipt: ReviewReceipt, moving: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspect_cancel.is_some() || self.cancellation.is_some() || self.picker.is_some()
+            || self.rename_edit.is_some() || self.recycle_confirmation.is_some()
+            || receipt.entries.is_empty() || !self.review_is_current(&receipt, cx.entity_id())
+            || !window.is_window_active() || !inspect_modal_clear(window, cx)
+        { return; }
+        let Some(permit) = self.admission.admit() else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(native) = state.native_window else { return; };
+        let host = window.window_handle();
+        let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
+        if state.root_window.is_none_or(|root| root.window_id() != host.window_id())
+            || current_foreground_identity() != Some(native.identity)
+            || !json_utility::native_host_current(&state.root_visibility, revision, Some(native), false)
+        { return; }
+        let mount = self.inspect_owner.attach();
+        let cancel = ScanCancellation::new();
+        self.inspect_cancel = Some(cancel.clone());
+        self.inspect_error = None;
+        self.inspect_focus.focus(window, cx);
+        let worker_cancel = cancel.clone();
+        let worker_mount = mount.clone();
+        let entries = receipt.entries.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            for entry in &entries {
+                anyhow::ensure!(worker_mount.is_current() && !worker_cancel.is_cancelled(), "Selection changed.");
+                with_downloads_entry_path(entry, &worker_cancel, |_| Ok(()))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let source = cx.entity().downgrade();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let Ok(Some(_)) = root.update(cx, |root, _| root.root_window) else { return; };
+            let Some(source) = source.upgrade() else { return; };
+            let Some(root) = root.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                if !mount.is_current() || cancel.is_cancelled() { return; }
+                let current = root.downloads_triage.as_ref().is_some_and(|view| view.entity_id() == receipt.owner)
+                    && root.native_window == Some(native)
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                    && window.is_window_active() && inspect_modal_clear(window, cx)
+                    && source.read(cx).inspect_focus.is_focused(window)
+                    && source.read(cx).review_is_current(&receipt, source.entity_id());
+                source.update(cx, |view, cx| { view.inspect_cancel = None; cx.notify(); });
+                if !current { return; }
+                let outcome = result.map_err(|error| error.to_string()).and_then(|()| {
+                    root.open_downloads_transfer(receipt.entries.clone(), moving, window, cx)
+                });
+                if let Err(error) = outcome {
+                    source.update(cx, |view, cx| { view.inspect_error = Some(error); cx.notify(); });
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn retire(&mut self) {
         self.retire_inspect();
         self.recycle_selected.clear();
@@ -1225,6 +1286,19 @@ impl Render for DownloadsTriageView {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
                                     view.entry_action(receipt, action, window, cx);
+                                }
+                            }))
+                    }))
+                    .children([
+                        ("downloads-triage-copy", "Copy…", false),
+                        ("downloads-triage-move", "Move…", true),
+                    ].into_iter().map(|(id, label, moving)| {
+                        let receipt = review_receipt.clone().filter(|receipt| !receipt.entries.is_empty());
+                        Button::new(id).label(label).tab_stop(true)
+                            .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(receipt) = receipt.clone() {
+                                    view.transfer_selection(receipt, moving, window, cx);
                                 }
                             }))
                     }))

@@ -37,3 +37,5 @@ Disposable job and receipt tests cover recovery and admission, including stale o
 ### Interrupted preview and explicit Discard
 
 Interrupted history loads lazily through the persisted queue. Preview and Discard bind the full InterruptedTransfer row, mount and token. The existing response drain and Busy state preserve confirmed irreversible discard through rehost, shutdown and terminal response. Unstarted queries settle as Unavailable on shutdown, and the actual terminal response is retained. The flow does not Start, approve or mutate files. Disposable restart, cancellation, identity, live-job, receipt-refusal and shutdown checks passed. Native and visual acceptance remains pending. [Validation receipt](../VALIDATION_LOG.md#interrupted-file-operations-and-mkmacro-clipboard-write)
+
+Downloads handoff preserves exact selected snapshots in a checked draft review. [Verification](../VALIDATION_LOG.md#downloads-handoff-and-calculation-comparison)

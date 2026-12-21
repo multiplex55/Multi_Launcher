@@ -5981,3 +5981,13 @@ Run 1be160f4-4dc4-45cf-95e0-1485474c98e6 passed 82/82, 11758 skipped. Build 1m57
 QR Paste, Copy Text and Copy QR check acquisition and exact preview raster with revocable native, restart, focus and workspace ownership. Stale output and failed paste retain the draft. Fake backend tests cover the paths.
 
 Downloads checks exact ReviewReceipt selection, path, restart and mount for background Open, Reveal and Compare pair results. Pending recycle gates and matching token terminal cleanup are covered. Copy and Move transfer review remain pending. Native, visual and formal acceptance remain pending.
+
+## Downloads handoff and calculation comparison
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(downloads_triage) | test(file_operations_center) | test(file_transfer::tree) | test(calculation_pad_programmer) | test(calculation_pad::comparison) | test(calculation_pad_host) | test(comparison_requires_same_context_and_inputs)'`
+
+Run cd6dc9a2-01ac-4b07-8748-6291c0865054 passed 74/74, 11768 skipped. Build 2m48s, tests 4.910s, exit 0. Log gpui-downloads-calculation-comparison-verification-compile-fix.log. E0599 AppDataRoot constructor and E0308 Div versus Stateful were corrected. Independent reviews cleared corrections.
+
+Downloads checks exact selected snapshots asynchronously and carries them into the existing docked File Operations Center Draft ReviewRequest. Exact tree and approval are revalidated. Destination selection uses normal review. Existing populated, pending or popped-out hosts refuse handoff. Clear draft is available. Transfers require approval.
+
+Calc Pad inline Compare accepts typed left/right inputs or exact result references under frozen shared context. Compare and Refresh are explicit, stale output and copy are guarded, and native InputTransferReceipt and focus/candidate rehost are checked. Broader bit and format companions remain pending. Native, visual and formal acceptance remain pending.

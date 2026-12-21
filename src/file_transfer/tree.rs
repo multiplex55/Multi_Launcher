@@ -230,7 +230,7 @@ pub fn inspect_picked_source_tree(
 }
 
 /// Admit the reviewed roots before opening any of their descendants.
-pub(crate) fn inspect_exact_source_tree(
+pub fn inspect_exact_source_tree(
     expected: &[EntrySnapshot],
     cancellation: &ScanCancellation,
 ) -> Result<SourceTree, SourceTreeError> {

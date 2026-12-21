@@ -34,3 +34,5 @@ GPUI supports canonical review marks and guarded single-entry rename through the
 Checked Recycle now shares selection with review marks and limits confirmation to 128 entries in pages of 50. The shared native adapter validates ownership and reports partial outcomes. Tests covered bounds, stale selection and invalid ownership. Native recycling remains pending. [Verification](../VALIDATION_LOG.md#downloads-recycle-and-hot-folder-enablement)
 
 Checked Open, Reveal and Compare use exact review receipts and guarded background settlement. Copy and Move transfer review remain pending. [Verification](../VALIDATION_LOG.md#qr-clipboard-and-downloads-triage)
+
+Copy and Move prepare checked review in the docked File Operations Center. [Verification](../VALIDATION_LOG.md#downloads-handoff-and-calculation-comparison)

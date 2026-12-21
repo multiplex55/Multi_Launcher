@@ -32,6 +32,8 @@ mod rename;
 mod recovery;
 #[path = "calculation_pad_reference.rs"]
 pub(super) mod reference;
+#[path = "calculation_pad_programmer.rs"]
+mod programmer;
 #[path = "calculation_pad_watches.rs"]
 mod watches;
 use multi_launcher::calculation_pad::{
@@ -72,6 +74,7 @@ struct PreparedPresentation {
     save_name_receipt: Option<InputTransferReceipt>,
     watches_name: watches::PreparedNameInput,
     editable_inputs: inputs::PreparedInputs,
+    comparison: programmer::Prepared,
     transfer_state: bool,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -205,6 +208,7 @@ fn source_syntax_decorations(source: &str, colors: SourceSyntaxColors) -> Vec<Te
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyTarget {
     CanonicalAll,
+    Comparison { right: bool },
     CanonicalLine(LineId),
     FormattedLine { line: LineId, revision: u64 },
     OutputWatch { id: calculation_pad::OutputWatchId, expected_basis: EvaluationBasis, formatted: bool, format_revision: u64 },
@@ -213,6 +217,7 @@ enum CopyTarget {
 #[derive(Clone, Copy)]
 enum ResultMenuAction {
     Navigate,
+    Compare,
     Copy(CopyTarget),
 }
 
@@ -246,6 +251,7 @@ enum ConfigMenuAction {
     EditableInputs(bool),
     OutputWatches(bool),
     Examples,
+    Compare,
     Dependencies,
     Sensitivity,
     Charts,
@@ -643,7 +649,7 @@ fn copy_payload(
                 _ => value.canonical_result(),
             }
         }
-        CopyTarget::OutputWatch { .. } => None,
+        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } => None,
     }
 }
 
@@ -990,7 +996,7 @@ fn copy_target_format_revision(target: CopyTarget) -> Option<u64> {
     match target {
         CopyTarget::FormattedLine { revision, .. } => Some(revision),
         CopyTarget::OutputWatch { formatted: true, format_revision, .. } => Some(format_revision),
-        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::OutputWatch { formatted: false, .. } => None,
+        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::OutputWatch { formatted: false, .. } => None,
     }
 }
 
@@ -1116,6 +1122,7 @@ pub(super) struct CalculationPadView {
     rename: rename::State,
     recovery: recovery::Owner,
     reference: Option<Entity<reference::Companion>>,
+    comparison: programmer::Panel,
     attached_collapsed: bool,
     attached_title_focus: FocusHandle,
     results_scroll: ScrollHandle,
@@ -1393,6 +1400,7 @@ impl CalculationPadView {
         Self {
             open: true,
             reference: None,
+            comparison: programmer::Panel::default(),
             root,
             host: window.window_handle(),
             native,
@@ -1768,6 +1776,8 @@ impl CalculationPadView {
             calculation_pad_host::FocusTarget::GoTo
         } else if self.save_name.focus_handle(cx).is_focused(window) {
             calculation_pad_host::FocusTarget::SaveAs
+        } else if let Some(index) = self.comparison_focus_index(window, cx) {
+            calculation_pad_host::FocusTarget::ComparisonInput(index)
         } else if let Some(target) = self.editable_inputs.capture_focus(window, cx) {
             target
         } else if let Some(index) = self.format.focus.iter().position(|focus| focus.is_focused(window)) {
@@ -1838,6 +1848,7 @@ impl CalculationPadView {
                 Some(self.find.goto_input.focus_handle(cx))
             }
             calculation_pad_host::FocusTarget::SaveAs => Some(self.save_name.focus_handle(cx)),
+            calculation_pad_host::FocusTarget::ComparisonInput(index) => self.comparison_focus_handle(index, cx),
             calculation_pad_host::FocusTarget::EditableInputValue(_)
             | calculation_pad_host::FocusTarget::EditableInputConfiguration(_, _) => {
                 self.editable_inputs.focus_handle(target, cx)
@@ -2087,6 +2098,7 @@ impl CalculationPadView {
         } else { None };
         let watches_name = self.watches.prepare_name_input(target_window, transfer_state, cx)?;
         let editable_inputs = self.editable_inputs.prepare_for_host(target_window, transfer_state, cx)?;
+        let comparison = self.prepare_comparison(target_window, cx, transfer_state)?;
         let editor_subscription = Self::subscribe_editor_changes(&editor, target_window, cx);
         self.pending_presentation = Some(PreparedPresentation {
             receipt,
@@ -2101,6 +2113,7 @@ impl CalculationPadView {
             save_name_receipt,
             watches_name,
             editable_inputs,
+            comparison,
             transfer_state,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -2301,6 +2314,7 @@ impl CalculationPadView {
                 return Err("Calculation Pad destination contains an incomplete Output Watch input receipt.".into());
             };
 
+            self.transfer_comparison(&mut prepared.comparison, true, cx)?;
             let source = self.editor.clone();
             let destination = prepared.editor.clone();
             source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
@@ -2339,6 +2353,9 @@ impl CalculationPadView {
             return Err("Calculation Pad recovery contains mismatched editor transfer receipts.".into());
         }
 
+        if !prepared.transfer_state {
+            self.transfer_comparison(&mut prepared.comparison, false, cx)?;
+        }
         let transferred_source = prepared.editor.read(cx).value().to_string();
         *self.auto_close_source_guard.borrow_mut() = transferred_source;
         self.auto_close_delimiter_gate.set(false);
@@ -2351,6 +2368,7 @@ impl CalculationPadView {
         self.save_name = prepared.save_name;
         self.watches.install_name_input(prepared.watches_name);
         self.editable_inputs.install_host(prepared.editable_inputs);
+        self.install_comparison(prepared.comparison);
         self.focus = prepared.focus;
         self.resize_focus = prepared.resize_focus;
         self.result_context_focus = prepared.result_context_focus;
@@ -3707,6 +3725,7 @@ impl CalculationPadView {
         match action {
             ConfigMenuAction::RememberSource(desired) => self.save_recovery_preference(receipt, desired, window, cx),
             ConfigMenuAction::Examples => self.open_reference(window, cx),
+            ConfigMenuAction::Compare => self.open_comparison(window, cx),
             ConfigMenuAction::Dependencies => self.open_dependencies(window, cx),
             ConfigMenuAction::Sensitivity => self.open_sensitivity(window, cx),
             ConfigMenuAction::Charts => self.open_charts(window, cx),
@@ -4368,6 +4387,7 @@ impl CalculationPadView {
                 let dependencies = examples_selected.clone();
                 let sensitivity = examples_selected.clone();
                 let charts = examples_selected.clone();
+                let compare = examples_selected.clone();
                 menu.item(PopupMenuItem::new("Examples & reference")
                     .disabled(!enabled)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Examples))))
@@ -4377,6 +4397,9 @@ impl CalculationPadView {
                     .item(PopupMenuItem::new("Sensitivity Tables…")
                         .disabled(!enabled)
                         .on_click(move |_, _, _| sensitivity.set(Some(ConfigMenuAction::Sensitivity))))
+                    .item(PopupMenuItem::new("Compare results…")
+                        .disabled(!enabled)
+                        .on_click(move |_, _, _| compare.set(Some(ConfigMenuAction::Compare))))
                     .item(PopupMenuItem::new("Charts…")
                         .disabled(!enabled)
                         .on_click(move |_, _, _| charts.set(Some(ConfigMenuAction::Charts))))
@@ -4591,6 +4614,7 @@ impl CalculationPadView {
         let format_revision = self.format.revision;
         let choices = [
             ("Go to source", ResultMenuAction::Navigate, current),
+            ("Select for comparison", ResultMenuAction::Compare, current && value),
             ("Copy", ResultMenuAction::Copy(CopyTarget::CanonicalLine(line)), copy),
             (
                 "Copy formatted",
@@ -4606,7 +4630,7 @@ impl CalculationPadView {
         let clicked = chosen.clone();
         let action_context = row_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let [go, copy, formatted] = choices;
+            let [go, compare, copy, formatted] = choices;
             let item = |(label, action, enabled): (&str, ResultMenuAction, bool)| {
                 let clicked = clicked.clone();
                 PopupMenuItem::new(label.to_owned()).disabled(!enabled).on_click(move |_, _, _| {
@@ -4614,7 +4638,7 @@ impl CalculationPadView {
                 })
             };
             menu.action_context(action_context).item(item(go))
-                .item(PopupMenuItem::new("Select for comparison").disabled(true))
+                .item(item(compare))
                 .item(item(copy))
                 .item(item(formatted))
         });
@@ -4677,6 +4701,9 @@ impl CalculationPadView {
                                     && row_focus.is_focused(window)
                                 {
                                     match choice {
+                                        ResultMenuAction::Compare if view.navigation_current(basis, window, cx) => {
+                                            view.select_comparison_result(line, window, cx);
+                                        }
                                         ResultMenuAction::Navigate => {
                                             view.navigate_result(basis, line, &mount, revision, serial, window, cx);
                                         }
@@ -4859,6 +4886,7 @@ impl CalculationPadView {
             return;
         };
         let text = match target {
+            CopyTarget::Comparison { right } => self.comparison_text(basis, right, cx),
             CopyTarget::OutputWatch { id, expected_basis, formatted, .. } => {
                 let Some(value) = self.session.as_ref().and_then(|session| {
                     session.output_watch_value_for_copy(id, expected_basis).ok()
@@ -6422,6 +6450,9 @@ impl Render for CalculationPadView {
         }
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
+        }
+        if self.comparison.open {
+            panel = panel.child(self.render_comparison(cx));
         }
         if let Some(editable_inputs_panel) = editable_inputs_panel {
             panel = panel.child(editable_inputs_panel);
