@@ -91,7 +91,7 @@ impl CommandBus {
         preferences: LauncherRunPreferences,
         result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
-        if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_))
+        if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_) | super::TimerCommand::Cancel(_))
             || !matches!(source, ActivationSource::Click | ActivationSource::Enter
                 | ActivationSource::RadialRelease | ActivationSource::RadialShortcut | ActivationSource::RadialHotstring)
             || action.desc != "Timer" || action.args.is_some()
@@ -125,7 +125,7 @@ impl CommandBus {
                 | TimerCommand::StopwatchPause(_)
                 | TimerCommand::StopwatchResume(_)
                 | TimerCommand::StopwatchStop(_)
-        ) || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+        ) || !matches!(source, ActivationSource::Click | ActivationSource::Enter | ActivationSource::RadialRelease)
             || action.desc != "Stopwatch"
             || action.args.is_some()
             || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))

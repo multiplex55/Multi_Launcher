@@ -598,6 +598,7 @@ enum DesignerTodoTest {
 enum DesignerTimerTest {
     Empty(super::super::timer_search::RadialProjection),
     Dialog,
+    StopwatchEmpty(super::super::stopwatch_search::DesignerProjection),
 }
 
 struct DesignerWindowTest {
@@ -692,6 +693,85 @@ impl QueryDestination {
 }
 
 impl RootWindow {
+    fn test_designer_stopwatch_query(&mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: TestReceipt, query: String, configuration: QueryConfigurationWitness,
+        permit: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !configuration.current() || current_foreground_identity() != Some(native.identity)
+            || !native_window_is_valid(native) || !self.designer_source_current(designer, host, &receipt, window, cx) { return; }
+        let destination = QueryDestination::capture(self, cx);
+        let projection = match super::super::stopwatch_search::DesignerProjection::capture(self, &query) {
+            Ok(projection) => projection,
+            Err(error) => { self.launcher_search_error = Some(error); cx.notify(); return; }
+        };
+        let (selected, row) = match self.freeze_designer_stopwatch_first(&query, &projection) {
+            Ok(result) => result,
+            Err(error) if error == "No executable first launcher result is available" && projection.rows().is_empty() => {
+                let action = Action { label: query.clone(), desc: String::new(), action: format!("query:{query}"), args: None };
+                let command = Command::Query(QueryCommand::Set { query, argument: None });
+                let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                    designer, host, receipt, configuration, epoch: destination.epoch,
+                    previous_query: destination.previous_query, action, command, permit,
+                    calculator_fallback: None, file: None, window_test: None,
+                    timer_test: Some(DesignerTimerTest::StopwatchEmpty(projection)), todo_test: None, relationship_test: None, missing_test: None, tempfile_test: None };
+                if self.designer_query_current(&reveal, window, cx) {
+                    self.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                }
+                return;
+            }
+            Err(error) => { self.launcher_search_error = Some(error); cx.notify(); return; }
+        };
+        let Some(command) = selected.command() else { return; };
+        let epoch = self.claim_search_command_epoch();
+        let signal = self.search_command_epoch_signal.clone();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let revision = destination.revision;
+        let preferences = self.external_launch_preferences.clone();
+        let action = row.action;
+        let task = cx.background_executor().spawn(async move {
+            use multi_launcher::plugins::stopwatch::{self, DashboardStopwatchAction as Op, StopwatchMutation};
+            use multi_launcher::commands::TimerCommand;
+            let _permit = permit;
+            let claimed = std::sync::atomic::AtomicBool::new(false);
+            let current = || timer_effect_current(receipt.live.load(Ordering::Acquire), configuration.current(),
+                admission.is_fenced(), signal.load(Ordering::Acquire), epoch,
+                visibility.request_revision.load(Ordering::Acquire), revision,
+                current_foreground_identity() == Some(native.identity) && native_window_is_valid(native));
+            let claim = || timer_effect_claim(current(), &claimed);
+            let effect = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(projection.current() && current(), "Stopwatch changed.");
+                match &command {
+                    TimerCommand::StopwatchStart(name) => stopwatch::start_stopwatch_if(name, current, claim),
+                    TimerCommand::StopwatchShow(_) => {
+                        let watch = selected.watch.ok_or_else(|| anyhow::anyhow!("Stopwatch unavailable"))?;
+                        anyhow::ensure!(stopwatch::confirm_stopwatch_if(watch.id, watch.generation, watch.paused, current, claim), "Stopwatch changed.");
+                        Ok(())
+                    },
+                    TimerCommand::StopwatchPause(_) | TimerCommand::StopwatchResume(_) | TimerCommand::StopwatchStop(_) => {
+                        let watch = selected.watch.ok_or_else(|| anyhow::anyhow!("Stopwatch unavailable"))?;
+                        let operation = match &command {
+                            TimerCommand::StopwatchPause(_) => Op::Pause,
+                            TimerCommand::StopwatchResume(_) => Op::Resume,
+                            _ => Op::Stop,
+                        };
+                        anyhow::ensure!(stopwatch::checked_stopwatch_action_if(watch.id, watch.generation, watch.paused, operation, current, claim) == StopwatchMutation::Updated, "Stopwatch changed.");
+                        Ok(())
+                    }
+                    _ => anyhow::bail!("Unsupported Stopwatch command"),
+                }
+            })();
+            let source = ActivationSource::RadialRelease;
+            let outcome = multi_launcher::commands::CommandBus.complete_checked_stopwatch_search_action(command, &action, source,
+                multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: false }, effect);
+            RootWindow::bookkeep_radial_outcome(outcome, action, query, source, preferences.history_limit)
+        });
+        cx.spawn(async move |root, cx| {
+            if let Err(error) = task.await {
+                let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); });
+            }
+        }).detach();
+    }
     fn tempfile_designer_host_current(&self, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) -> bool {
         !self.restart_admission.is_fenced() && self.native_window == Some(native)
             && self.root_window == Some(window.window_handle()) && window.is_window_active()
@@ -1203,9 +1283,9 @@ impl RootWindow {
             return;
         }
         let destination = QueryDestination::capture(self, cx);
-        let mutation = super::super::timer_search::requires_owner(&query);
+        let mutation = super::super::timer_search::designer_requires_owner(&query);
         let capture = if mutation {
-            match super::super::timer_search::RadialProjection::capture(self, &query) {
+            match super::super::timer_search::RadialProjection::capture_designer(self, &query) {
                 Some(capture) => Some(capture),
                 None => { self.launcher_search_error = Some("Timer source is unavailable.".into()); cx.notify(); return; }
             }
@@ -1260,6 +1340,11 @@ impl RootWindow {
                     }
                     Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
                 };
+                if selected.as_ref().is_some_and(|selected| selected.is_show()) {
+                    root.launcher_search_error = Some("Timer row selection is unavailable in the Timer workspace.".into());
+                    cx.notify();
+                    return;
+                }
                 let Ok(Command::Timer(command)) = multi_launcher::commands::parse_action(&row.action) else { return; };
                 if matches!(command, multi_launcher::commands::TimerCommand::TimerDialog | multi_launcher::commands::TimerCommand::AlarmDialog) {
                     let command = Command::Timer(command);
@@ -1303,8 +1388,12 @@ impl RootWindow {
                         let Some(exact) = selected.occurrence else { return Err("Timer occurrence unavailable.".to_owned()); };
                         let Some(projection) = projection else { return Err("Timer projection unavailable.".to_owned()); };
                         if !current() || !projection.current() { return Err("Timer query changed.".to_owned()); }
-                        let effect = session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused,
-                            || current(), claim).map_err(anyhow::Error::msg).and_then(|changed| {
+                        let effect = if selected.is_cancel() {
+                            session.cancel_typed_if(exact.id, exact.generation, exact.kind, exact.paused, || current(), claim)
+                        } else {
+                            session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused,
+                                || current(), claim)
+                        }.map_err(anyhow::Error::msg).and_then(|changed| {
                                 anyhow::ensure!(changed, "Timer changed; choose the current result again.");
                                 Ok(())
                             });
@@ -1693,6 +1782,13 @@ impl RootWindow {
                 return Err(Stale("The Timer test binding changed.".into()));
             };
             match test {
+                DesignerTimerTest::StopwatchEmpty(projection) => {
+                    if !projection.rows().is_empty() || !projection.root_current(self, query)
+                        || !self.freeze_designer_stopwatch_first(query, projection)
+                            .is_err_and(|error| error == "No executable first launcher result is available") {
+                        return Err(Stale("The empty Stopwatch result changed.".into()));
+                    }
+                }
                 DesignerTimerTest::Empty(projection) => {
                     if !self.designer_timer_projection_empty(query, projection)
                         || !self.freeze_designer_timer_first(query, Some(projection))
@@ -1857,7 +1953,13 @@ impl RootWindow {
                     configuration, permit, window, cx);
                 return Ok(());
             }
-            if super::super::timer_search::requires_owner(query) || super::super::timer_search::bare_query(query) {
+            if super::super::stopwatch_search::DesignerProjection::applies(query) {
+                let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+                self.test_designer_stopwatch_query(designer, designer_host, native, receipt.clone(), query.clone(),
+                    configuration, permit, window, cx);
+                return Ok(());
+            }
+            if super::super::timer_search::designer_requires_owner(query) || super::super::timer_search::bare_query(query) {
                 let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
                 self.test_designer_timer_query(designer, designer_host, native, receipt.clone(), query.clone(),
                     configuration, permit, window, cx);

@@ -756,6 +756,11 @@ impl PluginEditorView {
                 PluginMembershipTarget::ClipboardModify => root.clipboard_modify_startup.pending
                     || root.clipboard_modify_startup.refresh_pending
                     || root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).open),
+                PluginMembershipTarget::MouseGestures => root.gesture_owner.is_none()
+                    || root.gesture_query_execute.is_some()
+                    || !root.gesture_retiring.is_empty() || !root.gesture_settings_retiring.is_empty()
+                    || root.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).blocks_root_close(cx))
+                    || root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).open() || view.read(cx).busy() || view.read(cx).rehosting()),
                 PluginMembershipTarget::MultiManager => root.multi_manager_view.as_ref()
                     .is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close())
                     || root.multi_manager_paths_uncertain
@@ -794,6 +799,7 @@ impl PluginEditorView {
             }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
+            if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
             if plugin == PluginMembershipTarget::MultiManager {
                 root.multi_manager_auto.retire();
                 root.configure_multi_manager_hotkeys();
@@ -849,12 +855,12 @@ impl PluginEditorView {
                     || !current() {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
-                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
+                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let task = cx.background_executor().spawn(async move { receiver.recv() });
                 cx.spawn(async move |weak, cx| {
@@ -896,6 +902,7 @@ impl PluginEditorView {
                             }
                             root.radial_runtime.invalidate_query_configuration();
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
+                            if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
                             root.configure_multi_manager_hotkeys();
                             root.sync_hotfolder_runtime(was_hotfolder_enabled, cx);
                             root.revoke_data_health(cx);
@@ -1507,6 +1514,19 @@ pub(super) fn render_current_frame(
 }
 
 impl RootWindow {
+    fn reconcile_gesture_membership(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.gesture_owner.clone() else { return; };
+        let enabled = !self.plugin_membership_uncertain
+            && self.plugin_membership_pending != Some(PluginMembershipTarget::MouseGestures)
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("mouse_gestures"));
+        let ticket = owner.begin_membership_transition();
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        cx.background_executor().spawn(async move {
+            let _permit = permit;
+            owner.reconcile_membership(ticket, enabled);
+        }).detach();
+    }
+
     pub(super) fn route_plugin_editor_resize_shortcut(
         &mut self,
         window: &mut Window,
@@ -1867,12 +1887,12 @@ mod tests {
     #[test]
     fn pending_stateful_membership_hides_only_its_provider() {
         use multi_launcher::settings::PluginMembershipTarget;
-        let canonical = HashSet::from(["snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "custom".to_owned()]);
-        for plugin in [PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager] {
+        let canonical = HashSet::from(["snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "mouse_gestures".to_owned(), "custom".to_owned()]);
+        for plugin in [PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager, PluginMembershipTarget::MouseGestures] {
             let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
             assert!(!pending.contains(plugin.id()));
             assert!(pending.contains("custom"));
-            assert_eq!(pending.len(), 3);
+            assert_eq!(pending.len(), 4);
             assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
         }
     }
@@ -1884,15 +1904,16 @@ mod tests {
             (multi_launcher::settings::PluginMembershipTarget::Snippets, "cs"),
             (multi_launcher::settings::PluginMembershipTarget::ClipboardModify, "cm"),
             (multi_launcher::settings::PluginMembershipTarget::MultiManager, "mm"),
+            (multi_launcher::settings::PluginMembershipTarget::MouseGestures, "mg edit"),
         ] {
             let canonical = HashSet::from([plugin.id().to_owned()]);
             let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
             let search = |enabled: &HashSet<String>| {
                 super::super::search_providers::search_routed(providers.plugins(), query, Some(enabled), None)
             };
-            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()));
-            assert!(!search(&pending).iter().any(|(id, _)| id == plugin.id()));
-            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()));
+            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()), "missing provider {} for {query}", plugin.id());
+            assert!(!search(&pending).iter().any(|(id, _)| id == plugin.id()), "pending provider {} for {query}", plugin.id());
+            assert!(search(&canonical).iter().any(|(id, _)| id == plugin.id()), "missing provider {} for {query}", plugin.id());
         }
     }
 }

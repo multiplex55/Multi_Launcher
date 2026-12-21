@@ -449,3 +449,11 @@ P0.14 adds checked MultiManager membership with exact ID comparison, checked per
 P0.18 adds checked direct Execute for shortcuts, HTTP(S) URLs, documents and folders. Launch admission retains the current foreground and release authority, original arguments and existing checked launch owners. Authoring rejects unsupported shortcut arguments.
 
 Focused Nextest passed 538/538. Physical gesture, hotkey, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#multimanager-membership-and-direct-gesture-associations)
+
+## Mouse Gestures membership and Designer Timer/Stopwatch
+
+P0.14 checked Mouse Gestures membership uses an independent admission ticket to fence stale releases and watcher publication. The retained owner supports reversible off-thread reconciliation. Capture failures fence admission and an unavailable owner refuses membership changes. Native hook lifecycle and physical replay remain pending.
+
+G20 adds checked Timer cancel/remove with exact kind, generation and paused state under the owner lock. Stopwatch uses isolated stock rows and guarded distinct operations. Timer list/show cannot select the exact requested row in the existing workspace and remains unsupported. Native, visual, integration acceptance and formal gates remain pending.
+
+Focused Nextest db064b49-2039-4746-94fc-3f5b7d3837d8 passed 344 tests, with 11,366 skipped across three binaries. Build 53.09s, tests 24.062s, exit 0. Log gpui-gesture-membership-designer-timer-stopwatch-verification-final.log. Earlier compilation required a TimerKind test import and the atomic operation was updated to try_update. The unsupported bare mg test fixture was corrected to mg edit and independently reviewed.

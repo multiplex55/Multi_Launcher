@@ -224,3 +224,5 @@ ExecuteFirst supports Note backlinks and mentions through isolated stock project
 ExecuteFirst uses isolated strict scanning, exact ranked binding and checked dispatch. Clear retains the existing confirmation. Uncertain matching entries cannot establish an empty result. Creation, removal and alias changes remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
 
 P0.18 direct gesture Execute supports checked shortcut, HTTP(S), document and folder targets. Focused verification passed. Physical gesture replay remains pending.
+
+Designer Timer cancel/remove checks occurrence kind, generation and paused state under lock. Stopwatch uses isolated stock rows and guarded operations. Timer list/show exact row selection remains unsupported. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)

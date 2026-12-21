@@ -10,6 +10,9 @@ use multi_launcher::universal_actions::{ActionTarget, action_ids};
 enum Operation {
     Pause,
     Resume,
+    List,
+    Cancel,
+    Remove,
 }
 
 impl Operation {
@@ -21,6 +24,9 @@ impl Operation {
         match self {
             Self::Pause => "Pause",
             Self::Resume => "Resume",
+            Self::List => "Show",
+            Self::Cancel => "Cancel",
+            Self::Remove => "Remove",
         }
     }
 
@@ -28,6 +34,8 @@ impl Operation {
         match self {
             Self::Pause => TimerCommand::Pause(id),
             Self::Resume => TimerCommand::Resume(id),
+            Self::List => TimerCommand::TimerDialog,
+            Self::Cancel | Self::Remove => TimerCommand::Cancel(id),
         }
     }
 
@@ -35,6 +43,8 @@ impl Operation {
         let wire = match self {
             Self::Pause => "pause",
             Self::Resume => "resume",
+            Self::List => "show",
+            Self::Cancel | Self::Remove => "cancel",
         };
         Action {
             label: format!("{} {label}", self.verb()),
@@ -82,6 +92,12 @@ fn search_request(raw: &str) -> Option<(Operation, Option<u64>)> {
     let (query, _) = multi_launcher::common::query::split_action_filters(raw);
     let query = query.trim();
     let strip = multi_launcher::common::strip_prefix_ci;
+    if strip(query, "timer list").is_some() || strip(query, "alarm list").is_some() {
+        return Some((Operation::List, None));
+    }
+    for (prefix, operation) in [("timer cancel", Operation::Cancel), ("timer rm", Operation::Remove)] {
+        if strip(query, prefix).is_some() { return Some((operation, None)); }
+    }
     let (operation, tail) = if let Some(tail) = strip(query, "timer pause") {
         (Operation::Pause, tail)
     } else {
@@ -97,8 +113,10 @@ fn search_request(raw: &str) -> Option<(Operation, Option<u64>)> {
 }
 
 pub(super) fn requires_owner(query: &str) -> bool {
-    search_request(query).is_some()
+    search_request(query).is_some_and(|(operation, _)| matches!(operation, Operation::Pause | Operation::Resume))
 }
+
+pub(super) fn designer_requires_owner(query: &str) -> bool { search_request(query).is_some() }
 
 /// Identify the stock dialog/create queries without admitting TimerPlugin's
 /// other commands or its foreground session mutations.
@@ -111,6 +129,19 @@ fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
     let Some((operation, id)) = search_request(raw) else {
         return Vec::new();
     };
+    if matches!(operation, Operation::List | Operation::Cancel | Operation::Remove) {
+        return rows.iter().map(|row| {
+            let label = match operation {
+                Operation::List => format!("{} ({} left)", row.label, multi_launcher::plugins::timer::format_duration(row.remaining)),
+                Operation::Cancel => format!("Cancel {}", row.label),
+                Operation::Remove => format!("Remove {} ({} left)", row.label, multi_launcher::plugins::timer::format_duration(row.remaining)),
+                _ => unreachable!(),
+            };
+            let mut action = operation.action(row.id, &row.label);
+            action.label = label;
+            SearchRow { action, occurrence: Some(Occurrence::from(row)), operation, id: row.id }
+        }).collect();
+    }
     let eligible = |row: &&TimerRow| row.paused == operation.expected_paused();
     if let Some(id) = id {
         let occurrence = rows
@@ -187,7 +218,13 @@ pub(super) struct RadialProjection {
 impl RadialProjection {
     pub(super) fn capture(root: &RootWindow, query: &str) -> Option<(Arc<TimerSession>, String,
         Option<HashSet<String>>, Option<HashMap<String, Vec<String>>>)> {
-        if !requires_owner(query) || !enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+        if !requires_owner(query) { return None; }
+        Self::capture_designer(root, query)
+    }
+
+    pub(super) fn capture_designer(root: &RootWindow, query: &str) -> Option<(Arc<TimerSession>, String,
+        Option<HashSet<String>>, Option<HashMap<String, Vec<String>>>)> {
+        if !designer_requires_owner(query) || !enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
             || root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer") {
             return None;
         }
@@ -202,8 +239,11 @@ impl RadialProjection {
     }
 
     pub(super) fn current(&self) -> bool {
-        self.session.try_rows().is_some_and(|live|
-            routed_rows(&self.query, &live, self.plugins.as_ref(), self.caps.as_ref()) == self.rows)
+        self.session.try_rows().is_some_and(|live| {
+            let rows = routed_rows(&self.query, &live, self.plugins.as_ref(), self.caps.as_ref());
+            rows.len() == self.rows.len() && rows.iter().zip(&self.rows).all(|(a, b)|
+                a.occurrence == b.occurrence && a.operation == b.operation && a.action.action == b.action.action)
+        })
     }
 
     pub(super) fn root_current(&self, root: &RootWindow) -> bool {
@@ -227,13 +267,16 @@ impl RadialProjection {
 }
 
 impl SearchRow {
+    pub(super) fn is_show(&self) -> bool { self.operation == Operation::List }
+    pub(super) fn is_cancel(&self) -> bool { matches!(self.operation, Operation::Cancel | Operation::Remove) }
     pub(super) fn matches_binding(&self, binding: &FrozenBinding) -> bool {
         let FrozenBinding::Runtime { target: ActionTarget::Generic { action }, selected_action,
             action_id, identity: None } = binding else { return false; };
-        self.occurrence.is_some_and(|exact| exact.id == self.id && exact.paused == self.operation.expected_paused())
+        self.occurrence.is_some_and(|exact| exact.id == self.id && (matches!(self.operation, Operation::List | Operation::Cancel | Operation::Remove) || exact.paused == self.operation.expected_paused()))
             && action == &self.action && selected_action == &self.action && *action_id == action_ids::RESULT_EXECUTE
             && self.action.args.is_none() && self.action.desc == "Timer"
-            && multi_launcher::commands::parse_action(action).ok() == Some(Command::Timer(self.command()))
+            && (self.is_show() && action.action == format!("timer:show:{}", self.id)
+                || !self.is_show() && multi_launcher::commands::parse_action(action).ok() == Some(Command::Timer(self.command())))
     }
 }
 
@@ -270,7 +313,7 @@ impl Retry {
 
 impl RootWindow {
     fn project_timer_search_mutations(&self, query: &str) -> Projection {
-        if search_request(query).is_none()
+        if !requires_owner(query)
             || self
                 .plugin_membership_pending
                 .is_some_and(|plugin| plugin.id() == "timer")
@@ -517,6 +560,22 @@ mod tests {
         }
         assert!(!selected.matches_binding(&forged));
         assert!(routed_rows("timer pause 12", &[original], Some(&HashSet::new()), None).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn designer_list_and_cancel_bind_exact_occurrences() {
+        let timers = [row(12, 7, TimerKind::Countdown, false), row(13, 8, TimerKind::Alarm, true)];
+        for query in ["timer list", "alarm list", "timer cancel", "timer rm"] {
+            assert!(super::designer_requires_owner(query));
+            assert!(!super::requires_owner(query));
+            let rows = project(query, &timers);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].occurrence.unwrap().generation, 7);
+            assert_eq!(rows[1].occurrence.unwrap().kind, TimerKind::Alarm);
+            assert_ne!(rows[0].occurrence, project(query, &[row(12, 9, TimerKind::Countdown, false)])[0].occurrence);
+        }
+        assert!(project("timer list", &[]).is_empty());
+        assert!(routed_rows("timer cancel", &timers, Some(&HashSet::new()), None).is_empty());
     }
 
     #[::core::prelude::v1::test]

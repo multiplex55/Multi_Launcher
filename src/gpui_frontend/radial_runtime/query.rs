@@ -329,6 +329,31 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn freeze_designer_stopwatch_first(&self, query: &str,
+        projection: &super::super::stopwatch_search::DesignerProjection,
+    ) -> Result<(super::super::stopwatch_search::SearchRow, LauncherSearchResult), String> {
+        if !projection.root_current(self, query) { return Err("Stopwatch source changed.".into()); }
+        let effective = super::super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if let Some(owner) = pending_owner(query, self.enabled_plugins.as_ref(), effective.as_deref(), self.enabled_capabilities.as_ref(), self.mkmacro_search_enabled()) {
+            return Err(format!("{owner} requires its launcher owner receipt"));
+        }
+        let projected = project_terminal_rows(self.search_catalog.providers.plugins(), query, effective.as_deref(), self.enabled_capabilities.as_ref(), self.plugin_membership_pending.map(|plugin| plugin.id()), |plugin, effective_query| {
+            if plugin.name() == "stopwatch" { return Ok(projection.rows()); }
+            self.search_catalog.providers.retained_projection(plugin, effective_query)
+        })?;
+        let empty = projected.rows.is_empty();
+        let mut rows = Vec::new();
+        for (provider, action) in projected.rows {
+            if provider == "stopwatch" || publication_allowed(self, query, &provider, &action)? { rows.push((provider, action)); }
+        }
+        let row = self.search_catalog.compose_with_note_projection(query, rows, empty, projected.history.as_ref(), None)
+            .into_iter().next().ok_or("No executable first launcher result is available")?;
+        if projected.history.as_ref().is_some_and(|history| !history.is_current()) || !projection.root_current(self, query) {
+            return Err("Stopwatch source changed.".into());
+        }
+        let selected = projection.select(&row).ok_or("The first result is not a checked Stopwatch target")?;
+        Ok((selected, row))
+    }
     pub(in crate::gpui_frontend) fn freeze_designer_tempfile_first(
         &self, query: &str, projection: &super::super::tempfile_search::RadialProjection,
     ) -> Result<(FrozenBinding, LauncherSearchResult, Command), String> {

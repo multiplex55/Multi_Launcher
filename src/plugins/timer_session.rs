@@ -433,6 +433,18 @@ impl TimerSession {
         current: impl Fn() -> bool,
         claim: impl Fn() -> bool,
     ) -> Result<bool, String> {
+        self.cancel_matching_if(id, generation, None, current, claim)
+    }
+
+    pub fn cancel_typed_if(&self, id: u64, generation: u64, kind: TimerKind, paused: bool,
+        current: impl Fn() -> bool, claim: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        self.cancel_matching_if(id, generation, Some((kind == TimerKind::Alarm, paused)), current, claim)
+    }
+
+    fn cancel_matching_if(&self, id: u64, generation: u64, expected: Option<(bool, bool)>,
+        current: impl Fn() -> bool, claim: impl Fn() -> bool,
+    ) -> Result<bool, String> {
         let Ok(mut owned) = self.owned.lock() else {
             return Err("Timer session unavailable".into());
         };
@@ -442,7 +454,12 @@ impl TimerSession {
         if !owned.contains(&id) {
             return Ok(false);
         }
-        if !timer::cancel_session_entry_if(&self.alarm_path, id, generation, current, claim)
+        let changed = if expected.is_some() {
+            timer::cancel_session_entry_matching_if(&self.alarm_path, id, generation, expected, current, claim)
+        } else {
+            timer::cancel_session_entry_if(&self.alarm_path, id, generation, current, claim)
+        };
+        if !changed
             .map_err(|error| error.to_string())?
         {
             return Ok(false);
@@ -705,6 +722,7 @@ mod tests {
 
     #[test]
     fn dashboard_timer_cancel_checks_occurrence_and_effect_before_mutation() {
+        use super::TimerKind;
         let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
@@ -715,8 +733,12 @@ mod tests {
         assert!(!session.cancel_if(id, row.generation + 1, || true, || panic!("stale row claimed")).unwrap());
         assert!(session.cancel_if(id, row.generation, || false, || panic!("revoked row claimed")).is_err());
         assert!(session.cancel_if(id, row.generation, || true, || false).is_err());
+        assert!(!session.cancel_typed_if(id, row.generation, TimerKind::Alarm, false,
+            || true, || panic!("wrong kind claimed")).unwrap());
+        assert!(!session.cancel_typed_if(id, row.generation, TimerKind::Countdown, true,
+            || true, || panic!("wrong pause state claimed")).unwrap());
         assert_eq!(session.rows().into_iter().find(|current| current.id == id).unwrap().generation, row.generation);
-        assert!(session.cancel_if(id, row.generation, || true, || true).unwrap());
+        assert!(session.cancel_typed_if(id, row.generation, TimerKind::Countdown, false, || true, || true).unwrap());
         assert!(!session.cancel_if(id, row.generation, || true, || panic!("missing row claimed")).unwrap());
         session.shutdown().unwrap();
     }

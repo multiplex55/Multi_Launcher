@@ -75,3 +75,5 @@ P0.18 indexed Gesture Query+Execute passed focused tests. The first row uses cur
 P0.18 checked Gesture Query+Execute now covers saved shortcuts, HTTP(S) URLs, documents and folders. Focused verification passed. Physical gesture acceptance remains pending. [Verification](VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
 
 P0.14 MultiManager membership and P0.18 direct gesture shortcut, URL, document and folder execution passed focused verification. Physical gesture and hotkey replay remain open. [Verification](VALIDATION_LOG.md#multimanager-membership-and-direct-gesture-associations)
+
+Focused P0.14 Mouse Gestures membership and G20 Designer Timer cancel/remove and Stopwatch operations passed 344/344. Native hook lifecycle, physical replay and Timer row selection remain pending. [Verification](VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)

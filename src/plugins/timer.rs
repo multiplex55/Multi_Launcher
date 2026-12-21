@@ -1239,7 +1239,7 @@ pub(crate) fn fire_session_timer_for_test(id: u64, generation: u64) {
 
 fn notify(_msg: &str) {}
 
-fn format_duration(dur: Duration) -> String {
+pub fn format_duration(dur: Duration) -> String {
     let secs = dur.as_secs();
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -1452,9 +1452,17 @@ pub(crate) fn cancel_session_entry_if(
     current: impl Fn() -> bool,
     claim: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
+    cancel_session_entry_matching_if(path, id, generation, None, current, claim)
+}
+
+pub(crate) fn cancel_session_entry_matching_if(
+    path: &str, id: u64, generation: u64, expected: Option<(bool, bool)>,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool,
+) -> anyhow::Result<bool> {
     let _completion = TIMER_COMPLETION_LOCK.lock().map_err(|_| anyhow::anyhow!("timer completion unavailable"))?;
     let mut timers = ACTIVE_TIMERS.lock().map_err(|_| anyhow::anyhow!("timer state unavailable"))?;
-    let Some(entry) = timers.get(&id).filter(|entry| entry.generation == generation) else { return Ok(false); };
+    let Some(entry) = timers.get(&id).filter(|entry| entry.generation == generation
+        && expected.is_none_or(|(alarm, paused)| entry.persist == alarm && entry.paused == paused)) else { return Ok(false); };
     if entry.persist {
         save_session_alarms_if(path, &timers, None, Some(id), current, claim)?;
     } else {

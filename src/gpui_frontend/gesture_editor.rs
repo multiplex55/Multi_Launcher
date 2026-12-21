@@ -2198,7 +2198,13 @@ fn floating_frame(
 }
 
 impl RootWindow {
+    pub(super) fn gesture_membership_enabled(&self) -> bool {
+        self.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::MouseGestures)
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("mouse_gestures"))
+    }
+
     pub(super) fn dashboard_gesture_add_available(&self, cx: &App) -> bool {
+        if !self.gesture_membership_enabled() { return false; }
         if self.restart_admission.is_fenced() || self.gesture_owner.is_none() || !self.gesture_retiring.is_empty() {
             return false;
         }
@@ -2229,7 +2235,7 @@ impl RootWindow {
     }
 
     pub(super) fn open_gesture_editor(&mut self, bind: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() { return; }
+        if self.restart_admission.is_fenced() || !self.gesture_membership_enabled() { return; }
         if let Some(view) = &self.gesture_editor {
             let state = view.read(cx);
             if state.rehosting { return; }

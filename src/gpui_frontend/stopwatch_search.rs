@@ -3,7 +3,7 @@
 //! The stopwatch plugin remains the source of query syntax and action labels.
 //! This adapter adds the live watch identity needed to reject stale Search rows.
 
-use super::{LauncherResultOrigin, RootWindow, current_foreground_identity, search_providers};
+use super::{LauncherResultOrigin, LauncherSearchResult, RootWindow, current_foreground_identity, search_providers};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, Context, Window};
 use multi_launcher::{
@@ -92,6 +92,50 @@ impl SearchRow {
             && self.watch == other.watch
             && self.action.action == other.action.action
             && self.action.args == other.action.args
+    }
+}
+
+/// Isolated Designer snapshot. Elapsed labels may advance while identities stay current.
+pub(super) struct DesignerProjection {
+    query: String,
+    watches: Vec<WatchIdentity>,
+    rows: Vec<SearchRow>,
+    plugins: Option<HashSet<String>>,
+    caps: Option<HashMap<String, Vec<String>>>,
+}
+
+impl DesignerProjection {
+    pub(super) fn applies(query: &str) -> bool { request(query).is_some() }
+
+    pub(super) fn capture(root: &RootWindow, query: &str) -> Result<Self, String> {
+        if !Self::applies(query) || !enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            || root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "stopwatch") {
+            return Err("Stopwatch search is unavailable.".into());
+        }
+        let watches = current_watches().ok_or("Stopwatch source is busy.")?;
+        let rows = routed_stock_rows(query, &root.search_catalog.providers.stopwatch, &watches,
+            root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref());
+        let projection = Self { query: query.into(), watches, rows, plugins: root.enabled_plugins.clone(), caps: root.enabled_capabilities.clone() };
+        if !projection.current() { return Err("Stopwatch source changed.".into()); }
+        Ok(projection)
+    }
+
+    pub(super) fn current(&self) -> bool {
+        current_watches().is_some_and(|watches| watches == self.watches)
+    }
+
+    pub(super) fn root_current(&self, root: &RootWindow, query: &str) -> bool {
+        self.query == query && self.plugins == root.enabled_plugins && self.caps == root.enabled_capabilities
+            && !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "stopwatch") && self.current()
+    }
+
+    pub(super) fn rows(&self) -> Vec<Action> { self.rows.iter().map(|row| row.action.clone()).collect() }
+
+    pub(super) fn select(&self, row: &LauncherSearchResult) -> Option<SearchRow> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "stopwatch") { return None; }
+        let mut matches = self.rows.iter().filter(|entry| entry.action == row.action);
+        let first = matches.next()?.clone();
+        matches.next().is_none().then_some(first)
     }
 }
 

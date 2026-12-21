@@ -100,3 +100,5 @@ Backlinks and mentions use isolated stock projections. Durable mention validatio
 ## Temporary Files
 
 Checked ExecuteFirst binds the exact projected file and preserves Clear confirmation. Strict scanning rejects uncertain matching entries. Creation, removal and alias changes remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
+
+Designer Timer cancel/remove and Stopwatch operations now use checked occurrence authority. Timer list/show exact row selection remains unsupported. Native acceptance is pending. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)

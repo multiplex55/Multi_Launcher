@@ -5822,3 +5822,11 @@ Saved association execution checks the exact first result, canonical disk action
 Run `80e203fd-25c7-48e2-8d8a-16e48b4ef320` exited 0 with 538 passed and 11170 skipped across three binaries. Build took 19m53s and tests 33.366s. Log `gpui-multimanager-membership-direct-gesture-verification.log`, VERIFY_EXIT 0.
 
 Reviews cleared the membership fixture and the direct gesture conversion fixture. Native physical gesture and hotkey replay, visual evidence and formal acceptance remain pending.
+
+### Mouse Gestures membership and Designer Timer/Stopwatch
+
+P0.14 checked Mouse Gestures membership uses an independent admission ticket to fence stale releases and watcher publication. The retained owner supports reversible off-thread reconciliation. Capture failures fence admission and an unavailable owner refuses membership changes. Native hook lifecycle and physical replay remain pending.
+
+G20 adds checked Timer cancel/remove with exact kind, generation and paused state under the owner lock. Stopwatch uses isolated stock rows and guarded distinct operations. Timer list/show cannot select the exact requested row in the existing workspace and remains unsupported. Native, visual, integration acceptance and formal gates remain pending.
+
+Focused Nextest db064b49-2039-4746-94fc-3f5b7d3837d8 passed 344 tests, with 11,366 skipped across three binaries. Build 53.09s, tests 24.062s, exit 0. Log gpui-gesture-membership-designer-timer-stopwatch-verification-final.log. Earlier compilation required a TimerKind test import and the atomic operation was updated to try_update. The unsupported bare mg test fixture was corrected to mg edit and independently reviewed.

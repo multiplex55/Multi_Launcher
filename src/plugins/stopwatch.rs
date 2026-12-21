@@ -49,6 +49,13 @@ pub fn checked_dashboard_stopwatch_action(
     paused: bool,
     action: DashboardStopwatchAction,
 ) -> StopwatchMutation {
+    checked_stopwatch_action_if(id, generation, paused, action, || true, || true)
+}
+
+pub fn checked_stopwatch_action_if(
+    id: u64, generation: u64, paused: bool, action: DashboardStopwatchAction,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool,
+) -> StopwatchMutation {
     let Ok(mut watches) = STOPWATCHES.lock() else {
         return StopwatchMutation::Missing;
     };
@@ -58,6 +65,12 @@ pub fn checked_dashboard_stopwatch_action(
     if watch.generation != generation || watch.paused != paused {
         return StopwatchMutation::Missing;
     }
+    let eligible = match action {
+        DashboardStopwatchAction::Pause => !paused,
+        DashboardStopwatchAction::Resume => paused,
+        DashboardStopwatchAction::Stop => true,
+    };
+    if !eligible || !current() || !claim() || !current() { return StopwatchMutation::Missing; }
     match action {
         DashboardStopwatchAction::Pause if !paused => {
             watch.elapsed += Instant::now().saturating_duration_since(watch.start);
@@ -75,6 +88,24 @@ pub fn checked_dashboard_stopwatch_action(
         _ => return StopwatchMutation::Missing,
     }
     StopwatchMutation::Updated
+}
+
+pub fn start_stopwatch_if(name: &str, current: impl Fn() -> bool, claim: impl Fn() -> bool) -> anyhow::Result<()> {
+    let mut watches = STOPWATCHES.lock().map_err(|_| anyhow::anyhow!("Stopwatch state unavailable"))?;
+    anyhow::ensure!(current() && claim() && current(), "Stopwatch request changed");
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let label = if name.is_empty() { format!("Stopwatch {id}") } else { name.to_owned() };
+    watches.insert(id, StopwatchEntry { id, label, start: Instant::now(), elapsed: Duration::ZERO, paused: false, generation: 0 });
+    Ok(())
+}
+
+/// Admit a Show action only while its displayed occurrence remains present.
+pub fn confirm_stopwatch_if(id: u64, generation: u64, paused: bool,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool,
+) -> bool {
+    let Ok(watches) = STOPWATCHES.lock() else { return false; };
+    watches.get(&id).is_some_and(|watch| watch.generation == generation && watch.paused == paused)
+        && current() && claim() && current()
 }
 
 fn precision() -> u32 {
@@ -526,6 +557,21 @@ impl Plugin for StopwatchPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_designer_actions_reject_stale_and_unclaimed_requests() {
+        let id = start_stopwatch_named(Some("checked Designer test".into()));
+        assert_eq!(checked_stopwatch_action_if(id, 0, false, DashboardStopwatchAction::Pause,
+            || true, || false), StopwatchMutation::Missing);
+        assert_eq!(stopwatch_paused(id), Some(false));
+        assert!(!confirm_stopwatch_if(id, 1, false, || true, || panic!("stale claim")));
+        assert!(confirm_stopwatch_if(id, 0, false, || true, || true));
+        assert_eq!(checked_stopwatch_action_if(id, 0, false, DashboardStopwatchAction::Pause,
+            || true, || true), StopwatchMutation::Updated);
+        assert!(!confirm_stopwatch_if(id, 0, false, || true, || panic!("stale claim")));
+        assert_eq!(checked_dashboard_stopwatch_action(id, 1, true, DashboardStopwatchAction::Stop), StopwatchMutation::Updated);
+        assert!(start_stopwatch_if("rejected", || true, || false).is_err());
+    }
 
     #[::core::prelude::v1::test]
     fn dashboard_actions_reject_stale_occurrences_and_states() {

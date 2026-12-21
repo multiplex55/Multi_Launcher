@@ -742,6 +742,11 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MouseGestures)
+            || (matches!(&origin, GestureOrigin::Search) && !self.gesture_membership_enabled())
+        {
+            return;
+        }
         let origin_current = match &origin {
             GestureOrigin::Search => {
                 self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)

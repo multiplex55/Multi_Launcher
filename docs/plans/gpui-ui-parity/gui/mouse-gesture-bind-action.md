@@ -55,3 +55,5 @@ Indexed application Query+Execute now uses the first actual result and current i
 Gesture Query+Execute also supports checked saved shortcuts, HTTP(S) URLs, documents and folders. The first ranked row is bound to the canonical disk action and current receipt before one-shot worker dispatch. Physical gesture acceptance remains pending. [Verification](../VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
 
 Direct Execute accepts checked shortcuts, HTTP(S) URLs, documents and folders with foreground and release authority. Unsupported shortcut arguments remain rejected. Physical gesture replay remains pending.
+
+Checked Mouse Gestures membership fences stale releases and watcher publication through an independent ticket. Reversible reconciliation retains the owner. Native lifecycle replay remains pending. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)

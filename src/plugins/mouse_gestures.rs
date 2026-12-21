@@ -383,7 +383,7 @@ impl MouseGestureRuntime {
     fn apply(&self) {
         let mut config = settings_to_config(&self.settings, self.plugin_enabled);
         if let Some(owner) = &self.gpui {
-            config.enabled &= owner.active.load(Ordering::Acquire) && owner.ready.load(Ordering::Acquire) && self.db.lock().ok().is_some_and(|db| gpui_binding_available(&db, config.dir_mode));
+            config.enabled &= owner.active.load(Ordering::Acquire) && owner.admission_ready() && self.db.lock().ok().is_some_and(|db| gpui_binding_available(&db, config.dir_mode));
         }
         let mut status = Err("Mouse Gestures service unavailable".to_owned());
         with_gesture_service(|svc| {
@@ -391,7 +391,7 @@ impl MouseGestureRuntime {
             svc.update_db(Some(self.db.clone()));
             status = svc.gesture_capture_status();
         });
-        if let Some(owner) = &self.gpui && owner.ready.load(Ordering::Acquire) { owner.set_status(status.err()); }
+        if let Some(owner) = &self.gpui && owner.admission_ready() { owner.set_status(status.err()); }
     }
 }
 
@@ -583,6 +583,7 @@ pub struct GpuiGestureOwner {
     latest_sequence: Arc<AtomicU64>,
     active: AtomicBool,
     ready: AtomicBool,
+    membership: AtomicU64,
     sender: std::sync::mpsc::SyncSender<GestureRelease>,
     receiver: Mutex<std::sync::mpsc::Receiver<GestureRelease>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -674,6 +675,49 @@ impl GpuiGestureOwner {
         });
         Ok((updated, result))
     }
+    fn admission_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.membership.load(Ordering::Acquire) & 1 != 0
+    }
+
+    /// Fence releases independently of database publication.
+    pub fn begin_membership_transition(&self) -> u64 {
+        let previous = self.membership.try_update(Ordering::AcqRel, Ordering::Acquire,
+            |current| Some((current & !1).wrapping_add(2))).unwrap_or_else(|current| current);
+        self.invalidate();
+        (previous & !1).wrapping_add(2)
+    }
+
+    /// Reconcile the retained service off the UI thread.
+    pub fn reconcile_membership(&self, ticket: u64, enabled: bool) {
+        let current = || self.active.load(Ordering::Acquire) && self.membership.load(Ordering::Acquire) == ticket;
+        let Ok(mut runtime) = self.checked_settings_runtime(&current) else { return; };
+        if runtime.plugin_enabled {
+            runtime.plugin_enabled = false;
+            runtime.bump_directory_revision();
+        }
+        let mut stopped = Err("Mouse Gestures service unavailable".to_owned());
+        with_gesture_service(|service| stopped = service.stop_gesture_checked());
+        if let Err(error) = stopped {
+            self.set_status(Some(error));
+            return;
+        }
+        if !enabled || !current() { return; }
+        if self.membership.compare_exchange(ticket, ticket | 1, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+        runtime.set_plugin_enabled(true);
+        let mut capture = Err("Mouse Gestures service unavailable".to_owned());
+        with_gesture_service(|service| {
+            service.reconcile_current();
+            capture = service.gesture_capture_status();
+        });
+        if let Err(error) = capture {
+            if self.membership.compare_exchange(ticket | 1, ticket, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                self.invalidate();
+                runtime.set_plugin_enabled(false);
+                self.set_status(Some(error));
+            }
+        }
+    }
+
     fn invalidate(&self) { self.generation.fetch_add(1, Ordering::AcqRel); }
     fn close_admission(&self) { self.ready.store(false, Ordering::Release); self.invalidate(); }
     fn open_admission(&self) { self.invalidate(); self.ready.store(true, Ordering::Release); }
@@ -690,12 +734,12 @@ impl GpuiGestureOwner {
         Some(status.0.clone())
     }
     pub fn is_current(&self, release: &GestureRelease) -> bool {
-        if !self.active.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != release.generation || self.latest_sequence.load(Ordering::Acquire) != release.sequence { return false; }
+        if !self.active.load(Ordering::Acquire) || !self.admission_ready() || self.generation.load(Ordering::Acquire) != release.generation || self.latest_sequence.load(Ordering::Acquire) != release.sequence { return false; }
         let Ok(db) = self.db.try_lock() else { return false; };
         if ambiguous_gesture(&db, &release.tokens, release.mode) { return false; }
         let Some((label, bindings)) = db.match_bindings_owned(&release.tokens, release.mode) else { return false; };
         let valid = bindings.get(release.index).is_some_and(|binding| gpui_binding_supported(binding) && binding.to_action(&label) == release.action);
-        valid && self.active.load(Ordering::Acquire) && self.ready.load(Ordering::Acquire) && self.generation.load(Ordering::Acquire) == release.generation && self.latest_sequence.load(Ordering::Acquire) == release.sequence
+        valid && self.active.load(Ordering::Acquire) && self.admission_ready() && self.generation.load(Ordering::Acquire) == release.generation && self.latest_sequence.load(Ordering::Acquire) == release.sequence
     }
     pub fn take(&self) -> Vec<GestureRelease> {
         let Ok(receiver) = self.receiver.lock() else { return Vec::new(); };
@@ -744,14 +788,14 @@ impl crate::mouse_gestures::service::GestureReleaseSink for GpuiGestureOwner {
         let Some(foreground) = foreground else { return Ignore; };
         let Some(sequence) = sequence else { return Ignore; };
         let Some(visibility_revision) = visibility_revision else { return Ignore; };
-        if !self.active.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != generation || self.latest_sequence.load(Ordering::Acquire) != sequence { return Ignore; }
+        if !self.active.load(Ordering::Acquire) || !self.admission_ready() || self.generation.load(Ordering::Acquire) != generation || self.latest_sequence.load(Ordering::Acquire) != sequence { return Ignore; }
         let Ok(db) = self.db.try_lock() else { return Ignore; };
         if ambiguous_gesture(&db, tokens, mode) {
-            return if self.active.load(Ordering::Acquire) && self.ready.load(Ordering::Acquire) && self.generation.load(Ordering::Acquire) == generation && self.latest_sequence.load(Ordering::Acquire) == sequence { PassThrough } else { Ignore };
+            return if self.active.load(Ordering::Acquire) && self.admission_ready() && self.generation.load(Ordering::Acquire) == generation && self.latest_sequence.load(Ordering::Acquire) == sequence { PassThrough } else { Ignore };
         }
         let Some((label, bindings)) = db.match_bindings_owned(tokens, mode) else { return Ignore; };
         let Some(binding) = bindings.get(index) else { return Ignore; };
-        if binding.to_action(&label) != action || self.generation.load(Ordering::Acquire) != generation || self.latest_sequence.load(Ordering::Acquire) != sequence || !self.active.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) { return Ignore; }
+        if binding.to_action(&label) != action || self.generation.load(Ordering::Acquire) != generation || self.latest_sequence.load(Ordering::Acquire) != sequence || !self.active.load(Ordering::Acquire) || !self.admission_ready() { return Ignore; }
         if !gpui_binding_supported(binding) { return PassThrough; }
         drop(db);
         let release = GestureRelease { generation, sequence, tokens: tokens.to_owned(), mode, index, action, foreground, visibility_revision };
@@ -801,7 +845,7 @@ pub fn start_gpui_gestures(settings: MouseGestureSettings, enabled: bool, root: 
     generation.fetch_add(1, Ordering::AcqRel);
     let latest_sequence = crate::mouse_gestures::service::gesture_stroke_sequence();
     latest_sequence.fetch_add(1, Ordering::AcqRel);
-    let owner = Arc::new(GpuiGestureOwner { db: runtime.db.clone(), generation, editor_revision: AtomicU64::new(0), latest_sequence, active: AtomicBool::new(true), ready: AtomicBool::new(startup_error.is_none()), sender, receiver: Mutex::new(receiver), wake, shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) });
+    let owner = Arc::new(GpuiGestureOwner { db: runtime.db.clone(), generation, editor_revision: AtomicU64::new(0), latest_sequence, active: AtomicBool::new(true), ready: AtomicBool::new(startup_error.is_none()), membership: AtomicU64::new(u64::from(enabled)), sender, receiver: Mutex::new(receiver), wake, shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) });
     runtime.settings = settings;
     runtime.plugin_enabled = enabled;
     runtime.gpui = Some(owner.clone());
@@ -1535,7 +1579,7 @@ mod persistence_tests {
         let query_execute = BindingEntry { label: "query and execute".into(), kind: BindingKind::SetQueryAndExecute, action: "  hash 東京  ".into(), args: None, enabled: true };
         database.gestures[0].bindings = vec![unsupported.clone(), query.clone(), toggle.clone(), query_execute.clone()];
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
-        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
+        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), membership: AtomicU64::new(1), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         let foreground = Some(crate::mouse_gestures::service::GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 });
         assert_eq!(owner.release(9, Some(0), foreground, Some(0), "L", DirMode::Four, 0, unsupported.to_action("left")), PassThrough);
         assert_eq!(owner.release(9, Some(0), foreground, Some(0), "L", DirMode::Four, 1, query.to_action("left")), Accepted);
@@ -1572,7 +1616,7 @@ mod persistence_tests {
             action: r"C:\Tools\app.exe".into(), args: Some(r#"--name "two words""#.into()), enabled: true };
         database.gestures[0].bindings = vec![binding.clone()];
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
-        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
+        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), membership: AtomicU64::new(1), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         let foreground = Some(crate::mouse_gestures::service::GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 });
         let action = binding.to_action("left");
         assert_eq!(owner.release(9, Some(0), foreground, Some(4), "L", DirMode::Four, 0, action.clone()), Accepted);
@@ -1595,8 +1639,19 @@ mod persistence_tests {
         sibling.tokens = "R".into();
         database.gestures.push(sibling);
         let (sender, receiver) = std::sync::mpsc::sync_channel(4);
-        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
+        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), membership: AtomicU64::new(1), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         let foreground = Some(crate::mouse_gestures::service::GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 });
+        let initial = owner.stroke_generation();
+        let ticket = owner.begin_membership_transition();
+        owner.close_admission();
+        owner.open_admission();
+        assert!(!owner.admission_ready(), "database publication must not restore membership");
+        assert_eq!(owner.release(owner.stroke_generation(), Some(0), foreground, Some(0), "L", DirMode::Four, 0, binding.to_action("left")), Ignore);
+        let renewed = owner.begin_membership_transition();
+        assert!(owner.membership.compare_exchange(ticket, ticket | 1, Ordering::AcqRel, Ordering::Acquire).is_err());
+        assert!(owner.membership.compare_exchange(renewed, renewed | 1, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        assert!(owner.admission_ready());
+        assert_ne!(owner.stroke_generation(), initial);
         let initial = owner.stroke_generation();
         assert_eq!(owner.release(initial, Some(0), foreground, Some(0), "L", DirMode::Four, 0, binding.to_action("left")), Accepted);
         let queued = owner.take().pop().unwrap();
@@ -1627,7 +1682,7 @@ mod persistence_tests {
         assert!(!gpui_binding_available(&database, DirMode::Four));
         assert!(gpui_binding_available(&database, DirMode::Eight));
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
-        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
+        let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), membership: AtomicU64::new(1), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         let foreground = Some(crate::mouse_gestures::service::GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 });
         owner.close_admission();
         let interim = owner.stroke_generation();
@@ -1667,7 +1722,7 @@ mod persistence_tests {
         let initial = db("initial");
         let shared = Arc::new(Mutex::new(initial.clone()));
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let owner = GpuiGestureOwner { db: shared.clone(), generation: Arc::new(AtomicU64::new(1)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
+        let owner = GpuiGestureOwner { db: shared.clone(), generation: Arc::new(AtomicU64::new(1)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), membership: AtomicU64::new(1), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         std::fs::write(&path, b"{broken").unwrap();
         assert!(reload_gpui_database(&path, &shared, &owner).is_err());
         assert!(!owner.ready.load(Ordering::Acquire));
