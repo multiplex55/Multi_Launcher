@@ -4,6 +4,8 @@ use multi_launcher::mkmacro::hotkeys::{MacroHotkeyAction, MacroHotkeyReceipt, Ma
 use multi_launcher::mkmacro::runtime::InvocationSource;
 use multi_launcher::active_window::ExternalKeyboardTarget;
 use std::{collections::BTreeMap, sync::{Mutex, OnceLock, mpsc::Sender}};
+#[cfg(windows)]
+pub(super) mod prompt;
 
 #[derive(Clone)]
 struct Edge {
@@ -12,6 +14,7 @@ struct Edge {
     generation: u64,
     target: Option<ExternalKeyboardTarget>,
     foreground: Option<ForegroundIdentity>,
+    origin: Option<ForegroundIdentity>,
 }
 
 #[derive(Default)]
@@ -92,7 +95,7 @@ impl Owner {
                 let target = native.and_then(|native|
                     ExternalKeyboardTarget::capture(native.hwnd, native.process_id, native.thread_id));
                 if let Ok(mut inbox) = inbox.lock() {
-                    inbox.enqueue(Edge { id, document: document.clone(), generation, target, foreground });
+                    inbox.enqueue(Edge { id, document: document.clone(), generation, target, foreground, origin: native });
                     drop(inbox);
                     let _ = wake.send(());
                 }
@@ -112,11 +115,9 @@ impl Owner {
         let service = self.service.lock().map_err(|_| "Macro hotkey owner is unavailable".to_owned())?.clone();
         let Some(service) = service else { return Ok(None); };
         let mut receipt = service.route_receipt()?;
-        // The checked GPUI runner currently accepts whole, parameter-free
-        // macros. Keep unsupported routes visible without claiming admission.
         let mut supported = self.supported.lock().map_err(|_| "Macro hotkey classification is unavailable".to_owned())?;
         if !supported.as_ref().is_some_and(|(document, _)| Arc::ptr_eq(document, &receipt.document)) {
-            let ids = receipt.document.macros.iter().filter(|item| item.signature.parameters.is_empty()).filter_map(|item|
+            let ids = receipt.document.macros.iter().filter_map(|item|
                 PreparedExplicitRun::required_kind(&receipt.document, item.id).ok().map(|kind| (item.id, kind))
             ).collect();
             *supported = Some((receipt.document.clone(), ids));
@@ -132,16 +133,20 @@ impl Owner {
         Ok(Some(receipt))
     }
 
-    fn current(&self, edge: &Edge) -> bool {
+    fn route_current(&self, edge: &Edge) -> bool {
         let service = self.service.lock().ok().and_then(|service| service.clone());
-        let valid = service.as_ref().and_then(|service| service.route_receipt().ok()).is_some_and(|receipt| {
+        service.as_ref().and_then(|service| service.route_receipt().ok()).is_some_and(|receipt| {
             receipt.generation == edge.generation && Arc::ptr_eq(&receipt.document, &edge.document)
                 && receipt.routes.iter().any(|route| route.action == MacroHotkeyAction::Playback(edge.id)
                     && route.state == MacroRouteState::Active)
-        });
-        if !valid { return false; }
+        })
+    }
+
+    fn current(&self, edge: &Edge) -> bool {
+        if !self.route_current(edge) { return false; }
         let Some(foreground) = edge.foreground else { return true; };
         if current_foreground_identity() != Some(foreground) { return false; }
+        let service = self.service.lock().ok().and_then(|service| service.clone());
         service.is_some_and(|service| service.matches_foreground_route(edge.id, foreground.hwnd))
             && current_foreground_identity() == Some(foreground)
     }
@@ -168,6 +173,14 @@ fn receipt_kind_is_unconditional(kind: Option<ExplicitRunKind>) -> bool {
     // A keyboard route needs a captured, writable native Edit target. The
     // directory has no such target and cannot acknowledge it as active.
     matches!(kind, Some(ExplicitRunKind::NoInput | ExplicitRunKind::Prompt | ExplicitRunKind::LauncherQuery))
+}
+
+fn needs_parameters(edge: &Edge) -> anyhow::Result<bool> {
+    let item = edge.document.macros.iter().find(|item| item.id == edge.id)
+        .ok_or_else(|| anyhow::anyhow!("The macro was removed."))?;
+    let prepared = multi_launcher::mkmacro::prepare_parameters(
+        &item.signature.parameters, &item.signature.outputs, &Default::default())?;
+    Ok(!prepared.missing.is_empty())
 }
 
 impl Services {
@@ -204,12 +217,20 @@ impl RootWindow {
         let playback = self.invocation.playback_installation().filter(|_| !self.invocation.playback_edit_blocked())
             .map(|(_, installation)| (installation.generation, installation.routes));
         let radial = self.radial_runtime.directory_document();
-        let key = format!("{enabled}|{:?}|{related:?}|{playback:?}|{:?}|{}", routes, radial.revision, self.settings_path);
+        let key = format!("{enabled}|{}|{:?}|{related:?}|{playback:?}|{:?}|{}",
+            self.restart_admission.is_fenced(), routes, radial.revision, self.settings_path);
+        if self.mkmacro_playback.hotkey_prompt.as_ref().is_some_and(|host|
+            !enabled || self.restart_admission.is_fenced() || !host.current_route(&lifetime.hotkeys))
+            && let Some(host) = self.mkmacro_playback.hotkey_prompt.take()
+        { host.retire(cx); }
         let Ok(mut previous) = lifetime.hotkeys.reconcile_key.lock() else { return; };
         if previous.as_ref() == Some(&key) { return; }
         *previous = Some(key.clone());
         let epoch = lifetime.hotkeys.reconcile_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         drop(previous);
+        if let Some(host) = self.mkmacro_playback.hotkey_prompt.take() {
+            host.retire(cx);
+        }
         // Retire the previous reservation set before preparing a replacement.
         if let Err(error) = lifetime.uninstall_hotkeys() {
             lifetime.hotkeys.forget_failed_reconcile(epoch);
@@ -295,21 +316,58 @@ impl RootWindow {
             || self.mkmacro_playback.active_id().is_some()
             || recorder_blocks_playback(&lifetime)
         { return; }
+        #[cfg(windows)]
+        match needs_parameters(&edge) {
+            Ok(true) => {
+                if self.mkmacro_playback.hotkey_prompt.is_some() { return; }
+                let broker = multi_launcher::mkmacro::invocation_prompt::production_invocation_prompt_broker();
+                let lease = match broker.reserve_checked() {
+                    Ok(lease) => lease,
+                    Err(error) => { self.launcher_search_error = Some(error.to_string()); return; }
+                };
+                match prompt::Host::open(edge, flight, lease, cx) {
+                    Ok(host) => self.mkmacro_playback.hotkey_prompt = Some(host),
+                    Err(error) => self.launcher_search_error = Some(error),
+                }
+                return;
+            }
+            Err(error) => { self.launcher_search_error = Some(error.to_string()); return; }
+            Ok(false) => {}
+        }
+        self.start_hotkey_edge(edge, flight, None, None, cx);
+    }
+
+    fn start_hotkey_edge(&mut self, edge: Edge, flight: Flight,
+        values: Option<multi_launcher::mkmacro::MkInvocationValues>,
+        lease: Option<multi_launcher::mkmacro::invocation_prompt::CheckedPromptLease>, cx: &mut Context<Self>) {
+        let lifetime = self.mkmacro_playback.lifetime.clone();
+        if !lifetime.hotkeys.current(&edge) || self.restart_admission.is_fenced()
+            || self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro"))
+            || self.plugin_membership_pending.is_some() || self.plugin_membership_uncertain
+            || self.mkmacro_playback.active_id().is_some() || recorder_blocks_playback(&lifetime)
+        { return; }
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(pair) = lifetime.get().cloned() else { return; };
+        let lease = lease.map(Arc::new);
         cx.spawn(async move |root, cx| {
             let _flight = flight;
             let (edge, prepared) = cx.background_executor().spawn(async move {
                 let prepared = (|| -> anyhow::Result<PreparedExplicitRun> {
                     let baseline = pair.store().authoring_baseline()?;
                     anyhow::ensure!(Arc::ptr_eq(baseline.document(), &edge.document), "The macro document changed.");
-                    Ok(PreparedExplicitRun::compile(&baseline, edge.id)?)
+                    Ok(match values {
+                        Some(values) => PreparedExplicitRun::compile_with_arguments(&baseline, edge.id,
+                            false, &multi_launcher::mkmacro::MkInvocationSubset::Whole, values)?,
+                        None => PreparedExplicitRun::compile(&baseline, edge.id)?,
+                    })
                 })();
                 (edge, prepared)
             }).await;
             let _ = root.update(cx, |root, cx| {
                 if !lifetime.hotkeys.current(&edge) || root.restart_admission.is_fenced()
                     || root.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro"))
+                    || root.plugin_membership_pending.is_some() || root.plugin_membership_uncertain
+                    || lease.as_ref().is_some_and(|lease| !lease.is_current())
                     || recorder_blocks_playback(&lifetime)
                 { return; }
                 let result = prepared.and_then(|prepared| -> anyhow::Result<u64> {
@@ -322,10 +380,14 @@ impl RootWindow {
                     let admission = root.restart_admission.clone();
                     let claim_lifetime = lifetime.clone();
                     let claim_edge = edge.clone();
+                    let claim_lease = lease.clone();
                     let run = pair.playback().start_explicit_with_source(prepared, target,
-                        move || !admission.is_fenced() && claim_lifetime.hotkeys.claim_current(&claim_edge), InvocationSource::Hotkey)?;
+                        move || !admission.is_fenced()
+                            && claim_lease.as_ref().is_none_or(|lease| lease.is_current())
+                            && claim_lifetime.hotkeys.claim_current(&claim_edge), InvocationSource::Hotkey)?;
                     let id = run.id();
                     root.mkmacro_playback.active = Some(run);
+                    root.mkmacro_playback.hotkey_prompt_lease = lease;
                     root.mkmacro_playback.named_run = None;
                     root.mkmacro_playback.status = Some("Macro running.".into());
                     Ok(id)
@@ -352,7 +414,7 @@ mod tests {
 
     fn edge(id: u64) -> Edge {
         Edge { id, document: Arc::new(MkMacroDocument::default()), generation: 1,
-            target: None, foreground: None }
+            target: None, foreground: None, origin: None }
     }
 
     #[::core::prelude::v1::test]

@@ -42,6 +42,24 @@ pub struct InvocationPromptBroker {
     state: Mutex<State>,
 }
 
+/// Exclusive pre-run input ownership for frontends that dispatch through a checked run.
+/// The lease remains held until the frontend acknowledges the run or cancels it.
+pub struct CheckedPromptLease {
+    broker: Arc<InvocationPromptBroker>,
+    token: u64,
+}
+
+impl CheckedPromptLease {
+    pub fn is_current(&self) -> bool {
+        self.broker.state.lock().unwrap().occupied.as_ref()
+            .is_some_and(|slot| slot.token == self.token)
+    }
+}
+
+impl Drop for CheckedPromptLease {
+    fn drop(&mut self) { self.broker.cancel(self.token); }
+}
+
 /// Availability belongs to a GUI lifetime. Replacing a registration invalidates
 /// its requests; dropping an old guard cannot unregister its replacement.
 pub struct InvocationGuiRegistration {
@@ -106,6 +124,17 @@ impl Drop for InvocationGuiRegistration {
 }
 
 impl InvocationPromptBroker {
+    pub fn reserve_checked(self: &Arc<Self>) -> ExecResult<CheckedPromptLease> {
+        let mut state = self.state.lock().unwrap();
+        if state.occupied.is_some() {
+            return Err(prompt_error("Another macro parameter request is already open"));
+        }
+        state.next_id += 1;
+        let token = state.next_id;
+        state.occupied = Some(Occupied { token, queued: None, submitting: false });
+        Ok(CheckedPromptLease { broker: self.clone(), token })
+    }
+
     pub fn register_gui(self: &Arc<Self>, repaint: Repaint) -> InvocationGuiRegistration {
         let (id, previous) = {
             let mut state = self.state.lock().unwrap();
@@ -268,6 +297,20 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn checked_lease_excludes_other_requests_until_released() {
+        let broker = Arc::new(InvocationPromptBroker::default());
+        let lease = broker.reserve_checked().unwrap();
+        assert!(lease.is_current());
+        assert!(broker.reserve_checked().is_err());
+        assert!(broker.ensure_idle().is_err());
+        drop(lease);
+        let successor = broker.reserve_checked().unwrap();
+        assert!(successor.is_current());
+        drop(successor);
+        broker.ensure_idle().unwrap();
+    }
 
     fn fixture(
         default: Option<MkValue>,

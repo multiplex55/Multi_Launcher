@@ -5921,3 +5921,13 @@ Run f4d7da26-db1a-4f3e-8aba-9d67be67a4d8 passed 285/285, 11529 skipped. Build 10
 Radial replacement uses a fenced backup and normalized persisted source. Managed audition checks the exact preview stop receipt and releases resources to prevent delayed effects. Native preview Start/Update/Stop and embedded gallery transports exist. Legacy LivePreview mutates the production controller in egui and has no GPUI caller, so explicit rejection remains.
 
 Owned macro Run and Debug bind typed defaults and check exact render tokens and target. Outputs require nested Call Macro. Global broker and hotkey prompting remain open. Native, visual and formal acceptance remain pending.
+
+## Global macro prompt and gesture origin
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(invocation_prompt) | test(runtime_prompt) | test(mkmacro::playback) | test(mkmacro::hotkeys) | test(explicit_parameter_binding) | test(invocation_parameters) | test(mouse_gestures) | test(gesture_query)'`
+
+Run b6179614-367f-472f-be37-8001eb747490 passed 197/197, 11620 skipped. Build 1.51s, tests 11.550s, exit 0. Log gpui-global-macro-prompt-hidden-gesture-verification-lib-bin-only.log.
+
+The combined integration run required an E0502 focus clone correction. The next attempt failed with OS error 5 replacing target/fast-dev/multi_launcher.exe, held by PID 28184. Log gpui-global-macro-prompt-hidden-gesture-verification-borrow-fix.log. Twelve integration constructors were migrated and reviewed. Integration execution remains pending.
+
+The exclusive typed prompt checks foreground handback, route and target, surfaces errors and retires invalid origins. Owned run acknowledges completion. Top-level outputs remain unsupported. Gesture capture checks origin and visibility at press and release, with existing hidden-root dispatch. Physical release, native, visual and formal acceptance remain pending.

@@ -5,10 +5,10 @@ use multi_launcher::mkmacro::{
     MkPoint, MkValue, MkValueType,
 };
 
-struct Field {
-    parameter: MkMacroParameter,
-    input: Entity<InputState>,
-    y: Option<Entity<InputState>>,
+pub(super) struct Field {
+    pub(super) parameter: MkMacroParameter,
+    pub(super) input: Entity<InputState>,
+    pub(super) y: Option<Entity<InputState>>,
 }
 
 pub(super) struct Prompt {
@@ -26,7 +26,7 @@ fn current_token(current: Option<&Arc<()>>, expected: &Arc<()>) -> bool {
 }
 
 impl Field {
-    fn new(parameter: MkMacroParameter, window: &mut Window, cx: &mut Context<Manager>) -> Self {
+    pub(super) fn new(parameter: MkMacroParameter, window: &mut Window, cx: &mut App) -> Self {
         let (text, y) = match &parameter.default_value {
             Some(MkValue::String(value)) => (value.clone(), None),
             Some(MkValue::Number(value)) => (value.to_string(), None),
@@ -44,7 +44,7 @@ impl Field {
         Self { parameter, input, y }
     }
 
-    fn value(&self, cx: &App) -> Result<MkValue, String> {
+    pub(super) fn value(&self, cx: &App) -> Result<MkValue, String> {
         let read = |field: &Entity<InputState>| {
             let input = field.read(cx);
             if input.has_active_composition() {

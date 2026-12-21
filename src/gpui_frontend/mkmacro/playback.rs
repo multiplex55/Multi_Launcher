@@ -267,6 +267,9 @@ pub(in crate::gpui_frontend) fn shutdown(lifetime: &Lifetime) -> Result<(), Stri
 pub(in crate::gpui_frontend) struct Owner {
     pub(in crate::gpui_frontend) lifetime: Lifetime,
     active: Option<ExplicitRun>,
+    #[cfg(windows)]
+    hotkey_prompt: Option<hotkeys::prompt::Host>,
+    hotkey_prompt_lease: Option<Arc<multi_launcher::mkmacro::invocation_prompt::CheckedPromptLease>>,
     pub(super) named_run: Option<(u64, String)>,
     pub(super) search_mount: utility_mount::MountOwner,
     pub(super) launcher_mount: Option<utility_mount::MountReceipt>,
@@ -586,6 +589,9 @@ impl Owner {
         Self {
             lifetime,
             active: None,
+            #[cfg(windows)]
+            hotkey_prompt: None,
+            hotkey_prompt_lease: None,
             named_run: None,
             search_mount: Default::default(),
             launcher_mount: None,
@@ -688,6 +694,7 @@ impl Owner {
             Err(_) => "Macro completion could not be confirmed.".into(),
         });
         self.active = None;
+        self.hotkey_prompt_lease = None;
         self.launcher_mount = None;
         false
     }

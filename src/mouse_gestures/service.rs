@@ -106,6 +106,20 @@ fn gesture_root_ready() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GestureForeground { pub hwnd: usize, pub process_id: u32, pub thread_id: u32 }
 
+fn stroke_origin_current(
+    origin: (Option<GestureForeground>, Option<u64>),
+    release: (Option<GestureForeground>, Option<u64>),
+) -> bool {
+    origin.0.is_some() && origin.1.is_some() && origin == release
+}
+
+#[cfg(windows)]
+fn gesture_visibility_revision() -> Option<u64> {
+    GESTURE_VISIBILITY_ACTIVE.get().filter(|active| active.load(Ordering::Acquire))
+        .and_then(|active| GESTURE_VISIBILITY_REVISION.get().map(|revision| revision.load(Ordering::Acquire))
+            .filter(|_| active.load(Ordering::Acquire)))
+}
+
 #[cfg(windows)]
 fn gesture_foreground() -> Option<GestureForeground> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -180,7 +194,7 @@ impl WheelCycleGate {
 
 #[derive(Debug, Clone, Copy)]
 pub enum HookEvent {
-    RButtonDown(Option<u64>, Option<u64>),
+    RButtonDown(Option<u64>, Option<u64>, Option<GestureForeground>, Option<u64>),
     RButtonUp(Option<GestureForeground>, Option<u64>),
     CycleNext,
     CyclePrev,
@@ -1036,6 +1050,7 @@ fn worker_loop(
     let mut exact_binding_count: usize = 0;
     let mut stroke_generation = 0;
     let mut stroke_sequence = None;
+    let mut stroke_origin = (None, None);
 
     loop {
         #[cfg(windows)]
@@ -1057,7 +1072,8 @@ fn worker_loop(
         }
         match event_rx.recv_timeout(poll_interval) {
             Ok(event) => match event {
-                HookEvent::RButtonDown(physical_generation, physical_sequence) => {
+                HookEvent::RButtonDown(physical_generation, physical_sequence, foreground, revision) => {
+                    stroke_origin = (foreground, revision);
                     stroke_sequence = physical_sequence;
                     stroke_generation = release_sink.as_ref().map_or(0, |sink| {
                         let generation = sink.stroke_generation();
@@ -1091,6 +1107,11 @@ fn worker_loop(
                 }
 
                 HookEvent::RButtonUp(foreground, visibility_revision) => {
+                    let (foreground, visibility_revision) = if stroke_origin_current(stroke_origin, (foreground, visibility_revision)) {
+                        (foreground, visibility_revision)
+                    } else {
+                        (None, None)
+                    };
                     if active {
                         // Sample cursor pos once on release so we tokenize the final motion.
                         let cursor_pos = cursor_provider.cursor_position().unwrap_or(start_pos);
@@ -2319,6 +2340,17 @@ mod tests {
     }
 
     #[test]
+    fn gesture_release_requires_the_original_foreground_and_visibility_revision() {
+        let foreground = GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 };
+        let other = GestureForeground { hwnd: 4, ..foreground };
+        let origin = (Some(foreground), Some(7));
+        assert!(stroke_origin_current(origin, origin));
+        assert!(!stroke_origin_current(origin, (Some(other), Some(7))));
+        assert!(!stroke_origin_current(origin, (Some(foreground), Some(8))));
+        assert!(!stroke_origin_current((None, None), (None, None)));
+    }
+
+    #[test]
     fn right_button_release_follows_the_original_down_decision() {
         assert!(!route_right_button(true, true, false, false));
         assert!(!route_right_button(false, true, true, false));
@@ -2945,7 +2977,7 @@ impl MockHookHandle {
             if let Ok(guard) = self.state.sender.try_lock()
                 && let Some(sender) = guard.as_ref()
             {
-                let _ = sender.send(HookEvent::RButtonDown(None, None));
+                let _ = sender.send(HookEvent::RButtonDown(None, None, None, None));
             }
             true
         } else {
@@ -3208,12 +3240,11 @@ unsafe extern "system" fn mouse_hook_proc(
                     dispatch.set_tracking(false);
                     let generation = GESTURE_DATABASE_GENERATION.get().map(|generation| generation.load(Ordering::Acquire));
                     let sequence = GESTURE_STROKE_SEQUENCE.get().map(|sequence| sequence.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-                    captured_down = sender.send(HookEvent::RButtonDown(generation, sequence)).is_ok();
+                    captured_down = sender.send(HookEvent::RButtonDown(generation, sequence, gesture_foreground(), gesture_visibility_revision())).is_ok();
                     if captured_down { dispatch.captured_right_press.store(true, Ordering::Release); }
                 } else if msg == WM_RBUTTONUP {
                     dispatch.set_tracking(false);
-                    let revision = GESTURE_VISIBILITY_ACTIVE.get().filter(|active| active.load(Ordering::Acquire))
-                        .and_then(|active| GESTURE_VISIBILITY_REVISION.get().map(|revision| revision.load(Ordering::Acquire)).filter(|_| active.load(Ordering::Acquire)));
+                    let revision = gesture_visibility_revision();
                     let _ = sender.send(HookEvent::RButtonUp(gesture_foreground(), revision));
                 } else if msg == WM_MOUSEWHEEL {
                     // mouseData high word contains signed wheel delta (WHEEL_DELTA multiples).

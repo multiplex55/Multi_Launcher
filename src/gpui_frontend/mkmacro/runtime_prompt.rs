@@ -6,7 +6,7 @@ use utility_mount::{MountOwner, MountReceipt};
 const CLIENT: (f32, f32) = (420., 150.);
 const MINIMUM: (i32, i32) = (220, 110);
 
-fn prepare_native(native: NativeWindow) -> Result<(), String> {
+pub(super) fn prepare_native(native: NativeWindow) -> Result<(), String> {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{

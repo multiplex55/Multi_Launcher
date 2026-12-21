@@ -508,3 +508,7 @@ GPUI retains radial store and observer handoff, instance-owned macro playback an
 ## G20/G18 radial package and explicit macro parameters
 
 Radial package publication uses fenced replacement and managed audition. Explicit macro Run and Debug support typed parameter binding. Live preview transport for the legacy GPUI action and global macro prompting remain open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)
+
+## G18/G24 global macro prompt and gesture origin
+
+The checked macro broker owns typed prompts and verifies native foreground handback, route and target. Gesture capture records origin and visibility at press and release. Top-level outputs remain unsupported. Integration testing awaits stable executable unlock. Physical release, native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#global-macro-prompt-and-gesture-origin)
