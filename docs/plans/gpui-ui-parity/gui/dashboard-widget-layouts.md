@@ -11,3 +11,5 @@ Select `active_layout_is_selected_from_worker_snapshot`, `mutation_merges_extern
 Native and GPUI remain pending.
 
 Named Save/Load and dry run use checked reviewed snapshots. Remove, List and Edit remain pending. [Verification](../VALIDATION_LOG.md#task-manager-and-layout-save-load)
+
+List, Remove and Edit use checked snapshots and storage authority. [Verification](../VALIDATION_LOG.md#keys-search-and-layout-management)

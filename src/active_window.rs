@@ -8,6 +8,11 @@ pub struct ExternalForegroundWindow {
 }
 
 impl ExternalForegroundWindow {
+    /// Native identity recorded before the launcher acquired focus.
+    pub fn identity(&self) -> (usize, u32, u32) {
+        (self.hwnd as usize, self.process_id, self.thread_id)
+    }
+
     /// Compare the captured observation with a native window receipt.
     pub fn matches_identity(&self, hwnd: usize, process_id: u32, thread_id: u32) -> bool {
         self.hwnd as usize == hwnd && self.process_id == process_id && self.thread_id == thread_id

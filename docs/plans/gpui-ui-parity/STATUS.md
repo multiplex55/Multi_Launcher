@@ -576,3 +576,7 @@ Timestamp conversions and IP search use checked current provider results and one
 ## G05/G24 Task Manager and Layout Save/Load
 
 Task Manager uses checked stock launch. Layout named Save/Load and dry run use checked reviewed snapshots. Remove, List and Edit remain pending. Native launch, window placement, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#task-manager-and-layout-save-load)
+
+## G05/G24 Keys Search and Layout management
+
+Keys Search checks original foreground handback and input authority. Layout adds checked List, Remove and Edit. Native input, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#keys-search-and-layout-management)

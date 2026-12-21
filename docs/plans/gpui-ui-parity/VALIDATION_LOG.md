@@ -6091,3 +6091,13 @@ Run cc713616-e734-4a1d-9603-ce1f26a07f46 passed 82/82, 11845 skipped. Build 1m57
 Task Manager stock tm uses typed shell:taskmgr and the stock terminal route honoring WezTerm. Provider, native, source, restart, membership, focus and modal checks guard one effect, with intended external foreground handoff. Injected tests do not launch a process.
 
 Layout supports stock named Save/Load, flags and dry run with checked storage and restore, bounded worker and one-shot effect. Effective query receipts remain separate from raw history. Normal outcome, clearing, hiding and focus settlement are covered. Show remains unchanged. Remove, List and Edit remain pending. Native launch, window placement, visual and formal acceptance remain pending.
+
+## Keys Search and Layout management
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(keys_search) | test(actions::keys) | test(plugins::keys) | test(layout_preview) | test(layout_commands) | test(plugins::layout) | test(actions::layout) | test(external_launch)'`
+
+Run 30d9d195-26ed-499f-8d97-11b11dfc392e passed 87/87, 11847 skipped. Build 11m44s, tests 4.972s, exit 0. Log gpui-keys-layout-verification.log. Reviews cleared corrections.
+
+Keys and key preserve query hints and capture original HWND, PID, TID and birth before root reveal. Checked native handback, per-step and Unicode scalar authority precede atomic SendInput batches. Partial key-up balance, membership, focus, modal, restart and normal outcome are covered with fake input. A final focus-changing chord may prevent UI delivery. The shared worker captures effect history.
+
+Layout filtered List routes to Load with exact snapshots. Remove checks under the store lock and defaults to Cancel first when configured. Edit checks exact canonical bytes including invalid JSON and guards create_new and open. Tests use temporary storage and avoid native effects. Native, visual and formal acceptance remain pending.

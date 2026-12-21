@@ -573,7 +573,7 @@ fn capture_layout(name: &str, flags: &LayoutFlags) -> anyhow::Result<Layout> {
     })
 }
 
-/// Execute exactly the reviewed Save or Load. The caller supplies a revocable
+/// Execute exactly the reviewed Layout action. The caller supplies a revocable
 /// authority and a one-shot effect claim. Call only from a worker.
 pub fn layout_command_checked(
     receipt: &LayoutCommandReceipt,
@@ -581,6 +581,12 @@ pub fn layout_command_checked(
     claim: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
     match receipt.operation() {
+        LayoutOperation::Remove => {
+            let path = layouts_config_path();
+            remove_layout_checked_with(receipt, &path, || current() && layouts_config_path() == path, claim)
+        }
+        LayoutOperation::Edit => edit_layout_checked_with(receipt, layouts_config_path, current, claim,
+            |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard)),
         LayoutOperation::Save => save_layout_checked_with(
             receipt, layouts_config_path, &current, &claim, capture_layout,
         ),
@@ -601,6 +607,52 @@ pub fn layout_command_checked(
             })
         }
     }
+}
+
+fn remove_layout_checked_with(
+    receipt: &LayoutCommandReceipt, path: &Path, current: impl Fn() -> bool, claim: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    receipt.check_path(path)?;
+    let flags = parse_flags(receipt.flags());
+    if flags.dry_run {
+        receipt.check_store(&layouts_storage::load_layouts(path)?)?;
+        anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
+        return Ok(());
+    }
+    layouts_storage::update_layouts(path, |store| {
+        receipt.check_path(path)?;
+        receipt.check_store(store)?;
+        anyhow::ensure!(receipt.snapshot().is_some(), "Layout not found");
+        anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
+        Ok(layouts_storage::remove_layout(store, receipt.name()))
+    })?;
+    Ok(())
+}
+
+fn edit_layout_checked_with(
+    receipt: &LayoutCommandReceipt, config_path: impl Fn() -> PathBuf,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool,
+    open: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let path = config_path();
+    let exists = receipt.check_edit(&path)?;
+    anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
+    if !exists {
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        anyhow::ensure!(current() && config_path() == path, "Layout request was superseded");
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        file.write_all(layouts_storage::DEFAULT_LAYOUTS_TEMPLATE.as_bytes())?;
+        drop(file);
+    }
+    let valid = || current() && config_path() == path && if exists {
+        receipt.check_edit(&path).is_ok()
+    } else {
+        std::fs::read(&path).is_ok_and(|bytes| bytes == layouts_storage::DEFAULT_LAYOUTS_TEMPLATE.as_bytes())
+    };
+    open(&path, &valid).map_err(|error| if exists { error } else {
+        anyhow::anyhow!("Created {} but could not open it: {error}", path.display())
+    })
 }
 
 fn save_layout_checked_with(
@@ -721,6 +773,54 @@ mod checked_command_tests {
             assert!(CommandBus.complete_checked_layout_search_action(&receipt, &format!("{effective} !id:foo"),
                 &row.action, ActivationSource::Enter, prefs, Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn list_filters_load_rows_and_remove_rejects_changed_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        layouts_storage::update_layouts(&path, |store| {
+            layouts_storage::upsert_layout(store, layout("Work"));
+            layouts_storage::upsert_layout(store, layout("Home")); Ok(true)
+        }).unwrap();
+        let rows = load_layout_command_in("layout list wor", &path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action.action, "layout:load:Work");
+        assert_eq!(rows[0].command.as_ref().unwrap().operation(), LayoutOperation::Load);
+        let remove = receipt("layout rm Work", &path);
+        layouts_storage::update_layouts(&path, |store| {
+            store.layouts[0].notes = "changed".into(); Ok(true)
+        }).unwrap();
+        assert!(remove_layout_checked_with(&remove, &path, || true, || panic!("stale claim")).is_err());
+        let remove = receipt("layout rm Work", &path);
+        remove_layout_checked_with(&remove, &path, || true, || true).unwrap();
+        let store = layouts_storage::load_layouts(&path).unwrap();
+        assert!(layouts_storage::get_layout(&store, "Work").is_none());
+        assert!(layouts_storage::get_layout(&store, "Home").is_some());
+    }
+
+    #[test]
+    fn edit_creates_without_overwriting_and_reports_open_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let missing = receipt("layout edit", &path);
+        let calls = Cell::new(0);
+        let error = edit_layout_checked_with(&missing, || path.clone(), || true, || true, |_, guard| {
+            assert!(guard()); calls.set(calls.get()+1); anyhow::bail!("open failed")
+        }).unwrap_err();
+        assert!(error.to_string().contains("Created"));
+        assert_eq!(calls.get(), 1);
+        let original = std::fs::read(&path).unwrap();
+        assert!(edit_layout_checked_with(&missing, || path.clone(), || true, || panic!("stale claim"),
+            |_, _| panic!("stale open")).is_err());
+        let existing = receipt("layout edit", &path);
+        edit_layout_checked_with(&existing, || path.clone(), || true, || true, |_, guard| {
+            assert!(guard()); Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::write(&path, b"edited").unwrap();
+        assert!(edit_layout_checked_with(&existing, || path.clone(), || true, || panic!("stale claim"),
+            |_, _| panic!("stale open")).is_err());
     }
 }
 

@@ -66,6 +66,7 @@ mod theme_settings;
 mod media_search;
 mod timestamp_search;
 mod task_manager_search;
+mod keys_search;
 mod ip_search;
 mod settings_browser_tabs;
 mod settings_virtual_network;
@@ -2357,6 +2358,12 @@ fn provider_action_is_publishable(
         timestamp_search::is_current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "task_manager" {
         task_manager_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "keys" {
+        keys_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
+            || (action.action == "query:keys " && search_providers::search_routed(
+                [&multi_launcher::plugins::keys::KeysPlugin as &dyn multi_launcher::plugin::Plugin],
+                query, enabled_plugins, enabled_capabilities,
+            ).iter().any(|(name, row)| name == "keys" && row == action))
     } else if provider == "ip" {
         providers.ip.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "network" {
@@ -15037,6 +15044,14 @@ impl RootWindow {
             }
             return;
         }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "keys")
+            && matches!(parse_action(&result.action), Ok(Command::System(multi_launcher::commands::SystemCommand::Keys(_))))
+        {
+            if keys_search::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.start_keys_search(result.action, query, source, window, cx);
+            }
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "ip") {
             if let Some(authority) = self.search_catalog.providers.ip.authority(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 let text = authority.value().to_owned();
@@ -21901,6 +21916,7 @@ struct RootVisibility {
     retired: Arc<AtomicBool>,
     window_search_update: Arc<AtomicBool>,
     snippet_origin: Arc<Mutex<Option<(u64, multi_launcher::active_window::ExternalForegroundWindow)>>>,
+    keys_origin: Arc<Mutex<Option<(u64, keys_search::Target)>>>,
     mkmacro_keyboard_origin: Arc<Mutex<Option<MacroKeyboardReveal>>>,
     #[cfg(windows)]
     request_sender: Arc<Mutex<Option<Sender<()>>>>,
@@ -22592,6 +22608,7 @@ impl RootVisibility {
             retired: Arc::new(AtomicBool::new(false)),
             window_search_update: Arc::new(AtomicBool::new(false)),
             snippet_origin: Arc::new(Mutex::new(None)),
+            keys_origin: Arc::new(Mutex::new(None)),
             mkmacro_keyboard_origin: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             request_sender: Arc::new(Mutex::new(None)),
@@ -22946,6 +22963,9 @@ impl RootVisibility {
             self.visible.store(!visible, Ordering::Release);
             if !visible {
                 if let Ok(mut saved) = self.snippet_origin.lock() {
+                    if let Some((issued, _)) = saved.as_mut() { *issued = revision; }
+                }
+                if let Ok(mut saved) = self.keys_origin.lock() {
                     if let Some((issued, _)) = saved.as_mut() { *issued = revision; }
                 }
             }
@@ -23383,6 +23403,7 @@ pub(crate) fn run_foundation_window(
     let restart_failure_after_run = Rc::clone(&restart_failure);
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
+    let initial_keys_origin = initial_snippet_origin.as_ref().and_then(keys_search::Target::capture);
     let (activity_center, hash_session) = new_activity_hash_session();
     let transfer_jobs = Arc::new(Mutex::new(multi_launcher::file_transfer::TransferJobs::with_data_root(activity_center.clone(), app_data_root.clone())));
     let transfer_jobs_for_root = transfer_jobs.clone();
@@ -25037,6 +25058,11 @@ pub(crate) fn run_foundation_window(
                     initial_snippet_origin.map(|origin| (visibility.request_revision.load(Ordering::Acquire), origin))
                 } else { None };
             }
+            if let Ok(mut origin) = visibility.keys_origin.lock() {
+                *origin = if current_foreground_identity() == Some(native_window.identity) {
+                    initial_keys_origin.map(|origin| (visibility.request_revision.load(Ordering::Acquire), origin))
+                } else { None };
+            }
             root_view.update(cx, |root, cx| {
                 root.sync_playback_shortcut_scope();
                 root.start_clipboard_modify_catalog(cx);
@@ -25539,6 +25565,7 @@ pub(crate) fn run_foundation_window(
                     } else {
                         (None, None)
                     };
+                    let keys_origin = snippet_origin.as_ref().and_then(keys_search::Target::capture);
                     if !turn.current() || !visibility.is_current(revision, desired_visible) {
                         continue;
                     }
@@ -26449,6 +26476,7 @@ pub(crate) fn run_foundation_window(
                     }
                     if !desired_visible && visibility.is_current(revision, false) {
                         if let Ok(mut saved) = visibility.snippet_origin.lock() { *saved = None; }
+                        if let Ok(mut saved) = visibility.keys_origin.lock() { *saved = None; }
                     }
                     if !desired_visible {
                         if let Some((_, closed, _)) = close_hide {
@@ -26941,6 +26969,18 @@ pub(crate) fn run_foundation_window(
                             } else if root_activation_accepted {
                                 // Snippet admission also checks its native host and visibility revision.
                                 *saved = snippet_origin
+                                    .filter(|_| foreground == foreground_before_transition && return_target == foreground && show_request_is_current)
+                                    .map(|origin| (revision, origin));
+                            } else {
+                                *saved = None;
+                            }
+                        }
+                        if let Ok(mut saved) = visibility.keys_origin.lock() {
+                            if !turn.current() || turn.pending() || !visibility.is_current(revision, true) { continue; }
+                            if was_visible {
+                                if let Some((issued, _)) = saved.as_mut() { *issued = revision; }
+                            } else if root_activation_accepted {
+                                *saved = keys_origin
                                     .filter(|_| foreground == foreground_before_transition && return_target == foreground && show_request_is_current)
                                     .map(|origin| (revision, origin));
                             } else {

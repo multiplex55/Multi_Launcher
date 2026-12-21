@@ -34,7 +34,25 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
-    /// Settle the reviewed Layout Save or Load using the ordinary launcher policy.
+    /// Settle the exact stock Keys Search action after the guarded handoff.
+    pub fn complete_checked_keys_search_action(
+        &self, spec: &str, query: &str, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin;
+        let command = Command::System(super::SystemCommand::Keys(spec.to_owned()));
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || super::parse_action(action).ok() != Some(command.clone())
+            || !crate::plugins::keys::KeysPlugin.search(query).contains(action)
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Keys Search action"));
+        }
+        let invocation = CommandInvocation {
+            command, original_action: action.clone(), query_override: None, source,
+        };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
+    /// Settle the reviewed Layout command using the ordinary launcher policy.
     pub fn complete_checked_layout_search_action(
         &self,
         receipt: &crate::plugins::layout::LayoutCommandReceipt,
@@ -50,7 +68,9 @@ impl CommandBus {
         };
         let valid = matches!((&command, receipt.operation()),
             (Command::Layout(super::LayoutCommand::Save { .. }), LayoutOperation::Save) |
-            (Command::Layout(super::LayoutCommand::Load { .. }), LayoutOperation::Load));
+            (Command::Layout(super::LayoutCommand::Load { .. }), LayoutOperation::Load) |
+            (Command::Layout(super::LayoutCommand::Remove { .. }), LayoutOperation::Remove) |
+            (Command::Layout(super::LayoutCommand::Edit), LayoutOperation::Edit));
         if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
             || !receipt.matches(query, action) || !valid
         {

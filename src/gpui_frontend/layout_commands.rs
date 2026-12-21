@@ -26,7 +26,9 @@ impl Receipt {
                 if receipt.matches(query, &row.action) && matches!(
                     (receipt.operation(), &command),
                     (LayoutOperation::Save, LayoutCommand::Save { .. }) |
-                    (LayoutOperation::Load, LayoutCommand::Load { .. })
+                    (LayoutOperation::Load, LayoutCommand::Load { .. }) |
+                    (LayoutOperation::Remove, LayoutCommand::Remove { .. }) |
+                    (LayoutOperation::Edit, LayoutCommand::Edit)
                 ) => Some(Self::Command(receipt.clone())),
             _ => None,
         }
@@ -37,6 +39,10 @@ impl Receipt {
             Self::Preview(receipt) => receipt.matches(query, action),
             Self::Command(receipt) => receipt.matches(query, action),
         }
+    }
+
+    pub(super) fn removes_layout(&self) -> bool {
+        matches!(self, Self::Command(receipt) if receipt.operation() == LayoutOperation::Remove)
     }
 
     pub(super) fn execute(&self, current: impl Fn() -> bool, claim: impl Fn() -> bool,

@@ -311,6 +311,14 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_layout_action(generation, index, source, origin, query, action, false, window, cx);
+    }
+
+    fn activate_layout_action(
+        &mut self, generation: u64, index: usize, source: ActivationSource,
+        origin: LauncherResultActivationOrigin, query: String, action: Action, confirmed: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         let Some(focus) = window.focused(cx) else {
             return;
         };
@@ -332,10 +340,8 @@ impl RootWindow {
         let Some(row) = owner.row(&query, &action) else {
             return;
         };
-        let Some(permit) = self.restart_admission.admit() else {
-            return;
-        };
         let Some(receipt) = layout_commands::Receipt::from_row(row, &scope.effective) else {
+            let Some(permit) = self.restart_admission.admit() else { return; };
             if let Ok(InstalledSearchInvocation {
                 route: InstalledSearchRoute::QuerySet(outcome),
                 ..
@@ -349,6 +355,11 @@ impl RootWindow {
             }
             return;
         };
+        if receipt.removes_layout() && self.require_confirm_destructive && !confirmed {
+            self.review_layout_remove(generation, index, source, origin, query, action, window, cx);
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(native) = scope.native else {
             return;
         };
@@ -400,6 +411,65 @@ impl RootWindow {
             _focus_guard: Subscription::join(blur, activation),
         });
         self.search_catalog.providers.layout.lifetime.wake.notify();
+    }
+
+    fn review_layout_remove(&mut self, generation: u64, index: usize, source: ActivationSource,
+        origin: LauncherResultActivationOrigin, query: String, action: Action,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let root = cx.entity().downgrade();
+        let cancel_focus = cx.focus_handle();
+        let owner = cx.focus_handle();
+        let first = std::cell::Cell::new(true);
+        let live = Arc::new(AtomicBool::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) { cancel_focus.focus(window, cx); }
+            let valid = root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                live.load(Ordering::Acquire) && !root.restart_admission.is_fenced()
+                    && root.search_catalog.providers.layout.query.as_ref().is_some_and(|q| root.layout_request_current(q, cx))
+                    && same_published(&root.launcher_results, generation, index, &query, &action)
+            });
+            let cancel_live = live.clone();
+            let confirm_live = live.clone();
+            let escape_live = live.clone();
+            let accept = root.clone();
+            let selected_query = query.clone();
+            let selected_action = action.clone();
+            let key_owner = owner.clone();
+            dialog.title("Remove layout?").keyboard(false).close_button(false).overlay_closable(false)
+                .child(div().flex().flex_col().gap_2().track_focus(&owner)
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if !key_owner.contains_focused(window, cx) || event.keystroke.modifiers != Modifiers::default() { return; }
+                        if event.keystroke.key == "escape" || event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            window.prevent_default(); cx.stop_propagation();
+                            if event.keystroke.key == "escape" && !event.is_held && escape_live.swap(false, Ordering::AcqRel) {
+                                window.close_dialog(cx);
+                            }
+                        }
+                    })
+                    .child(Label::new(format!("{}?", action.label)))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("layout-remove-cancel").label("Cancel").track_focus(&cancel_focus)
+                            .on_click(move |_, window, cx| {
+                                if cancel_live.swap(false, Ordering::AcqRel) { window.close_dialog(cx); }
+                            }))
+                        .child(Button::new("layout-remove-confirm").label("Remove").danger().disabled(!valid)
+                            .on_click(move |_, window, cx| {
+                                let _ = accept.update(cx, |root, cx| {
+                                    let current = !root.restart_admission.is_fenced() && window.is_window_active()
+                                        && root.search_catalog.providers.layout.query.as_ref().is_some_and(|q| root.layout_request_current(q, cx))
+                                        && same_published(&root.launcher_results, generation, index, &selected_query, &selected_action);
+                                    if !current || !confirm_live.swap(false, Ordering::AcqRel) { return; }
+                                    window.close_dialog(cx);
+                                    let weak = cx.entity().downgrade();
+                                    let query = selected_query.clone(); let action = selected_action.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |root, cx| root.activate_layout_action(
+                                            generation, index, source, origin, query, action, true, window, cx));
+                                    });
+                                });
+                            }))))
+        });
     }
 
     fn layout_entry_current(
@@ -818,8 +888,8 @@ mod tests {
         for invalid in [
             "layout save",
             "layout load --no-launch",
-            "layout rm Work",
-            "layout edit",
+            "layout rm",
+            "layout edit extra",
             "layout show Work --dry-run",
             "layout show Work --only",
         ] {

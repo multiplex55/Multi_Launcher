@@ -253,6 +253,8 @@ pub struct LayoutPreviewRow {
 pub enum LayoutOperation {
     Save,
     Load,
+    Remove,
+    Edit,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +267,7 @@ pub struct LayoutCommandReceipt {
     flags: Option<String>,
     operation: LayoutOperation,
     snapshot: Option<Layout>,
+    edit_bytes: Option<Vec<u8>>,
 }
 
 impl LayoutCommandReceipt {
@@ -289,6 +292,26 @@ impl LayoutCommandReceipt {
         anyhow::ensure!(get_layout(store, &self.name) == self.snapshot.as_ref(), "The saved layout changed. Search again.");
         Ok(())
     }
+
+    pub(crate) fn check_edit(&self, path: &Path) -> anyhow::Result<bool> {
+        self.check_path(path)?;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(bytes == self.edit_bytes, "The layouts configuration changed. Search again.");
+        Ok(bytes.is_some())
+    }
+}
+
+fn layout_subquery(query: &str, verb: &str) -> Option<String> {
+    if query.contains(['|', '\r', '\n', '\0']) { return None; }
+    let tail = crate::common::strip_prefix_ci(query.trim(), "layout")?;
+    if !tail.starts_with(char::is_whitespace) { return None; }
+    let rest = crate::common::strip_prefix_ci(tail.trim_start(), verb)?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) { return None; }
+    Some(rest.trim().to_owned())
 }
 
 fn command_query(query: &str) -> Option<(LayoutOperation, String, LayoutFlags)> {
@@ -298,6 +321,8 @@ fn command_query(query: &str) -> Option<(LayoutOperation, String, LayoutFlags)> 
     let tail = tail.trim_start();
     let (operation, rest) = if let Some(rest) = crate::common::strip_prefix_ci(tail, "save") {
         (LayoutOperation::Save, rest)
+    } else if let Some(rest) = crate::common::strip_prefix_ci(tail, "rm") {
+        (LayoutOperation::Remove, rest)
     } else {
         (LayoutOperation::Load, crate::common::strip_prefix_ci(tail, "load")?)
     };
@@ -307,16 +332,50 @@ fn command_query(query: &str) -> Option<(LayoutOperation, String, LayoutFlags)> 
     Some((operation, name, flags))
 }
 
-pub fn is_layout_command_query(query: &str) -> bool { command_query(query).is_some() }
+pub fn is_layout_command_query(query: &str) -> bool {
+    command_query(query).is_some() || layout_subquery(query, "list").is_some()
+        || layout_subquery(query, "edit").is_some_and(|rest| rest.is_empty())
+}
 
 /// Construct a reviewed stock action from the exact effective query on a worker.
 pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<LayoutPreviewRow>> {
+    if let Some(filter) = layout_subquery(query, "list") {
+        let store = load_layouts(path)?;
+        let filter = filter.to_lowercase();
+        let mut rows = Vec::new();
+        for layout in store.layouts.iter().filter(|layout| layout.name.to_lowercase().contains(&filter)) {
+            if layout.name.contains(['|', '\r', '\n', '\0']) { continue; }
+            let action = Action { label: format!("Load layout {}", layout.name), desc: "Layout".into(),
+                action: format!("layout:load:{}", layout.name), args: None };
+            let receipt = LayoutCommandReceipt { query: query.into(), row: action.clone(), path: path.into(),
+                resolved: Some(std::fs::canonicalize(path)?), name: layout.name.clone(), flags: None,
+                operation: LayoutOperation::Load, snapshot: Some(layout.clone()), edit_bytes: None };
+            rows.push(LayoutPreviewRow { action, receipt: None, command: Some(receipt) });
+        }
+        return Ok(rows);
+    }
+    if layout_subquery(query, "edit").is_some_and(|rest| rest.is_empty()) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let label = if bytes.is_some() { "Edit" } else { "Create" };
+        let action = Action { label: format!("{label} layouts.json ({})", path.display()),
+            desc: "Layout config".into(), action: "layout:edit".into(), args: None };
+        let receipt = LayoutCommandReceipt { query: query.into(), row: action.clone(), path: path.into(),
+            resolved: if bytes.is_some() { Some(std::fs::canonicalize(path)?) } else { None },
+            name: String::new(), flags: None, operation: LayoutOperation::Edit, snapshot: None, edit_bytes: bytes };
+        return Ok(vec![LayoutPreviewRow { action, receipt: None, command: Some(receipt) }]);
+    }
     let Some((operation, name, flags)) = command_query(query) else { return Ok(Vec::new()); };
     let store = load_layouts(path)?;
     let snapshot = get_layout(&store, &name).cloned();
-    if operation == LayoutOperation::Load && snapshot.is_none() { return Ok(Vec::new()); }
-    let verb = match operation { LayoutOperation::Save => "save", LayoutOperation::Load => "load" };
-    let label = match operation { LayoutOperation::Save => "Save", LayoutOperation::Load => "Load" };
+    if operation != LayoutOperation::Save && snapshot.is_none() { return Ok(Vec::new()); }
+    let (verb, label) = match operation {
+        LayoutOperation::Save => ("save", "Save"), LayoutOperation::Load => ("load", "Load"),
+        LayoutOperation::Remove => ("rm", "Remove"), LayoutOperation::Edit => unreachable!(),
+    };
     let action = Action {
         label: format!("{label} layout {name}"),
         desc: "Layout".into(),
@@ -326,7 +385,7 @@ pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
     let receipt = LayoutCommandReceipt {
         query: query.to_owned(), row: action.clone(), path: path.to_owned(),
         resolved: if path.exists() { Some(std::fs::canonicalize(path)?) } else { None },
-        name, flags: (!flags.is_empty()).then(|| flags.serialize()), operation, snapshot,
+        name, flags: (!flags.is_empty()).then(|| flags.serialize()), operation, snapshot, edit_bytes: None,
     };
     Ok(vec![LayoutPreviewRow { action, receipt: None, command: Some(receipt) }])
 }

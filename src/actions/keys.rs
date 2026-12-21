@@ -34,6 +34,109 @@ pub fn send(spec: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Send a reviewed specification while its destination remains authorized.
+/// The ordinary `send` path retains its existing behavior.
+pub fn send_checked(spec: &str, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        checked_steps(spec, &current, |step| match step {
+            CheckedStep::Chord(chord) => send_checked_chord(chord, &current),
+            CheckedStep::Text(text) => send_checked_text(text, &current),
+        }).context("send checked keys")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (spec, current);
+        anyhow::bail!("keys action is only supported on Windows");
+    }
+}
+
+#[cfg(any(windows, test))]
+enum CheckedStep<'a> {
+    Chord(&'a str),
+    Text(&'a str),
+}
+
+#[cfg(any(windows, test))]
+fn checked_steps(
+    spec: &str, current: impl Fn() -> bool,
+    mut dispatch: impl FnMut(CheckedStep<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let spec = spec.trim();
+    anyhow::ensure!(!spec.is_empty(), "empty key spec");
+    for step in spec.split(',').map(str::trim).filter(|step| !step.is_empty()) {
+        if let Some(text) = strip_prefix_ci(step, "text:").or_else(|| strip_prefix_ci(step, "type:")) {
+            let text = text.trim();
+            for (offset, ch) in text.char_indices() {
+                anyhow::ensure!(current(), "The Keys target changed.");
+                dispatch(CheckedStep::Text(&text[offset..offset + ch.len_utf8()]))?;
+            }
+        } else {
+            anyhow::ensure!(current(), "The Keys target changed.");
+            dispatch(CheckedStep::Chord(step))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn checked_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT {
+            wVk: vk, wScan: scan, dwFlags: flags, time: 0,
+            dwExtraInfo: crate::hotkey::launcher_invocation::MULTI_LAUNCHER_INJECT_TAG,
+        } },
+    }
+}
+
+#[cfg(windows)]
+fn send_checked_chord(chord: &str, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    let keys = chord.split('+').map(str::trim).filter(|part| !part.is_empty())
+        .map(parse_vk).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut inputs = Vec::with_capacity(keys.len() * 2);
+    for &key in &keys { inputs.push(checked_input(key, 0, KEYBD_EVENT_FLAGS(0))); }
+    for &key in keys.iter().rev() { inputs.push(checked_input(key, 0, KEYEVENTF_KEYUP)); }
+    send_checked_batch(&inputs, current, |sent| {
+        keys.iter().take(sent.min(keys.len())).take(keys.len().saturating_sub(sent.saturating_sub(keys.len())))
+            .rev().map(|&key| checked_input(key, 0, KEYEVENTF_KEYUP)).collect()
+    })
+}
+
+#[cfg(windows)]
+fn send_checked_text(text: &str, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    let mut inputs = Vec::new();
+    let units: Vec<_> = text.encode_utf16().collect();
+    for &unit in &units {
+        inputs.push(checked_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+        inputs.push(checked_input(VIRTUAL_KEY(0), unit, KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0)));
+    }
+    send_checked_batch(&inputs, current, |sent| {
+        if sent % 2 == 1 {
+            let unit = units[sent / 2];
+            vec![checked_input(VIRTUAL_KEY(0), unit, KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0))]
+        } else { Vec::new() }
+    })
+}
+
+#[cfg(windows)]
+fn send_checked_batch(inputs: &[INPUT], current: impl Fn() -> bool, release: impl FnOnce(usize) -> Vec<INPUT>) -> anyhow::Result<()> {
+    if inputs.is_empty() { return Ok(()); }
+    // A single SendInput call keeps a chord or Unicode scalar together in the
+    // input stream. Release any keys accepted before a partial submission.
+    anyhow::ensure!(current(), "The Keys target changed.");
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent != inputs.len() {
+        let releases = release(sent);
+        if !releases.is_empty() {
+            let released = unsafe { SendInput(&releases, std::mem::size_of::<INPUT>() as i32) } as usize;
+            anyhow::ensure!(released == releases.len(), "SendInput partially submitted keys and key release failed");
+        }
+        anyhow::bail!("SendInput submitted {sent} of {} inputs", inputs.len());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn send_windows(spec: &str) -> anyhow::Result<()> {
     for step in spec.split(',') {
@@ -238,11 +341,8 @@ fn parse_vk(token: &str) -> anyhow::Result<VIRTUAL_KEY> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    if s.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -250,4 +350,36 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn checked_steps_stop_after_foreground_changes() {
+        let current = Cell::new(true);
+        let calls = RefCell::new(Vec::new());
+        let result = checked_steps("Alt+Tab, text:hello, Enter", || current.get(), |step| {
+            if let CheckedStep::Chord(chord) = step { calls.borrow_mut().push(chord.to_owned()); }
+            current.set(false);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["Alt+Tab"]);
+    }
+
+    #[test]
+    fn checked_text_rechecks_each_unicode_scalar() {
+        let current = Cell::new(true);
+        let calls = RefCell::new(Vec::new());
+        let result = checked_steps("type:你好🦀", || current.get(), |step| {
+            if let CheckedStep::Text(text) = step { calls.borrow_mut().push(text.to_owned()); }
+            current.set(false);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["你"]);
+    }
 }

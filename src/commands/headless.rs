@@ -915,6 +915,16 @@ fn execute_timer(command: TimerCommand, original: &Action) -> anyhow::Result<()>
     }
 }
 
+/// Execute the same Keys operation used by the ordinary system command path.
+pub fn execute_keys(spec: &str) -> anyhow::Result<()> {
+    crate::actions::keys::send(spec)
+}
+
+/// Execute Keys while the caller's destination and authority remain current.
+pub fn execute_keys_checked(spec: &str, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    crate::actions::keys::send_checked(spec, current)
+}
+
 fn execute_system(command: SystemCommand, original: &Action) -> anyhow::Result<()> {
     use crate::actions::system;
     match command {
@@ -936,7 +946,7 @@ fn execute_system(command: SystemCommand, original: &Action) -> anyhow::Result<(
         SystemCommand::MuteActive => effect(system::mute_active_window),
         SystemCommand::ToggleMute => effect(system::toggle_system_mute),
         SystemCommand::PowerPlan(guid) => system::set_power_plan(&guid),
-        SystemCommand::Keys(spec) => crate::actions::keys::send(&spec),
+        SystemCommand::Keys(spec) => execute_keys(&spec),
         SystemCommand::BrightnessDialog
         | SystemCommand::VolumeDialog
         | SystemCommand::CpuList(_)
