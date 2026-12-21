@@ -329,6 +329,30 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn freeze_designer_missing_first(
+        &self, query: &str, projection: &super::super::missing_search::RadialProjection,
+    ) -> Result<(FrozenBinding, LauncherSearchResult, usize), String> {
+        if !projection.query_current(self, query) { return Err("Missing source changed".into()); }
+        let (selection, row) = self.freeze_radial_projected_first(
+            query, None, None, None, None, None, None, Some(projection), None,
+        )?;
+        let index = projection.select(&row).ok_or("The first result is not a checked Missing target")?;
+        if !matches!(&selection.binding, FrozenBinding::Runtime {
+            target: ActionTarget::Generic { action }, selected_action, action_id, identity: None
+        } if action == &row.action && selected_action == &row.action && *action_id == action_ids::RESULT_EXECUTE)
+            || !projection.root_matches(self, &row.action, index) {
+            return Err("The first Missing target changed".into());
+        }
+        Ok((selection.binding, row, index))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_missing_empty(
+        &self, query: &str, projection: &super::super::missing_search::RadialProjection,
+    ) -> bool {
+        projection.query_current(self, query) && projection.completed_clean()
+            && terminal_provider_rows(self, query, None, None, None, None, None, None, Some(projection), None)
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
     pub(in crate::gpui_frontend) fn freeze_designer_relationship_first(
         &self, query: &str, projection: &super::super::search_providers::NoteRelationshipProjection,
     ) -> Result<(FrozenBinding, LauncherSearchResult, Command), String> {

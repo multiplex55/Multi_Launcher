@@ -1,5 +1,14 @@
 # Validation log
 
+## Designer Missing and Dashboard Volume
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(missing_search) | test(action_sheet) | test(master_volume) | test(volume_data) | test(volume_host) | test(dashboard::volume) | test(dashboard_editor) | test(dashboard::checked_editor)'`
+
+Run `fb927c60-16e6-410b-8a30-ac8f8def1a5b` exited 0 with 412/412 passed across three binaries and 11277 skipped. Build took 13m26s and tests 29.329s. Log `gpui-radial-missing-dashboard-volume-verification.log`, VERIFY_EXIT 0.
+
+Reviews cleared checked Missing repair admission and clean-empty fallback, relative master level basis validation, and balanced COM initialization with strict process reads. Process writes, mute-active and slider interaction remain pending. Native, visual and formal acceptance remain pending.
+
+
 ## Designer Todo and Dashboard System Status
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(todo_links) | test(todo_view) | test(todo_list) | test(dashboard::system_snapshot) | test(system_status) | test(dashboard_editor) | test(dashboard::checked_editor)'`

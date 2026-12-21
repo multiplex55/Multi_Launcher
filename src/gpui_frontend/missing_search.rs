@@ -52,6 +52,8 @@ fn unique_custom_index(projection: &MissingProjection, actions: &[Action], actio
     unique_custom_row(&projection.rows, actions, action)
 }
 
+fn clean_status(status: &MissingStatus) -> bool { *status == MissingStatus::NoIssues }
+
 fn unique_custom_row(rows: &[multi_launcher::plugins::missing::MissingRow], actions: &[Action], action: &Action) -> Option<usize> {
     let mut matches = rows.iter().filter(|row| row.action == *action);
     let row = matches.next()?;
@@ -179,8 +181,21 @@ impl RadialProjection {
         self.frontend.is_current(&self.projection, &self.actions)
     }
 
+    pub(super) fn completed_clean(&self) -> bool {
+        clean_status(&self.projection.status) && self.current()
+    }
+
+    pub(super) fn query_current(&self, root: &RootWindow, query: &str) -> bool {
+        self.query == query && query_is_missing(query)
+            && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && root.plugin_membership_pending.is_none_or(|p| p.id() != "missing")
+            && self.revision == root.search_catalog.canonical_revision
+            && self.actions.as_ref() == root.search_catalog.canonical_saved.as_ref() && self.current()
+    }
+
     pub(super) fn select(&self, row: &LauncherSearchResult) -> Option<usize> {
         if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "missing")
+            || !matches!(self.projection.status, MissingStatus::Ready | MissingStatus::Uncertain)
             || !self.current() { return None; }
         unique_custom_index(&self.projection, &self.actions, &row.action)
     }
@@ -230,6 +245,14 @@ mod tests {
     use multi_launcher::plugins::missing::MissingRow;
 
     #[::core::prelude::v1::test]
+    fn designer_empty_requires_completed_clean_scan() {
+        assert!(clean_status(&MissingStatus::NoIssues));
+        for status in [MissingStatus::Checking, MissingStatus::Unavailable, MissingStatus::Ready, MissingStatus::Uncertain] {
+            assert!(!clean_status(&status));
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn radial_missing_without_live_projection_rejects_dispatch() {
         let row = LauncherSearchResult {
             action: Action { label: "Missing".into(), desc: "App".into(), action: "gone.exe".into(), args: None },
@@ -251,6 +274,9 @@ mod tests {
         assert_eq!(unique_custom_row(&[custom.clone()], &[action.clone()], &action), Some(0));
         assert_eq!(unique_custom_row(&[diagnostic], &[action.clone()], &action), None);
         assert_eq!(unique_custom_row(&[custom.clone(), custom.clone()], &[action.clone()], &action), None);
+        let mut changed = action.clone();
+        changed.action = r"C:\fixture\different.exe".into();
+        assert_eq!(unique_custom_row(&[custom.clone()], &[changed], &action), None);
         assert_eq!(unique_custom_row(&[custom], &[action.clone(), action.clone()], &action), None);
     }
     #[::core::prelude::v1::test]

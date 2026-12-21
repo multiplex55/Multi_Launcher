@@ -1,5 +1,10 @@
 # Radial Designer
 
+## Missing Items ExecuteFirst
+
+The isolated scan binds the first supported stock-ranked custom row to checked repair admission. A completed clean scan permits empty fallback. Stale delivery preserves visibility rollback. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 ## Calculator ExecuteFirst
 
 Read-only asynchronous Calculator results retain stock ranking. Checked copy and history use shared handling once in both save modes, with valid empty fallback. Other asynchronous, contextual and destructive providers remain open. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-calculator-and-dashboard-browser-tabs)

@@ -1,5 +1,10 @@
 # G20 — Radial runtime and Radial Designer
 
+## Designer Missing query
+
+Designer binds the first stock-ranked unique custom Ready or Uncertain row to checked repair admission. Canonical source and receipt checks precede delivery, and rejected admission preserves visibility rollback. A completed clean scan alone permits empty fallback. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 ## Designer Todo checked commands
 
 ExecuteFirst supports Todo edit and exact Todo links through the shared read-only projection and checked navigation. Owner replacement, duplicate rows and unresolved links are rejected. Rejected navigation restores prior visibility. Existing Todo dialog and query fallback remain available. Mutating commands, fuzzy links and other providers remain open. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)

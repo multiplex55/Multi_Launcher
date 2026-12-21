@@ -25,6 +25,12 @@ impl MasterSnapshot {
     }
 
     /// Bind a single explicit Set to the endpoint that supplied this draft.
+    pub fn relative_request(&self, percent: u8) -> Result<MasterRequest, VolumeError> {
+        let mut request = self.request(percent)?;
+        request.expected_percent = Some(self.percent);
+        Ok(request)
+    }
+
     pub fn request(&self, percent: u8) -> Result<MasterRequest, VolumeError> {
         if percent > 100 {
             return Err(VolumeError::InvalidPercent);
@@ -32,6 +38,7 @@ impl MasterSnapshot {
         Ok(MasterRequest {
             endpoint: self.endpoint.clone(),
             percent,
+            expected_percent: None,
             claimed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -41,6 +48,7 @@ impl MasterSnapshot {
 pub struct MasterRequest {
     endpoint: EndpointId,
     percent: u8,
+    expected_percent: Option<u8>,
     claimed: Arc<AtomicBool>,
 }
 
@@ -62,6 +70,7 @@ pub enum VolumeError {
     InvalidPercent,
     Unavailable(String),
     EndpointChanged,
+    LevelChanged,
     Cancelled,
     AlreadyClaimed,
     WriteFailed(String),
@@ -77,6 +86,7 @@ impl fmt::Display for VolumeError {
             Self::EndpointChanged => {
                 f.write_str("The default playback device changed. Reload its volume.")
             }
+            Self::LevelChanged => f.write_str("The output level changed. Reload before adjusting it."),
             Self::Cancelled => f.write_str("The volume request was cancelled."),
             Self::AlreadyClaimed => f.write_str("This volume request was already handled."),
             Self::WriteFailed(reason) => write!(
@@ -158,6 +168,11 @@ fn set_with<E: Endpoint>(
         || endpoint.current_id().map_err(VolumeError::Unavailable)? != request.endpoint
     {
         return Err(VolumeError::EndpointChanged);
+    }
+    if let Some(expected) = request.expected_percent {
+        if read_snapshot(&endpoint)?.percent() != expected {
+            return Err(VolumeError::LevelChanged);
+        }
     }
     let scalar = f32::from(request.percent) / 100.0;
     if !claim() {
@@ -333,6 +348,22 @@ mod tests {
             readback: Ok(0.414),
             fail_write: false,
         }
+    }
+
+    #[test]
+    fn relative_master_request_rejects_changed_level_before_claim() {
+        let written = Cell::new(None);
+        let mut device = fake(&written);
+        let snapshot = read_snapshot(&device).unwrap();
+        let relative = snapshot.relative_request(42).unwrap();
+        device.readback = Ok(0.60);
+        assert_eq!(set_with(&relative, || panic!("stale level admitted"), || Ok(device)), Err(VolumeError::LevelChanged));
+        assert_eq!(written.get(), None);
+        let absolute = snapshot.request(42).unwrap();
+        let mut device = fake(&written);
+        device.readback = Ok(0.60);
+        assert!(set_with(&absolute, || true, || Ok(device)).is_ok());
+        assert_eq!(written.get(), Some(0.42));
     }
 
     #[test]

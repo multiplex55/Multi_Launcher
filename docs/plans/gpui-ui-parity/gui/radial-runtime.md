@@ -1,5 +1,10 @@
 # Radial Runtime
 
+## Missing Items shared admission
+
+Designer reuses the isolated projection and checked repair sheet admission with canonical source validation. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 ## R1 invocation ownership
 
 The persisted document supplies routes to one active invocation. Hook admission preserves passive playback and legacy polling uses the shared authoritative route. Controller wake, session, notice, feedback, Show/Close and failure fallback are connected. Startup uses a single validated document and sequence snapshot with disabled and invalid safeguards. Preparation is refused and retired until the R2 GPUI preparation, deferred and dispatch bridge is available. Full runtime presentation and native acceptance remain pending. [Receipts](../VALIDATION_LOG.md#radial-runtime-r1-and-mkmacro-visual-conditions)

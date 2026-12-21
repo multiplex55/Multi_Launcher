@@ -95,7 +95,7 @@ pub use system_status::{SystemStatusConfig, SystemStatusWidget};
 pub use tempfiles::{TempfilesConfig, TempfilesWidget};
 pub use todo::{TodoSort, TodoStatusFilter, TodoWidget, TodoWidgetConfig, todo_query_suggestions};
 pub use todo_focus::{TodoFocusConfig, TodoFocusStatusFilter, TodoFocusWidget, parse_todo_focus_tags};
-pub use volume::VolumeWidget;
+pub use volume::{ProcessVolumeObservation, VolumeConfig, VolumeWidget, read_process_volumes};
 pub use weather_site::{WeatherSiteConfig, WeatherSiteWidget};
 pub use window_list::WindowsWidget;
 pub use windows_overview::WindowsOverviewWidget;

@@ -1,5 +1,10 @@
 # Volume Widget
 
+## GPUI checkpoint
+
+Visible per-slot refresh and sparse settings are implemented. Master adjustments validate endpoint and observed level before admission. Process observations distinguish unavailable data and unknown mute state. Process writes, mute-active, slider interaction and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 G23 owns `dashboard-widget-volume`. The `VolumeWidget::settings_ui` callback owns this slot's configuration draft through the Dashboard Editor.
 
 | Criterion | Source-backed behavior |

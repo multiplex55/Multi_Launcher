@@ -1427,18 +1427,22 @@ impl DashboardDraft {
         use super::widgets::SystemStatusConfig;
         let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
             .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
-        anyhow::ensure!(slot.slot.widget == "system_status", "System Status slot changed");
+        anyhow::ensure!(matches!(slot.slot.widget.as_str(), "system_status" | "volume"), "System refresh slot changed");
+        let volume = slot.slot.widget == "volume";
+        anyhow::ensure!(!volume || matches!(property, SystemStatusProperty::Materialize | SystemStatusProperty::Interval(_) | SystemStatusProperty::Mode(_) | SystemStatusProperty::Throttle(_) | SystemStatusProperty::ManualOnly(_) | SystemStatusProperty::Reset), "Unsupported Volume property");
         let mut raw = match slot.raw.get("settings", 6) {
             None => RawObject::new(),
             Some(value) if value.get().trim() == "null" => RawObject::new(),
             Some(value) => unique_object(value.get().as_bytes())?,
         };
         if !matches!(property, SystemStatusProperty::Reset) {
-            let _: SystemStatusConfig = if slot.slot.settings.is_null() {
-                SystemStatusConfig::default()
-            } else {
-                serde_json::from_value(slot.slot.settings.clone())?
-            };
+            if !slot.slot.settings.is_null() {
+                if volume {
+                    let _: super::widgets::VolumeConfig = serde_json::from_value(slot.slot.settings.clone())?;
+                } else {
+                    let _: SystemStatusConfig = serde_json::from_value(slot.slot.settings.clone())?;
+                }
+            }
         }
         let change = match property {
             SystemStatusProperty::Materialize => None,
@@ -1465,7 +1469,7 @@ impl DashboardDraft {
                 for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs",
                     "manual_refresh_only", "show_cpu", "show_memory", "show_disk", "show_network",
                     "show_volume", "show_brightness"] {
-                    raw.remove(key);
+                    if !volume || !key.starts_with("show_") { raw.remove(key); }
                 }
                 None
             }
@@ -3091,6 +3095,26 @@ mod tests {
         assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
         assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
         draft.save(|| true).unwrap();
+    }
+
+    #[test]
+    fn volume_sparse_refresh_preserves_unknown_fields() {
+        use super::SystemStatusProperty as Prop;
+        use crate::dashboard::widgets::{RefreshMode, VolumeConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"widget":"volume","row":0,"col":0,"settings":{"show_cpu":"opaque","custom":42}}]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_system_status_property(token, &expected, Prop::Cpu(false)).is_err());
+        assert!(draft.set_system_status_property(token, &expected, Prop::Mode(RefreshMode::Manual)).unwrap());
+        let expected = draft.slots()[0].slot.clone();
+        let config: VolumeConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(config.refresh_interval_secs, 5.0);
+        assert!(config.manual_refresh_only);
+        assert!(draft.set_system_status_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"show_cpu":"opaque","custom":42}));
     }
 
     #[test]

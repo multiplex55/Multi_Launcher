@@ -1,5 +1,10 @@
 # G23 — Dashboard, Calendar, Todo, timers, and activity surfaces
 
+## Dashboard Volume
+
+Volume adds sparse refresh settings, visible per-slot reads, checked master adjustments and read-only process observations. Relative adjustments validate the observed level. Process writes, mute-active and slider interaction remain pending. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 ## System Status widget
 
 System Status uses shared snapshots with per-slot refresh scheduling and typed sparse visibility settings for CPU, memory, disk, network, volume and brightness. Clipboard sampling survives visibility changes. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-todo-and-dashboard-system-status)

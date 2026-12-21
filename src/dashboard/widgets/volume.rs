@@ -5,7 +5,9 @@ use super::{
 };
 use crate::actions::Action;
 use crate::dashboard::dashboard::{DashboardContext, WidgetActivation};
-use crate::gui::volume_data::{ProcessVolume, get_process_volumes, get_system_volume};
+use crate::gui::volume_data::get_system_volume;
+use crate::gui::volume_data::{ProcessVolume, get_process_volumes};
+pub use crate::gui::volume_data::{ProcessVolumeObservation, read_process_volumes};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

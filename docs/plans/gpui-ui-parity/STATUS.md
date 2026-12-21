@@ -1,5 +1,12 @@
 # GPUI parity continuation status
 
+## Designer Missing and Dashboard Volume
+
+G20 Designer Missing uses the isolated completed scan, exact canonical custom row and checked repair admission. Only a proven clean empty scan permits fallback. G23 Volume adds checked master adjustments, read-only process observations and sparse refresh settings. Relative adjustments reject changed observed levels. COM initialization is balanced and unavailable reads remain distinct from empty sessions.
+
+Focused Nextest passed 412/412. Process writes, mute-active and slider interaction remain pending, along with native, visual and formal acceptance. Stable executable last observed as PID 28184. [G20](goals/G20-radial-interfaces.md) · [G23](goals/G23-dashboard-and-organizers.md) · [Verification](VALIDATION_LOG.md#designer-missing-and-dashboard-volume)
+
+
 ## Designer Note relationships and Dashboard Gesture Health
 
 G20 Designer Note backlinks and mentions use isolated stock projections, exact source binding and checked dispatch. Durable mention validation precedes reveal, and rejected delivery preserves stale visibility rollback. G23 Gesture Health uses the shared cache and bounded visible refresh. Embedded Add collects a cancellable name and checks mount, native window, visibility and successful snapshot through delivery. Existing and remembered popout Add remain pending.

@@ -64,14 +64,18 @@ impl Editor {
     fn system_status_properties(&self, disabled: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let token = self.selected?;
         let (slot, _) = self.slot_metadata(token)?;
-        if slot.widget != "system_status" { return None; }
-        let config = if slot.settings.is_null() { Ok(SystemStatusConfig::default()) }
+        let volume = slot.widget == "volume";
+        if !volume && slot.widget != "system_status" { return None; }
+        let config = if volume {
+            let volume = if slot.settings.is_null() { Ok(multi_launcher::dashboard::widgets::VolumeConfig::default()) } else { serde_json::from_value(slot.settings.clone()) };
+            volume.map(|config| { let config: multi_launcher::dashboard::widgets::VolumeConfig = config; SystemStatusConfig { refresh_interval_secs: config.refresh_interval_secs, refresh_mode: config.refresh_mode, refresh_throttle_secs: config.refresh_throttle_secs, manual_refresh_only: config.manual_refresh_only, ..Default::default() } })
+        } else if slot.settings.is_null() { Ok(SystemStatusConfig::default()) }
             else { serde_json::from_value::<SystemStatusConfig>(slot.settings) };
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
         let mut panel = div().id("dashboard-system-status-properties").flex().flex_col().gap_1()
-            .child(Label::new("Settings")).child(Label::new("Widget: system_status"))
+            .child(Label::new("Settings")).child(Label::new(if volume { "Widget: volume" } else { "Widget: system_status" }))
             .child(Button::new("dashboard-system-status-reset").small().label("Reset to defaults")
                 .disabled(disabled || self.rehosting)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -104,7 +108,7 @@ impl Editor {
             ("Volume level", config.show_volume, Property::Volume(!config.show_volume)),
             ("Brightness level", config.show_brightness, Property::Brightness(!config.show_brightness)),
         ] {
-            controls.push((format!("{label}: {}", if show { "Shown" } else { "Hidden" }), property));
+            if !volume { controls.push((format!("{label}: {}", if show { "Shown" } else { "Hidden" }), property)); }
         }
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
