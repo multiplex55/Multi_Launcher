@@ -11,7 +11,29 @@ pub use selection::{AdjacentDirection, adjacent_index, close_current_plan};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VirtualDesktopService;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualDesktopMutation {
+    Create,
+    Close { current: VirtualDesktopId },
+    Rename { target: VirtualDesktopId, name: String },
+}
+
 impl VirtualDesktopService {
+    /// Apply a mutation only to the desktop state captured by the caller.
+    pub fn mutate_snapshot_guarded(
+        &self, mutation: &VirtualDesktopMutation, expected: &VirtualDesktopSnapshot,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), VirtualDesktopError> {
+        #[cfg(windows)]
+        {
+            windows::mutate_snapshot_guarded(mutation, expected, current)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mutation, expected, current);
+            Err(VirtualDesktopError::unsupported("modify virtual desktops", VirtualDesktopCapability::Enumeration))
+        }
+    }
     pub fn snapshot(&self) -> Result<VirtualDesktopSnapshot, VirtualDesktopError> {
         #[cfg(windows)]
         {

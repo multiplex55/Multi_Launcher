@@ -70,7 +70,8 @@ impl CommandBus {
             VirtualDesktopCommand::List | VirtualDesktopCommand::Current |
             VirtualDesktopCommand::Switch { .. } | VirtualDesktopCommand::SwitchNext |
             VirtualDesktopCommand::SwitchPrevious | VirtualDesktopCommand::ActivateWindow { .. } |
-            VirtualDesktopCommand::MoveWindow { .. }
+            VirtualDesktopCommand::MoveWindow { .. } | VirtualDesktopCommand::Create |
+            VirtualDesktopCommand::CloseCurrent | VirtualDesktopCommand::Rename { .. }
         )) = super::parse_action(action) else {
             return Err(CommandError::new("launcher", "Invalid checked Virtual Desktop action"));
         };

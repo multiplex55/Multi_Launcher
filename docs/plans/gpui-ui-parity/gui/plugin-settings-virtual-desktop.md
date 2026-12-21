@@ -16,3 +16,5 @@ GPUI retains the rule runtime and reconciles canonical settings across startup, 
 Checked search covers list, current, next, previous and switch with ordered GUID snapshots and same-session effects. Additional commands remain pending. [Verification](../VALIDATION_LOG.md#data-health-and-virtual-desktop-search)
 
 Window list, details and move use checked catalog and native identity receipts. Create, close, rename, launch and bind remain open. [Verification](../VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)
+
+Create, close and rename use checked same-session desktop identities. Launch and bind remain open. [Verification](../VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)

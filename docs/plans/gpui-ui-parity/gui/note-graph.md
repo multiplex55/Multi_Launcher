@@ -14,3 +14,5 @@ Select `note_graph_returns_dialog_action`, `note_graph_tag_prefilter_parses_hash
 Attached View shares graph state and checks exact current note navigation. Full tuning and independent popout remain pending. [Verification](../VALIDATION_LOG.md#programmer-inspector-and-note-graph)
 
 Capture-phase window listeners support guarded outside-canvas drag and cancel on exit, deactivation or rebuild. [Verification](../VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)
+
+Graph settings cover shared bounded layout configuration and persistence. [Verification](../VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)

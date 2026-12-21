@@ -7,6 +7,7 @@
 use super::{
     VirtualDesktopCapabilities, VirtualDesktopCapability, VirtualDesktopError,
     VirtualDesktopErrorKind, VirtualDesktopId, VirtualDesktopInfo, VirtualDesktopSnapshot,
+    VirtualDesktopMutation,
 };
 use core::ffi::c_void;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
@@ -903,6 +904,69 @@ pub(super) fn create() -> Result<VirtualDesktopInfo, VirtualDesktopError> {
         name: None,
         is_current: false,
     })
+}
+
+pub(super) fn mutate_snapshot_guarded(
+    mutation: &VirtualDesktopMutation, expected: &VirtualDesktopSnapshot, current: &dyn Fn() -> bool,
+) -> Result<(), VirtualDesktopError> {
+    let superseded = || VirtualDesktopError::new(
+        VirtualDesktopErrorKind::Native, "modify virtual desktops", "Desktop selection was superseded",
+    );
+    let permitted = match mutation {
+        VirtualDesktopMutation::Create => expected.capabilities.creation,
+        VirtualDesktopMutation::Close { .. } => expected.capabilities.closing && expected.desktops.len() > 1,
+        VirtualDesktopMutation::Rename { name, .. } => expected.capabilities.renaming && !name.trim().is_empty(),
+    };
+    if !expected.capabilities.enumeration || !permitted || !current() { return Err(superseded()); }
+    let session = InternalSession::open()?;
+    if matches!(mutation, VirtualDesktopMutation::Rename { .. })
+        && !session.manager.supports_rename(session.version) {
+        return Err(VirtualDesktopError::unsupported("rename virtual desktop", VirtualDesktopCapability::Renaming));
+    }
+    let count = unsafe { session.desktops.GetCount() }
+        .map_err(|e| native_error("read virtual desktop count", e))?;
+    if count as usize != expected.desktops.len() { return Err(superseded()); }
+    let mut desktops = Vec::with_capacity(count as usize);
+    for (index, entry) in expected.desktops.iter().enumerate() {
+        let desktop = session.desktop(index as u32)?;
+        let id = id_from_guid(desktop_id(&desktop).map_err(|e| native_error("read virtual desktop identity", e))?);
+        if id != entry.id { return Err(superseded()); }
+        if matches!(mutation, VirtualDesktopMutation::Rename { .. }) && desktop_name(&id) != entry.name {
+            return Err(superseded());
+        }
+        desktops.push((id, desktop));
+    }
+    if let VirtualDesktopMutation::Rename { target, name } = mutation {
+        if expected.desktops.iter().any(|d| &d.id != target
+            && d.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name.trim()))) {
+            return Err(VirtualDesktopError::new(VirtualDesktopErrorKind::AmbiguousSelector,
+                "rename virtual desktop", "Another virtual desktop already has that name"));
+        }
+    }
+    let confirmed = session.manager.current().map_err(|e| native_error("query current virtual desktop", e))?;
+    let confirmed_id = id_from_guid(desktop_id(&confirmed)
+        .map_err(|e| native_error("read current desktop identity", e))?);
+    if confirmed_id != expected.current()?.id { return Err(superseded()); }
+    match mutation {
+        VirtualDesktopMutation::Create => {
+            if !current() { return Err(superseded()); }
+            session.manager.create().map(|_| ()).map_err(|e| native_error("create virtual desktop", e))
+        }
+        VirtualDesktopMutation::Close { current: selected } => {
+            if selected != &confirmed_id { return Err(superseded()); }
+            let index = desktops.iter().position(|(id, _)| id == selected).ok_or_else(superseded)?;
+            // The shell uses the next desktop when possible, then the previous one.
+            let fallback = if index + 1 < desktops.len() { index + 1 } else { index.checked_sub(1).ok_or_else(superseded)? };
+            if !current() { return Err(superseded()); }
+            session.manager.remove(&confirmed, &desktops[fallback].1)
+                .map_err(|e| native_error("close virtual desktop", e))
+        }
+        VirtualDesktopMutation::Rename { target, name } => {
+            let (_, desktop) = desktops.iter().find(|(id, _)| id == target).ok_or_else(superseded)?;
+            if !current() { return Err(superseded()); }
+            session.manager.rename(desktop, name.trim()).map_err(|e| native_error("rename virtual desktop", e))
+        }
+    }
 }
 pub(super) fn close_current() -> Result<(), VirtualDesktopError> {
     let session = InternalSession::open()?;

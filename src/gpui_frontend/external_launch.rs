@@ -2708,6 +2708,21 @@ fn virtual_desktop_local_receipt_current(
     local_current && !(success && entered && window_hosted)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MutationSettlement {
+    Unchanged,
+    Retire,
+    Refresh,
+}
+
+fn virtual_desktop_mutation_settlement(
+    mutation: bool, success: bool, eligible_query: bool, visible: bool,
+) -> MutationSettlement {
+    if !mutation || !success || !eligible_query { MutationSettlement::Unchanged }
+    else if visible { MutationSettlement::Refresh }
+    else { MutationSettlement::Retire }
+}
+
 struct ExternalNotification;
 struct NoteRemovalNotification;
 struct MultiManagerSaveNotification;
@@ -4546,6 +4561,24 @@ impl RootWindow {
         .detach();
     }
 
+    fn settle_virtual_desktop_mutation(&mut self, receipt: &Receipt, visible: bool, cx: &mut Context<Self>) {
+        let mutation = matches!(&receipt.request.command,
+            RunCommand::VirtualDesktop { authority, .. } if authority.is_mutation());
+        let query = self.query.read(cx).value().to_string();
+        match virtual_desktop_mutation_settlement(
+            mutation, receipt.result.outcome.is_ok(), self.virtual_desktop_query_eligible(&query), visible,
+        ) {
+            MutationSettlement::Unchanged => {}
+            MutationSettlement::Retire => self.search_catalog.providers.virtual_desktop.retire_after_mutation(&query),
+            MutationSettlement::Refresh => {
+                self.search_catalog.providers.virtual_desktop.retire_after_mutation(&query);
+                if self.project_virtual_desktop(&query) {
+                    self.refresh_launcher_results_with_viewport(query, false, cx);
+                }
+            }
+        }
+    }
+
     fn apply_external_receipt(
         &mut self,
         ticket: u64,
@@ -4851,6 +4884,7 @@ impl RootWindow {
                     self.refresh_launcher_results_with_viewport(query, false, cx);
                 }
             }
+            self.settle_virtual_desktop_mutation(&receipt, visible, cx);
             cx.notify();
             return;
         }
@@ -5147,6 +5181,7 @@ impl RootWindow {
         {
             self.refresh_launcher_results_with_viewport(receipt.stamp.query.clone(), false, cx);
         }
+        self.settle_virtual_desktop_mutation(&receipt, visible, cx);
         if let (Some(expected_query), Some(message)) = (changed_query, deferred_inline) {
             let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
             let origin_focus = if matches!(&receipt.request.command, RunCommand::ClipboardExecute { .. })
@@ -6052,6 +6087,18 @@ mod tests {
         assert!(virtual_desktop_local_receipt_current(false, true, true, true));
         assert!(virtual_desktop_local_receipt_current(true, true, false, true));
         assert!(!virtual_desktop_local_receipt_current(false, true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn settled_mutation_refreshes_the_current_eligible_visible_query() {
+        assert_eq!(virtual_desktop_mutation_settlement(true, true, true, true), MutationSettlement::Refresh);
+        // A different bounded query can also contain a pre-mutation snapshot.
+        let current = multi_launcher::plugins::virtual_desktop::VirtualDesktopPlugin::is_bounded_search("vd current");
+        assert_eq!(virtual_desktop_mutation_settlement(true, true, current, true), MutationSettlement::Refresh);
+        assert_eq!(virtual_desktop_mutation_settlement(true, true, true, false), MutationSettlement::Retire);
+        assert_eq!(virtual_desktop_mutation_settlement(true, false, true, true), MutationSettlement::Unchanged);
+        assert_eq!(virtual_desktop_mutation_settlement(true, true, false, true), MutationSettlement::Unchanged);
+        assert_eq!(virtual_desktop_mutation_settlement(false, true, true, true), MutationSettlement::Unchanged);
     }
 
     #[test]

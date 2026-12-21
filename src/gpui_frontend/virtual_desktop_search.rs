@@ -6,7 +6,7 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::virtual_desktop::VirtualDesktopPlugin;
 use multi_launcher::virtual_desktop::{
     AdjacentDirection, VirtualDesktopId, VirtualDesktopService, VirtualDesktopSnapshot,
-    adjacent_index,
+    VirtualDesktopMutation, VirtualDesktopSelector, adjacent_index,
 };
 use std::sync::atomic::AtomicBool;
 use multi_launcher::window_catalog::{WindowSwitchIdentity, WindowCatalogSnapshot};
@@ -62,6 +62,11 @@ trait DesktopBackend: Send + Sync {
         let _ = (window, id, expected, current);
         Err("Window movement is unavailable".into())
     }
+    fn mutate(&self, mutation: &VirtualDesktopMutation, expected: &VirtualDesktopSnapshot,
+        current: &dyn Fn() -> bool) -> Result<(), String> {
+        let _ = (mutation, expected, current);
+        Err("Virtual Desktop modification is unavailable".into())
+    }
 }
 
 struct NativeDesktop;
@@ -84,6 +89,10 @@ impl DesktopBackend for NativeDesktop {
         VirtualDesktopService.move_window_snapshot_guarded(window.identity.native.hwnd, id, expected,
             &|| current() && self.window_current(window)).map_err(|e| e.to_string())
     }
+    fn mutate(&self, mutation: &VirtualDesktopMutation, expected: &VirtualDesktopSnapshot,
+        current: &dyn Fn() -> bool) -> Result<(), String> {
+        VirtualDesktopService.mutate_snapshot_guarded(mutation, expected, current).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +102,31 @@ enum Target {
     Activate(WindowReceipt),
     Move { window: WindowReceipt, desktop: VirtualDesktopId, follow: bool },
     Query { text: String, window: Option<WindowReceipt> },
+    Mutation(VirtualDesktopMutation),
+    InvalidMutation(String),
+}
+
+fn validate_mutation(mutation: &VirtualDesktopMutation, snapshot: &VirtualDesktopSnapshot) -> Result<(), String> {
+    match mutation {
+        VirtualDesktopMutation::Create if snapshot.capabilities.creation => Ok(()),
+        VirtualDesktopMutation::Close { .. } if snapshot.desktops.len() <= 1 =>
+            Err("Cannot close the only virtual desktop".into()),
+        VirtualDesktopMutation::Close { current } if snapshot.capabilities.closing
+            && snapshot.desktops.len() > 1 && snapshot.current().is_ok_and(|d| &d.id == current) => Ok(()),
+        VirtualDesktopMutation::Rename { target, name } if snapshot.capabilities.renaming => {
+            let name = name.trim();
+            if name.is_empty() { return Err("Virtual Desktop name cannot be empty".into()); }
+            if !snapshot.desktops.iter().any(|d| &d.id == target) {
+                return Err("Virtual Desktop no longer exists".into());
+            }
+            if snapshot.desktops.iter().any(|d| &d.id != target
+                && d.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+                return Err(format!("Another virtual desktop is already named {name:?}"));
+            }
+            Ok(())
+        }
+        _ => Err("Virtual Desktop modification is unavailable or superseded".into()),
+    }
 }
 
 struct Projection {
@@ -142,6 +176,17 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
                     };
                     let index = adjacent_index(&snapshot, direction).ok()?;
                     Target::Switch(index.map(|i| snapshot.desktops[i].id.clone()))
+                }
+                Command::VirtualDesktop(VirtualDesktopCommand::Create) =>
+                    Target::Mutation(VirtualDesktopMutation::Create),
+                Command::VirtualDesktop(VirtualDesktopCommand::CloseCurrent) =>
+                    Target::Mutation(VirtualDesktopMutation::Close { current: snapshot.current().ok()?.id.clone() }),
+                Command::VirtualDesktop(VirtualDesktopCommand::Rename { target, name }) => {
+                    match VirtualDesktopSelector::parse(&target).and_then(|selector|
+                        snapshot.resolve(&selector).map(|desktop| desktop.id.clone())) {
+                        Ok(target) => Target::Mutation(VirtualDesktopMutation::Rename { target, name: name.trim().into() }),
+                        Err(error) => Target::InvalidMutation(error.to_string()),
+                    }
                 }
                 _ => return None,
             };
@@ -206,6 +251,9 @@ pub(super) struct Authority {
 }
 
 impl Authority {
+    pub(super) fn is_mutation(&self) -> bool {
+        matches!(self.target, Target::Mutation(_))
+    }
     pub(super) fn query_target(&self) -> Option<&str> {
         match &self.target { Target::Query { text, .. } => Some(text), _ => None }
     }
@@ -227,7 +275,7 @@ impl Authority {
     }
 
     pub(super) fn requires_foreground_handoff(&self) -> bool {
-        self.window_hosted() || matches!(self.target, Target::Switch(Some(_)))
+        self.window_hosted() || matches!(self.target, Target::Switch(Some(_)) | Target::Mutation(VirtualDesktopMutation::Close { .. }))
     }
 
     pub(super) fn execute_window_hosted(
@@ -283,12 +331,20 @@ impl Authority {
     }
 
     pub(super) fn destination_current(&self) -> bool {
-        let Target::Switch(Some(id)) = &self.target else {
-            return false;
+        let id = match &self.target {
+            Target::Switch(Some(id)) => id.clone(),
+            Target::Mutation(VirtualDesktopMutation::Close { current }) => {
+                let Some(index) = self.snapshot.desktops.iter().position(|d| &d.id == current) else { return false; };
+                let fallback = self.snapshot.desktops.get(index + 1)
+                    .or_else(|| index.checked_sub(1).and_then(|i| self.snapshot.desktops.get(i)));
+                let Some(fallback) = fallback else { return false; };
+                fallback.id.clone()
+            }
+            _ => return false,
         };
         self.backend
             .snapshot()
-            .is_ok_and(|snapshot| snapshot.current().is_ok_and(|desktop| &desktop.id == id))
+            .is_ok_and(|snapshot| snapshot.current().is_ok_and(|desktop| desktop.id == id))
     }
 
     /// Run off the UI thread. The native switch checks the lease again at the effect boundary.
@@ -334,6 +390,12 @@ impl Authority {
                 self.backend.switch(id, &snapshot, &valid)
             }
             Target::Switch(None) => Ok(()),
+            Target::Mutation(mutation) => {
+                validate_mutation(mutation, &snapshot)?;
+                if !claim() || !valid() { return Err("Virtual Desktop request was superseded".into()); }
+                self.backend.mutate(mutation, &snapshot, &valid)
+            }
+            Target::InvalidMutation(error) => Err(error.clone()),
             Target::Query { .. } | Target::Activate(_) =>
                 Err("Virtual Desktop action requires its dedicated host".into()),
             Target::Move { window, desktop, follow } => {
@@ -413,6 +475,11 @@ impl Owner {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.projected.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn retire_after_mutation(&self, query: &str) {
+        let _ = self.navigation_for(&split_action_filters(query).0);
+        self.retire_projection();
     }
 
     fn has_projection(&self, query: &str) -> bool {
@@ -495,6 +562,10 @@ impl Plugin for Owner {
             "vd switch ",
             "vd next",
             "vd previous",
+            "vd create ",
+            "vd close current ",
+            "vd rename ",
+            "vd windows ",
         ]
         .into_iter()
         .map(|query| Action {
@@ -551,6 +622,10 @@ impl RootWindow {
     }
 
     pub(super) fn project_virtual_desktop(&self, query: &str) -> bool {
+        self.virtual_desktop_query_eligible(query) && self.virtual_desktop_visible()
+    }
+
+    pub(super) fn virtual_desktop_query_eligible(&self, query: &str) -> bool {
         let enabled = plugin_editor::effective_membership(
             self.enabled_plugins.as_ref(),
             self.plugin_membership_pending,
@@ -559,7 +634,7 @@ impl RootWindow {
             query,
             enabled.as_deref(),
             self.enabled_capabilities.as_ref(),
-        ) && self.virtual_desktop_visible()
+        )
     }
 
     /// Returns true while a background snapshot is being prepared.
@@ -731,7 +806,9 @@ mod tests {
                 direct_switching: true,
                 window_membership: true,
                 window_movement: true,
-                ..Default::default()
+                creation: true,
+                closing: true,
+                renaming: true,
             },
         }
     }
@@ -740,6 +817,7 @@ mod tests {
         state: Mutex<Result<VirtualDesktopSnapshot, String>>,
         switches: AtomicUsize,
         fail: AtomicBool,
+        mutations: AtomicUsize,
     }
 
     impl DesktopBackend for FakeDesktop {
@@ -767,6 +845,14 @@ mod tests {
             }
             Ok(())
         }
+        fn mutate(&self, mutation: &VirtualDesktopMutation, expected: &VirtualDesktopSnapshot,
+            current: &dyn Fn() -> bool) -> Result<(), String> {
+            if !current() || self.snapshot()? != *expected { return Err("changed at native effect".into()); }
+            validate_mutation(mutation, expected)?;
+            if self.fail.load(Ordering::Acquire) { return Err("native failure".into()); }
+            self.mutations.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
     }
 
     fn owner(query: &str) -> (Owner, Arc<FakeDesktop>) {
@@ -774,6 +860,7 @@ mod tests {
             state: Mutex::new(Ok(snapshot())),
             switches: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
+            mutations: AtomicUsize::new(0),
         });
         let owner = Owner {
             backend: backend.clone(),
@@ -1054,6 +1141,18 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mutation_retirement_keeps_only_current_move_navigation() {
+        let (owner, _) = owner("vd create");
+        *owner.navigation.lock().unwrap() = Some(test_receipt());
+        let revision = owner.epoch.load(Ordering::Acquire);
+        owner.retire_after_mutation("vd windows move 42 work");
+        assert_ne!(owner.epoch.load(Ordering::Acquire), revision);
+        assert_eq!(owner.navigation_for("vd windows move 42 other"), Some(test_receipt()));
+        owner.retire_after_mutation("vd current");
+        assert!(owner.navigation_for("vd windows move 42").is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn move_only_needs_no_foreground_handoff_and_follow_reports_partial_failure() {
         let (authority, backend) = window_authority();
         assert!(!authority.requires_foreground_handoff());
@@ -1067,5 +1166,68 @@ mod tests {
         assert!(error.contains("Window moved, but follow failed"));
         assert_eq!(calls.load(Ordering::Acquire), 1);
         assert!(follow_after_move(Err("move failed".into()), || panic!("must not follow")).is_err());
+    }
+
+    fn mutation_authority(owner: &Owner, query: &str, action: &str) -> Authority {
+        let row = row(owner, query, action);
+        owner.identity(query, &row, None, None).unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn mutations_bind_resolved_targets_and_claim_once() {
+        for (query, action) in [("vd create", "vd:create"), ("vd close current", "vd:close-current"),
+            ("vd rename 2 New | Name", "vd:rename")] {
+            let (owner, backend) = owner(query);
+            let authority = mutation_authority(&owner, query, action);
+            match &authority.target {
+                Target::Mutation(VirtualDesktopMutation::Close { current }) => assert_eq!(*current, id(2)),
+                Target::Mutation(VirtualDesktopMutation::Rename { target, name }) => {
+                    assert_eq!(*target, id(2)); assert_eq!(name, "New | Name");
+                }
+                Target::Mutation(VirtualDesktopMutation::Create) => {}
+                other => panic!("unexpected target {other:?}"),
+            }
+            assert!(authority.execute(&|| true).is_ok());
+            assert!(authority.execute(&|| true).is_err());
+            assert_eq!(backend.mutations.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mutations_reject_disabled_final_duplicate_stale_and_failure() {
+        let mut last = snapshot();
+        last.desktops.retain(|d| d.is_current);
+        assert!(validate_mutation(&VirtualDesktopMutation::Close { current: id(2) }, &last).is_err());
+        let rename = VirtualDesktopMutation::Rename { target: id(2), name: " work 1 ".into() };
+        assert!(validate_mutation(&rename, &snapshot()).is_err());
+        let blank = VirtualDesktopMutation::Rename { target: id(2), name: "  ".into() };
+        assert!(validate_mutation(&blank, &snapshot()).is_err());
+        let mut disabled = snapshot();
+        disabled.capabilities.creation = false;
+        assert!(validate_mutation(&VirtualDesktopMutation::Create, &disabled).is_err());
+        let projection = project("vd create", disabled);
+        assert!(projection.rows.is_empty());
+        assert_eq!(projection.diagnostics.len(), 1);
+        for case in 0..4 {
+            let (owner, backend) = owner("vd create");
+            let authority = mutation_authority(&owner, "vd create", "vd:create");
+            match case {
+                0 => { backend.state.lock().unwrap().as_mut().unwrap().desktops.swap(0, 2); }
+                1 => { authority.epoch.fetch_add(1, Ordering::AcqRel); }
+                2 => { backend.fail.store(true, Ordering::Release); }
+                _ => {}
+            }
+            let claim = || {
+                if case == 3 { backend.state.lock().unwrap().as_mut().unwrap().desktops[1].is_current = false; }
+                true
+            };
+            assert!(authority.execute_claimed(&|| true, &claim).is_err());
+            assert!(authority.execute(&|| true).is_err());
+            assert_eq!(backend.mutations.load(Ordering::Acquire), 0);
+        }
+        let (owner, backend) = owner("vd rename 2 work 1");
+        let authority = mutation_authority(&owner, "vd rename 2 work 1", "vd:rename");
+        assert!(authority.execute(&|| true).is_err());
+        assert_eq!(backend.mutations.load(Ordering::Acquire), 0);
     }
 }

@@ -6137,3 +6137,13 @@ Run 88544490-2dd9-4e28-be7b-606f27db6f2a passed 178/178, 11781 skipped. Build 3m
 Inspector labels use shared JSON and checked temporary-file tests. Picker and worker verify host, native, lease and document revision, review replacement and overwrite, and publish atomic exports. Source, close and modal revocation cover attached root.
 
 Virtual Desktop window list, details and move use shared catalog generation refresh, exact HWND, PID, TID, birth and ordered desktop IDs. The original window receipt survives the move query. Same-session checked move distinguishes move-only from target activation and follow receipts, including partial follow errors. Native and formal acceptance remain pending.
+
+## Graph settings and Virtual Desktop mutations
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(note_graph) | test(virtual_desktop) | test(external_launch)'`
+
+Run 4d2e11b9-dbd6-4c8f-8448-07fa9e6c5463 passed 199/199, 11767 skipped. Build 11m02s, tests 12.712s, exit 0. Log gpui-note-graph-virtual-desktop-verification-window-fix.log. E0308/E0596 were corrected with mutable App and Window in the graph guard.
+
+Graph settings cover maximum nodes, label threshold, iterations, repulsion, distance and label visibility. Atomic parsing and clamping use shared configuration, persistence and layout. Tests cover bounds, pinned nodes and projection.
+
+Virtual Desktop create, close and rename use exact typed rows, stable GUIDs, ordered current IDs and names, with final guards in the same COM session. Close selects next or previous fallback. Final desktop, duplicate and name constraints are checked. Fake effects cover one-shot execution. Success retires the eligible query and refreshes visible results even when the query changed, preserving matching navigation. Launch and bind remain open. Native and formal acceptance remain pending.

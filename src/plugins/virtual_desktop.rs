@@ -199,6 +199,10 @@ impl VirtualDesktopPlugin {
                 .iter().any(|command| rest.eq_ignore_ascii_case(command))
                 || strip_command(rest, "switch").is_some()
                 || strip_command(rest, "windows").is_some()
+                || rest.eq_ignore_ascii_case("create")
+                || rest.eq_ignore_ascii_case("close")
+                || rest.eq_ignore_ascii_case("close current")
+                || strip_command(rest, "rename").is_some()
         })
     }
 
@@ -282,7 +286,7 @@ impl VirtualDesktopPlugin {
         if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return vec![row]; }
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
             return Self::overview(snapshot).into_iter().filter(|row| {
-                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch")
+                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch" | "vd:create")
                     || row.action == "query:vd "
             }).collect();
         }
@@ -291,6 +295,19 @@ impl VirtualDesktopPlugin {
                 format!("Current Desktop: {} — Desktop {}", current.display_name(), current.index),
                 "Current virtual desktop", "vd:current",
             )]).unwrap_or_default();
+        }
+        if rest.eq_ignore_ascii_case("create") {
+            return vec![simple_action("Create Virtual Desktop", "Virtual Desktop", "vd:create")];
+        }
+        if rest.eq_ignore_ascii_case("close") || rest.eq_ignore_ascii_case("close current") {
+            return vec![simple_action("Close Current Virtual Desktop", "Virtual Desktop", "vd:close-current")];
+        }
+        if let Some(input) = strip_command(rest, "rename") {
+            let Some((target, name)) = input.trim().split_once(char::is_whitespace) else { return Vec::new(); };
+            if name.trim().is_empty() { return Vec::new(); }
+            return vec![json_action(format!("Rename desktop {target} to {}", name.trim()),
+                "Rename the actual Windows virtual desktop".into(), "vd:rename",
+                &VirtualDesktopRenamePayload { target: target.into(), name: name.trim().into() })];
         }
         if rest.eq_ignore_ascii_case("next") || rest.eq_ignore_ascii_case("previous") {
             let (label, action) = if rest.eq_ignore_ascii_case("next") {
@@ -1480,6 +1497,17 @@ mod tests {
                 ("workspace-gaming", "Gaming Space"),
             ],
         )
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_mutation_rows_match_stock_search() {
+        let source = source();
+        let plugin = plugin(Arc::clone(&source));
+        for query in ["vd create", "vd close", "vd close current", "vd rename 2 Work | Focus",
+            "vd rename", "vd rename 2   "] {
+            assert_eq!(VirtualDesktopPlugin::search_bounded_snapshot(query, &source.snapshot),
+                plugin.search(query), "{query}");
+        }
     }
 
     fn plugin_with_workspaces(

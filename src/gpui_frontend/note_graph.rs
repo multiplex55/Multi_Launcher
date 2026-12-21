@@ -201,10 +201,39 @@ pub(super) struct View {
     search: Entity<InputState>,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
+    layout_inputs: [Entity<InputState>; 5],
+    layout_error: Option<String>,
     settle_frames: u16,
     search_results: Vec<String>,
     pending_center: bool,
     error: Option<String>,
+}
+
+fn graph_settings_from_fields(base: &NoteGraphSettings, fields: [String; 5]) -> Result<NoteGraphSettings, String> {
+    let integer = |i: usize| fields[i].trim().parse::<usize>().map_err(|_| "Enter valid whole numbers.".to_owned());
+    let number = |i: usize| fields[i].trim().parse::<f32>().ok().filter(|n| n.is_finite())
+        .ok_or_else(|| "Enter valid finite numbers.".to_owned());
+    let mut settings = base.clone();
+    settings.max_nodes = integer(0)?.clamp(20, 1000);
+    settings.label_zoom_threshold = number(1)?.clamp(0.2, 4.0);
+    settings.layout_iterations_per_frame = integer(2)?.clamp(1, 12);
+    settings.repulsion_strength = number(3)?.clamp(100., 10_000.);
+    settings.link_distance = number(4)?.clamp(10., 300.);
+    Ok(settings)
+}
+
+fn graph_settings_fields(settings: &NoteGraphSettings) -> [String; 5] {
+    [settings.max_nodes.to_string(), settings.label_zoom_threshold.to_string(),
+        settings.layout_iterations_per_frame.to_string(), settings.repulsion_strength.to_string(), settings.link_distance.to_string()]
+}
+
+fn graph_layout_config(settings: &NoteGraphSettings) -> LayoutConfig {
+    LayoutConfig {
+        iterations_per_frame: settings.layout_iterations_per_frame.clamp(1, 12),
+        repulsion_strength: settings.repulsion_strength.clamp(100., 10_000.),
+        link_distance: settings.link_distance.clamp(10., 300.),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone)]
@@ -294,6 +323,7 @@ impl View {
             settings.exclude_tags = args.exclude.into_iter().collect();
         }
         let depth = args.depth.unwrap_or(settings.local_graph_depth).clamp(1, 3);
+        let layout_fields = graph_settings_fields(&settings);
         Self {
             open: true,
             owner,
@@ -319,6 +349,8 @@ impl View {
             search: cx.new(|cx| InputState::new(window, cx)),
             include: cx.new(|cx| InputState::new(window, cx)),
             exclude: cx.new(|cx| InputState::new(window, cx)),
+            layout_inputs: std::array::from_fn(|i| cx.new(|cx| InputState::new(window, cx).default_value(layout_fields[i].clone()))),
+            layout_error: None,
             settle_frames: 120,
             search_results: Vec::new(),
             pending_center: true,
@@ -468,6 +500,28 @@ impl View {
                 }
             });
         });
+    }
+    fn settings_edit_current(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.open && self.mount.is_current() && self.host == window.window_handle().window_id() && window.is_window_active()
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+    }
+    fn apply_layout_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_edit_current(window, cx) { return; }
+        let fields = std::array::from_fn(|i| self.layout_inputs[i].read(cx).value().to_string());
+        match graph_settings_from_fields(&self.settings, fields) {
+            Ok(settings) => {
+                self.settings = settings;
+                self.layout_error = None;
+                for (input, value) in self.layout_inputs.iter().zip(graph_settings_fields(&self.settings)) {
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+                self.settle_frames = 120;
+                self.save(cx);
+            }
+            Err(error) => self.layout_error = Some(error),
+        }
+        cx.notify();
     }
 }
 impl View {
@@ -659,12 +713,7 @@ impl Render for View {
             self.settle_frames -= 1;
             self.engine.layout.step(
                 &self.engine.model,
-                LayoutConfig {
-                    iterations_per_frame: self.settings.layout_iterations_per_frame.clamp(1, 12),
-                    repulsion_strength: self.settings.repulsion_strength.clamp(100., 10000.),
-                    link_distance: self.settings.link_distance.clamp(10., 300.),
-                    ..Default::default()
-                },
+                graph_layout_config(&self.settings),
             );
             let view = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
@@ -779,6 +828,23 @@ impl Render for View {
                     cx.notify();
                 }),
             );
+        let mut layout_controls = div().flex().flex_wrap().gap_2();
+        for (index, label) in ["Max render", "Label zoom >=", "Iterations/frame", "Repulsion", "Link distance"].into_iter().enumerate() {
+            layout_controls = layout_controls.child(div().flex().items_center().gap_1()
+                .child(Label::new(label))
+                .child(Input::new(&self.layout_inputs[index]).small().aria_label(label)));
+        }
+        layout_controls = layout_controls
+            .child(Button::new("graph-apply-layout").label("Apply layout settings").small()
+                .on_click(cx.listener(|view, _, window, cx| view.apply_layout_settings(window, cx))))
+            .child(Button::new("graph-show-labels").label(if self.settings.show_labels { "Show labels ✓" } else { "Show labels" }).small()
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if !view.settings_edit_current(window, cx) { return; }
+                    view.settings.show_labels = !view.settings.show_labels;
+                    view.save(cx);
+                    cx.notify();
+                })));
+        if let Some(error) = &self.layout_error { layout_controls = layout_controls.child(Label::new(error.clone())); }
         let mut panel =
             div()
                 .id("note-graph")
@@ -962,6 +1028,7 @@ impl Render for View {
                             }),
                         )),
                 )
+                .child(layout_controls)
                 .child(graph);
         for id in &self.search_results {
             if let Some(note) = self.notes.iter().find(|n| &n.slug == id) {
@@ -1114,6 +1181,45 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn layout_settings_clamp_and_preserve_unrelated_fields() {
+        let mut base = NoteGraphSettings::default();
+        base.include_tags = vec!["tag".into()];
+        base.show_labels = false;
+        assert_eq!(graph_settings_from_fields(&base, graph_settings_fields(&base)).unwrap(), base);
+        let settings = graph_settings_from_fields(&base, ["9999", "0.01", "99", "1", "999"].map(str::to_owned)).unwrap();
+        assert_eq!(settings.max_nodes, 1000);
+        assert_eq!(settings.label_zoom_threshold, 0.2);
+        assert_eq!(settings.layout_iterations_per_frame, 12);
+        assert_eq!(settings.repulsion_strength, 100.);
+        assert_eq!(settings.link_distance, 300.);
+        let layout = graph_layout_config(&settings);
+        assert_eq!(layout.iterations_per_frame, 12);
+        assert_eq!(layout.repulsion_strength, 100.);
+        assert_eq!(layout.link_distance, 300.);
+        assert_eq!(settings.include_tags, base.include_tags);
+        assert!(!settings.show_labels);
+        assert!(graph_settings_from_fields(&base, ["20", "NaN", "1", "100", "10"].map(str::to_owned)).is_err());
+        assert!(graph_settings_from_fields(&base, ["20", "1", "bad", "100", "10"].map(str::to_owned)).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn configured_node_limit_projects_shared_layout_without_resetting_pins() {
+        use multi_launcher::graph::note_graph::{GraphNode, LayoutState, NoteGraphModel};
+        let mut model = NoteGraphModel::default();
+        model.nodes = (0..25).map(|i| GraphNode { id: format!("n{i}"), label: format!("Node {i}"),
+            tags: Vec::new(), degree: i, node_type: None }).collect();
+        let mut layout = LayoutState::default();
+        layout.sync_model(&model);
+        layout.nodes.get_mut("n24").unwrap().pinned = true;
+        let settings = graph_settings_from_fields(&NoteGraphSettings::default(), ["20", "1", "2", "200", "40"].map(str::to_owned)).unwrap();
+        layout.step(&model, graph_layout_config(&settings));
+        let projected = build_draw_primitives(&model, &layout, RenderSurface { center: [0., 0.], pan: [0., 0.], zoom: 1. }, settings.max_nodes);
+        assert_eq!(projected.nodes.len(), 20);
+        assert!(layout.nodes["n24"].pinned);
+        assert_eq!(layout.nodes.len(), 25);
+    }
 
     #[::core::prelude::v1::test]
     fn drag_pins_shared_physics_and_click_requires_a_current_unmoved_node() {

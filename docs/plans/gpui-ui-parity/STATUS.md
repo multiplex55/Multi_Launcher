@@ -596,3 +596,7 @@ Note Graph supports guarded window-level dragging. Programmer Inspector adds che
 ## G15/G24 Inspector labels and Virtual Desktop windows
 
 Inspector labels use checked JSON import/export. Virtual Desktop supports checked window list, details and move. Create, close, rename, launch and bind remain open. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#inspector-labels-and-virtual-desktop-windows)
+
+## G12/G24 Graph settings and Virtual Desktop mutations
+
+Graph settings use shared layout and persistence. Virtual Desktop adds checked create, close and rename. Launch and bind remain open. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)
