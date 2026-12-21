@@ -3,7 +3,7 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::chart_adapter::{self, ChartRuntime, ChartStamp};
 use multi_launcher::calculation_pad::{
-    self, ChartAxisBounds, ChartAxisScale, ChartAxisTicks, ChartDefinition, ChartFiniteValue,
+    self, ChartAxisBounds, ChartAxisOptions, ChartAxisScale, ChartAxisTicks, ChartDefinition, ChartFiniteValue,
     ChartKind, ChartLegendPlacement, ChartLineStyle, ChartMarkerStyle, ChartReferenceAxis,
     ChartReferenceLine, ChartReferenceValue, ChartScene, ChartSeriesKey, ChartSeriesStyle,
     ChartSource, ChartVectorReference, ChartView, DistributionBins, DistributionDefinition,
@@ -693,6 +693,12 @@ impl Render for ChartsView {
                     .flex()
                     .gap_1()
                     .child(button(
+                        "chart-options-reset-axes",
+                        0,
+                        "Reset axes to Auto".into(),
+                        ChartAction::ResetAxes,
+                    ))
+                    .child(button(
                         "chart-options-apply",
                         0,
                         "Apply options".into(),
@@ -1048,13 +1054,18 @@ fn copy_scene_if_current(
     write(&image)
 }
 
+fn reset_draft_axes(definition: &mut ChartDefinition) {
+    definition.options.x = ChartAxisOptions::default();
+    definition.options.y = ChartAxisOptions::default();
+}
+
 #[cfg(test)]
 mod chart_tests {
     use super::{
-        ChartAxisBounds, ChartAxisScale, ChartDefinition, ChartFiniteValue, ChartKind,
+        ChartAxisBounds, ChartAxisOptions, ChartAxisScale, ChartDefinition, ChartFiniteValue, ChartKind,
         ChartReferenceAxis, ChartReferenceLine, ChartReferenceValue, ChartRuntime, ChartScene,
         ChartSource, ChartVectorReference, copy_scene_if_current, parse_rgba, preserve_hidden,
-        validate_options_change,
+        reset_draft_axes, validate_options_change,
     };
     use std::cell::Cell;
 
@@ -1097,6 +1108,49 @@ mod chart_tests {
             distribution: None,
             options: Default::default(),
         }
+    }
+
+    #[test]
+    fn chart_axes_reset_recovers_invalid_draft_without_changing_other_options() {
+        let mut original = definition();
+        original.options.title = "Original".into();
+        original.options.grid = true;
+        original.options.references.push(ChartReferenceLine {
+            id: 1,
+            axis: ChartReferenceAxis::Y,
+            value: ChartReferenceValue::Literal(ChartFiniteValue::try_from(2.).unwrap()),
+            label: "Reference".into(),
+        });
+        original.options.next_reference_id = 2;
+        original.options.x.scale = ChartAxisScale::Log10;
+        original.options.x.bounds = ChartAxisBounds::Fixed {
+            min: ChartFiniteValue::try_from(0.).unwrap(),
+            max: ChartFiniteValue::try_from(10.).unwrap(),
+        };
+        original.options.y.bounds = ChartAxisBounds::Fixed {
+            min: ChartFiniteValue::try_from(5.).unwrap(),
+            max: ChartFiniteValue::try_from(1.).unwrap(),
+        };
+        let mut draft = original.clone();
+        assert!(draft.options.x.validate().is_err());
+        assert!(draft.options.y.validate().is_err());
+        reset_draft_axes(&mut draft);
+        assert_eq!(draft.options.x, ChartAxisOptions::default());
+        assert_eq!(draft.options.y, ChartAxisOptions::default());
+        assert!(draft.options.validate(&draft.source, None).is_ok());
+        assert_eq!(draft.options.references, original.options.references);
+        assert_eq!(draft.options.next_reference_id, original.options.next_reference_id);
+        assert_eq!(draft.options.title, original.options.title);
+        assert_eq!(draft.options.grid, original.options.grid);
+        assert_eq!(draft.source, original.source);
+        let data = ChartRuntime {
+            evaluation: None,
+            table: None,
+            basis: None,
+        };
+        assert!(validate_options_change(&data, &original, &draft).is_ok());
+        // Discarding the draft leaves the saved chart unchanged.
+        assert!(original.options.x.validate().is_err());
     }
 
     #[test]
@@ -1196,6 +1250,7 @@ enum ChartAction {
     Distribution(ChartVectorReference),
     Hide(usize),
     Options,
+    ResetAxes,
     CancelOptions,
     ApplyOptions,
     ToggleScale(bool),
@@ -1369,6 +1424,19 @@ impl ChartsView {
             }
             ChartAction::CancelOptions => {
                 self.draft = None;
+            }
+            ChartAction::ResetAxes => {
+                if self.draft.is_some() {
+                    if let Err(error) = self.with_session(cx, |_| Ok(())) {
+                        self.error = Some(error);
+                    } else if let Some(draft) = self.draft.as_mut() {
+                        reset_draft_axes(draft);
+                        // Match the values used when opening Auto axes.
+                        for (index, value) in [(3, "0"), (4, "1"), (5, "0"), (6, "1"), (8, "5"), (9, "5")] {
+                            self.set_field(index, value.to_owned(), window, cx);
+                        }
+                    }
+                }
             }
             ChartAction::ApplyOptions => {
                 let mut d = self.definition();

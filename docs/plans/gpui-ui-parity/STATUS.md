@@ -636,3 +636,7 @@ Table Utility retains its session across Pop Out and Dock. Gesture token import 
 ## G16/G15 DateTime rehosting and Sensitivity Create/Remove
 
 Date & Time Studio retains its session through native rehosting and checked Calendar handoff. Sensitivity supports checked Create and Remove. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#datetime-rehosting-and-sensitivity-createremove)
+
+## G15/G23 Chart axis reset and Activity projection
+
+Chart axes reset in the draft. Activity projects all owners with checked navigation and effects. Other owner navigation remains pending. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#chart-axis-reset-and-activity-projection)

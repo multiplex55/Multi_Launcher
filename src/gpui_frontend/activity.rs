@@ -1,5 +1,5 @@
 use super::*;
-use multi_launcher::activity::{ActivityCancelResult, ActivityCenter, ActivityKey, ActivityLifecycle, ActivityOperation, ActivityOwner, ActivityRow};
+use multi_launcher::activity::{ActivityCancelResult, ActivityCenter, ActivityKey, ActivityLifecycle, ActivityOperation, ActivityOwner, ActivityRow, ActivitySnapshot};
 use gpui_kit::KeyUpEvent;
 
 const REFRESH: Duration = Duration::from_millis(250);
@@ -9,13 +9,54 @@ fn refresh_is_current(open: bool, active: bool, visible: bool, in_viewport: bool
 }
 
 fn eligible_cancel(row: &ActivityRow, key: ActivityKey, current_hash: Option<u64>) -> bool {
-    row.key == key && key.owner() == ActivityOwner::Hash && row.operation == ActivityOperation::CalculateHash
-        && current_hash == Some(key.incarnation().get())
+    row.key == key && (key.owner() != ActivityOwner::Hash
+        || (row.operation == ActivityOperation::CalculateHash && current_hash == Some(key.incarnation().get())))
         && row.can_cancel && !row.lifecycle.is_terminal() && row.lifecycle != ActivityLifecycle::Cancelling
 }
 
 fn row_element_ids(operation_id: u64) -> (String, String) {
     (format!("activity-row-{operation_id}"), format!("activity-row-label-{operation_id}"))
+}
+
+fn matches_filter(row: &ActivityRow, needle: &str) -> bool {
+    let needle = needle.trim().to_ascii_lowercase();
+    let resources = row.resources;
+    let mut fields = vec![row.key.owner().label().to_owned(), row.operation.label().to_owned(),
+        row.lifecycle.label().to_owned(), row.retirement.label().to_owned(), format_elapsed(row.elapsed),
+        format!("owner accounted {} estimate {}", bytes(resources.owner_accounted_bytes), bytes(resources.estimated_bytes))];
+    if let Some(diagnostic) = row.diagnostic { fields.push(diagnostic.label().into()); }
+    if let Some(progress) = row.progress {
+        fields.push(format!("{} {} {}", progress.completed, progress.total.map_or_else(String::new, |n| n.to_string()), progress.unit.label()));
+    }
+    needle.is_empty() || fields.iter().any(|field| field.to_ascii_lowercase().contains(&needle))
+}
+
+fn bytes(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".into(), |n| format!("{n} B"))
+}
+
+fn format_elapsed(elapsed: Option<Duration>) -> String {
+    elapsed.map_or_else(|| "Elapsed unknown".into(), |d| format!("{:.1}s", d.as_secs_f32()))
+}
+
+fn action_edge_current(expected_epoch: u64, actual_epoch: u64, native: bool, visible: bool, admitted: bool) -> bool {
+    expected_epoch == actual_epoch && native && visible && admitted
+}
+
+fn sanitized_diagnostics(snapshot: &ActivitySnapshot) -> String {
+    snapshot.rows.iter().map(|row| format!("{} | {} | {} | {} | {} | {} | {}",
+        row.key.owner().label(), row.operation.label(), row.lifecycle.label(), row.retirement.label(),
+        row.elapsed.map_or_else(|| "unknown".into(), |d| format!("{:.1}s", d.as_secs_f32())),
+        row.progress.map_or_else(|| "progress unavailable".into(), |p| match p.total {
+            Some(total) => format!("{} / {} {}", p.completed, total, p.unit.label()),
+            None => format!("{} {}", p.completed, p.unit.label()),
+        }), row.diagnostic.map_or("no diagnostic", |d| d.label()))).collect::<Vec<_>>().join("\n")
+}
+
+fn owner_available(owner: ActivityOwner) -> bool {
+    matches!(owner, ActivityOwner::FileSearch | ActivityOwner::FolderSize | ActivityOwner::Table
+        | ActivityOwner::DuplicateFinder | ActivityOwner::Hash | ActivityOwner::Rename
+        | ActivityOwner::SearchReplace | ActivityOwner::Xml | ActivityOwner::Macro)
 }
 
 fn cancel_exact_hash(center: &ActivityCenter, rendered: &[ActivityRow], key: ActivityKey, current_hash: Option<u64>) -> ActivityCancelResult {
@@ -50,6 +91,8 @@ pub(super) struct ActivityView {
     viewport_visible: bool,
     measured_visible: Rc<Cell<bool>>,
     rows: Vec<ActivityRow>,
+    snapshot: ActivitySnapshot,
+    filter: Entity<InputState>,
     cancel_status: Option<&'static str>,
     refresh_epoch: u64,
     escape_waiting: bool,
@@ -57,10 +100,108 @@ pub(super) struct ActivityView {
 }
 
 impl ActivityView {
+    fn admit_action(&self, expected_view: EntityId, epoch: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<EffectPermit> {
+        if expected_view != cx.entity_id() || !refresh_is_current(self.open,
+            self.visibility.active.load(Ordering::Acquire), self.visibility.visible.load(Ordering::Acquire),
+            self.viewport_visible && self.measured_visible.get(), epoch, self.refresh_epoch)
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx) { return None; }
+        let contexts = window.context_stack();
+        if ["PopupMenu", "Dialog", "AlertDialog", "List"].iter().any(|name| context_stack_has_primary(&contexts, name)) { return None; }
+        self.root.update(cx, |root, cx| {
+            if !root.activity_view.as_ref().is_some_and(|view| view.entity_id() == expected_view)
+                || !root.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
+                || root.favorites_toolbar_visibility_revision(window).is_none()
+                || !root.restart_admission.is_ready() || root.action_sheet.is_some()
+                || root.context_favorite_popup.is_some() { return None; }
+            root.restart_admission.admit()
+        }).ok().flatten()
+    }
+
+    fn clear_history(&mut self, view: EntityId, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(_permit) = self.admit_action(view, epoch, window, cx) else { return; };
+        self.center.clear_terminal_history();
+        self.refresh(epoch, cx);
+    }
+
+    fn copy_diagnostics(&mut self, view: EntityId, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(_permit) = self.admit_action(view, epoch, window, cx) else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let (Some(native), admission) = ({
+            let root = root.read(cx);
+            (root.native_window, root.restart_admission.clone())
+        }) else { return; };
+        if checked_native_window(window).ok().flatten() != Some(native) { return; }
+        let text = sanitized_diagnostics(&self.center.snapshot());
+        let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        let result = ArboardClipboardBackend.write_text_acquired_if(&text, &|| {
+            action_edge_current(epoch, self.refresh_epoch,
+                native_window_is_valid(native) && current_foreground_identity() == Some(native.identity),
+                self.visibility.is_current(revision, true), self.open && !admission.is_fenced())
+        });
+        self.cancel_status = Some(match result {
+            Ok(true) => "Sanitized diagnostics copied.",
+            Ok(false) => "Copy was superseded.",
+            Err(_) => "Could not copy diagnostics.",
+        });
+        cx.notify();
+    }
+
+    fn navigate(&mut self, key: ActivityKey, view: EntityId, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(permit) = self.admit_action(view, epoch, window, cx) else { return; };
+        let Some(root_entity) = self.root.upgrade() else { return; };
+        let Some(native) = root_entity.read(cx).native_window else { return; };
+        if checked_native_window(window).ok().flatten() != Some(native) { return; }
+        let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        if !owner_available(key.owner()) || !self.rows.iter().any(|row| row.key == key)
+            || !self.center.snapshot().rows.iter().any(|row| row.key == key) { return; }
+        let root = self.root.clone();
+        self.close(window, cx);
+        let closed_epoch = self.refresh_epoch;
+        window.defer(cx, move |window, app| {
+            let _permit = permit;
+            let _ = root.update(app, |root, cx| {
+                if root.restart_admission.is_fenced() || !window.is_window_active()
+                    || window.has_active_prompt() || window.has_active_dialog(cx)
+                    || root.native_window != Some(native) || !native_window_is_valid(native)
+                    || current_foreground_identity() != Some(native.identity)
+                    || checked_native_window(window).ok().flatten() != Some(native)
+                    || !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                    || !root.root_visibility.is_current(revision, true)
+                    || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+                    || !root.activity_view.as_ref().is_some_and(|v| {
+                        let v = v.read(cx);
+                        !v.open && v.refresh_epoch == closed_epoch
+                    })
+                    || !root.activity_center.snapshot().rows.iter().any(|row| row.key == key) { return; }
+                match key.owner() {
+                    ActivityOwner::FileSearch => root.open_file_search(window, cx),
+                    ActivityOwner::FolderSize => root.open_folder_size(window, cx),
+                    ActivityOwner::Table => {
+                        let profile = root.table_utility_view.as_ref().map(|view| view.read(cx).profile())
+                            .unwrap_or(multi_launcher::table_utility::TableUtilityProfile::Table);
+                        let _ = root.open_table_utility(profile, window, cx);
+                    }
+                    ActivityOwner::DuplicateFinder => root.open_duplicate_finder(window, cx),
+                    ActivityOwner::Hash => root.run_hash_generator_open(window, cx),
+                    ActivityOwner::Rename => root.open_batch_rename_view(window, cx),
+                    ActivityOwner::SearchReplace => root.open_search_replace_view(window, cx),
+                    ActivityOwner::Xml => root.open_xml_toolkit(window, cx),
+                    ActivityOwner::Macro => root.open_mkmacro(window, cx),
+                    _ => {}
+                }
+            });
+        });
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>,
         center: ActivityCenter, hash_session: Arc<Mutex<HashSession>>, visibility: RootVisibility, root_scroll: ScrollHandle) -> Self {
         let focus = cx.focus_handle();
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter activity"));
         let subscriptions = vec![
+            cx.subscribe_in(&filter, window, |view, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) { cx.notify(); }
+                let _ = view;
+            }),
             cx.on_focus_out(&focus, window, |this, _, _, _| this.escape_waiting = false),
             cx.observe_window_activation(window, |this, window, _| {
                 if !window.is_window_active() { this.escape_waiting = false; }
@@ -68,7 +209,7 @@ impl ActivityView {
         ];
         Self { open: false, root, center, hash_session, visibility, focus, close_focus: cx.focus_handle(),
             return_focus: None, return_scroll: None, scroll: ScrollHandle::new(), root_scroll,
-            viewport_visible: false, measured_visible: Rc::new(Cell::new(false)), rows: Vec::new(), cancel_status: None,
+            viewport_visible: false, measured_visible: Rc::new(Cell::new(false)), rows: Vec::new(), snapshot: ActivitySnapshot::default(), filter, cancel_status: None,
             refresh_epoch: 0, escape_waiting: false, _subscriptions: subscriptions }
     }
 
@@ -105,8 +246,8 @@ impl ActivityView {
             self.visibility.visible.load(Ordering::Acquire), self.viewport_visible, epoch, self.refresh_epoch) {
             return false;
         }
-        self.rows = self.center.snapshot().rows.into_iter()
-            .filter(|row| matches!(row.key.owner(), ActivityOwner::Hash | ActivityOwner::Xml)).collect();
+        self.snapshot = self.center.snapshot();
+        self.rows = self.snapshot.rows.clone();
         cx.notify();
         true
     }
@@ -156,22 +297,7 @@ impl ActivityView {
     }
 
     fn cancel(&mut self, key: ActivityKey, expected_view: EntityId, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if expected_view != cx.entity_id() || !refresh_is_current(self.open,
-            self.visibility.active.load(Ordering::Acquire), self.visibility.visible.load(Ordering::Acquire),
-            self.viewport_visible && self.measured_visible.get(), epoch, self.refresh_epoch)
-            || !window.is_window_active() || window.has_active_dialog(cx) { return; }
-        let contexts = window.context_stack();
-        if context_stack_has_primary(&contexts, "PopupMenu") || context_stack_has_primary(&contexts, "Dialog")
-            || context_stack_has_primary(&contexts, "AlertDialog") || context_stack_has_primary(&contexts, "List") { return; }
-        let permit = self.root.update(cx, |root, cx| {
-            if !root.activity_view.as_ref().is_some_and(|view| view.entity_id() == expected_view)
-                || !root.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
-                || root.favorites_toolbar_visibility_revision(window).is_none()
-                || !root.restart_admission.is_ready() || root.action_sheet.is_some()
-                || root.context_favorite_popup.is_some() || window.has_active_dialog(cx) { return None; }
-            root.restart_admission.admit()
-        }).ok().flatten();
-        let Some(_permit) = permit else { return; };
+        let Some(_permit) = self.admit_action(expected_view, epoch, window, cx) else { return; };
         let current_hash = self.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .current_request_id().map(|id| id.get());
         let result = cancel_exact_hash(&self.center, &self.rows, key, current_hash);
@@ -218,16 +344,24 @@ impl Render for ActivityView {
         let epoch = self.refresh_epoch;
         let current_hash = self.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .current_request_id().map(|id| id.get());
-        let rows = self.rows.iter().map(|row| {
+        let needle = self.filter.read(cx).value().to_string();
+        let rows = self.rows.iter().filter(|row| matches_filter(row, &needle)).map(|row| {
             let key = row.key;
             let (row_id, label_id) = row_element_ids(key.operation_id().get());
-            let progress = row.progress.filter(|progress| progress.unit == multi_launcher::activity::ActivityProgressUnit::Bytes)
+            let progress = row.progress
                 .map(|progress| match progress.total {
-                    Some(total) => format!(" · {} / {} bytes", progress.completed, total),
-                    None => format!(" · {} bytes", progress.completed),
+                    Some(total) => format!(" · {} / {} {}", progress.completed, total, progress.unit.label()),
+                    None => format!(" · {} {}", progress.completed, progress.unit.label()),
                 }).unwrap_or_default();
             div().id(SharedString::from(row_id)).flex().flex_row().flex_wrap().items_center().gap_2().w_full()
-                .child(Label::new(format!("{} · {}{}", row.operation.label(), row.lifecycle.label(), progress)).id(SharedString::from(label_id)))
+                .child(Label::new(format!("{} · {} · {} · {} · {}{}", key.owner().label(), row.operation.label(),
+                    row.lifecycle.label(), row.retirement.label(), format_elapsed(row.elapsed), progress)).id(SharedString::from(label_id)))
+                .child(Label::new(format!("Owner-accounted: {} · Estimate: {}", bytes(row.resources.owner_accounted_bytes), bytes(row.resources.estimated_bytes))))
+                .children(row.diagnostic.map(|d| Label::new(d.label())))
+                .when(owner_available(key.owner()), |line| line.child(
+                    Button::new(SharedString::from(format!("activity-open-{}", key.operation_id().get())))
+                        .label("Open owner tool").on_click(cx.listener(move |this, _, window, cx| this.navigate(key, view_id, epoch, window, cx)))
+                ))
                 .when(eligible_cancel(row, key, current_hash), |line| line.child(
                     Button::new(SharedString::from(format!("activity-cancel-{}", key.operation_id().get())))
                         .label("Cancel current operation").tab_stop(true)
@@ -247,12 +381,19 @@ impl Render for ActivityView {
             }))
             .flex().flex_col().gap_2().w_full().p_3()
             .child(Label::new("Activity"))
+            .child(Input::new(&self.filter).small().aria_label("Filter activity"))
+            .child(Button::new("activity-clear").label("Clear history")
+                .on_click(cx.listener(move |this, _, window, cx| this.clear_history(view_id, epoch, window, cx))))
+            .child(Button::new("activity-copy").label("Copy sanitized diagnostics")
+                .on_click(cx.listener(move |this, _, window, cx| this.copy_diagnostics(view_id, epoch, window, cx))))
+            .children(self.snapshot.omissions_by_owner.iter().map(|omitted|
+                Label::new(format!("{}: {} active and {} terminal facts omitted", omitted.owner.label(), omitted.active, omitted.terminal))))
             .child(Button::new("activity-close").label("Close").tab_stop(true).track_focus(&self.close_focus)
                 .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
             .children(self.cancel_status.map(|status| Label::new(status).id("activity-cancel-status")))
             .child(div().id("activity-rows").flex().flex_col().gap_2().max_h(px(300.0))
                 .overflow_y_scroll().track_scroll(&self.scroll)
-                .children(rows).when(self.rows.is_empty(), |body| body.child(Label::new("No activity."))))
+                .when(rows.is_empty(), |body| body.child(Label::new("No matching activity."))).children(rows))
             .child(canvas(move |bounds, window, app| {
                 let visible = bounds.intersects(&root_scroll.bounds());
                 if measured.replace(visible) != visible {
@@ -270,6 +411,45 @@ mod tests {
     use super::{cancel_exact_hash, eligible_cancel, provider_is_current, refresh_is_current, row_element_ids};
     use multi_launcher::{commands::{Command, DialogCommand, parse_action}, plugin::Plugin, plugins::activity::ActivityPlugin};
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn action_edges_reject_stale_focus_visibility_and_restart() {
+        assert!(super::action_edge_current(3, 3, true, true, true));
+        assert!(!super::action_edge_current(3, 4, true, true, true));
+        assert!(!super::action_edge_current(3, 3, false, true, true));
+        assert!(!super::action_edge_current(3, 3, true, false, true));
+        assert!(!super::action_edge_current(3, 3, true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mixed_owner_projection_clear_and_sanitized_actions() {
+        use multi_launcher::activity::{ActivityCenter, ActivityIncarnation, ActivityOperation, ActivityOwner,
+            ActivityOutcome, ActivityResourceFacts, ActivityRetirement, ActivitySlot, ActivityCancelResult};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let center = ActivityCenter::new();
+        let active = center.start(ActivityOwner::Table, ActivitySlot::Primary, ActivityIncarnation::new(1), ActivityOperation::ParseTable).unwrap();
+        let done = center.start(ActivityOwner::Xml, ActivitySlot::Primary, ActivityIncarnation::new(2), ActivityOperation::ParseXml).unwrap();
+        active.set_resources(ActivityResourceFacts { owner_accounted_bytes: Some(42), ..Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        active.set_cancel_handler(move || { count.fetch_add(1, Ordering::SeqCst); });
+        done.finish(ActivityOutcome::Completed, None, ActivityRetirement::Confirmed);
+        let snapshot = center.snapshot();
+        assert_eq!(snapshot.rows.len(), 2);
+        assert!(snapshot.rows.iter().any(|row| super::matches_filter(row, "table")));
+        assert!(snapshot.rows.iter().any(|row| super::matches_filter(row, "xml")));
+        let diagnostics = super::sanitized_diagnostics(&snapshot);
+        assert!(diagnostics.contains("Table utility"));
+        assert!(diagnostics.contains("XML toolkit"));
+        assert!(!super::owner_available(ActivityOwner::Screenshot));
+        center.clear_terminal_history();
+        let remaining = center.snapshot().rows;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].key, active.key());
+        assert_eq!(super::cancel_exact_hash(&center, &snapshot.rows, done.key(), None), ActivityCancelResult::Stale);
+        assert_eq!(super::cancel_exact_hash(&center, &remaining, active.key(), None), ActivityCancelResult::Requested);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn stock_activity_route_is_exact_and_search_capability_gated() {

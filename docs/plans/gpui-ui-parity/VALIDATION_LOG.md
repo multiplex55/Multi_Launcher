@@ -6237,3 +6237,13 @@ Run a9ce299d-a381-416c-b5b5-03d1821ed8ae passed 174/174, 11834 skipped. Build 2m
 DateTime retains one Arc session, mode, frozen time and drafts. Editor flush and rebuild check identities and mounts. Native popup and Dock use staged acknowledgement and rollback with composition, modal, close, root quit, restart, geometry and retirement guards. Schedule Calendar handoff checks exact occurrence, revision and actual popup native source. Root logical and native show serialize without newer pending revisions. Rollback retires only the originating hidden reveal, with exact accepted delivery.
 
 Sensitivity Create defaults to the checked live literal and current value, Count 5 and first eight watches. Remove uses metadata with pending worker and result invalidation, preserving unrelated metadata and original lifecycle. Native, visual and formal acceptance remain pending.
+
+## Chart axis reset and Activity projection
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(activity) | test(calculation_pad_charts) | test(calculation_pad::chart) | test(table_utility)'`
+
+Run 1a1b73a6-3ef7-460a-8b16-59cc2ea65989 passed 142/142, 11869 skipped. Build 1m09s, tests 38.353s, exit 0. Log gpui-activity-charts-table-verification.log.
+
+Chart Reset Axes sets Auto in the draft including bounds and ticks, preserving references and other options. Normal Apply commits. Cancel preserves existing state. Checked ticket and invalid recovery are covered.
+
+Activity projects all owners with stock filter, resource and sanitized diagnostic labels. Terminal history clearing preserves active work. Clipboard checks native foreground, epoch, visibility and admission. Exact registered cancellation uses the common prompt and modal guard. Deferred navigation checks native root, visibility, key and current closed epoch, retaining Table profile. Supported owners include FileSearch, FolderSize, Table, DuplicateFinder, Hash, Rename, SearchReplace, XML and Macro. Other navigation remains pending. Native and formal acceptance remain pending.

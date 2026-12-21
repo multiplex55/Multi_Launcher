@@ -184,6 +184,7 @@ pub(super) enum Action {
 }
 
 impl TableUtilityView {
+    pub(super) fn profile(&self) -> TableUtilityProfile { self.profile }
     fn busy(&self) -> bool {
         self.transfer_blockers().any()
     }

@@ -12,3 +12,5 @@ Select `activity_prefix_routes_to_the_payload_free_typed_dialog`, `visible_refre
 ## First GPUI Hash activity checkpoint
 
 The app-owned shared center receives Hash progress, cancellation and terminal facts from the retained session. Both `activity` and File → Activity open the same GPUI pane. It refreshes the current visible viewport at the stock 250 ms cadence and uses the exact current Activity key for cancellation. Closing Activity leaves Hash running. An accepted cancellation before the terminal commit withholds the digest through the shared worker. Both frontends passed the matched File cancellation and subsequent Text completion replay at 1516 × 937. Filters, resource summaries, Copy, Clear History, Open Owner and other producers remain open. [Exact receipts](../VALIDATION_LOG.md#g04-and-g23-hash-jobs-in-activity)
+
+All-owner projection supports checked copy, cancellation and deferred navigation to supported owners. Other owner navigation remains pending. [Verification](../VALIDATION_LOG.md#chart-axis-reset-and-activity-projection)
