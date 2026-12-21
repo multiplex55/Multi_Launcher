@@ -1143,22 +1143,25 @@ impl RootWindow {
             } else {
                 match action {
                     Action::Apply(_, baseline, draft) => {
-                        let saved = multi_launcher::settings::Settings::update(&path, |settings| {
+                        // Serialize persistence and application with coordinate
+                        // commands using the same controller lock.
+                        let saved = controller.lock()
+                            .map_err(|_| "Coordinate controller unavailable".to_owned())
+                            .and_then(|mut controller| {
+                            let persisted = multi_launcher::settings::Settings::update(&path, |settings| {
                             settings.coordinate_tool.merge_draft_checked(&baseline, &draft).map_err(anyhow::Error::msg)?;
                             settings.coordinate_tool = settings.coordinate_tool.clone().normalized();
                             Ok(())
                         }).map(|settings| settings.coordinate_tool)
-                          .map_err(|error| format!("Could not save coordinate preferences: {error}"));
+                          .map_err(|error| format!("Could not save coordinate preferences: {error}"))?;
+                            let runtime_error = controller.set_preferences(persisted.clone())
+                                .map_err(|e| format!("Preferences were saved. Could not apply them to the coordinate controller: {e}"))
+                                .err();
+                            Ok((persisted, runtime_error))
+                        });
                         match saved {
                             Err(error) => WorkOutcome::Apply(Err(error)),
-                            Ok(persisted) => {
-                                let runtime_error = controller.lock()
-                                    .map_err(|_| "Coordinate controller unavailable".to_owned())
-                                    .and_then(|mut c| c.set_preferences(persisted.clone())
-                                        .map_err(|e| format!("Preferences were saved. Could not apply them to the coordinate controller: {e}")))
-                                    .err();
-                                WorkOutcome::Apply(Ok((persisted, runtime_error)))
-                            }
+                            Ok(result) => WorkOutcome::Apply(Ok(result)),
                         }
                     }
                     Action::Toggle(_, mode, enabled) => {

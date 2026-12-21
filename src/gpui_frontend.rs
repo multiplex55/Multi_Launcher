@@ -116,6 +116,7 @@ mod image_crop;
 mod ocr_results;
 mod ocr_selection;
 mod color_pick;
+mod coordinate_commands;
 mod screenshot_countdown;
 mod regex_substitution;
 mod regex_cases;
@@ -2403,6 +2404,7 @@ enum InstalledSearchRoute {
     JsonUtility(multi_launcher::commands::JsonUtilityIntent),
     XmlUtility,
     MouseSettings,
+    CoordinateTool,
     RegexTester,
     ScreenshotCapture(
         multi_launcher::commands::ScreenshotMode,
@@ -2540,6 +2542,7 @@ fn classify_installed_search_command(
         Command::ColorPick(multi_launcher::commands::ColorPickCommand::Pick) => Ok(InstalledSearchRoute::ColorPick),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::CoordinateTool(multi_launcher::commands::CoordinateToolCommand::Settings) => Ok(InstalledSearchRoute::MouseSettings),
+        Command::CoordinateTool(_) => Ok(InstalledSearchRoute::CoordinateTool),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
             if label.is_empty() {
@@ -2596,6 +2599,11 @@ impl PinboardCommandHost for PinCommandHost<'_, '_> {
     fn open_pinboard_list(&mut self) -> Result<(), String> {
         self.root.open_pinboard_list(self.window, self.cx)
     }
+
+    fn start_pinboard_live_capture(&mut self) -> Result<bool, String> {
+        let permit = self.permit.take().ok_or("The live pin request was already used.")?;
+        self.root.begin_live_pin(permit, self.window, self.cx)
+    }
 }
 
 fn dispatch_pinboard(
@@ -2605,7 +2613,7 @@ fn dispatch_pinboard(
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) -> Result<(), String> {
-    let Command::Pinboard(command @ (PinboardCommand::List | PinboardCommand::Capture)) = invocation.command else {
+    let Command::Pinboard(command @ (PinboardCommand::List | PinboardCommand::Capture | PinboardCommand::Live)) = invocation.command else {
         return Err("The selected Screenshot Pins command is unavailable.".into());
     };
     let mut host = PinCommandHost { root, window, cx, permit: Some(permit) };
@@ -3272,6 +3280,7 @@ struct RootWindow {
     ocr_session: Option<ocr_selection::Session>,
     ocr_results: ocr_results::OcrResults,
     color_pick: color_pick::ColorPick,
+    coordinate_commands: coordinate_commands::Host,
     screenshot_editor_sequence: u64,
     screenshot_countdown: screenshot_countdown::DelayedScreenshot,
     screenshot_history_limit: usize,
@@ -5147,6 +5156,7 @@ enum RootCloseBlocker {
     ScreenshotCapture,
     ImageCropOperation,
     ColorPick,
+    CoordinatePick,
     Ocr,
     ScreenDraw,
     PinboardCapture,
@@ -10322,6 +10332,7 @@ impl RootWindow {
         if self.pinboard_host.is_busy() { return Err(pinboard_host::WAIT.to_owned()); }
         if self.ocr_session.is_some() { return Err(ocr_selection::WAIT.to_owned()); }
         if self.color_pick.is_busy() { return Err(color_pick::WAIT.to_owned()); }
+        if self.coordinate_commands.is_busy() { return Err(coordinate_commands::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_screenshot::WAIT.to_owned()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
@@ -12901,6 +12912,8 @@ impl RootWindow {
                     ocr_selection::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "color_picker" {
                     color_pick::current_provider(&self.search_catalog.providers.color_picker, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "mouse" {
+                    coordinate_commands::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "unit_convert" {
                     unit_convert_search::classify(provider, action).is_some()
                 } else if provider == "clipboard_modify" {
@@ -15700,6 +15713,11 @@ impl RootWindow {
             );
             return;
         }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "mouse")
+            && !coordinate_commands::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        {
+            return;
+        }
         let modify_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
             && clipboard_modify_view::current_provider(&clipboard_provider_query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
         let clipboard_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard")
@@ -15834,6 +15852,18 @@ impl RootWindow {
         search_command_epoch: u64, operation: EffectPermit, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let InstalledSearchInvocation { invocation, route } = installed_invocation;
+        if self.coordinate_commands.is_busy()
+            && (matches!(&invocation.command, Command::Pinboard(PinboardCommand::Capture | PinboardCommand::Live))
+                || matches!(&route, InstalledSearchRoute::ScreenDrawToolbar
+                | InstalledSearchRoute::ScreenshotCapture(..)
+                | InstalledSearchRoute::ScreenshotSchedule(..)
+                | InstalledSearchRoute::CropScreenshot
+                | InstalledSearchRoute::ColorPick))
+        {
+            self.launcher_search_error = Some(coordinate_commands::WAIT.into());
+            cx.notify();
+            return;
+        }
         match route {
             #[cfg(windows)]
             InstalledSearchRoute::Radial => {
@@ -15902,6 +15932,11 @@ impl RootWindow {
                 self.open_json_utility(intent, Some(self.query.focus_handle(cx)), window, cx);
             }
             InstalledSearchRoute::MouseSettings => { drop(operation); self.open_mouse_settings(window, cx); }
+            InstalledSearchRoute::CoordinateTool => {
+                if let Command::CoordinateTool(command) = invocation.command {
+                    self.execute_coordinate_command(command, operation, window, cx);
+                }
+            }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
             InstalledSearchRoute::MarkdownStudio => { drop(operation); self.open_markdown_studio(window, cx); }
             InstalledSearchRoute::DiagramStudio => { drop(operation); self.open_diagram_studio(window, cx); }
@@ -18296,6 +18331,7 @@ impl RootWindow {
             Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
             Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
             Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
+            Some(RootCloseBlocker::CoordinatePick) => { self.coordinate_commands.cancel(); self.restart_status = Some(coordinate_commands::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsColorPickerSave) => { self.restart_status = Some(settings_color_picker::WAIT.to_owned()); }
@@ -18766,6 +18802,7 @@ impl RootWindow {
         if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
         if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
         if self.color_pick.is_busy() { return Some(RootCloseBlocker::ColorPick); }
+        if self.coordinate_commands.is_busy() { return Some(RootCloseBlocker::CoordinatePick); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
@@ -19920,6 +19957,9 @@ impl Render for RootWindow {
                     cx.stop_propagation();
                 } else if root.color_pick.is_busy() {
                     root.color_pick.cancel();
+                    cx.stop_propagation();
+                } else if root.coordinate_commands.is_busy() {
+                    root.coordinate_commands.cancel();
                     cx.stop_propagation();
                 } else if root.screenshot_countdown.is_busy() {
                     let _ = root.cancel_delayed_screenshot_editor();
@@ -23575,6 +23615,7 @@ pub(crate) fn run_foundation_window(
                 ocr_session: None,
                 ocr_results: Default::default(),
                 color_pick: color_pick::ColorPick::default(),
+                coordinate_commands: coordinate_commands::Host::default(),
                 screenshot_editor_sequence: 0,
                 screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
                 screenshot_history_limit: screenshot_history_limit_for_root,
@@ -24311,6 +24352,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::PinboardCapture) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_pin_for_close(cx)); false }
                     Some(RootCloseBlocker::Ocr) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_ocr_for_close(cx)); false }
                     Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::CoordinatePick) => { let _ = root_for_window_close.update(app, |root, cx| { root.coordinate_commands.cancel(); root.restart_status = Some(coordinate_commands::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsColorPickerSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_color_picker::WAIT.to_owned()); cx.notify(); }); false }
@@ -28868,13 +28910,14 @@ mod tests {
     }
 
     #[test]
-    fn pinboard_search_keeps_capture_and_list_bound_to_the_exact_live_provider() {
+    fn pinboard_search_keeps_capture_list_and_live_bound_to_the_exact_provider() {
         let enabled = HashSet::from(["pinboard".to_owned()]);
         let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
         for (query, expected) in [
-            ("pinboard", &["pinboard:capture", "pinboard:list"][..]),
+            ("pinboard", &["pinboard:capture", "pinboard:list", "pinboard:live"][..]),
             ("PINBOARD CAPTURE", &["pinboard:capture"][..]),
             ("pinboard list", &["pinboard:list"][..]),
+            ("pinboard live", &["pinboard:live"][..]),
         ] {
             let rows = super::search_providers::search_routed(
                 catalog.providers.plugins(), query, Some(&enabled), None,

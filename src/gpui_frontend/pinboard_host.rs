@@ -1,4 +1,4 @@
-//! One launcher-owned static capture and its independently closable pin windows.
+//! One launcher-owned capture selection and its independently closable pin windows.
 
 use super::pinboard_capture::{Exclusion, Mount, PinMount};
 use super::*;
@@ -7,7 +7,9 @@ use multi_launcher::{
     gui::mkmacro_dialog::visual_capture_workflow::PinboardSelection,
     hotkey::launcher_invocation::{ExclusiveOwner, exclusive_owners},
     mkmacro::{ScreenCaptureBackend, ScreenRect},
-    pinboard::{PinCaptureIdentity, PinId, PinSnapshot, Pinboard, capture::CaptureCancellation},
+    pinboard::{
+        LivePinAttempt, Pin, PinCaptureIdentity, PinId, Pinboard, capture::CaptureCancellation,
+    },
     settings::SavedWindowPosition,
 };
 use std::collections::BTreeMap;
@@ -30,6 +32,7 @@ struct PinWindow {
     native_controls: Option<NativeControls>,
     layered_owned: bool,
     active: Arc<std::sync::atomic::AtomicBool>,
+    live_wake: Option<Arc<HashWakeSignal>>,
 }
 
 pub(super) struct ListRow {
@@ -91,6 +94,8 @@ enum Control {
     ResetOpacity,
     Copy,
     Save,
+    PauseLive,
+    ResumeLive,
 }
 
 struct PinView {
@@ -102,6 +107,7 @@ struct PinView {
     native_confirmed: bool,
     image: Option<Arc<RenderImage>>,
     mount: Option<PinMount>,
+    live_status: Option<multi_launcher::pinboard::live::PinLiveStatus>,
 }
 
 impl PinView {
@@ -159,6 +165,33 @@ impl Render for PinView {
             .child(button("pin-zoom-in", "Zoom +", Control::Zoom(10), cx))
             .child(button("pin-copy", "Copy Image", Control::Copy, cx))
             .child(button("pin-save", "Save As", Control::Save, cx))
+            .children(self.live_status.as_ref().map(|status| match status {
+                multi_launcher::pinboard::live::PinLiveStatus::Live => "Live".to_owned(),
+                multi_launcher::pinboard::live::PinLiveStatus::Paused => "Paused".to_owned(),
+                multi_launcher::pinboard::live::PinLiveStatus::TemporarilyUnavailable(reason) => {
+                    format!("Temporarily unavailable: {reason}")
+                }
+                multi_launcher::pinboard::live::PinLiveStatus::SourceClosed => {
+                    "Source closed".to_owned()
+                }
+                multi_launcher::pinboard::live::PinLiveStatus::Error(reason) => {
+                    format!("Capture error: {reason}")
+                }
+            }))
+            .children(self.live_status.as_ref().map(|status| {
+                button("pin-live-pause", "Pause", Control::PauseLive, cx).disabled(matches!(
+                    status,
+                    multi_launcher::pinboard::live::PinLiveStatus::Paused
+                        | multi_launcher::pinboard::live::PinLiveStatus::SourceClosed
+                        | multi_launcher::pinboard::live::PinLiveStatus::Error(_)
+                ))
+            }))
+            .children(self.live_status.as_ref().map(|status| {
+                button("pin-live-resume", "Resume", Control::ResumeLive, cx).disabled(!matches!(
+                    status,
+                    multi_launcher::pinboard::live::PinLiveStatus::Paused
+                ))
+            }))
             .child(button(
                 "pin-topmost",
                 if controls.topmost {
@@ -584,10 +617,11 @@ impl PinWindow {
     fn open(
         root: WeakEntity<RootWindow>,
         id: PinId,
-        snapshot: &PinSnapshot,
+        pin: &Pin,
         app: &mut App,
     ) -> Result<Self, String> {
-        let rect = snapshot.capture_screen_rect();
+        let rect = pin.display_bounds();
+        let source = pin.current_image_handle().ok_or("The pin has no image.")?;
         let (display_id, bounds) = display_seed(rect, app)?;
         let options = WindowOptions {
             display_id,
@@ -607,7 +641,7 @@ impl PinWindow {
         let (window, view) = gpui_kit::open_window(options, app, |_, app| {
             app.new(|_| PinView {
                 owner: root.clone(),
-                dimensions: snapshot.physical_dimensions(),
+                dimensions: source.pixels().dimensions(),
                 actual: false,
                 zoom: 1.0,
                 controls: NativeControls {
@@ -618,6 +652,7 @@ impl PinWindow {
                 native_confirmed: true,
                 image: None,
                 mount: None,
+                live_status: pin.live_status(),
             })
         })
         .map_err(|error| format!("Could not open the screenshot pin: {error}"))?;
@@ -638,10 +673,73 @@ impl PinWindow {
                             close_owner.update(app, |root, cx| root.retire_pin_window(mount, cx));
                     }
                 });
-                let source = snapshot.image_handle();
+
                 let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let live_source = pin.live_frame_source();
+                let live_wake = live_source
+                    .as_ref()
+                    .map(|_| Arc::new(HashWakeSignal::default()));
+                reveal(window, app, mount.mount, rect)?;
                 view.update(app, |view, cx| {
                     view.mount = Some(mount);
+                    if let (Some(source), Some(wake)) = (live_source, live_wake.clone()) {
+                        let signal = wake.clone();
+                        source.set_child_wake_notifier(Some(Arc::new(move || signal.notify())));
+                        cx.spawn_in(window, async move |view, cx| {
+                            let mut last = None;
+                            loop {
+                                let status = source.status();
+                                let frame = source.current_frame();
+                                let pixels = if let Some(frame) =
+                                    frame.filter(|frame| Some(frame.sequence) != last)
+                                {
+                                    last = Some(frame.sequence);
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            screenshot_editor::bgra_for_render_image(
+                                                frame.image.pixels(),
+                                            )
+                                        })
+                                        .await
+                                } else {
+                                    None
+                                };
+                                if view
+                                    .update_in(cx, |view, window, cx| {
+                                        if view.mount != Some(mount)
+                                            || checked_native_window(window).ok().flatten()
+                                                != Some(native)
+                                        {
+                                            return false;
+                                        }
+                                        view.live_status = Some(status);
+                                        if let Some(pixels) = pixels {
+                                            view.dimensions = pixels.dimensions();
+                                            if let Some(old) =
+                                                view.image.replace(Arc::new(RenderImage::new(
+                                                    vec![image_025::Frame::new(pixels)],
+                                                )))
+                                            {
+                                                cx.drop_image(old, None);
+                                            }
+                                        }
+                                        cx.notify();
+                                        true
+                                    })
+                                    .ok()
+                                    != Some(true)
+                                {
+                                    break;
+                                }
+                                if !wake.wait().await {
+                                    break;
+                                }
+                            }
+                            source.set_child_wake_notifier(None);
+                        })
+                        .detach();
+                        return;
+                    }
                     let convert = cx.background_executor().spawn(async move {
                         screenshot_editor::bgra_for_render_image(source.pixels())
                     });
@@ -685,7 +783,6 @@ impl PinWindow {
                     })
                     .detach();
                 });
-                reveal(window, app, mount.mount, rect)?;
                 Ok(Self {
                     mount,
                     window: handle,
@@ -698,6 +795,7 @@ impl PinWindow {
                     }),
                     layered_owned: false,
                     active,
+                    live_wake,
                 })
             })
             .map_err(|error| format!("Could not mount the screenshot pin: {error}"))
@@ -724,6 +822,9 @@ impl PinWindow {
 
     fn release(self, app: &mut App) {
         self.active.store(false, Ordering::Release);
+        if let Some(wake) = &self.live_wake {
+            wake.close();
+        }
         let image = self.view.update(app, |view, _| {
             view.mount = None;
             view.image.take()
@@ -779,6 +880,7 @@ enum Wait {
 enum Phase {
     Selecting,
     Reading(Reading),
+    Live(Option<LivePinAttempt>),
     Restoring { staged: bool },
     Releasing,
 }
@@ -788,6 +890,7 @@ struct Session {
     exclusion: Exclusion,
     backend: Arc<dyn ScreenCaptureBackend>,
     phase: Phase,
+    live: bool,
     cancelled: bool,
     error: Option<String>,
     wake: Arc<HashWakeSignal>,
@@ -801,6 +904,9 @@ impl Session {
             self.selector.cancel();
             if let Phase::Reading(reading) = &self.phase {
                 reading.cancel.cancel();
+            }
+            if let Phase::Live(Some(attempt)) = &self.phase {
+                attempt.cancel();
             }
             self.wake.notify();
         }
@@ -848,9 +954,14 @@ impl Session {
         pins: &[PinMount],
         center: ActivityCenter,
         app: &mut App,
-        mount: impl FnOnce(PinId, &PinSnapshot, &mut App) -> Result<(), String>,
+        mount: impl FnOnce(PinId, &Pin, &mut App) -> Result<(), String>,
     ) -> Option<Wait> {
-        if !self.cancelled && matches!(self.phase, Phase::Selecting | Phase::Reading(_)) {
+        if !self.cancelled
+            && matches!(
+                self.phase,
+                Phase::Selecting | Phase::Reading(_) | Phase::Live(_)
+            )
+        {
             if exclusive_owners() & !(ExclusiveOwner::VisualSelection as u32) != 0 {
                 self.fail("Another desktop operation superseded the screenshot pin.".into());
             } else if let Err(error) = self.exclusion.verify(board, root, pins) {
@@ -864,13 +975,49 @@ impl Session {
             self.phase = Phase::Restoring { staged: false };
             match terminal {
                 Ok(Some(rect)) if !self.cancelled => {
-                    match self.read(board, rect, root, pins, center, app) {
-                        Ok(reading) => self.phase = Phase::Reading(reading),
-                        Err(error) => self.fail(error),
+                    if self.live {
+                        match self
+                            .exclusion
+                            .reserve_selection(board, self.selector.identity(), rect, root, pins)
+                            .and_then(|()| {
+                                board.start_native_live_capture(
+                                    self.selector.identity(),
+                                    rect,
+                                    center,
+                                )
+                            }) {
+                            Ok(attempt) => self.phase = Phase::Live(Some(attempt)),
+                            Err(error) => self.fail(error),
+                        }
+                    } else {
+                        match self.read(board, rect, root, pins, center, app) {
+                            Ok(reading) => self.phase = Phase::Reading(reading),
+                            Err(error) => self.fail(error),
+                        }
                     }
                 }
                 Err(error) => self.fail(error),
                 _ => self.cancel(),
+            }
+        }
+        if let Phase::Live(attempt) = &mut self.phase {
+            let Some(attempt) = attempt.take() else {
+                return Some(Wait::Native(SELECTOR_POLL));
+            };
+            match board.settle_native_live_capture(attempt, self.cancelled) {
+                Ok(Some(attempt)) => {
+                    self.phase = Phase::Live(Some(attempt));
+                    return Some(Wait::Native(SELECTOR_POLL));
+                }
+                Ok(None) => {
+                    self.phase = Phase::Restoring {
+                        staged: !self.cancelled,
+                    }
+                }
+                Err(error) => {
+                    self.phase = Phase::Restoring { staged: false };
+                    self.fail(error);
+                }
             }
         }
         if let Phase::Reading(reading) = &self.phase {
@@ -884,6 +1031,12 @@ impl Session {
             }
         }
         if let Phase::Restoring { staged } = self.phase {
+            if self.live && self.cancelled {
+                board.cancel_capture(self.selector.identity());
+            }
+            if self.live && (!staged || self.cancelled) && !board.retired_live_workers_drained() {
+                return Some(Wait::Native(SELECTOR_POLL));
+            }
             match self
                 .exclusion
                 .restore(board, root, pins, staged && !self.cancelled)
@@ -902,6 +1055,9 @@ impl Session {
                 Ok(None) => {}
             }
             self.phase = Phase::Releasing;
+        }
+        if self.live && self.cancelled && !board.retired_live_workers_drained() {
+            return Some(Wait::Native(SELECTOR_POLL));
         }
         if !self.selector.finish(board) {
             self.fail("Screenshot pin selector cleanup is still pending.".into());
@@ -923,11 +1079,11 @@ impl Host {
         board
             .pins()
             .filter_map(|pin| {
-                let snapshot = pin.snapshot()?;
+                let source = pin.current_image_handle()?;
                 let host = self.windows.get(&pin.id())?;
                 Some(ListRow {
                     mount: host.mount,
-                    dimensions: snapshot.physical_dimensions(),
+                    dimensions: source.pixels().dimensions(),
                     preview: host.view.read(app).image.clone(),
                     click_through: pin.click_through(),
                     topmost: pin.always_on_top(),
@@ -985,7 +1141,7 @@ fn current_list_target(board: &Pinboard, current: PinMount, rendered: PinMount) 
     current == rendered
         && board
             .get(rendered.id)
-            .is_some_and(|pin| pin.snapshot().is_some())
+            .is_some_and(|pin| pin.current_image_handle().is_some())
 }
 
 fn next_opacity(current: u8, delta: i16) -> u8 {
@@ -1113,9 +1269,24 @@ impl RootWindow {
         }
         let pin = self.pinboard.read(cx).get(mount.id)?;
         let desired = NativeControls::from_pin(pin).changed(action);
-        let image = pin.snapshot()?.image_handle();
+        let image = pin.current_image_handle()?;
         let _permit = self.restart_admission.admit()?;
         match action {
+            Control::PauseLive | Control::ResumeLive => {
+                let board = self.pinboard.read(cx);
+                let applied = if matches!(action, Control::PauseLive) {
+                    board.pause_live(mount.id)
+                } else {
+                    board.resume_live(mount.id)
+                };
+                if !applied {
+                    return None;
+                }
+                return Some((
+                    desired,
+                    self.pinboard_host.windows.get(&mount.id)?.native_controls == Some(desired),
+                ));
+            }
             Control::Copy | Control::Save => {
                 let authority = ExportAuthority {
                     mount,
@@ -1330,6 +1501,24 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
+        self.begin_pin(permit, window, cx, false)
+    }
+    pub(super) fn begin_live_pin(
+        &mut self,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        self.begin_pin(permit, window, cx, true)
+    }
+
+    fn begin_pin(
+        &mut self,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        live: bool,
+    ) -> Result<bool, String> {
         if self.pinboard_host.is_busy() {
             return Ok(false);
         }
@@ -1348,6 +1537,7 @@ impl RootWindow {
                 self.enabled_capabilities.as_ref(),
                 "pinboard",
             )
+            || self.coordinate_commands.is_busy()
             || self.screen_draw_host.is_busy()
             || self.ocr_session.is_some()
             || self.color_pick.is_busy()
@@ -1382,9 +1572,13 @@ impl RootWindow {
             .map_err(|error| error.to_string())?;
         let pins = self.pinboard_host.checked_mounts(cx)?;
         let overlay = self.mkmacro_region_overlay.get_or_init(Default::default);
-        let mut selector = self
-            .pinboard
-            .update(cx, |board, _| overlay.reserve_pinboard_selection(board))?;
+        let mut selector = self.pinboard.update(cx, |board, _| {
+            if live {
+                overlay.reserve_pinboard_live_selection(board)
+            } else {
+                overlay.reserve_pinboard_selection(board)
+            }
+        })?;
         let identity = selector.identity();
         let exclusion = match Exclusion::new(
             self.pinboard.read(cx),
@@ -1408,6 +1602,7 @@ impl RootWindow {
             selector,
             exclusion,
             backend,
+            live,
             phase: Phase::Restoring { staged: false },
             cancelled: false,
             error: None,
@@ -1537,16 +1732,24 @@ impl RootWindow {
         for (_, window) in std::mem::take(&mut self.pinboard_host.windows) {
             window.release(cx);
         }
-        let mut session = self.pinboard_host.session.take()?;
-        session.cancel();
-        session.wake.close();
+        let mut session = self.pinboard_host.session.take();
+        if let Some(session) = &mut session {
+            session.cancel();
+            session.wake.close();
+        }
         let mut board = self.pinboard.update(cx, |board, _| std::mem::take(board));
         let executor = cx.background_executor().clone();
         Some(async move {
-            loop {
-                let drained = match &session.phase {
+            while let Some(session) = &mut session {
+                let drained = match &mut session.phase {
                     Phase::Selecting => session.selector.poll().is_some(),
                     Phase::Reading(reading) => reading.take().is_some(),
+                    Phase::Live(attempt) => {
+                        if let Some(attempt) = attempt.take() {
+                            let _ = board.settle_native_live_capture(attempt, true);
+                        }
+                        board.retired_live_workers_drained()
+                    }
                     Phase::Restoring { .. } | Phase::Releasing => true,
                 };
                 if drained {
@@ -1560,6 +1763,12 @@ impl RootWindow {
                 }
                 executor.timer(SELECTOR_POLL).await;
             }
+            // Joining live workers may wait for the native frame callback.
+            executor
+                .spawn(async move {
+                    drop(board);
+                })
+                .await;
         })
     }
 }

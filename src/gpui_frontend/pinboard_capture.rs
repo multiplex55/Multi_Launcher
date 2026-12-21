@@ -8,7 +8,7 @@ use super::{
 use multi_launcher::{
     launcher_parking::LauncherParkingTransaction,
     mkmacro::ScreenRect,
-    pinboard::{PinCaptureGeneration, PinCaptureIdentity, PinId, PinSnapshot, Pinboard},
+    pinboard::{Pin, PinCaptureGeneration, PinCaptureIdentity, PinId, Pinboard},
 };
 use std::sync::atomic::Ordering;
 
@@ -345,7 +345,7 @@ impl Publication {
     pub(super) fn mount<T>(
         self,
         board: &mut Pinboard,
-        create: impl FnOnce(PinId, &PinSnapshot) -> Result<T, String>,
+        create: impl FnOnce(PinId, &Pin) -> Result<T, String>,
     ) -> Result<T, String> {
         if !self.visibility.is_current(self.revision, true) {
             board.cancel_capture(self.identity);
@@ -357,8 +357,7 @@ impl Publication {
         })?;
         let result = board
             .get(id)
-            .and_then(|pin| pin.snapshot())
-            .ok_or_else(|| "The new screenshot pin has no static image.".to_owned())
+            .ok_or_else(|| "The new screenshot pin is missing.".to_owned())
             .and_then(|snapshot| create(id, snapshot));
         if result.is_err() {
             board.close(id);
@@ -545,6 +544,7 @@ mod tests {
                     state.borrow().visible,
                     HashMap::from([(1, true), (2, true), (3, false)])
                 );
+                let snapshot = snapshot.snapshot().unwrap();
                 assert_eq!(snapshot.capture_screen_rect(), rect);
                 assert_eq!(snapshot.pixels(), &pixels());
                 if fail {

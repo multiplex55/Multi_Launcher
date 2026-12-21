@@ -88,3 +88,7 @@ Headless results cannot establish click-through, OS focus, capture exclusion, or
 ### Pinboard controls and Mouse Settings checkpoint
 
 Checked static pin controls and retained Mouse Settings are implemented with focused verification. Exact mount and lease checks protect pin effects, and checked navigation protects admitted Settings section changes. Live pin, native, DPI, focus, rendering and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#pinboard-controls-and-mouse-settings)
+
+### Live Pinboard and coordinate commands checkpoint
+
+Shared live pin ownership, frame leases and capture retirement and checked coordinate command dispatch have focused verification. Hidden and native input, overlay, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#live-pinboard-and-coordinate-commands)

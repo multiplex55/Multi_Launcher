@@ -7,6 +7,7 @@ mod calendar;
 pub use calendar::{calendar_jump_outcome, calendar_search_outcome, calendar_upcoming_outcome};
 mod clipboard_modify;
 mod coordinate_tool;
+pub use coordinate_tool::coordinate_help;
 mod data;
 mod dialog_crop;
 mod file_search_diff;

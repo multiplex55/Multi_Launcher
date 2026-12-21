@@ -38,7 +38,7 @@ pub enum PinLiveStatus {
 
 /// Child viewport repaint hook. The presenter supplies a notifier scoped to
 /// one child pin; live publication never wakes the launcher root.
-pub(crate) type PinLiveChildWake = Arc<dyn Fn() + Send + Sync>;
+pub type PinLiveChildWake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct PinLiveFrameLease {
@@ -404,7 +404,7 @@ impl From<&WorkerFlags> for WorkerFlagsSnapshot {
 /// controls. The capture session remains the sole worker owner; UI consumers
 /// never retain an initial seed image or a second frame source.
 #[derive(Clone)]
-pub(crate) struct PinLiveFrameSource {
+pub struct PinLiveFrameSource {
     generation: PinCaptureGeneration,
     slot: Arc<PinLiveFrameSlot>,
     signal: Arc<WorkerSignal>,
@@ -412,15 +412,15 @@ pub(crate) struct PinLiveFrameSource {
 }
 
 impl PinLiveFrameSource {
-    pub(crate) fn current_frame(&self) -> Option<PinLiveFrameLease> {
+    pub fn current_frame(&self) -> Option<PinLiveFrameLease> {
         self.slot.current_frame()
     }
 
-    pub(crate) fn status(&self) -> PinLiveStatus {
+    pub fn status(&self) -> PinLiveStatus {
         self.slot.status()
     }
 
-    pub(crate) fn set_child_wake_notifier(&self, notifier: Option<PinLiveChildWake>) {
+    pub fn set_child_wake_notifier(&self, notifier: Option<PinLiveChildWake>) {
         self.slot.set_child_wake_notifier(notifier);
     }
 

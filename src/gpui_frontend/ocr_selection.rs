@@ -370,7 +370,8 @@ impl RootWindow {
 
     fn check_ocr_admission(&self, cx: &App) -> Result<(), String> {
         self.recording.admit_capture()?;
-        if self.color_pick.is_busy()
+        if self.coordinate_commands.is_busy()
+            || self.color_pick.is_busy()
             || self.screenshot_countdown.is_busy()
             || self.image_crop_screenshot.is_some()
             || self.mkmacro_position_picker_active(cx)

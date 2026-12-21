@@ -1884,8 +1884,10 @@ mod tests {
     fn repaint_counter() -> (Arc<AtomicUsize>, Arc<dyn Fn() + Send + Sync>) {
         let count = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&count);
+        let test_thread = std::thread::current();
         let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
+            test_thread.unpark();
         });
         (count, callback)
     }
@@ -1895,14 +1897,23 @@ mod tests {
         repaint: &Arc<dyn Fn() + Send + Sync>,
         predicate: impl Fn(&ScreenDrawCapturePoll) -> bool,
     ) -> ScreenDrawCapturePoll {
-        for _ in 0..10_000 {
+        // Capture workers notify through the repaint callback after sending
+        // their result. Waiting for that notification avoids exhausting a
+        // spin count before the worker gets scheduled under test load.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
             let poll = controller.poll_capture(Some(1), Arc::clone(repaint));
             if predicate(&poll) {
                 return poll;
             }
-            std::thread::yield_now();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "capture coordinator did not reach expected result: state={:?}, poll={poll:?}",
+                controller.state()
+            );
+            std::thread::park_timeout(remaining);
         }
-        panic!("capture coordinator did not reach expected result")
     }
 
     fn drawing_controller() -> (ScreenDrawController, ScreenDrawGeneration) {

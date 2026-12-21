@@ -38,7 +38,7 @@ pub(super) fn current_provider(
         && matches!(
             parse_action(action),
             Ok(Command::Pinboard(
-                PinboardCommand::List | PinboardCommand::Capture
+                PinboardCommand::List | PinboardCommand::Capture | PinboardCommand::Live
             ))
         )
         && search_providers::search_routed(

@@ -112,13 +112,21 @@ impl RegionAuthoringOverlay {
         &self,
         board: &mut Pinboard,
     ) -> Result<PinboardSelection, String> {
+        self.reserve_pinboard(board, false)
+    }
+
+    pub fn reserve_pinboard_live_selection(&self, board: &mut Pinboard) -> Result<PinboardSelection, String> {
+        self.reserve_pinboard(board, true)
+    }
+
+    fn reserve_pinboard(&self, board: &mut Pinboard, live: bool) -> Result<PinboardSelection, String> {
         let id = self
             .0
             .reserve_pinboard_rectangle_pick()
             .map_err(|error| error.to_string())?;
         let reservation = PinCaptureOperationId::new(id)
             .ok_or_else(|| "Invalid screenshot pin selector identity.".to_owned())
-            .and_then(|id| board.reserve_capture(id).map_err(|error| error.to_string()));
+            .and_then(|id| (if live { board.reserve_live_capture(id) } else { board.reserve_capture(id) }).map_err(|error| error.to_string()));
         match reservation {
             Ok(identity) => Ok(PinboardSelection {
                 overlay: self.0.clone(),
@@ -3020,7 +3028,7 @@ mod tests {
         assert!(selection.finish(&board));
         assert!(!overlay.has_pending_selector());
 
-        let mut next = overlay.reserve_pinboard_selection(&mut board).unwrap();
+        let mut next = overlay.reserve_pinboard_live_selection(&mut board).unwrap();
         assert_ne!(next.identity(), identity);
         fixture.controller.inject_native_event_for_test(terminal);
         assert!(!selection.finish(&board));

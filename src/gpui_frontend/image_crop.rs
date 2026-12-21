@@ -450,6 +450,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         if self.image_crop_busy
             || self
                 .image_crop

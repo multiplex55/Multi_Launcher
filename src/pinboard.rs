@@ -4,7 +4,7 @@
 //! immutable image snapshots and independent per-pin display state.
 
 pub mod capture;
-pub(crate) mod live;
+pub mod live;
 pub(crate) mod source;
 
 use crate::mkmacro::ScreenRect;
@@ -367,6 +367,19 @@ pub struct Pin {
     click_through: bool,
 }
 
+/// Owned in-flight live pin startup; publication remains exclusively board-owned.
+pub struct LivePinAttempt {
+    identity: PinCaptureIdentity,
+    binding: PinSourceBinding,
+    session: live::PinLiveCaptureSession,
+}
+
+impl LivePinAttempt {
+    pub fn cancel(&self) {
+        self.session.cancel();
+    }
+}
+
 pub const MIN_PIN_OPACITY_PERCENT: u8 = 10;
 pub const MAX_PIN_OPACITY_PERCENT: u8 = 100;
 
@@ -405,7 +418,7 @@ impl Pin {
         }
     }
 
-    pub(crate) fn live_frame_source(&self) -> Option<live::PinLiveFrameSource> {
+    pub fn live_frame_source(&self) -> Option<live::PinLiveFrameSource> {
         match &self.content {
             PinContent::Static(_) => None,
             PinContent::Live(session) => Some(session.frame_source()),
@@ -415,10 +428,7 @@ impl Pin {
     /// Registers a repaint notifier for this live pin's child viewport.
     /// Static pins have no live publication source and return false.
     #[allow(dead_code)] // The child presenter installs this in M2-C.
-    pub(crate) fn set_live_child_wake_notifier(
-        &self,
-        notifier: Option<live::PinLiveChildWake>,
-    ) -> bool {
+    pub fn set_live_child_wake_notifier(&self, notifier: Option<live::PinLiveChildWake>) -> bool {
         match &self.content {
             PinContent::Static(_) => false,
             PinContent::Live(session) => {
@@ -624,7 +634,7 @@ impl Pinboard {
 
     /// Reserves one bounded live-capture actor before parking or starting
     /// native window work. Cancelled actors continue to count until reaped.
-    pub(crate) fn reserve_live_capture(
+    pub fn reserve_live_capture(
         &mut self,
         operation_id: PinCaptureOperationId,
     ) -> Result<PinCaptureIdentity, PinboardError> {
@@ -742,6 +752,72 @@ impl Pinboard {
         Ok(())
     }
 
+    /// Resolve an exact selected external source and start the existing live worker.
+    pub fn start_native_live_capture(
+        &mut self,
+        identity: PinCaptureIdentity,
+        rect: ScreenRect,
+        center: crate::activity::ActivityCenter,
+    ) -> Result<LivePinAttempt, String> {
+        use live::PinLiveCaptureBackend;
+        use source::PinSourceResolver;
+        if !self.pending.as_ref().is_some_and(|pending| {
+            pending.identity == identity
+                && pending.live_actor_reserved
+                && pending.selected_rect == Some(rect)
+        }) {
+            return Err(PinboardError::StaleCapture.to_string());
+        }
+        let binding = source::NativePinSourceResolver
+            .resolve(rect)
+            .map_err(|error| error.to_string())?;
+        let reservation = self
+            .take_live_reservation(identity)
+            .map_err(|error| error.to_string())?;
+        let session = live::NativePinLiveCaptureBackend.start_with_activity(
+            binding,
+            identity.generation,
+            reservation,
+            self.gpu_budget(),
+            center,
+        )?;
+        Ok(LivePinAttempt {
+            identity,
+            binding,
+            session,
+        })
+    }
+
+    pub fn settle_native_live_capture(
+        &mut self,
+        attempt: LivePinAttempt,
+        cancelled: bool,
+    ) -> Result<Option<LivePinAttempt>, String> {
+        let LivePinAttempt {
+            identity,
+            binding,
+            mut session,
+        } = attempt;
+        if cancelled {
+            self.retire_live_session(session);
+            return Ok(None);
+        }
+        match session.try_first_frame_result() {
+            None => Ok(Some(LivePinAttempt {
+                identity,
+                binding,
+                session,
+            })),
+            Some(Ok(())) => self
+                .stage_live_capture(identity, binding, session)
+                .map(|()| None)
+                .map_err(|error| error.to_string()),
+            Some(Err(error)) => {
+                self.retire_live_session(session);
+                Err(error)
+            }
+        }
+    }
     pub(crate) fn take_live_reservation(
         &mut self,
         identity: PinCaptureIdentity,
@@ -947,6 +1023,11 @@ impl Pinboard {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    pub fn retired_live_workers_drained(&mut self) -> bool {
+        self.reap_finished_live_workers();
+        self.retired_live_workers.is_empty()
     }
 
     fn reap_finished_live_workers(&mut self) {
@@ -1281,7 +1362,7 @@ mod tests {
                 stream: Mutex::new(Some(rx)),
                 first_frame_gate: None,
             };
-            let mut session = backend
+            let session = backend
                 .start(
                     binding,
                     identity.generation,
@@ -1289,18 +1370,20 @@ mod tests {
                     board.gpu_budget(),
                 )
                 .unwrap();
+            let mut attempt = LivePinAttempt {
+                identity,
+                binding,
+                session,
+            };
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                if let Some(result) = session.try_first_frame_result() {
-                    result.unwrap();
-                    break;
+                match board.settle_native_live_capture(attempt, false).unwrap() {
+                    None => break,
+                    Some(pending) => attempt = pending,
                 }
                 assert!(Instant::now() < deadline, "synthetic first frame deadline");
                 std::thread::yield_now();
             }
-            board
-                .stage_live_capture(identity, binding, session)
-                .unwrap();
             let pin = board.commit_capture(identity).unwrap();
             let lease = board.get(pin).unwrap().current_image_handle().unwrap();
             let cancel = Instant::now();
@@ -1326,6 +1409,70 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn frontend_live_attempt_cancel_retires_worker_without_publishing() {
+        let mut board = Pinboard::with_limits(PinboardLimits::new(3, 48, 16)).unwrap();
+        let identity = board.reserve_live_capture(operation_id(300)).unwrap();
+        let rect = ScreenRect::new(0, 0, 2, 2);
+        board.reserve_selected_rect(identity, rect).unwrap();
+        assert!(
+            board
+                .start_native_live_capture(
+                    identity,
+                    ScreenRect::new(1, 0, 2, 2),
+                    crate::activity::ActivityCenter::new()
+                )
+                .is_err()
+        );
+        let reservation = board.take_live_reservation(identity).unwrap();
+        let binding = PinSourceBinding {
+            window: PinSourceWindowIdentity {
+                hwnd: 51,
+                process_id: 52,
+                thread_id: 53,
+            },
+            captured_bounds: ScreenRect::new(0, 0, 12, 10),
+            crop: PinSourceCrop {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        };
+        let (_tx, rx) = mpsc::channel();
+        let backend = FakePinLiveCaptureBackend {
+            first_image: RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])),
+            first_content_size: (12, 10),
+            stream: Mutex::new(Some(rx)),
+            first_frame_gate: None,
+        };
+        let session = backend
+            .start(
+                binding,
+                identity.generation,
+                reservation,
+                board.gpu_budget(),
+            )
+            .unwrap();
+        let attempt = LivePinAttempt {
+            identity,
+            binding,
+            session,
+        };
+        assert!(
+            board
+                .settle_native_live_capture(attempt, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(board.commit_capture(identity).is_err());
+        assert!(board.cancel_capture(identity));
+        board.shutdown_live_sessions_and_join().unwrap();
+        assert_eq!(board.len(), 0);
+        assert_eq!(board.image_bytes(), 0);
+        assert!(board.retired_live_workers_drained());
     }
 
     #[test]

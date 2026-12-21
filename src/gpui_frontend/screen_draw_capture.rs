@@ -156,6 +156,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         let Command::ScreenDraw(command) = invocation.command else {
             return Err("The selected Search row is not a Screen Draw command.".into());
         };

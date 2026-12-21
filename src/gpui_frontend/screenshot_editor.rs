@@ -1387,6 +1387,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.ensure_screenshot_settings_reconciled()?;
+        if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         if self.ocr_session.is_some() {
             return Err(super::ocr_selection::WAIT.into());
         }

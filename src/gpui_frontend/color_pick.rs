@@ -132,6 +132,7 @@ impl RootWindow {
         if self.color_pick.is_busy() {
             return Ok(());
         }
+        if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         self.recording.admit_capture()?;
         if self.ocr_session.is_some() {
             return Err(ocr_selection::WAIT.into());

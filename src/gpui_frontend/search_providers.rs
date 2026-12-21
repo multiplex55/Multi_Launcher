@@ -65,6 +65,7 @@ impl multi_launcher::plugin::Plugin for StaticPinboard {
                     Ok(multi_launcher::commands::Command::Pinboard(
                         multi_launcher::commands::PinboardCommand::List
                         | multi_launcher::commands::PinboardCommand::Capture
+                        | multi_launcher::commands::PinboardCommand::Live
                     ))
                 )
         })
@@ -1079,6 +1080,7 @@ pub(super) struct InstalledLauncherProviders {
     pinboard: StaticPinboard,
     image_crop: multi_launcher::plugins::crop::CropPlugin,
     pub(super) color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin,
+    pub(super) mouse: multi_launcher::plugins::mouse::MousePlugin,
     screen_draw: ScreenDrawBare,
     timer: TimerBare,
     pub(super) stopwatch: multi_launcher::plugins::stopwatch::StopwatchPlugin,
@@ -1486,6 +1488,7 @@ impl InstalledLauncherProviders {
             pinboard: StaticPinboard,
             image_crop: multi_launcher::plugins::crop::CropPlugin,
             color_picker: multi_launcher::plugins::color_picker::ColorPickerPlugin::default(),
+            mouse: multi_launcher::plugins::mouse::MousePlugin,
             screen_draw: ScreenDrawBare,
             timer: TimerBare,
             stopwatch: multi_launcher::plugins::stopwatch::StopwatchPlugin::default(),
@@ -1625,6 +1628,7 @@ impl InstalledLauncherProviders {
             Some(&self.pinboard as &dyn multi_launcher::plugin::Plugin),
             Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
             Some(&self.color_picker as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.mouse as &dyn multi_launcher::plugin::Plugin),
             Some(&self.screen_draw as &dyn multi_launcher::plugin::Plugin),
             Some(&multi_launcher::plugins::ocr::OcrPlugin as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timer as &dyn multi_launcher::plugin::Plugin),
@@ -2720,15 +2724,15 @@ mod tests {
 
         let capture = multi_launcher::plugins::pinboard::PinboardPlugin
             .search("pinboard capture").pop().unwrap();
-        for query in ["pinboard", " PINBOARD ", "pinboard list", "PiNbOaRd CaPtUrE"] {
+        for query in ["pinboard", " PINBOARD ", "pinboard list", "PiNbOaRd CaPtUrE", "pinboard live"] {
             let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
             let stock = multi_launcher::plugins::pinboard::PinboardPlugin.search(query)
-                .into_iter().filter(|row| row == &capture || row == &expected)
+                .into_iter().filter(|row| row == &capture || row == &expected || row.action == "pinboard:live")
                 .map(|row| ("pinboard".to_owned(), row)).collect::<Vec<_>>();
             assert_eq!(rows, stock, "{query:?}");
             assert!(!rows.is_empty());
             for (provider, row) in rows {
-                assert!(matches!(parse_action(&row), Ok(Command::Pinboard(PinboardCommand::List | PinboardCommand::Capture))));
+                assert!(matches!(parse_action(&row), Ok(Command::Pinboard(PinboardCommand::List | PinboardCommand::Capture | PinboardCommand::Live))));
                 assert!(super::super::provider_action_is_publishable(&providers, &provider, query, &row, Some(&enabled), None));
                 assert!(!super::super::provider_action_is_publishable(&providers, "other", query, &row, Some(&enabled), None));
                 assert!(!super::super::is_supported_launcher_search_action(&row));
@@ -2737,7 +2741,7 @@ mod tests {
 
         for query in [
             "pinboard capture extra",
-            "pinboard live",
+            "pinboard live extra",
             "pinboard list extra",
             "pinboard: list",
             "pinboardish",

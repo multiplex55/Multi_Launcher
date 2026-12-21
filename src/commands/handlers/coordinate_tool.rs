@@ -3,6 +3,20 @@ use crate::commands::{
     ToastPolicy,
 };
 
+/// Help text shared by launcher frontends.
+pub fn coordinate_help(command: &CoordinateToolCommand) -> Option<&'static str> {
+    use CoordinateToolCommand::*;
+    Some(match command {
+        Help => MOUSE_HELP,
+        HudHelp => COORDINATE_HELP,
+        CrosshairHelp => CROSSHAIR_HELP,
+        HaloHelp => HALO_HELP,
+        ZoomHelp => ZOOM_HELP,
+        ClickHelp => CLICK_HELP,
+        _ => return None,
+    })
+}
+
 pub(crate) fn handle_coordinate_tool<H: LauncherCommandHost + ?Sized>(
     host: &mut H,
     command: &CoordinateToolCommand,

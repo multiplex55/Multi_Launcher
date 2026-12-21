@@ -5859,3 +5859,13 @@ Hot Folder tests cover owner reservation, pending generations, exact gate restor
 Focused locked fast-dev Nextest used `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pinboard) | test(mouse_settings) | test(coordinate_tool) | test(utility_host) | test(utility_mount) | test(floating_workspace) | test(settings_editor) | test(settings_navigation) | test(note_editor) | test(gesture_editor)'`. Run e22ae82b-3427-4c93-9cbd-d555c20284f6 passed 518 tests with 11,223 skipped. Build 6m43s, tests 33.876s, exit 0. Log gpui-pinboard-controls-mouse-settings-verification-final.log.
 
 The prior recursive #[test] macro import was corrected, along with eight compilation diagnostics. Tests cover exact pin mount and desired/acknowledged recovery, original-pixel lease and stale effect checks, PNG extension and no-clobber publication, chooser semantics, retained Mouse Settings drafts and checked navigation. Native live pin, DPI, focus, rendering and formal acceptance remain pending.
+
+## Live Pinboard and coordinate commands
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pinboard) | test(coordinate_tool) | test(coordinate_commands) | test(mouse_settings) | test(visual_capture_workflow) | test(search_providers) | test(color_pick) | test(image_crop) | test(ocr_selection) | test(screen_draw) | test(screen_recorder) | test(screenshot)'`
+
+Elevated run ff7c282d-8047-4d49-8cd4-8c4c26615bfe passed 701 tests, 11045 skipped, exit 0. Build 1.44s, tests 54.228s. Log `gpui-live-pinboard-coordinate-commands-verification-elevated.log`.
+
+An earlier 700/701 run exposed Screen Draw fixture iteration starvation. The fixture now unparks on actual repaint with a bounded five-second deadline and unchanged assertions. A retry passed 700/701 with a screenshot invalid-handle error (0xc0000008). Isolated elevated run c6f71a51-2c19-403b-a68d-6acdd8f8e384 passed 1, skipped 11745, build 1.51s, tests 2.480s. The full elevated run above passed.
+
+Coverage includes shared live pin reservation, backend and frame leases, wake and selection exclusion, first-frame staging, restoration and drain, pause/resume and exports. Coordinate stock commands use the shared controller. Worker authority is checked before clipboard publication after restoration, with cancellation and mutual capture exclusion. Hidden and native input, overlay, visual and formal acceptance remain pending.

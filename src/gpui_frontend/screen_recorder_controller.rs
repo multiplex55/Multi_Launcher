@@ -332,6 +332,7 @@ impl RootWindow {
         permit: EffectPermit,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         let owner = self.recording.owner.clone();
         let prepared = owner
             .borrow_mut()
