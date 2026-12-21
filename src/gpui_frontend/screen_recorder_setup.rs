@@ -10,8 +10,9 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use multi_launcher::recording::{
-    FrameRate, OutputScale, RecordingDurationLimit, RecordingFormat, RecordingOptions,
+    CaptureTarget, FrameRate, OutputScale, RecordingDisplayTarget, RecordingDurationLimit, RecordingFormat, RecordingOptions,
 };
+use multi_launcher::mkmacro::ScreenRect;
 use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
 use std::sync::Arc;
 
@@ -32,6 +33,10 @@ const DURATION_ERROR: &str = "Enter a whole number from 0 to 1000 seconds.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SetupDraft {
     pub(super) target: Option<WindowTargetIdentity>,
+    pub(super) source: SourceKind,
+    pub(super) display: Option<CaptureTarget>,
+    pub(super) region: Option<ScreenRect>,
+    pub(super) format: RecordingFormat,
     pub(super) frames_per_second: String,
     pub(super) duration_seconds: String,
     pub(super) scale: OutputScale,
@@ -42,12 +47,59 @@ impl Default for SetupDraft {
     fn default() -> Self {
         Self {
             target: None,
+            source: SourceKind::Display,
+            display: None,
+            region: None,
+            format: RecordingFormat::Gif,
             frames_per_second: RecordingFormat::Gif.default_frame_rate().to_string(),
             duration_seconds: "30".into(),
             scale: OutputScale::Fit,
             include_cursor: false,
         }
     }
+}
+
+impl SetupDraft {
+    fn set_format(&mut self, format: RecordingFormat) -> bool {
+        if self.format == format { return false; }
+        self.format = format;
+        self.frames_per_second = format.default_frame_rate().to_string();
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceKind {
+    Display,
+    Window,
+}
+
+#[derive(Clone)]
+struct SourceChoice(SourceKind);
+impl SelectItem for SourceChoice {
+    type Value = SourceKind;
+    fn value(&self) -> &Self::Value { &self.0 }
+    fn title(&self) -> SharedString {
+        match self.0 { SourceKind::Display => "Display / region", SourceKind::Window => "Window" }.into()
+    }
+}
+
+#[derive(Clone)]
+struct FormatChoice(RecordingFormat);
+impl SelectItem for FormatChoice {
+    type Value = RecordingFormat;
+    fn value(&self) -> &Self::Value { &self.0 }
+    fn title(&self) -> SharedString {
+        match self.0 { RecordingFormat::Gif => "GIF", RecordingFormat::Mp4 => "MP4" }.into()
+    }
+}
+
+#[derive(Clone)]
+struct DisplayChoice(RecordingDisplayTarget);
+impl SelectItem for DisplayChoice {
+    type Value = CaptureTarget;
+    fn value(&self) -> &Self::Value { &self.0.target }
+    fn title(&self) -> SharedString { self.0.device_name.clone().into() }
 }
 
 #[derive(Clone)]
@@ -70,15 +122,22 @@ impl SetupTicket {
 
 #[derive(Clone)]
 pub(super) enum ScreenRecorderSetupEvent {
+    PickRegion { ticket: SetupTicket },
     RefreshWindows {
         ticket: SetupTicket,
     },
     ChooseOutputAndRecord {
         ticket: SetupTicket,
-        target: WindowTargetIdentity,
+        target: SetupTarget,
         options: RecordingOptions,
         scale: OutputScale,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SetupTarget {
+    Window(WindowTargetIdentity),
+    Display { target: CaptureTarget, region: Option<ScreenRect> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +190,10 @@ pub(super) struct ScreenRecorderSetup {
     catalog_generation: u64,
     windows: Arc<Vec<WindowDescriptor>>,
     window_select: Entity<SelectState<Vec<WindowChoice>>>,
+    source_select: Entity<SelectState<Vec<SourceChoice>>>,
+    format_select: Entity<SelectState<Vec<FormatChoice>>>,
+    display_select: Entity<SelectState<Vec<DisplayChoice>>>,
+    displays: Vec<RecordingDisplayTarget>,
     scale_select: Entity<SelectState<Vec<ScaleChoice>>>,
     duration_input: Entity<InputState>,
     fps_input: Entity<InputState>,
@@ -162,6 +225,13 @@ impl ScreenRecorderSetup {
         let host = window.window_handle().window_id();
         let choices = Vec::new();
         let window_select = cx.new(|cx| SelectState::new(choices, None, window, cx));
+        let sources = vec![SourceChoice(SourceKind::Display), SourceChoice(SourceKind::Window)];
+        let source_index = sources.iter().position(|item| item.0 == draft.source).map(IndexPath::new);
+        let source_select = cx.new(|cx| SelectState::new(sources, source_index, window, cx));
+        let formats = vec![FormatChoice(RecordingFormat::Gif), FormatChoice(RecordingFormat::Mp4)];
+        let format_index = formats.iter().position(|item| item.0 == draft.format).map(IndexPath::new);
+        let format_select = cx.new(|cx| SelectState::new(formats, format_index, window, cx));
+        let display_select = cx.new(|cx| SelectState::new(Vec::<DisplayChoice>::new(), None, window, cx));
         let scales = scale_choices();
         let selected_scale = scales
             .iter()
@@ -174,6 +244,48 @@ impl ScreenRecorderSetup {
             cx.new(|cx| InputState::new(window, cx).default_value(draft.frames_per_second.clone()));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &source_select, window,
+            |view, selector: &Entity<SelectState<Vec<SourceChoice>>>, event: &SelectEvent<Vec<SourceChoice>>, window, cx| {
+                if view.source_select != *selector || !view.current(window, cx) || view.is_busy() { return; }
+                if let SelectEvent::Confirm(Some(source)) = event {
+                    if view.draft.source != *source {
+                        view.draft.source = *source;
+                        view.selection_changed();
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &format_select, window,
+            |view, selector: &Entity<SelectState<Vec<FormatChoice>>>, event: &SelectEvent<Vec<FormatChoice>>, window, cx| {
+                if view.format_select != *selector || !view.current(window, cx) || view.is_busy() { return; }
+                if let SelectEvent::Confirm(Some(format)) = event {
+                    if view.draft.set_format(*format) {
+                        let value = view.draft.frames_per_second.clone();
+                        view.fps_input.update(cx, |input, cx| input.set_value(value, window, cx));
+                        view.selection_changed();
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &display_select, window,
+            |view, selector: &Entity<SelectState<Vec<DisplayChoice>>>, event: &SelectEvent<Vec<DisplayChoice>>, window, cx| {
+                if view.display_select != *selector || !view.current(window, cx) || view.is_busy() { return; }
+                if let SelectEvent::Confirm(Some(target)) = event
+                    && view.displays.iter().any(|display| &display.target == target)
+                    && view.draft.display.as_ref() != Some(target)
+                {
+                    view.draft.display = Some(target.clone());
+                    view.draft.region = None;
+                    view.selection_changed();
+                    cx.notify();
+                }
+            },
+        ));
         for (input, field) in [
             (&duration_input, NumericField::Duration),
             (&fps_input, NumericField::FramesPerSecond),
@@ -269,6 +381,10 @@ impl ScreenRecorderSetup {
             catalog_generation: 0,
             windows: Arc::new(Vec::new()),
             window_select,
+            source_select,
+            format_select,
+            display_select,
+            displays: Vec::new(),
             scale_select,
             duration_input,
             fps_input,
@@ -284,6 +400,23 @@ impl ScreenRecorderSetup {
 
     pub(super) fn draft(&self) -> SetupDraft {
         self.draft.clone()
+    }
+
+    pub(super) fn display_bounds(&self) -> Option<ScreenRect> {
+        let first = self.displays.first()?.target.target_bounds();
+        let (left, top, right, bottom) = self.displays.iter().skip(1).fold(
+            (i64::from(first.x), i64::from(first.y), first.right(), first.bottom()),
+            |(l, t, r, b), display| {
+                let bounds = display.target.target_bounds();
+                (l.min(i64::from(bounds.x)), t.min(i64::from(bounds.y)), r.max(bounds.right()), b.max(bounds.bottom()))
+            },
+        );
+        Some(ScreenRect::new(i32::try_from(left).ok()?, i32::try_from(top).ok()?,
+            u32::try_from(right - left).ok()?, u32::try_from(bottom - top).ok()?))
+    }
+
+    pub(super) fn display_snapshot(&self) -> Vec<RecordingDisplayTarget> {
+        self.displays.clone()
     }
 
     pub(super) fn ticket(&self) -> SetupTicket {
@@ -314,6 +447,9 @@ impl ScreenRecorderSetup {
             && (self.focus.contains_focused(window, cx)
                 || self.resize_focus.is_focused(window)
                 || self.window_select.focus_handle(cx).is_focused(window)
+                || self.source_select.focus_handle(cx).is_focused(window)
+                || self.format_select.focus_handle(cx).is_focused(window)
+                || self.display_select.focus_handle(cx).is_focused(window)
                 || self.scale_select.focus_handle(cx).is_focused(window)
                 || self.duration_input.focus_handle(cx).is_focused(window)
                 || self.fps_input.focus_handle(cx).is_focused(window))
@@ -325,7 +461,7 @@ impl ScreenRecorderSetup {
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
         {
-            self.window_select.focus_handle(cx).focus(window, cx);
+            self.source_select.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -390,7 +526,7 @@ impl ScreenRecorderSetup {
     pub(super) fn accepts_output(
         &self,
         ticket: &SetupTicket,
-        target: &WindowTargetIdentity,
+        target: &SetupTarget,
         options: RecordingOptions,
         scale: OutputScale,
     ) -> bool {
@@ -400,9 +536,88 @@ impl ScreenRecorderSetup {
                 .as_ref()
                 .is_some_and(|picker| picker.matches(ticket))
             && !self.run_active
-            && self.draft.target.as_ref() == Some(target)
+            && self.selected_target().as_ref() == Some(target)
             && self.draft.scale == scale
             && self.options() == Ok(options)
+    }
+
+    pub(super) fn apply_displays(
+        &mut self,
+        result: Result<Vec<RecordingDisplayTarget>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mount.is_current() || self.picker_ticket.is_some() { return; }
+        let displays = match result {
+            Ok(displays) => displays,
+            Err(error) => {
+                self.displays.clear();
+                self.catalog_error = Some(error);
+                self.selection_changed();
+                cx.notify();
+                return;
+            }
+        };
+        if self.displays == displays { return; }
+        if self.draft.display.is_none() {
+            self.draft.display = displays.first().map(|display| display.target.clone());
+        }
+        let choices = displays.iter().cloned().map(DisplayChoice).collect();
+        let selected = self.draft.display.clone();
+        self.display_select.update(cx, |state, cx| {
+            state.set_items(choices, window, cx);
+            if let Some(target) = selected.as_ref().filter(|target| displays.iter().any(|d| &d.target == *target)) {
+                state.set_selected_value(target, window, cx);
+            } else {
+                state.set_selected_index(None, window, cx);
+            }
+        });
+        self.displays = displays;
+        self.selection_changed();
+        cx.notify();
+    }
+
+    pub(super) fn region_result(
+        &mut self,
+        ticket: &SetupTicket,
+        result: Result<Option<ScreenRect>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts(ticket) || !self.picker_ticket.as_ref().is_some_and(|t| t.matches(ticket)) {
+            return;
+        }
+        let message = match result {
+            Ok(Some(region)) => match unique_region_display(&self.displays, region) {
+                Some(target) => {
+                    self.draft.source = SourceKind::Display;
+                    self.draft.display = Some(target.clone());
+                    self.draft.region = Some(region);
+                    let selected = target.clone();
+                    self.display_select.update(cx, |state, cx| state.set_selected_value(&selected, window, cx));
+                    None
+                }
+                None => Some("The selected region must lie on exactly one display.".into()),
+            },
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        self.set_picker(ticket, false, message, cx);
+    }
+
+    fn selected_target(&self) -> Option<SetupTarget> {
+        match self.draft.source {
+            SourceKind::Window => self.draft.target.as_ref()
+                .filter(|target| self.windows.iter().any(|window| target.matches(window)))
+                .cloned().map(SetupTarget::Window),
+            SourceKind::Display => {
+                let target = self.draft.display.as_ref()?;
+                if !self.displays.iter().any(|display| &display.target == target) { return None; }
+                if let Some(region) = self.draft.region
+                    && unique_region_display(&self.displays, region) != Some(target) { return None; }
+                Some(SetupTarget::Display { target: target.clone(), region: self.draft.region })
+            }
+        }
     }
 
     pub(super) fn set_run_status(
@@ -552,7 +767,7 @@ impl ScreenRecorderSetup {
                 .frames_per_second
                 .parse::<i64>()
                 .ok()
-                .unwrap_or(i64::from(RecordingFormat::Gif.default_frame_rate())),
+                .unwrap_or(i64::from(self.draft.format.default_frame_rate())),
         };
         let step = if matches!(field, NumericField::Duration) {
             25
@@ -639,7 +854,7 @@ impl ScreenRecorderSetup {
         let duration =
             RecordingDurationLimit::from_seconds(u64::from(seconds)).map_err(|_| DURATION_ERROR)?;
         RecordingOptions::new(
-            RecordingFormat::Gif,
+            self.draft.format,
             FrameRate::new(frames_per_second).map_err(|_| FPS_ERROR)?,
             duration,
             self.draft.include_cursor,
@@ -651,15 +866,21 @@ impl ScreenRecorderSetup {
         if let Err(error) = self.options() {
             return Some(error);
         }
-        let Some(target) = &self.draft.target else {
-            return Some("Select a window before recording.");
-        };
-        if !self.windows.iter().any(|window| target.matches(window)) {
-            return Some(
-                "The selected window is unavailable. Refresh targets and select a current window.",
-            );
+        if self.selected_target().is_none() {
+            return Some("The selected source is unavailable. Refresh and select a current source.");
         }
         None
+    }
+
+    fn request_region(&mut self, ticket: &SetupTicket, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts(ticket) || !self.current(window, cx) || self.is_busy()
+            || self.run_active || self.has_active_composition(cx) || self.displays.is_empty()
+        { return; }
+        self.selection_changed();
+        let ticket = self.ticket();
+        self.picker_ticket = Some(ticket.clone());
+        cx.emit(ScreenRecorderSetupEvent::PickRegion { ticket });
+        cx.notify();
     }
 
     fn request_refresh(
@@ -698,13 +919,7 @@ impl ScreenRecorderSetup {
         {
             return;
         }
-        let Some(target) = self
-            .draft
-            .target
-            .as_ref()
-            .filter(|target| self.windows.iter().any(|window| target.matches(window)))
-            .cloned()
-        else {
+        let Some(target) = self.selected_target() else {
             return;
         };
         let Ok(options) = self.options() else {
@@ -731,8 +946,7 @@ impl Render for ScreenRecorderSetup {
         let busy = self.is_busy();
         let ticket = self.ticket();
         let validation = self.validation_error();
-        let has_window = self.window_choice().is_some();
-        let can_choose = !busy && !self.run_active && validation.is_none() && has_window;
+        let can_choose = !busy && !self.run_active && validation.is_none();
 
         let refresh_ticket = ticket.clone();
         let refresh = Button::new(REFRESH_ID)
@@ -767,15 +981,25 @@ impl Render for ScreenRecorderSetup {
                     .gap_2()
                     .child(div().w(px(72.0)).child(Label::new("Source")))
                     .child(
-                        Select::new(&self.window_select)
-                            .id(WINDOW_ID)
-                            .accessibility_label("Window")
-                            .placeholder("Select window")
-                            .w(px(276.0))
+                        Select::new(&self.source_select)
+                            .id("screen-recorder-setup-source")
+                            .accessibility_label("Source")
+                            .w(px(156.0))
                             .small()
                             .disabled(busy),
                     )
                     .child(refresh),
+            )
+            .child(
+                div().id("screen-recorder-setup-source-target").flex().items_center().gap_2()
+                    .child(div().w(px(72.0)).child(Label::new(if self.draft.source == SourceKind::Window { "Window" } else { "Display" })))
+                    .child(if self.draft.source == SourceKind::Window {
+                        Select::new(&self.window_select).id(WINDOW_ID).accessibility_label("Window")
+                            .placeholder("Select window").w(px(276.0)).small().disabled(busy).into_any_element()
+                    } else {
+                        Select::new(&self.display_select).id("screen-recorder-setup-display").accessibility_label("Display")
+                            .placeholder("Select display").w(px(276.0)).small().disabled(busy).into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -784,7 +1008,8 @@ impl Render for ScreenRecorderSetup {
                     .items_center()
                     .gap_2()
                     .child(div().w(px(72.0)).child(Label::new("Format")))
-                    .child(Label::new("GIF").id(FORMAT_ID)),
+                    .child(Select::new(&self.format_select).id(FORMAT_ID)
+                        .accessibility_label("Format").w(px(156.0)).small().disabled(busy)),
             )
             .child(
                 div()
@@ -839,6 +1064,29 @@ impl Render for ScreenRecorderSetup {
                     ),
             );
 
+        if self.draft.source == SourceKind::Display {
+            let region_ticket = ticket.clone();
+            body = body.child(
+                Button::new("screen-recorder-select-region").label("Select region…").small()
+                    .disabled(busy || self.run_active || self.displays.is_empty())
+                    .on_click(cx.listener(move |view, _, window, cx| view.request_region(&region_ticket, window, cx))),
+            );
+            if let Some(region) = self.draft.region {
+                let full_ticket = ticket.clone();
+                body = body.child(Label::new(format!("Region: {} × {} at {}, {}", region.width, region.height, region.x, region.y)));
+                body = body.child(
+                    Button::new("screen-recorder-full-display").label("Use full display").small().disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.accepts(&full_ticket) && view.current(window, cx) && !view.is_busy() {
+                                view.draft.region = None;
+                                view.selection_changed();
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+
         let owner = cx.weak_entity();
         let cursor_ticket = ticket.clone();
         let cursor_checked = self.draft.include_cursor;
@@ -879,11 +1127,13 @@ impl Render for ScreenRecorderSetup {
 
         if self.refresh_pending {
             body = body.child(Label::new("Refreshing windows…").id(STATUS_ID));
-        } else if self.windows.is_empty() {
+        } else if self.draft.source == SourceKind::Window && self.windows.is_empty() {
             body = body.child(
                 Label::new("No windows loaded. Choose Refresh to load available windows.")
                     .id(STATUS_ID),
             );
+        } else if self.draft.source == SourceKind::Display && self.displays.is_empty() {
+            body = body.child(Label::new("No displays loaded. Choose Refresh to load available displays.").id(STATUS_ID));
         }
         if let Some(error) = self.catalog_error.as_ref() {
             body = body.child(
@@ -973,6 +1223,12 @@ fn window_choices(generation: u64, windows: &[WindowDescriptor]) -> Vec<WindowCh
         .collect()
 }
 
+fn unique_region_display(displays: &[RecordingDisplayTarget], region: ScreenRect) -> Option<&CaptureTarget> {
+    let mut matches = displays.iter().filter(|display| display.target.target_bounds().contains(region));
+    let target = &matches.next()?.target;
+    matches.next().is_none().then_some(target)
+}
+
 fn parse_duration(text: &str) -> Result<u32, &'static str> {
     let value = text.parse::<u32>().map_err(|_| DURATION_ERROR)?;
     (value <= 1000).then_some(value).ok_or(DURATION_ERROR)
@@ -982,11 +1238,12 @@ fn parse_duration(text: &str) -> Result<u32, &'static str> {
 mod tests {
     use super::{
         DURATION_ERROR, FPS_ERROR, SetupDraft, parse_duration, scale_choices, scale_label,
-        window_choices,
+        window_choices, unique_region_display,
     };
     use multi_launcher::recording::{
-        FrameRate, OutputScale, RecordingDurationLimit, RecordingFormat, RecordingOptions,
+        CaptureTarget, FrameRate, OutputScale, RecordingDisplayTarget, RecordingDurationLimit, RecordingFormat, RecordingOptions,
     };
+    use multi_launcher::mkmacro::ScreenRect;
     use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
 
     #[test]
@@ -1032,6 +1289,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Fit", "Half", "Quarter"]
         );
+    }
+
+    #[test]
+    fn format_changes_reset_fps_to_stock_defaults() {
+        let mut draft = SetupDraft::default();
+        draft.frames_per_second = "17".into();
+        assert!(!draft.set_format(RecordingFormat::Gif));
+        assert_eq!(draft.frames_per_second, "17");
+        assert!(draft.set_format(RecordingFormat::Mp4));
+        assert_eq!(draft.frames_per_second, "30");
+        assert!(draft.set_format(RecordingFormat::Gif));
+        assert_eq!(draft.frames_per_second, "10");
+    }
+
+    #[test]
+    fn region_must_be_on_exactly_one_display_in_physical_coordinates() {
+        let display = |id, bounds| RecordingDisplayTarget {
+            target: CaptureTarget::display(id, format!("display-{id}"), bounds).unwrap(),
+            device_name: format!("display-{id}"),
+        };
+        let displays = vec![
+            display(1, ScreenRect::new(-1920, -100, 1920, 1080)),
+            display(2, ScreenRect::new(0, 0, 1920, 1080)),
+        ];
+        assert_eq!(unique_region_display(&displays, ScreenRect::new(-50, -50, 20, 20)), Some(&displays[0].target));
+        assert!(unique_region_display(&displays, ScreenRect::new(-10, 10, 20, 20)).is_none());
+        assert!(unique_region_display(&displays, ScreenRect::new(-10, 10, 0, 20)).is_none());
+        let mut overlapping = displays.clone();
+        overlapping.push(display(3, ScreenRect::new(-1920, -100, 1920, 1080)));
+        assert!(unique_region_display(&overlapping, ScreenRect::new(-50, -50, 20, 20)).is_none());
     }
 
     #[test]

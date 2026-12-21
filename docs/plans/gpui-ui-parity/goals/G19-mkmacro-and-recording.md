@@ -96,3 +96,7 @@ Region, window, point and color pickers bind the exact nested condition fields a
 ## Nested image assets
 
 Nested image import and capture use the shared managed asset and collision workflow. The target receipt fences the nested leaf and outer editor through asynchronous completion. Static review restricted the filename exception to top-level imports. Focused Nextest passed 60/60. Native interaction and visual acceptance remain pending. [Receipt](../VALIDATION_LOG.md#nested-image-assets-and-radial-source-projection)
+
+## Screen Recorder Desktop/Region/MP4
+
+Setup supports stock source and format defaults, exact display and region validation, and an owned overlay that rejects stale native identity or revision. The chooser freezes the request. Capture drains before permit retirement and publication preserves no-clobber ownership. Focused tests use a fake capture backend. Native capture, replay, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)

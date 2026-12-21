@@ -1153,6 +1153,19 @@ mod tests {
     #[test]
     fn recording_controller_prepares_writer_before_countdown_and_publishes_only_after_capture_retirement()
      {
+        verify_capture_retirement(request());
+    }
+
+    #[test]
+    fn display_recording_finalizes_only_after_capture_retirement() {
+        let bounds = ScreenRect::new(-1920, -100, 1920, 1080);
+        let region = ScreenRect::new(-1800, -40, 32, 24);
+        let target = CaptureTarget::display(10, "display-fixture".into(), bounds).unwrap();
+        let options = RecordingOptions::defaults_for(RecordingFormat::Gif);
+        verify_capture_retirement(RecordingRequest::new(target, region, options).unwrap());
+    }
+
+    fn verify_capture_retirement(request: RecordingRequest) {
         let directory = tempfile::tempdir().unwrap();
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1164,7 +1177,7 @@ mod tests {
         let activity = ActivityCenter::new();
         let destination = directory.path().join("retired-after-capture.gif");
         let generation = controller
-            .prepare(request(), destination.clone(), &activity)
+            .prepare(request.clone(), destination.clone(), &activity)
             .unwrap();
 
         let ready_deadline = Instant::now() + Duration::from_secs(5);
@@ -1229,7 +1242,7 @@ mod tests {
 
         let discarded_path = directory.path().join("exact-discard.gif");
         let next_generation = controller
-            .prepare(request(), discarded_path.clone(), &activity)
+            .prepare(request, discarded_path.clone(), &activity)
             .unwrap();
         assert_ne!(next_generation, generation);
         assert!(controller.stop_generation(generation).is_err());

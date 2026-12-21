@@ -9,7 +9,7 @@ use multi_launcher::{
         StrongActionConfirmation, HotFolderExternalActionAdapter, HotFolderExternalActionRequest,
         HotFolderExternalActionOutcome, HotFolderTerminalStatus, HotFolderExecutionPhase,
     },
-    gui::hotfolder_runtime::{HotFolderRuntimeDriver, HotFolderCapabilityInputs, HotFolderEnablePreview, HotFolderRequestStatus},
+    gui::hotfolder_runtime::{HotFolderRuntimeDriver, HotFolderCapabilityInputs, HotFolderEnablePreview, HotFolderRequestStatus, HotFolderMembershipReservation},
     plugin::Plugin,
     plugins::hotfolder::HotFolderPlugin,
 };
@@ -709,7 +709,7 @@ impl HotFolderView {
             return false;
         };
         let root = root.read(cx);
-        if root.hotfolder_control_pending.is_some() { return false; }
+        if root.plugin_membership_uncertain || root.hotfolder_control_pending.is_some() { return false; }
         plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
@@ -1597,6 +1597,15 @@ fn submit_control(driver: &HotFolderRuntimeDriver, command: &HotFolderCommand) -
 }
 
 impl RootWindow {
+    pub(super) fn fence_hotfolder_membership(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.hotfolder_view {
+            view.update(cx, |view, cx| {
+                view.generation = view.generation.wrapping_add(1);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn hotfolder_control_command(&mut self, action: &Action, cx: &mut Context<Self>) {
         let command = match parse_action(action) {
             Ok(Command::HotFolder(command @ (HotFolderCommand::Pause | HotFolderCommand::Resume))) => command,
@@ -1604,7 +1613,10 @@ impl RootWindow {
         };
         let epoch = self.search_command_epoch;
         let query = self.query.read(cx).value().to_string();
-        if self.hotfolder_control_pending.is_some()
+        if self.plugin_membership_uncertain
+            || !plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+                .as_deref().is_none_or(|enabled| enabled.contains("hotfolder"))
+            || self.hotfolder_control_pending.is_some()
             || self.hotfolder_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.pending.is_some() || view.editor.is_some() || view.preview.is_some() || view.delete_confirmation.is_some()
@@ -1672,32 +1684,55 @@ impl RootWindow {
             });
         }).detach();
     }
-    pub(super) fn sync_hotfolder_runtime(&mut self, was_enabled: bool, cx: &mut Context<Self>) {
+    pub(super) fn sync_hotfolder_runtime(&mut self, was_enabled: bool, reservation: HotFolderMembershipReservation, cx: &mut Context<Self>) {
         let enabled = self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("hotfolder"));
-        if enabled == was_enabled { return; }
+        if enabled == was_enabled { reservation.restore(); return; }
         let driver = self.hotfolder_runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = if enabled { driver.start(HotFolderCapabilityInputs::empty()) } else { driver.stop() };
+        let result = driver.reconcile_membership(&reservation, enabled);
         let id = match result {
             Ok(id) => id,
-            Err(error) => { self.restart_status = Some(format!("Hot Folder runtime: {error}")); return; }
+            Err(error) => { self.plugin_membership_uncertain = true; self.restart_status = Some(format!("Hot Folder runtime: {error}")); return; }
         };
         drop(driver);
+        self.hotfolder_control_pending = Some(id);
         let runtime = self.hotfolder_runtime.clone();
         cx.spawn(async move |root, cx| {
+            let reservation = reservation;
             loop {
                 let status = runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).request_status(id);
-                let error = match status {
+                let (snapshot, error) = match status {
                     Ok(HotFolderRequestStatus::Pending) => {
                         cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
                         continue;
                     }
-                    Ok(HotFolderRequestStatus::Completed(snapshot)) => snapshot.acknowledgements.into_iter().find(|ack| ack.request_id == id).and_then(|ack| ack.result.err()),
-                    Ok(HotFolderRequestStatus::OutcomeUnavailable(_)) => Some("Runtime request outcome is unavailable. Check Hot Folder status.".into()),
-                    Err(error) => Some(error),
+                    Ok(HotFolderRequestStatus::Completed(snapshot)) => {
+                        let error = snapshot.acknowledgements.iter().find(|ack| ack.request_id == id)
+                            .map(|ack| ack.result.clone().err()).unwrap_or_else(|| Some("Runtime acknowledgement is unavailable.".into()));
+                        (Some(snapshot), error)
+                    }
+                    Ok(HotFolderRequestStatus::OutcomeUnavailable(snapshot)) => (Some(snapshot), Some("Runtime request outcome is unavailable. Check Hot Folder status.".into())),
+                    Err(error) => (None, Some(error)),
                 };
-                if let Some(error) = error {
-                    let _ = root.update(cx, |root, cx| { root.restart_status = Some(format!("Hot Folder runtime: {error}")); cx.notify(); });
+                if error.is_some() {
+                    reservation.fail_closed();
                 }
+                let _ = root.update(cx, |root, cx| {
+                    if root.hotfolder_control_pending != Some(id) { return; }
+                    root.hotfolder_control_pending = None;
+                    if let Some(error) = error {
+                        root.plugin_membership_uncertain = true;
+                        root.restart_status = Some(format!("Hot Folder runtime: {error}"));
+                    }
+                    if let (Some(view), Some(snapshot)) = (&root.hotfolder_view, snapshot) {
+                        view.update(cx, |view, cx| {
+                            view.generation = view.generation.wrapping_add(1);
+                            view.paused = snapshot.paused;
+                            view.snapshot = if snapshot.loaded { snapshot.store } else { None };
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
                 break;
             }
         }).detach();
@@ -1706,6 +1741,10 @@ impl RootWindow {
     #[inline(never)]
     pub(super) fn open_hotfolder_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
+            || self.plugin_membership_uncertain
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "hotfolder")
+            || self.hotfolder_control_pending.is_some()
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("hotfolder"))
             || window.has_active_dialog(cx)
             || self
                 .root_window

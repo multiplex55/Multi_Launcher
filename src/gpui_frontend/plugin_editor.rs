@@ -769,6 +769,8 @@ impl PluginEditorView {
                 PluginMembershipTarget::Folders => root.folder_authoring.busy() || root.external_drop.blocks_folder_membership_change()
                     || root.app_editor.has_folder_repair_draft()
                     || root.external_launch.auxiliary_effect_pending() || root.external_launch.usage_repair_pending(),
+                PluginMembershipTarget::HotFolder => root.hotfolder_control_pending.is_some()
+                    || root.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).restart_blocker(cx).is_some()),
                 PluginMembershipTarget::MultiManager => root.multi_manager_view.as_ref()
                     .is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close())
                     || root.multi_manager_paths_uncertain
@@ -815,11 +817,17 @@ impl PluginEditorView {
                 Some(owner) => Some(owner.reserve_membership_change().ok_or_else(|| "Wait for the current Todo operation to finish.".to_owned())?),
                 None => None,
             };
+            let hotfolder_reservation = if plugin == PluginMembershipTarget::HotFolder {
+                Some(root.hotfolder_runtime.lock()
+                    .map_err(|_| "Hot Folder owner is unavailable.".to_owned())?
+                    .reserve_membership_change()?)
+            } else { None };
             if plugin == PluginMembershipTarget::Todo {
                 root.todo_membership_epoch.fetch_add(1, Ordering::AcqRel);
             }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
+            if plugin == PluginMembershipTarget::HotFolder { root.fence_hotfolder_membership(cx); }
             root.search_catalog.providers.fence_association_membership(plugin);
             drop(todo_reservation);
             drop(todo_slot_guard);
@@ -837,9 +845,10 @@ impl PluginEditorView {
                 current,
                 host,
                 root.search_catalog.providers.association_membership_refresh(plugin),
+                hotfolder_reservation,
             ))
         });
-        let (permit, workers, settings_path, current, host, association_refresh) =
+        let (permit, workers, settings_path, current, host, association_refresh, mut hotfolder_reservation) =
             match start {
                 Ok(Ok(start)) => start,
                 Ok(Err(error)) => {
@@ -880,12 +889,13 @@ impl PluginEditorView {
                     || !current() {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
+                    if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); }
                     let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let expected_membership = desired.clone();
                 let expected_dirs = baseline.plugin_dirs.clone();
@@ -942,10 +952,18 @@ impl PluginEditorView {
                                 root.search_catalog.providers.layout.retire();
                             }
                             root.radial_runtime.invalidate_query_configuration();
+                            let hotfolder_committed = disposition.is_ok();
+                            let hotfolder_uncertain = matches!(&disposition, Err(true));
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
                             root.configure_multi_manager_hotkeys();
-                            root.sync_hotfolder_runtime(was_hotfolder_enabled, cx);
+                            if let Some(reservation) = hotfolder_reservation.take() {
+                                if hotfolder_committed {
+                                    root.sync_hotfolder_runtime(was_hotfolder_enabled, reservation, cx);
+                                } else if !hotfolder_uncertain {
+                                    reservation.restore();
+                                }
+                            }
                             root.revoke_data_health(cx);
                             root.renew_plugin_membership_projection(cx); cx.notify();
                             root.recover_plugin_editor_popup(cx);

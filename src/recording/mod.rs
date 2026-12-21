@@ -29,10 +29,31 @@ pub use session::{
 };
 pub use stop_hotkey::RecordingStopHotkeyBridge;
 pub use windows::WindowsRecordingBackend;
-pub(crate) use windows::{
-    RecordingDisplayTarget, describe_recording_window, enumerate_recording_displays,
-    validate_recording_target,
-};
+pub use windows::{RecordingDisplayTarget, enumerate_recording_displays};
+pub(crate) use windows::{describe_recording_window, validate_recording_target};
+
+/// Freeze one display and an optional physical region before choosing output.
+pub fn freeze_display_recording_request(
+    target: &CaptureTarget,
+    region: Option<crate::mkmacro::ScreenRect>,
+    options: RecordingOptions,
+    scale: OutputScale,
+) -> Result<RecordingRequest, String> {
+    if !matches!(target.identity(), CaptureIdentity::Display { .. }) {
+        return Err("The recording target is not a display.".into());
+    }
+    validate_recording_target(target)?;
+    RecordingRequest::new_with_scale(target.clone(), region.unwrap_or(target.target_bounds()), options, scale)
+        .map_err(|error| error.to_string())
+}
+
+/// Recheck the same display identity and bounds after the output chooser.
+pub fn revalidate_display_recording_request(request: &RecordingRequest) -> Result<(), String> {
+    if !matches!(request.target().identity(), CaptureIdentity::Display { .. }) {
+        return Err("The recording target is not a display.".into());
+    }
+    validate_recording_target(request.target())
+}
 
 /// Freeze the selected catalog window and its physical bounds before choosing
 /// an output path. This only describes the target and never starts capture.

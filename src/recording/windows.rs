@@ -174,9 +174,9 @@ fn fit_rgba_frame(
 pub struct WindowsRecordingBackend;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RecordingDisplayTarget {
-    pub(crate) target: super::CaptureTarget,
-    pub(crate) device_name: String,
+pub struct RecordingDisplayTarget {
+    pub target: super::CaptureTarget,
+    pub device_name: String,
 }
 
 #[cfg(windows)]
@@ -194,12 +194,12 @@ impl RecordingBackend for WindowsRecordingBackend {
 }
 
 #[cfg(windows)]
-pub(crate) fn enumerate_recording_displays() -> Result<Vec<RecordingDisplayTarget>, String> {
+pub fn enumerate_recording_displays() -> Result<Vec<RecordingDisplayTarget>, String> {
     native::enumerate_recording_displays()
 }
 
 #[cfg(not(windows))]
-pub(crate) fn enumerate_recording_displays() -> Result<Vec<RecordingDisplayTarget>, String> {
+pub fn enumerate_recording_displays() -> Result<Vec<RecordingDisplayTarget>, String> {
     Err("Windows display enumeration is available only on Windows".into())
 }
 

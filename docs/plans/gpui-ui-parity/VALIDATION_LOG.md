@@ -5845,3 +5845,11 @@ Focused Nextest db064b49-2039-4746-94fc-3f5b7d3837d8 passed 344 tests, with 11,3
 Run c7a0fae7-dbf7-4a25-a4b6-ed2e7fa13691 passed 359 tests, with 11,365 skipped. Build 10m43s, tests 23.364s, exit 0. Log gpui-bookmark-folder-membership-contextual-test-verification.log.
 
 Source reviews cleared the corrected membership and contextual Test guards. Native and visual evidence and formal acceptance remain pending.
+
+## Hot Folder membership and Screen Recorder Desktop/Region/MP4
+
+Focused locked fast-dev Nextest run `fbb4e744-3177-477c-9f3e-2cd59dd516aa` passed 289 tests, with 11,441 skipped. Build 5m14s, tests 20.750s, exit 0. Receipt `target/gpui-hotfolder-membership-screen-recorder-capture-verification-final.log`.
+
+An E0502 borrow-order correction preceded the run. A 288/289 retry exposed a baseline egui fixture that omitted the production eframe raw_input_hook. The fixture was corrected without weakening CancelClose or capture writer retirement assertions. Independent review cleared the corrections.
+
+Hot Folder tests cover owner reservation, pending generations, exact gate restoration after known cancellation and fail-closed unknown outcomes without driver replacement. Native paused reenable and full transaction proof remain pending. Recorder tests cover stock source/format defaults, exact display and region validation, owned overlay native/revision fencing, drain before permit retirement, ticket clearing and frozen chooser/no-clobber behavior. Capture uses a fake backend. Native capture, replay, visual evidence and formal acceptance remain pending.

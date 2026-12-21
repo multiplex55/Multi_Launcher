@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Hot Folder membership and Screen Recorder Desktop/Region/MP4
+
+P0.14 Hot Folder membership reserves the owner and fences pending generations. Known cancellation restores the exact admission gate, unknown outcomes fail closed, and transitions retain the existing driver. Native paused reenable and full transaction evidence remain pending.
+
+G19-C adds Desktop/Region and MP4 setup with stock defaults, exact target validation and owned overlay fencing. Capture retirement drains before permit release. The frozen chooser and no-clobber publication retain exact ownership. Focused Nextest passed 289/289 with a fake backend for capture. Native capture, replay, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
+
 ## Bookmark and Folder membership and contextual Designer Test
 
 P0.14 checked Bookmarks and Folders membership retains owner and watcher authority. Checked authoring, drop and repair guard transitions, and off-thread reconciliation refreshes the exact expected state before settlement. Malformed data retains the last good projection. Omni settings remain independent.

@@ -19278,17 +19278,18 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(800.0, 600.0),
-                    )),
-                    viewports,
-                    ..Default::default()
-                },
-                |_| app.guard_overlay_app_exit(&ctx),
-            );
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                viewports,
+                ..Default::default()
+            };
+            // eframe observes the root close in raw_input_hook before logic.
+            // A direct egui pass otherwise bypasses that admission boundary.
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            let output = ctx.run_ui(input, |_| app.guard_overlay_app_exit(&ctx));
             let commands = output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .clone();

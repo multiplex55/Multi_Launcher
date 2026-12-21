@@ -8,7 +8,7 @@ use multi_launcher::{
     recording::{self, RecordingFormat, RecordingRequest},
 };
 use screen_recorder_setup::{
-    ScreenRecorderSetup, ScreenRecorderSetupEvent, SetupDraft, SetupTicket,
+    ScreenRecorderSetup, ScreenRecorderSetupEvent, SetupDraft, SetupTarget, SetupTicket,
 };
 use utility_mount::{MountOwner, MountReceipt};
 
@@ -116,7 +116,7 @@ struct OutputChoice {
     native: NativeWindow,
     visibility_revision: u64,
     request: RecordingRequest,
-    target: multi_launcher::window_catalog::WindowTargetIdentity,
+    target: SetupTarget,
 }
 
 impl RootWindow {
@@ -175,6 +175,8 @@ impl RootWindow {
             .window_catalog()
             .snapshot_and_refresh();
         self.publish_recorder_windows(window, cx);
+        let displays = recording::enumerate_recording_displays();
+        view.update(cx, |view, cx| view.apply_displays(displays, window, cx));
         let (active, message) = self.recording.setup_status();
         view.update(cx, |view, cx| {
             view.set_run_status(active, message, cx);
@@ -212,15 +214,16 @@ impl RootWindow {
         let Some(view) = self.screen_recorder.view.as_ref() else {
             return false;
         };
-        let presenter = view.read(cx);
-        let ticket = presenter.ticket();
+        let (ticket, mount, blocks_close, draft) = {
+            let presenter = view.read(cx);
+            (presenter.ticket(), presenter.mount(), presenter.blocks_escape(cx), presenter.draft())
+        };
         if !receipt.is_current()
             || !ticket.mount.matches(receipt)
             || ticket.host != window.window_handle().window_id()
             || self.screen_recorder.picker.is_some()
-            || !presenter
-                .mount()
-                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+            || !mount.is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+            || blocks_close
             || !self.floating_workspace_host_is_current()
             || !window.is_window_active()
             || window.has_active_prompt()
@@ -229,7 +232,7 @@ impl RootWindow {
         {
             return false;
         }
-        self.screen_recorder.draft = view.read(cx).draft();
+        self.screen_recorder.draft = draft;
         self.screen_recorder.retire();
         self.floating_workspace.unmount(KEY);
         self.focus_focused_floating_window(window, cx);
@@ -508,7 +511,7 @@ impl RootWindow {
     ) {
         use ScreenRecorderSetupEvent::*;
         let ticket = match event {
-            RefreshWindows { ticket } | ChooseOutputAndRecord { ticket, .. } => ticket,
+            PickRegion { ticket } | RefreshWindows { ticket } | ChooseOutputAndRecord { ticket, .. } => ticket,
         };
         if self.screen_recorder.picker.is_some() || self.screen_recorder.refreshing {
             return;
@@ -518,6 +521,7 @@ impl RootWindow {
                 let message = Some("Activate Screen Recorder and try again.".to_owned());
                 match event {
                     RefreshWindows { .. } => view.set_catalog_error(ticket, message, cx),
+                    PickRegion { .. } => view.set_picker(ticket, false, message, cx),
                     ChooseOutputAndRecord { .. } => view.set_picker(ticket, false, message, cx),
                 }
             });
@@ -532,6 +536,81 @@ impl RootWindow {
         };
         if !self.recorder_setup_current(view.entity_id(), ticket, window, cx) {
             reject(cx);
+            return;
+        }
+        if let PickRegion { ticket } = event {
+            let displays = view.read(cx).display_snapshot();
+            let visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+            let operation = if self.recorder_screen_available(cx) {
+                view.read(cx).display_bounds().ok_or_else(|| "No displays are available.".to_owned())
+                    .and_then(|bounds| self.mkmacro_region_overlay.get_or_init(Default::default).begin_recording_selection(bounds))
+            } else {
+                Err("Finish the current screen operation before selecting a region.".into())
+            };
+            let operation = match operation {
+                Ok(operation) => operation,
+                Err(error) => {
+                    view.update(cx, |view, cx| { view.set_picker(ticket, false, Some(error), cx); });
+                    return;
+                }
+            };
+            let ticket = ticket.clone();
+            let view_id = view.entity_id();
+            cx.spawn(async move |root, cx| {
+                let _permit = permit;
+                let mut revoked = false;
+                loop {
+                    let (owned, host_current) = root.update(cx, |root, cx| {
+                        let owned = root.screen_recorder.view.as_ref().is_some_and(|view|
+                            view.entity_id() == view_id && view.read(cx).accepts(&ticket));
+                        let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                        let host_current = region_admission_current(visibility_revision, revision, &native, root.native_window.as_ref())
+                            && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
+                            && native_window_is_valid(native)
+                            && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false)
+                            && !root.restart_admission.is_fenced();
+                        (owned, host_current)
+                    }).unwrap_or((false, false));
+                    revoked |= !owned || !host_current;
+                    if revoked { operation.cancel(); }
+                    if let Some(result) = operation.poll() {
+                        let delivered = if !revoked {
+                            root_window.update(cx, |_, window, app| {
+                                let _ = root.update(app, |root, cx| {
+                                    let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                                    let valid = region_admission_current(visibility_revision, revision, &native, root.native_window.as_ref())
+                                        && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
+                                        && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false)
+                                        && root.recorder_setup_current(view_id, &ticket, window, cx);
+                                    if let Some(view) = root.screen_recorder.view.as_ref().filter(|v| v.entity_id() == view_id) {
+                                        view.update(cx, |view, cx| {
+                                            let result = if !valid {
+                                                Ok(None)
+                                            } else if recording::enumerate_recording_displays()
+                                                .is_ok_and(|current| same_displays(&displays, &current))
+                                            {
+                                                result
+                                            } else {
+                                                Err("The display configuration changed. Refresh and select a region again.".into())
+                                            };
+                                            view.region_result(&ticket, result, window, cx);
+                                        });
+                                    }
+                                });
+                            }).is_ok()
+                        } else { false };
+                        if !delivered {
+                            let _ = root.update(cx, |root, cx| {
+                                if let Some(view) = root.screen_recorder.view.as_ref().filter(|v| v.entity_id() == view_id) {
+                                    view.update(cx, |view, cx| { view.set_picker(&ticket, false, None, cx); });
+                                }
+                            });
+                        }
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                }
+            }).detach();
             return;
         }
         let catalog = self.shared_window_catalog();
@@ -564,6 +643,10 @@ impl RootWindow {
                         });
                     }
                     root.publish_recorder_windows(window, cx);
+                    if let Some(view) = root.screen_recorder.view.as_ref() {
+                        let displays = recording::enumerate_recording_displays();
+                        view.update(cx, |view, cx| view.apply_displays(displays, window, cx));
+                    }
                 });
             })
             .detach();
@@ -575,20 +658,18 @@ impl RootWindow {
             .accepts_output(ticket, target, *options, *scale)
         {
             Err("The recording setup changed. Choose the output again.".to_owned())
-        } else if options.format() != RecordingFormat::Gif {
-            Err("Only GIF output is available for this setup.".to_owned())
         } else if !self.recorder_screen_available(cx) {
             Err("Finish the current screen operation before choosing output.".to_owned())
-        } else if !target_current(catalog, ticket.catalog_generation, target) {
-            Err("The window list changed. Refresh and select a window again.".to_owned())
         } else {
-            recording::freeze_window_recording_request(
-                catalog,
-                target.hwnd,
-                target.pid,
-                *options,
-                *scale,
-            )
+            match target {
+                SetupTarget::Window(target) if target_current(catalog, ticket.catalog_generation, target) =>
+                    recording::freeze_window_recording_request(catalog, target.hwnd, target.pid, *options, *scale),
+                SetupTarget::Window(_) => Err("The window list changed. Refresh and select a window again.".into()),
+                SetupTarget::Display { target, region } => {
+                    validate_display_selection(target, *region)
+                        .and_then(|()| recording::freeze_display_recording_request(target, *region, *options, *scale))
+                }
+            }
         };
         let request = match request {
             Ok(request) => request,
@@ -613,10 +694,11 @@ impl RootWindow {
             request,
             target: target.clone(),
         };
+        let extension = match options.format() { RecordingFormat::Gif => "gif", RecordingFormat::Mp4 => "mp4" };
         let picker = rfd::FileDialog::new()
             .set_parent(&*window)
-            .add_filter("GIF recording", &["gif"])
-            .set_file_name("Recording.gif");
+            .add_filter(format!("{} recording", extension.to_ascii_uppercase()), &[extension])
+            .set_file_name(format!("Recording.{extension}"));
         let admission = self.restart_admission.clone();
         let task = cx.background_executor().spawn(async move {
             (live.load(Ordering::Acquire)
@@ -680,15 +762,19 @@ impl RootWindow {
             )
             && self.recorder_screen_available(cx);
         let accepted = checked_output(path, current, || {
-            let catalog = self.shared_window_catalog();
-            if !target_current(
-                catalog.window_catalog(),
-                receipt.ticket.catalog_generation,
-                &receipt.target,
-            ) {
-                return Err("The selected window changed. Refresh and select it again.".to_owned());
+            match &receipt.target {
+                SetupTarget::Window(target) => {
+                    let catalog = self.shared_window_catalog();
+                    if !target_current(catalog.window_catalog(), receipt.ticket.catalog_generation, target) {
+                        return Err("The selected window changed. Refresh and select it again.".into());
+                    }
+                    recording::revalidate_window_recording_request(&receipt.request)
+                }
+                SetupTarget::Display { target, region } => {
+                    validate_display_selection(target, *region)?;
+                    recording::revalidate_display_recording_request(&receipt.request)
+                }
             }
-            recording::revalidate_window_recording_request(&receipt.request)
         });
         let message = match accepted {
             Ok(Some(path)) => self
@@ -721,6 +807,39 @@ fn target_current(
         && generation == catalog.generation()
 }
 
+fn same_displays(
+    before: &[recording::RecordingDisplayTarget],
+    after: &[recording::RecordingDisplayTarget],
+) -> bool {
+    before.len() == after.len() && before.iter().all(|display| after.contains(display))
+}
+
+fn region_admission_current<T: PartialEq>(
+    admitted_revision: u64,
+    current_revision: u64,
+    native: &T,
+    current_native: Option<&T>,
+) -> bool {
+    admitted_revision == current_revision && current_native == Some(native)
+}
+
+fn validate_display_selection(
+    target: &recording::CaptureTarget,
+    region: Option<multi_launcher::mkmacro::ScreenRect>,
+) -> Result<(), String> {
+    let displays = recording::enumerate_recording_displays()?;
+    if !displays.iter().any(|display| &display.target == target) {
+        return Err("The selected display changed. Refresh and select it again.".into());
+    }
+    if let Some(region) = region {
+        let mut matching = displays.iter().filter(|display| display.target.target_bounds().contains(region));
+        if !matching.next().is_some_and(|display| &display.target == target) || matching.next().is_some() {
+            return Err("The selected region must lie on exactly one display.".into());
+        }
+    }
+    Ok(())
+}
+
 fn checked_output(
     path: Option<std::path::PathBuf>,
     current: bool,
@@ -736,7 +855,7 @@ fn checked_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, checked_output};
+    use super::{Host, checked_output, region_admission_current};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -756,6 +875,15 @@ mod tests {
             Err("Target changed".into())
         );
         assert_eq!(checked_output(path(), true, || Ok(())), Ok(path()));
+    }
+
+    #[test]
+    fn region_result_cannot_cross_visibility_or_native_host_changes() {
+        assert!(region_admission_current(7, 7, &11, Some(&11)));
+        // A hide and subsequent reactivation advances the visibility revision.
+        assert!(!region_admission_current(7, 9, &11, Some(&11)));
+        assert!(!region_admission_current(7, 7, &11, Some(&12)));
+        assert!(!region_admission_current(7, 7, &11, None));
     }
 
     #[test]

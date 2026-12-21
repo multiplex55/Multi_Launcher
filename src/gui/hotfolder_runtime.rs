@@ -168,6 +168,7 @@ struct DriverRequest {
 #[derive(Default)]
 struct DriverControlAdmissionState {
     restart_reserved: bool,
+    membership_reserved: bool,
     pending_requests: usize,
     in_flight: HashSet<u64>,
 }
@@ -202,6 +203,33 @@ impl Drop for HotFolderRestartReservationInner {
 
 #[derive(Clone)]
 pub struct HotFolderRestartReservation(Arc<HotFolderRestartReservationInner>);
+
+pub struct HotFolderMembershipReservation {
+    admission: Arc<Mutex<DriverControlAdmissionState>>,
+    control: HotFolderExecutionControl,
+    gate: u64,
+    was_open: bool,
+}
+
+impl HotFolderMembershipReservation {
+    pub fn restore(self) {
+        if self.was_open {
+            self.control.allow_admission_if_unchanged(self.gate);
+        }
+    }
+
+    pub fn fail_closed(&self) {
+        self.control.block_admission();
+    }
+}
+
+impl Drop for HotFolderMembershipReservation {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.admission.lock() {
+            state.membership_reserved = false;
+        }
+    }
+}
 
 /// A persistent bounded control surface. Closing the dialog does not stop or
 /// recreate this driver.
@@ -369,7 +397,7 @@ impl HotFolderRuntimeDriver {
             .control_admission
             .lock()
             .map_err(|_| "Hot Folder control admission is unavailable".to_owned())?;
-        if admission.restart_reserved {
+        if admission.restart_reserved || admission.membership_reserved {
             return Err("Hot Folder control admission is already reserved".to_owned());
         }
         if admission.pending_requests != 0 {
@@ -406,6 +434,65 @@ impl HotFolderRuntimeDriver {
             return Err("Hot Folder has active or recovering work; stop it before restarting".to_owned());
         }
         Ok(reservation)
+    }
+
+    pub fn reserve_membership_change(&self) -> Result<HotFolderMembershipReservation, String> {
+        let mut admission = self.control_admission.lock()
+            .map_err(|_| "Hot Folder control admission is unavailable".to_owned())?;
+        if admission.restart_reserved || admission.membership_reserved || admission.pending_requests != 0 {
+            return Err("Hot Folder is waiting for a control request.".into());
+        }
+        let snapshot = self.checked_snapshot()?;
+        if !snapshot.enable_previews.is_empty()
+            || snapshot.execution_progress.operation_id.is_some()
+            || snapshot.execution.as_ref().is_some_and(|execution| execution.active || execution.recovery_required != 0)
+        {
+            return Err("Finish Hot Folder work and previews before changing membership.".into());
+        }
+        admission.membership_reserved = true;
+        let (gate, was_open) = self.execution_control.block_admission_for_request();
+        let reservation = HotFolderMembershipReservation {
+            admission: Arc::clone(&self.control_admission),
+            control: self.execution_control.clone(),
+            gate,
+            was_open,
+        };
+        drop(admission);
+        if self.execution_control.progress_snapshot().operation_id.is_some() {
+            reservation.restore();
+            return Err("Hot Folder acquired work during membership admission. Retry after it settles.".into());
+        }
+        Ok(reservation)
+    }
+
+    pub fn reconcile_membership(
+        &self,
+        reservation: &HotFolderMembershipReservation,
+        enabled: bool,
+    ) -> Result<u64, &'static str> {
+        if !Arc::ptr_eq(&reservation.admission, &self.control_admission) {
+            return Err("Hot Folder membership owner changed");
+        }
+        if self.execution_control.gate_snapshot() != reservation.gate {
+            return Err("Hot Folder membership execution gate changed");
+        }
+        let permit = {
+            let mut admission = self.control_admission.lock()
+                .map_err(|_| "Hot Folder control admission is unavailable")?;
+            if !admission.membership_reserved || admission.pending_requests != 0 {
+                return Err("Hot Folder membership reservation is no longer current");
+            }
+            admission.pending_requests = 1;
+            DriverRequestPermit(Arc::clone(&self.control_admission), None)
+        };
+        let operation = if enabled { DriverOperation::Start } else { DriverOperation::Stop };
+        self.submit_with_gate(
+            operation,
+            enabled.then(HotFolderCapabilityInputs::empty),
+            reservation.gate,
+            false,
+            permit,
+        )
     }
 
     pub fn ensure_loaded(&self) -> Result<u64, &'static str> {
@@ -571,8 +658,8 @@ impl HotFolderRuntimeDriver {
             .control_admission
             .lock()
             .map_err(|_| "Hot Folder control admission is unavailable")?;
-        if admission.restart_reserved {
-            return Err("Hot Folder control admission is reserved for frontend restart");
+        if admission.restart_reserved || admission.membership_reserved {
+            return Err("Hot Folder control admission is reserved");
         }
         admission.pending_requests = admission
             .pending_requests
@@ -2347,6 +2434,49 @@ mod m10e_driver_lifecycle_fixtures {
         driver.join_reaper().expect("no detached reaper remains");
         assert!(driver.worker.is_none());
         assert!(driver.reaper.is_none());
+    }
+
+    #[test]
+    fn membership_reservation_fences_requests_and_restores_only_its_gate() {
+        let temporary = tempfile::tempdir().expect("create isolated runtime fixture");
+        let data_root = AppDataRoot::from_path(temporary.path().join("app_data"));
+        let adapter: Arc<dyn crate::hotfolder::HotFolderExternalActionAdapter> =
+            Arc::new(RejectAllExternalActions);
+        let mut driver = HotFolderRuntimeDriver::new(data_root, adapter);
+
+        let pending = driver.reserve_control_request().unwrap();
+        assert!(driver.reserve_membership_change().is_err(), "an admitted control request wins");
+        drop(pending);
+        driver.execution_control.allow_admission();
+        let reservation = driver.reserve_membership_change().unwrap();
+        assert!(driver.snapshot().admission_blocked);
+        assert!(driver.ensure_loaded().is_err());
+        assert!(driver.reserve_frontend_restart().is_err());
+        assert!(driver.reserve_membership_change().is_err());
+        reservation.restore();
+        assert!(!driver.snapshot().admission_blocked);
+
+        let reservation = driver.reserve_membership_change().unwrap();
+        driver.execution_control.block_admission();
+        reservation.restore();
+        assert!(driver.snapshot().admission_blocked, "newer closure must win");
+
+        let reservation = driver.reserve_membership_change().unwrap();
+        reservation.restore();
+        assert!(driver.snapshot().admission_blocked, "a canceled transition must preserve a previously closed gate");
+
+        let reservation = driver.reserve_membership_change().unwrap();
+        let request = driver.reconcile_membership(&reservation, false).unwrap();
+        let snapshot = wait_for_acknowledgement(&driver, request);
+        assert!(snapshot.acknowledgements.iter().any(|ack| ack.request_id == request && ack.result.is_ok()));
+        assert!(!snapshot.plugin_enabled);
+        assert!(snapshot.admission_blocked);
+        assert!(driver.ensure_loaded().is_err());
+        drop(reservation);
+        assert!(driver.snapshot().admission_blocked);
+
+        driver.shutdown_and_reap();
+        driver.join_reaper().unwrap();
     }
 
     #[cfg(windows)]

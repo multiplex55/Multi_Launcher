@@ -34,6 +34,33 @@ pub struct SharedVisualOverlayController(Arc<SharedOverlayClient>);
 /// Launcher-owned GPUI access to the production rectangle authoring worker.
 pub struct RegionAuthoringOverlay(SharedVisualOverlayController);
 
+/// Operation-scoped recorder selector on the shared native overlay worker.
+pub struct RecordingRegionOperation {
+    overlay: SharedVisualOverlayController,
+    id: OperationId,
+}
+
+impl RecordingRegionOperation {
+    pub fn poll(&self) -> Option<Result<Option<ScreenRect>, String>> {
+        Some(match self.overlay.poll_recording_region_rectangle_event(self.id)? {
+            VisualOverlayEvent::RectangleConfirmed { purpose: RectanglePurpose::RecordingRegion, rect, .. } => Ok(Some(rect)),
+            VisualOverlayEvent::Cancelled { .. } | VisualOverlayEvent::Expired { .. } => Ok(None),
+            VisualOverlayEvent::Error { error, .. } => Err(error.message),
+            _ => Err("The recording selector returned an unexpected response.".into()),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.overlay.cancel_recording_region_operation(self.id);
+    }
+}
+
+impl Drop for RecordingRegionOperation {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Default for RegionAuthoringOverlay {
     fn default() -> Self {
         Self(SharedVisualOverlayController::from_factory(Arc::new(NativeVisualOverlayService::start), false))
@@ -66,6 +93,15 @@ impl ScreenDrawSelector {
 }
 
 impl RegionAuthoringOverlay {
+    pub fn begin_recording_selection(&self, desktop: ScreenRect) -> Result<RecordingRegionOperation, String> {
+        desktop.validate_capture().map_err(|error| error.to_string())?;
+        let _dispatch = self.0.0.selector_dispatch_control.lock().unwrap();
+        if self.0.has_pending_selector() {
+            return Err("Another screen selection is active.".into());
+        }
+        let id = self.0.begin_recording_region_serialized(desktop).map_err(|error| error.to_string())?;
+        Ok(RecordingRegionOperation { overlay: self.0.clone(), id })
+    }
     pub fn screen_draw_client(&self) -> ScreenDrawSelector {
         ScreenDrawSelector(self.0.clone())
     }
@@ -1147,6 +1183,13 @@ impl SharedVisualOverlayController {
         virtual_desktop: ScreenRect,
     ) -> Result<OperationId, RecordingRegionSelectionBusy> {
         let _dispatch = self.0.selector_dispatch_control.lock().unwrap();
+        self.begin_recording_region_serialized(virtual_desktop)
+    }
+
+    fn begin_recording_region_serialized(
+        &self,
+        virtual_desktop: ScreenRect,
+    ) -> Result<OperationId, RecordingRegionSelectionBusy> {
         let _control = self.0.recording_region_control.lock().unwrap();
         let id = {
             let mut owner = self.0.recording_region_events.lock().unwrap();
@@ -2201,6 +2244,32 @@ mod tests {
                 .is_some_and(|event| event_operation_id(&event) == abandoned)
         );
         assert!(!fixture.controller.has_pending_selector());
+    }
+
+    #[test]
+    fn recorder_cancel_drains_before_replacement_and_old_operation_cannot_cancel_it() {
+        let fixture = SharedVisualOverlayController::test_fixture();
+        let overlay = RegionAuthoringOverlay(fixture.controller.clone());
+        let desktop = ScreenRect::new(-1920, 0, 3840, 1080);
+        let first = overlay.begin_recording_selection(desktop).unwrap();
+        fixture.observer.wait_for_commands(1);
+        first.cancel();
+        assert!(overlay.begin_recording_selection(desktop).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if first.poll().is_some() { break; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let second = overlay.begin_recording_selection(desktop).unwrap();
+        drop(first);
+        assert!(overlay.begin_recording_selection(desktop).is_err());
+        second.cancel();
+        loop {
+            if second.poll().is_some() { break; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 
     fn wait_for_retained_ocr(

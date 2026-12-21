@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+P0.14 Hot Folder membership and G19-C Screen Recorder Desktop/Region/MP4 have focused automated evidence. Native paused reenable, full membership transactions, capture and visual replay remain pending. [Verification](VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
+
 P0.14 Todo membership and G20 Timer Show have focused automated evidence. Native selection, focus and timing remain pending. [Verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
 
 
