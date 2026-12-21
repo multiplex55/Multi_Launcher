@@ -3317,6 +3317,8 @@ struct RootWindow {
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
     qr_generator_view: Option<Entity<qr_generator::QrGeneratorView>>,
     table_utility_view: Option<Entity<table_utility::TableUtilityView>>,
+    table_utility_popup: Option<utility_mount::UtilityPopup>,
+    table_utility_retiring: Vec<RetiringHashWindow>,
     convert_panel: Option<Entity<convert_panel::ConvertPanel>>,
     date_time_studio: date_time_studio::Host,
     password_generator: password_generator::Host,
@@ -5232,6 +5234,7 @@ enum RootCloseBlocker {
     ScreenshotCapture,
     ImageCropOperation,
     ImageCompare,
+    TableUtility,
     ColorPick,
     CoordinatePick,
     Ocr,
@@ -10561,6 +10564,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
+        self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
         #[cfg(windows)]
@@ -10807,6 +10811,14 @@ impl RootWindow {
             native_windows.push(host.native);
         }
         if let Some(popup) = &self.clipboard_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard History window has no checked native handle.".to_owned()); } }
+        if self.blocks_table_utility_root_close(cx) {
+            return Err("Table Utility is busy or changing presentation.".into());
+        }
+        if let Some(popup) = &self.table_utility_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Table Utility has no checked native handle.".into()); }
+        }
         self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if self.image_compare.blocks_close(cx) { return Err("Image Comparison is busy or changing presentation.".into()); }
         if let Some(popup) = &self.image_compare.popup {
@@ -11509,6 +11521,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         #[cfg(windows)]
@@ -18645,6 +18658,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
             Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
@@ -18939,6 +18953,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         #[cfg(windows)]
@@ -19039,6 +19054,8 @@ impl RootWindow {
         if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
+        retiring_search.extend(std::mem::take(&mut self.table_utility_retiring));
+        if let Some(popup) = self.table_utility_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.batch_rename_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.folder_size_retiring));
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -19135,6 +19152,7 @@ impl RootWindow {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
+        if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
         if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
         if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
         if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
@@ -19284,6 +19302,11 @@ impl Render for RootWindow {
         if command_blocked {
             self.revoke_data_folder();
             self.volume.revoke_session_effects();
+            if let Some(editor) = &self.gesture_editor
+                && editor.read(cx).floating_mount_is_current(editor.read(cx).floating_mount_identity())
+            {
+                editor.update(cx, |view, _| view.revoke_token_copy());
+            }
             if let Some(pad) = &self.calculation_pad_view
                 && pad.read(cx).presentation() == calculation_pad_host::Presentation::Attached
             {
@@ -22446,6 +22469,9 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.host_mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::TableUtility => self.table_utility_view.as_ref().is_some_and(|view| {
+                view.read(cx).is_mounted_in(window, false) && receipt.matches(&view.read(cx).receipt()) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::ImageCompare => self.image_compare.view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
@@ -23679,6 +23705,7 @@ pub(crate) fn run_foundation_window(
             let mut screen_draw_shutdown = None;
             let mut recording_shutdown = None;
             let mut pin_shutdown = None;
+            let mut table_windows = Vec::new();
             if let Some(root) = root_for_quit_callback.borrow().clone() {
                 let _ = root.update(app, |root, cx| {
                     #[cfg(windows)]
@@ -23694,6 +23721,12 @@ pub(crate) fn run_foundation_window(
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     root.screen_recorder.retire();
                     root.image_compare.retire(None, cx);
+                    root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
+                    table_windows.append(&mut root.table_utility_retiring);
+                    if let Some(popup) = root.table_utility_popup.take() {
+                        table_windows.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+                    }
+                    if let Some(view) = root.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
                     root.brightness.retire();
                     root.volume.retire();
                     root.cpu_list.retire();
@@ -23722,6 +23755,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
                     root.drain_host_geometry::<image_compare::CompareView>(cx, true);
+                        root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     #[cfg(windows)]
@@ -23771,6 +23805,12 @@ pub(crate) fn run_foundation_window(
                     root.drain_hash_native_geometry(cx, true);
                 });
             }
+            let table_native_windows: Vec<_> = table_windows.iter().filter_map(|window| window.native_window).collect();
+            let table_unchecked_windows = table_windows.iter().any(|window| window.native_window.is_none());
+            for retiring in table_windows {
+                let _ = retiring.window.update(app, |_, window, _| window.remove_window());
+            }
+            let table_executor = app.background_executor().clone();
             settings_save_workers_for_quit.begin_shutdown();
             visibility_for_quit.deactivate();
             restart_admission_for_quit.fence();
@@ -23804,6 +23844,15 @@ pub(crate) fn run_foundation_window(
                 let started = tracing::enabled!(target: "multi_launcher::shutdown", tracing::Level::DEBUG)
                     .then(std::time::Instant::now);
                 tracing::debug!(target: "multi_launcher::shutdown", "Shutdown awaits started");
+                for _ in 0..100 {
+                    if table_native_windows.iter().all(|window| !native_window_is_valid(*window)) { break; }
+                    table_executor.timer(Duration::from_millis(10)).await;
+                }
+                if (cfg!(windows) && table_unchecked_windows)
+                    || table_native_windows.iter().any(|window| native_window_is_valid(*window))
+                {
+                    tracing::warn!("Table Utility native window retirement was not confirmed during shutdown");
+                }
                 if let Some(shutdown) = screen_draw_shutdown { trace_shutdown("screen_draw", shutdown).await; }
                 if let Some(driver) = recording_shutdown { trace_shutdown("recording", driver).await; }
                 if let Some(shutdown) = pin_shutdown { trace_shutdown("pin", shutdown).await; }
@@ -24068,6 +24117,8 @@ pub(crate) fn run_foundation_window(
                 regex_view: None,
                 qr_generator_view: None,
                 table_utility_view: None,
+                table_utility_popup: None,
+                table_utility_retiring: Vec::new(),
                 convert_panel: None,
                 date_time_studio: date_time_studio::Host::default(),
                 password_generator: password_generator::Host::new(generator_preferences),
@@ -24840,6 +24891,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::TableUtility) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCompare) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
                     Some(RootCloseBlocker::PinboardCapture) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_pin_for_close(cx)); false }
@@ -25042,6 +25094,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
+                        root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
                         #[cfg(windows)]
@@ -25962,6 +26015,7 @@ pub(crate) fn run_foundation_window(
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
+                                let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
                                 let directory_view = directory_receipt.and_then(|receipt| {
@@ -26250,6 +26304,18 @@ pub(crate) fn run_foundation_window(
                                             && root.floating_workspace.is_mounted(search_replace::KEY, mount)
                                             && root.floating_workspace.focused_window() == Some(search_replace::KEY)
                                             && root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = table_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::TableUtility, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_table_utility_mount(cx)
+                                        && root.floating_workspace.raise(table_utility::FLOATING_KEY)
+                                    {
+                                        root.focus_table_utility(window, cx);
+                                        utility_focus_delivered = root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(table_utility::FLOATING_KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = image_compare_receipt {

@@ -6217,3 +6217,13 @@ Run 4d41478a-a941-4937-8923-26e984b6c4b8 passed 97/97, 11902 skipped. Build 1m31
 DateTime Refresh captures Local::now once across modes including Between and Schedule, preserving explicit dates, drafts and mode. Mount, host and restart checks guard refresh. Deterministic tests cover the explicit action.
 
 Image Comparison uses a registered HostedUtility with one retained view, session, frame, camera and mode. Native mount, rehost and pending gates guard transfer. GPU eviction preserves the CPU frame. Driver host, picker and paste checks follow staged Pop Out and Dock acknowledgements and root focus, Escape, close, restart and geometry handling. Manual native close pre-drains and leaves retirement to the exact registered observer. Fake tests cover transfer eligibility and stale mount receipts. Native, visual and formal acceptance remain pending.
+
+## Table Utility docking and Gesture token exchange
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(table_utility) | test(utility_host) | test(utility_mount) | test(gesture_editor) | test(mouse_gestures)'`
+
+Run c200e9b3-0e28-40f6-911f-cb47efe867e1 passed 169/169, 11834 skipped. Build 2m10s, tests 39.261s, exit 0. Log gpui-table-utility-gesture-verification-fix.log. E0308/E0502 corrections addressed mutable Window/App, scoped view read and exact row cloning.
+
+Table Utility uses generic HostedUtility and retains session, profile, source, filter, page and selection. Host editors flush and rebuild with exact native, mount and restart gates. Modal, picker, copy, save, overwrite, composition and rehost block unsafe transitions. Root and direct app quit track exact popup retirement and geometry. Profile switch retains mount and geometry observer. Stale editor callbacks are checked.
+
+Gesture Import trims and applies through the existing validated edit. Export uses the exact stored row. Clipboard checks host, selection, mount, modal, native, restart and blur. Root and popout revoke stale work. Failures preserve drafts. Native, visual and formal acceptance remain pending.

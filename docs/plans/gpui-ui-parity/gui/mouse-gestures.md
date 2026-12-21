@@ -24,3 +24,5 @@ The selected row Enabled control now works in both direction modes. Windows matc
 ## Binding ordering
 
 Up and Down move complete adjacent entries through checked persistence. Selection follows the moved slot. Mount, snapshot, dirty and busy guards protect the controls. Native interaction and failed persistence remain unverified.
+
+Token Import and Export check host and selection ownership, with draft preservation on failure. [Verification](../VALIDATION_LOG.md#table-utility-docking-and-gesture-token-exchange)

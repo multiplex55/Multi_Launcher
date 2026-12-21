@@ -31,6 +31,7 @@ pub(super) enum UtilityKind {
     FolderSize,
     BatchRename,
     ImageCompare,
+    TableUtility,
     SearchReplace,
     FileLock,
     #[cfg(windows)]

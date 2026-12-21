@@ -20,3 +20,5 @@ Small and large file opening use guarded picker and parse receipts. File-backed 
 Explicit Paste Text updates the source. Copy Selected supports CSV, TSV and JSON with header and JSON shape controls. Copy Previous Valid CSV retains its explicit prior-basis eligibility. Completion rechecks mount, basis and restart admission. Automatic JSON fallback reports its reason. File Open/Save remains pending. [Validation](../VALIDATION_LOG.md#table-utility-clipboard-and-mkmacro-virtual-desktops)
 
 Scoped Jump checks Basis, mount, source and page with stale geometry and held-repeat retirement. Native keyboard acceptance remains pending. [Verification](../VALIDATION_LOG.md#clipboard-history-and-table-utility-jump)
+
+Pop Out and Dock retain session state through checked utility hosting. [Verification](../VALIDATION_LOG.md#table-utility-docking-and-gesture-token-exchange)

@@ -16,6 +16,7 @@ use multi_launcher::table_utility_session::{
 
 use super::floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use super::utility_mount::{MountOwner, MountReceipt};
+use super::{utility_host, utility_mount};
 use multi_launcher::clipboard_modify::clipboard::{
     ArboardClipboardBackend, ClipboardBackend, ClipboardError,
 };
@@ -23,13 +24,14 @@ use multi_launcher::commands::TableUtilityCommand;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::{csv::CsvPlugin, table_utility::TableUtilityPlugin};
 
-pub(super) struct CloseRequested(pub(super) MountReceipt);
-impl EventEmitter<CloseRequested> for TableUtilityView {}
-
 pub(super) struct TableUtilityView {
     jump: super::table_jump::TableJump,
     root: WeakEntity<RootWindow>,
     owner: MountOwner,
+    native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     _jump_observers: Option<(Subscription, Subscription, Subscription)>,
@@ -62,6 +64,25 @@ struct Editors {
     delimiter: Entity<SelectState<Vec<Setting>>>,
     width: Option<Entity<SelectState<Vec<Setting>>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TransferBlockers {
+    rehosting: bool,
+    picking: bool,
+    copying: bool,
+    saving: bool,
+    overwrite: bool,
+}
+
+impl TransferBlockers {
+    fn any(self) -> bool {
+        self.rehosting || self.picking || self.copying || self.saving || self.overwrite
+    }
+
+    fn allows(self, mounted: bool, fenced: bool, composing: bool) -> bool {
+        mounted && !fenced && !composing && !self.any()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +184,101 @@ pub(super) enum Action {
 }
 
 impl TableUtilityView {
+    fn busy(&self) -> bool {
+        self.transfer_blockers().any()
+    }
+
+    fn transfer_blockers(&self) -> TransferBlockers {
+        TransferBlockers {
+            rehosting: self.rehosting,
+            picking: self.active_picker.is_some() || self.picker.is_some(),
+            copying: self.pending_copy.is_some(),
+            saving: self.pending_save.is_some() || self.saving,
+            overwrite: self.pending_overwrite.is_some(),
+        }
+    }
+
+    fn composing(&self, cx: &App) -> bool {
+        self.editors.as_ref().is_some_and(|e| {
+            e.source.read(cx).has_active_composition() || e.filter.read(cx).has_active_composition()
+        })
+    }
+
+    fn flush_editors(&mut self, cx: &App) -> Result<(), String> {
+        let Some(e) = &self.editors else { return Err("Table Utility is closed.".into()); };
+        if self.session.snapshot().source_is_editable() {
+            let source = e.source.read(cx).value().to_string();
+            if source != self.session.source() { self.session.inline_source_changed(source)?; }
+        }
+        let filter = e.filter.read(cx).value().to_string();
+        if filter != self.session.view_options().filter { self.session.set_filter(filter); }
+        Ok(())
+    }
+
+    pub(super) fn rehost_ready(&self) -> bool {
+        self.transfer_blockers().allows(
+            self.editors.as_ref().is_some_and(|e| e.receipt.is_current()),
+            self.admission.is_fenced(), false)
+    }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = &self.editors else { return; };
+        if !self.rehost_ready() || self.composing(cx) || !self.current(Presentation::capture(&e.receipt), window, cx) { return; }
+        let receipt = e.receipt.clone();
+        if let Err(error) = self.flush_editors(cx) {
+            self.session.set_message(error);
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(source) = self.native.filter(|native| native_window_is_valid(*native)
+            && current_foreground_identity() == Some(native.identity)) else { return; };
+        let gesture = hash_dock::Gesture { source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
+        let target = !self.popout;
+        let host = window.window_handle().window_id();
+        self.rehosting = true;
+        self.transfer_source = Some((host, gesture, self.popout));
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<TableUtilityView>(target, Some(gesture), receipt, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    fn replace_host(&mut self, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_jump_keys(cx);
+        self._jump_observers = None;
+        let receipt = self.owner.attach();
+        self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self._jump_observers = Some(self.observe_jump(receipt, window, cx));
+        cx.notify();
+    }
+
+    fn change_profile(&mut self, profile: TableUtilityProfile, window: &mut Window, cx: &mut Context<Self>) {
+        if profile == self.profile || !self.rehost_ready() || self.composing(cx) { return; }
+        let Some(receipt) = self.editors.as_ref().map(|e| e.receipt.clone()) else { return; };
+        if let Err(error) = self.flush_editors(cx) { self.session.set_message(error); return; }
+        self.return_jump_keys(cx);
+        self._jump_observers = None;
+        switch_profile(&mut self.session, profile);
+        self.profile = profile;
+        // The native shell and its geometry subscription retain this mount.
+        self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        self._jump_observers = Some(self.observe_jump(receipt, window, cx));
+        cx.notify();
+    }
+
+    fn request_close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(receipt) = self.editors.as_ref().map(|e| e.receipt.clone()) else { return; };
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| root.close_table_utility(&receipt, window, cx));
+        });
+    }
+
     fn return_jump_keys(&mut self, cx: &mut Context<Self>) {
         let held = self.jump.take_owned_keys();
         if !held.is_empty() {
@@ -248,7 +364,7 @@ impl TableUtilityView {
                         width.focus_handle(cx).focus(window, cx);
                     },
                 super::table_jump::Target::Close if self.pending_overwrite.is_none() =>
-                    cx.emit(CloseRequested(self.editors.as_ref().unwrap().receipt.clone())),
+                    self.request_close(window, cx),
                 super::table_jump::Target::Action(action) => self.apply(basis, action, window, cx),
                 _ => {}
             }
@@ -292,6 +408,10 @@ impl TableUtilityView {
             jump: super::table_jump::TableJump::new(jump_controller),
             root,
             owner: MountOwner::default(),
+            native: None,
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             _jump_observers: None,
@@ -336,6 +456,7 @@ impl TableUtilityView {
         self.return_jump_keys(cx);
         let receipt = self.owner.attach();
         self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        self.native = checked_native_window(window).ok().flatten();
         self._jump_observers = Some(self.observe_jump(receipt.clone(), window, cx));
         self.retire_stale_file_intents();
         cx.notify();
@@ -351,6 +472,10 @@ impl TableUtilityView {
         self.owner.retire();
         self._jump_observers = None;
         self.editors = None;
+        self.native = None;
+        self.popout = false;
+        self.rehosting = false;
+        self.transfer_source = None;
         self.session.close();
         cx.notify();
     }
@@ -384,7 +509,7 @@ impl TableUtilityView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.admission.is_fenced() || self.saving
+        if self.admission.is_fenced() || self.saving || self.rehosting
             || !self.editors.as_ref().is_some_and(|e| {
                 e.host == window.window_handle().window_id() && presentation.current(&e.receipt)
             })
@@ -399,13 +524,17 @@ impl TableUtilityView {
             && !context_stack_has_primary(&contexts, "AlertDialog")
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.floating_workspace.is_mounted(
+                (if self.popout {
+                    root.table_utility_popup.as_ref().is_some_and(|popup| popup.window.window_id() == window.window_handle().window_id() && popup.native == self.native)
+                        && json_utility::native_host_current(&root.root_visibility, root.root_visibility.request_revision.load(Ordering::Acquire), self.native, true)
+                } else { root.floating_workspace.is_mounted(
                     FLOATING_KEY,
                     MountIdentity {
                         generation: presentation.generation,
                         session_epoch: presentation.owner,
                     },
-                ) && root.floating_workspace_host_is_current()
+                ) && root.floating_workspace_host_is_current() })
+                    && root.table_utility_view.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
                     && root.action_sheet.is_none()
                     && root.context_favorite_popup.is_none()
                     && !root.file_menu_open
@@ -1467,6 +1596,9 @@ impl Render for TableUtilityView {
             .gap_1()
             .p_2()
             .text_sm()
+            .when(self.popout, |element| element.track_focus(&self.focus).key_context("TableUtilityPane"))
+            .child(Button::new("table-utility-popout").small().label(if self.popout { "Dock" } else { "Pop Out" })
+                .disabled(!self.rehost_ready()).on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))))
             .child(if self.profile.is_csv() {
                 "CSV profile · comma/tab delimiter · strict rows · 16 MiB input limit"
             } else {
@@ -1525,7 +1657,7 @@ impl Render for TableUtilityView {
                             if view.current(presentation, window, cx)
                                 && view.session.lifetime() == lifetime
                             {
-                                cx.emit(CloseRequested(receipt.clone()));
+                                view.request_close(window, cx);
                             }
                         })), "close".into(), "Close", super::table_jump::Target::Close, 999, cx),
                 ),
@@ -1685,7 +1817,112 @@ impl TableUtilityView {
     }
 }
 
+impl utility_host::HostedUtility for TableUtilityView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::TableUtility;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "table-utility";
+    const TITLE: &'static str = "Table Utility";
+    const INITIAL: (f32, f32) = (1180., 760.);
+    const MINIMUM: (f32, f32) = (600., 420.);
+    fn popup_title(&self) -> SharedString { self.title().into() }
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.table_utility_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> { root.table_utility_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> { &mut root.table_utility_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.table_utility_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(_: &mut RootWindow, message: Option<String>, _: &mut Context<RootWindow>) {
+        if let Some(message) = message { tracing::warn!(%message); }
+    }
+    fn remember(root: &mut RootWindow, mode: multi_launcher::settings::RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout { root.floating_workspace.unmount(FLOATING_KEY); }
+        else { root.sync_table_utility_mount(cx); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).editors.as_ref().is_some_and(|e| e.receipt.matches(destination)))
+            && root.sync_table_utility_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.floating_workspace.unmount(FLOATING_KEY); cx.notify(); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_table_utility_mount(cx); cx.notify(); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.table_utility_view.clone() { view.update(cx, |view, cx| view.close(cx)); }
+        if let Some(popup) = root.table_utility_popup.take() {
+            root.table_utility_retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
+        root.floating_workspace.unmount(FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.is_open() }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transfer_source.is_some_and(|(host, gesture, popout)| {
+            !modal && !self.composing(cx) && !window.has_active_prompt() && host == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(gesture.source)
+                && current_foreground_identity() == Some(gesture.source.identity)
+                && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
+                && !root.restart_admission.is_fenced()
+        })
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.popout && self.rehosting && self.editors.as_ref().is_some_and(|e| {
+            e.receipt.is_current() && root.table_utility_popup.as_ref().is_some_and(|popup| popup.window.window_id() == e.host && popup.native == self.native)
+        }) && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }
+    fn close_blocked(&self, cx: &App) -> bool { self.busy() || self.composing(cx) }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, true))
+            && root.table_utility_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() || self.root.upgrade().is_none() }
+    fn receipt(&self) -> MountReceipt { self.editors.as_ref().expect("hosted table has a mount").receipt.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, _: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.transfer_source = None; self.wake.notify(); }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { if let Some(value) = value { self.session.set_message(value); } }
+    fn set_geometry_error(&mut self, value: Option<String>) { if let Some(value) = value { self.session.set_message(value); } }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_source(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_source(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_source(window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { TableUtilityView::shutdown(self); self.return_jump_keys(cx); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
+impl TableUtilityView {
+    pub(super) fn receipt(&self) -> MountReceipt {
+        self.editors.as_ref().expect("hosted table has a mount").receipt.clone()
+    }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.popout == popout && self.editors.as_ref().is_some_and(|e| e.host == id && e.receipt.is_current())
+    }
+}
+
 impl RootWindow {
+    pub(super) fn blocks_table_utility_root_close(&self, cx: &App) -> bool {
+        self.table_utility_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.busy() || view.composing(cx)
+        }) || self.table_utility_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
+    }
+
+    pub(super) fn sync_table_utility_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let view = self.table_utility_view.as_ref()?.read(cx);
+        if view.popout { return None; }
+        let mount = view.mount()?;
+        if !self.floating_workspace.is_mounted(FLOATING_KEY, mount) {
+            self.floating_workspace.mount_at_initial_position(FLOATING_KEY, mount, Some((16., 16.)));
+        }
+        Some(mount)
+    }
     pub(super) fn open_table_utility(
         &mut self,
         profile: TableUtilityProfile,
@@ -1706,7 +1943,18 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return Ok(());
         };
+        if self.table_utility_popup.is_some() {
+            self.reveal_hosted_popup_if::<TableUtilityView>(window, cx, |_, _| true, move |view, window, cx| {
+                view.change_profile(profile, window, cx);
+                view.focus_source(window, cx);
+            });
+            return Ok(());
+        }
+        let fresh = self.table_utility_view.as_ref().is_none_or(|view| !view.read(cx).is_open());
         let view = if let Some(view) = &self.table_utility_view {
+            if view.read(cx).is_open() && (!view.read(cx).rehost_ready() || view.read(cx).composing(cx)) {
+                return Ok(());
+            }
             view.clone()
         } else {
             let root = cx.weak_entity();
@@ -1721,16 +1969,6 @@ impl RootWindow {
                     self.search_jump_mode.fresh(),
                 )
             });
-            cx.subscribe_in(
-                &view,
-                window,
-                |root, view, event: &CloseRequested, window, cx| {
-                    if root.table_utility_view.as_ref() == Some(view) {
-                        root.close_table_utility(&event.0, window, cx);
-                    }
-                },
-            )
-            .detach();
             self.table_utility_view = Some(view.clone());
             view
         };
@@ -1740,11 +1978,21 @@ impl RootWindow {
             .mount_at_initial_position(FLOATING_KEY, mount, Some((16., 16.)));
         self.floating_workspace.raise(FLOATING_KEY);
         view.update(cx, |view, cx| view.focus_source(window, cx));
+        let prefers_popup = UtilityToolKey::parse("table-utility").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if fresh && prefers_popup {
+            let weak = view.downgrade();
+            window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(window, cx)); });
+        }
         cx.notify();
         Ok(())
     }
 
-    pub(super) fn focus_table_utility(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_table_utility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_utility_popup.is_some() {
+            self.reveal_hosted_popup::<TableUtilityView>(window, cx);
+            return;
+        }
         if let Some(view) = &self.table_utility_view
             && !view.read(cx).owns_focus(window, cx)
         {
@@ -1761,6 +2009,24 @@ impl RootWindow {
         let Some(view) = &self.table_utility_view else {
             return false;
         };
+        let (ready, popout, native) = {
+            let state = view.read(cx);
+            (state.rehost_ready() && !state.composing(cx)
+                && state.editors.as_ref().is_some_and(|e| e.receipt.matches(receipt) && e.host == window.window_handle().window_id()),
+             state.popout, state.native)
+        };
+        if !ready || !receipt.is_current()
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+        { return false; }
+        if popout {
+            if !self.table_utility_popup.as_ref().is_some_and(|popup| popup.window.window_id() == window.window_handle().window_id() && popup.native == native)
+                || native.is_none_or(|native| checked_native_window(window).ok().flatten() != Some(native)
+                    || current_foreground_identity() != Some(native.identity))
+            { return false; }
+            self.drain_host_geometry::<TableUtilityView>(cx, false);
+            window.remove_window();
+            return true;
+        }
         if !receipt.is_current()
             || !self.floating_workspace_host_is_current()
             || !self.floating_workspace_mount_is_current(FLOATING_KEY, mount_identity(receipt), cx)
@@ -1971,6 +2237,36 @@ mod tests {
     };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn transfer_requires_a_current_unblocked_mount() {
+        use super::TransferBlockers;
+        let clear = TransferBlockers::default();
+        assert!(clear.allows(true, false, false));
+        assert!(!clear.allows(false, false, false));
+        assert!(!clear.allows(true, true, false));
+        assert!(!clear.allows(true, false, true));
+        for blockers in [
+            TransferBlockers { rehosting: true, ..clear },
+            TransferBlockers { picking: true, ..clear },
+            TransferBlockers { copying: true, ..clear },
+            TransferBlockers { saving: true, ..clear },
+            TransferBlockers { overwrite: true, ..clear },
+        ] {
+            assert!(!blockers.allows(true, false, false));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn profile_change_keeps_the_native_geometry_mount() {
+        let source = include_str!("table_utility.rs");
+        let change = source.split_once("    fn change_profile(").unwrap().1
+            .split_once("    fn request_close(").unwrap().0;
+        assert!(!change.contains("owner.attach("));
+        assert!(change.contains("e.receipt.clone()"));
+        assert!(change.contains("make_editors(receipt.clone()"));
+        assert!(change.contains("observe_jump(receipt"));
+    }
 
     struct ClipboardProbe {
         input: Result<String, ClipboardError>,

@@ -160,6 +160,14 @@ fn editable_query(binding: &multi_launcher::mouse_gestures::db::BindingEntry) ->
 
 const QUERY_EXECUTE_SCOPE: &str = "Runs the first result if it opens Hash Generator or Command Help, or is a saved local executable.";
 
+fn token_row_current<T: PartialEq>(selected: Option<usize>, index: usize, basis: Option<&T>, stored: Option<&T>) -> bool {
+    selected == Some(index) && basis.is_some() && basis == stored
+}
+
+fn imported_tokens(text: &str) -> String { text.trim().to_owned() }
+
+fn stored_tokens(row: &multi_launcher::mouse_gestures::db::GestureEntry) -> String { row.tokens.clone() }
+
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
         && !binding.label.contains(['\r', '\n'])
@@ -238,11 +246,85 @@ pub(super) struct GestureEditor {
     enable_lease: Option<Arc<AtomicBool>>,
     enable_blur: Option<Subscription>,
     enable_active: Option<Subscription>,
+    token_copy: Option<Arc<AtomicBool>>,
+    token_copy_guard: Option<Subscription>,
     recording: Option<recorder::Recording>,
     recording_preview: Option<recorder::RecordedStroke>,
 }
 
 impl GestureEditor {
+    pub(super) fn revoke_token_copy(&mut self) {
+        if let Some(lease) = self.token_copy.take() { lease.store(false, Ordering::Release); }
+        self.token_copy_guard = None;
+    }
+
+    fn token_ui_unblocked(&self, window: &mut Window, cx: &mut App) -> bool {
+        let contexts = window.context_stack();
+        !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && !context_stack_has_primary(&contexts, "PopupMenu")
+            && !context_stack_has_primary(&contexts, "AlertDialog")
+            && !context_stack_has_primary(&contexts, "Dialog")
+            && (self.host_popout || self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.action_sheet.is_none() && root.context_favorite_popup.is_none()
+                    && !root.file_menu_open && !root.settings_menu_open && !root.help_menu_open
+            }))
+    }
+
+    fn token_row_is_current(&self, index: usize, expected: &multi_launcher::mouse_gestures::db::GestureEntry) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            self.owner.editor_snapshot_is_current(snapshot)
+                && token_row_current(self.selected, index, self.selected_basis.as_ref(), snapshot.database.gestures.get(index))
+                && self.selected_basis.as_ref() == Some(expected)
+        })
+    }
+
+    fn export_tokens(&mut self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.token_copy.is_some() || !self.current(window, cx)
+            || !self.token_ui_unblocked(window, cx) || !self.token_row_is_current(index, &expected) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let root = root.read(cx);
+        let Some(native) = self.host_native else { return; };
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let host = self.receipt_for(native, root.root_visibility.request_revision.load(Ordering::Acquire));
+        let visibility = root.root_visibility.clone();
+        let admission = root.restart_admission.clone();
+        let Some(focus) = window.focused(cx) else { return; };
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let inactive = lease.clone();
+        let inactive = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+        });
+        self.token_copy_guard = Some(Subscription::join(blur, inactive));
+        self.token_copy = Some(lease.clone());
+        let worker_lease = lease.clone();
+        let text = stored_tokens(&expected);
+        let owner = self.owner.clone();
+        let snapshot = self.snapshot.clone().unwrap();
+        let task = cx.background_executor().spawn(async move {
+            let current = || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+                && owner.editor_snapshot_is_current(&snapshot) && host.native_is_foreground(&visibility);
+            super::external_launch::copy_if_current(&multi_launcher::clipboard_modify::ArboardClipboardBackend, &text, &current)
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !view.token_copy.as_ref().is_some_and(|live| Arc::ptr_eq(live, &lease)) { return; }
+                view.token_copy = None;
+                view.token_copy_guard = None;
+                if lease.load(Ordering::Acquire) && view.token_row_is_current(index, &expected) {
+                    view.status = Some(match result { Ok(()) => "Stored tokens copied.".into(), Err(error) => error });
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn directory_loaded(&self) -> Result<bool, &'static str> {
         if self.snapshot.is_some() { Ok(true) }
         else if self.initial_snapshot_pending || self.busy { Ok(false) }
@@ -298,7 +380,7 @@ impl GestureEditor {
         let mount = mount_owner.attach();
         Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(),
             host_native: checked_native_window(window).ok().flatten(),
-            host_popout: false, effect_authority: Arc::new(AtomicBool::new(true)), rehosting: false, transition: None, lost_host: None,
+            host_popout: false, effect_authority: Arc::new(AtomicBool::new(true)), rehosting: false, transition: None, lost_host: None, token_copy: None, token_copy_guard: None,
             last_focus: host::ToolFocus::Panel,
             transition_generation: 0, operation_generation: 0, active_operation: None,
             pending_projection: None, focus: cx.focus_handle(), recording: None, recording_preview: None,
@@ -494,12 +576,13 @@ impl GestureEditor {
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
+        let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned() else { return; };
+        self.revoke_token_copy();
         self.recording_preview = None;
         self.selected = Some(index);
         self.selected_query = row.bindings.iter().position(editable_query);
         self.selected_execute = row.bindings.iter().position(editable_executable);
-        self.selected_basis = Some(row.clone());
+        self.selected_basis = Some(row);
         self.renaming = false;
         self.pending_projection = Some(RowProjection::Selection);
         self.project_pending_row(window, cx);
@@ -846,6 +929,7 @@ impl GestureEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.revoke_token_copy();
         if self.busy || self.pending_projection.is_some() || window.has_active_dialog(cx) { return; }
         let native_child = binding_save.as_ref().and_then(|save| save.native);
         if let Some(save) = &binding_save {
@@ -1129,6 +1213,7 @@ impl Render for GestureEditor {
         // automatic Rename prompt belongs only to the original foreground delivery.
         self.project_pending_row_in_current_host(window, cx);
         self.check_recording(window, cx);
+        if self.host_popout && !self.token_ui_unblocked(window, cx) { self.revoke_token_copy(); }
         let mut panel = div()
             .id("gesture-editor")
             .key_context("MouseGesturesPane")
@@ -1503,11 +1588,20 @@ impl GestureEditor {
     ) -> impl IntoElement {
         let expected = row.clone();
         let token_mount = self.mount.clone();
-        let save_directions = Button::new("gesture-save-tokens").label("Save directions").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if !token_mount.is_current() || !token_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&expected) { return; }
-            let tokens = view.tokens.read(cx).value().to_string();
+        let save_directions = Button::new("gesture-save-tokens").label("Import / Apply").disabled(busy || self.token_copy.is_some()).on_click(cx.listener(move |view, _, window, cx| {
+            if !token_mount.is_current() || !token_mount.matches(&view.mount) || !view.token_row_is_current(index, &expected)
+                || !view.token_ui_unblocked(window, cx) { return; }
+            let tokens = imported_tokens(view.tokens.read(cx).value().as_str());
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
         }));
+        let export_mount = self.mount.clone();
+        let export_row = row.clone();
+        let export = Button::new("gesture-export-tokens").label("Export stored tokens").disabled(busy || self.token_copy.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if export_mount.is_current() && export_mount.matches(&view.mount) {
+                    view.export_tokens(index, export_row.clone(), window, cx);
+                }
+            }));
         div().flex().items_center().gap_2()
             .child(div().flex_1().min_w(px(0.0)).child(
                 Input::new(&self.tokens).readonly(busy).aria_label(match row.dir_mode {
@@ -1516,6 +1610,7 @@ impl GestureEditor {
                 }),
             ))
             .child(save_directions)
+            .child(export)
     }
 
     #[inline(never)]
@@ -2472,6 +2567,38 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn token_interchange_uses_exact_stored_row_and_preserves_invalid_input_for_validation() {
+        use multi_launcher::mouse_gestures::{db::GestureEntry, engine::DirMode};
+        let row = GestureEntry { label: "first".into(), tokens: "UR".into(), dir_mode: DirMode::Four,
+            stroke: Vec::new(), enabled: true, bindings: Vec::new() };
+        let mut other = row.clone();
+        other.label = "second".into();
+        other.tokens = "DL".into();
+        let draft = "  invalid  ";
+        assert_eq!(super::stored_tokens(&row), "UR");
+        assert_eq!(super::imported_tokens(draft), "invalid"); // Shared edit validates it.
+        assert!(super::token_row_current(Some(0), 0, Some(&row), Some(&row)));
+        assert!(!super::token_row_current(Some(1), 0, Some(&row), Some(&row)));
+        assert!(!super::token_row_current(Some(0), 0, Some(&row), Some(&other)));
+        assert_eq!(row.tokens, "UR");
+        assert_eq!(other.tokens, "DL");
+    }
+
+    #[::core::prelude::v1::test]
+    fn token_export_revocation_and_failure_leave_rows_untouched() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        struct Fake;
+        impl ClipboardBackend for Fake {
+            fn read_text(&self) -> Result<String, ClipboardError> { Ok(String::new()) }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("unexpected write") }
+            fn write_text_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> { Ok(false) }
+            fn write_text_acquired_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> { Ok(false) }
+        }
+        assert!(super::super::external_launch::copy_if_current(&Fake, "UR", &|| false).is_err());
+        assert!(super::super::external_launch::copy_if_current(&Fake, "UR", &|| true).is_err());
+    }
+
     use multi_launcher::plugin::Plugin;
     use super::{
         FLOATING_DEFAULT_SIZE, FLOATING_MAX_SIZE, FLOATING_MIN_SIZE, ForegroundIdentity,

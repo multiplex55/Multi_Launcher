@@ -628,3 +628,7 @@ Regex preserves oversized drafts with bounded previews. Virtual Desktop binds an
 ## G17/G18 DateTime Refresh and Image Comparison docking
 
 DateTime supports explicit reference refresh. Image Comparison retains its session across checked Pop Out and Dock. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#datetime-refresh-and-image-comparison-docking)
+
+## G16/G21 Table Utility docking and Gesture token exchange
+
+Table Utility retains its session across Pop Out and Dock. Gesture token import and export use checked ownership. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#table-utility-docking-and-gesture-token-exchange)
