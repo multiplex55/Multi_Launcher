@@ -74,13 +74,44 @@ impl VirtualDesktopService {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn switch_to_id_guarded(
+    /// Switch to a stable identity only while the caller still owns the request.
+    pub fn switch_to_id_guarded(
         &self,
         target: &VirtualDesktopId,
         current: &dyn Fn() -> bool,
     ) -> Result<(), VirtualDesktopError> {
-        windows::switch_to_guarded(target, current)
+        #[cfg(windows)]
+        {
+            windows::switch_to_guarded(target, current)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, current);
+            Err(VirtualDesktopError::unsupported(
+                "switch virtual desktop", VirtualDesktopCapability::DirectSwitching,
+            ))
+        }
+    }
+
+    /// Revalidate the ordered desktop identities and current desktop in the
+    /// same native session that performs the switch.
+    pub fn switch_to_snapshot_guarded(
+        &self,
+        target: &VirtualDesktopId,
+        expected: &VirtualDesktopSnapshot,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), VirtualDesktopError> {
+        #[cfg(windows)]
+        {
+            windows::switch_to_snapshot_guarded(target, expected, current)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, expected, current);
+            Err(VirtualDesktopError::unsupported(
+                "switch virtual desktop", VirtualDesktopCapability::DirectSwitching,
+            ))
+        }
     }
 
     pub fn switch_adjacent(

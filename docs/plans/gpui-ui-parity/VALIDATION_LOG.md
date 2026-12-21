@@ -6101,3 +6101,11 @@ Run 30d9d195-26ed-499f-8d97-11b11dfc392e passed 87/87, 11847 skipped. Build 11m4
 Keys and key preserve query hints and capture original HWND, PID, TID and birth before root reveal. Checked native handback, per-step and Unicode scalar authority precede atomic SendInput batches. Partial key-up balance, membership, focus, modal, restart and normal outcome are covered with fake input. A final focus-changing chord may prevent UI delivery. The shared worker captures effect history.
 
 Layout filtered List routes to Load with exact snapshots. Remove checks under the store lock and defaults to Cancel first when configured. Edit checks exact canonical bytes including invalid JSON and guards create_new and open. Tests use temporary storage and avoid native effects. Native, visual and formal acceptance remain pending.
+
+## Data Health and Virtual Desktop search
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(data_health) | test(data_folder) | test(explicit_backup_is_serialized) | test(virtual_desktop_search) | test(plugins::virtual_desktop) | test(virtual_desktop) | test(external_launch)'`
+
+Run d86bf348-9406-48ea-b4cd-2cb002331497 passed 176/176, 11768 skipped. Build 6m48s, tests 11.947s, exit 0. Log gpui-data-health-virtual-desktop-verification-fix.log. E0502 in plugin_editor.rs was corrected by dropping the iterator.
+
+Explicit backup serializes snapshot acknowledgement and refresh. Data Folder checks the exact stock row before activation. Virtual Desktop list, current, next, previous and switch use bounded ordered GUID snapshots and guarded effects in the same COM session. Diagnostic rows remain nonexecutable. Tests cover modal revocation and drift. Create, close, rename, windows, launch and bind remain pending. Native and formal acceptance remain pending.

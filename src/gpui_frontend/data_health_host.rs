@@ -5,7 +5,7 @@ mod recovery;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::{
-    commands::DataCommand,
+    commands::{DataCommand, CommandBus, LauncherRunPreferences},
     persistence::{
         DataRequestId, DataService, DataServiceCompletion, DataServiceFailure, DataServiceRequest,
         DataServiceResult, RecoveryCleanupError, SafeStartupDiagnostic, SnapshotRecord,
@@ -31,14 +31,16 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 2160.,
 };
 
-/// Stock metadata, restricted to commands that this read-only host can deliver.
+static NEXT_DATA_FOLDER_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1 << 62);
+
+/// Stock metadata for the Data workflows.
 pub(super) struct HealthProvider;
 
 fn is_health_action(action: &Action) -> bool {
     action.args.is_none()
         && matches!(
             parse_action(action),
-            Ok(Command::Data(DataCommand::Dialog | DataCommand::Health))
+            Ok(Command::Data(DataCommand::Dialog | DataCommand::Health | DataCommand::Backup | DataCommand::OpenFolder))
         )
 }
 
@@ -95,7 +97,7 @@ pub(super) fn current_activation(
     result: &LauncherSearchResult,
     enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>,
-) -> bool {
+) -> Option<DataCommand> {
     if !matches!(
         (origin, source),
         (
@@ -106,12 +108,18 @@ pub(super) fn current_activation(
             ActivationSource::Click | ActivationSource::Enter
         )
     ) {
-        return false;
+        return None;
     }
     let LauncherResultOrigin::Provider(provider) = &result.origin else {
-        return false;
+        return None;
     };
-    provider == "data" && current_row(query, &result.action, enabled, capabilities)
+    if provider != "data" || !current_row(query, &result.action, enabled, capabilities) {
+        return None;
+    }
+    match parse_action(&result.action).ok()? {
+        Command::Data(command) => Some(command),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -127,6 +135,28 @@ impl Lifetime {
 }
 
 type CleanupJob = Box<dyn FnOnce() -> Result<(), RecoveryCleanupError> + Send>;
+
+fn open_data_folder_with(
+    path: &std::path::Path,
+    current: &dyn Fn() -> bool,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&std::path::Path, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(current(), "Data Folder request is no longer current");
+    anyhow::ensure!(path.is_dir(), "The application data folder is unavailable");
+    launch(path, &mut || current() && path.is_dir() && claim())
+}
+
+fn folder_focus_current(active: bool, focus_current: bool, entered: bool, succeeded: bool, foreground_departed: bool) -> bool {
+    if active { focus_current } else { entered && succeeded && foreground_departed }
+}
+
+fn folder_visibility_pending(visibility: &RootVisibility) -> bool {
+    #[cfg(windows)]
+    { visibility.has_current_visibility_request() }
+    #[cfg(not(windows))]
+    { let _ = visibility; false }
+}
 
 #[derive(Default)]
 struct Scan {
@@ -198,6 +228,7 @@ pub(super) struct Host {
     retiring: bool,
     retiring_stage: Rc<RefCell<StageRetirement>>,
     exit_requested: bool,
+    folder_guard: Option<external_launch::OmniGuard>,
     pub(super) view: Option<PanelView>,
 }
 impl Host {
@@ -215,6 +246,7 @@ impl Host {
             retiring: false,
             retiring_stage: Rc::default(),
             exit_requested: false,
+            folder_guard: None,
             view: None,
         }
     }
@@ -273,6 +305,10 @@ impl Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
+        if let Some(guard) = self.folder_guard.take() {
+            guard.lease.store(false, Ordering::Release);
+            guard.effect_gate.revoke_pending();
+        }
         self.retire();
         self.lifetime.wake.close();
     }
@@ -326,6 +362,8 @@ struct Report {
     health_published: Option<DataRequestId>,
     rows: Rc<[StoreHealthReport]>,
     snapshots: Snapshots,
+    backup: Scan,
+    backup_summary: Option<String>,
 }
 
 impl Report {
@@ -335,11 +373,21 @@ impl Report {
     }
 
     fn active(&self) -> Option<DataRequestId> {
-        self.scan.active.or(self.snapshots.list.active)
+        self.backup.active.or(self.scan.active).or(self.snapshots.list.active)
     }
 
     fn busy(&self) -> bool {
-        self.scan.busy() || self.snapshots.list.busy()
+        self.backup.busy() || self.scan.busy() || self.snapshots.list.busy()
+    }
+
+    // Only an explicit stock backup activation can queue a write.
+    fn request_backup(&mut self) -> bool {
+        if !self.backup.queue() {
+            return false;
+        }
+        self.section = Section::Backups;
+        self.backup_summary = Some("Creating backup…".into());
+        true
     }
 
     // Health and Diagnostics share a report. Backups and Recovery request a
@@ -388,7 +436,13 @@ impl Report {
         if self.active().is_some() {
             return;
         }
-        let (request, slot, error) = if self.scan.queued {
+        let (request, slot, error) = if self.backup.queued {
+            (
+                DataServiceRequest::CreateSnapshot,
+                &mut self.backup,
+                &mut self.backup_summary,
+            )
+        } else if self.scan.queued {
             (
                 DataServiceRequest::ScanHealth,
                 &mut self.scan,
@@ -413,6 +467,29 @@ impl Report {
     fn accept(&mut self, mount: &MountReceipt, completion: DataServiceCompletion) -> bool {
         let id = completion.request_id;
         match completion.request {
+            DataServiceRequest::CreateSnapshot if self.backup.settle(mount, id) => {
+                match completion.result {
+                    Ok(DataServiceResult::Snapshot(snapshot)) => {
+                        let mut summary = format!(
+                            "Backup {} finished with status {:?}",
+                            snapshot.manifest.snapshot_id, snapshot.manifest.status
+                        );
+                        if let Some(warning) = snapshot.retention_warning {
+                            summary.push_str(&format!(". {warning}"));
+                        }
+                        self.backup_summary = Some(summary);
+                        self.scan.queue();
+                        self.snapshots.list.queue();
+                    }
+                    Err(DataServiceFailure::Operation(error)) => {
+                        self.backup_summary = Some(format!("Backup failed: {error}"));
+                    }
+                    Err(DataServiceFailure::Panicked) => {
+                        self.backup_summary = Some("Backup worker failed.".into());
+                    }
+                    Ok(_) => self.backup_summary = Some("Unexpected backup response.".into()),
+                }
+            }
             DataServiceRequest::ScanHealth if self.scan.settle(mount, id) => {
                 match completion.result {
                     Ok(DataServiceResult::Health(rows)) => {
@@ -469,6 +546,179 @@ fn drain_service(mut service: DataService) -> CleanupJob {
     Box::new(move || service.shutdown_checked())
 }
 impl RootWindow {
+    pub(super) fn revoke_data_folder(&mut self) {
+        if let Some(guard) = self.data_health.folder_guard.take() {
+            guard.lease.store(false, Ordering::Release);
+            guard.effect_gate.revoke_pending();
+        }
+    }
+
+    pub(super) fn activate_data(
+        &mut self,
+        command: DataCommand,
+        action: Action,
+        source: ActivationSource,
+        generation: u64,
+        index: usize,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(result) = self.launcher_results.resolve_result(generation, index, &query) else {
+            return;
+        };
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "data")
+            || self.query.read(cx).value().as_str() != query
+            || result.action != action
+            || !current_row(&query, &action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "data")
+            || parse_action(&action).ok() != Some(Command::Data(command.clone()))
+            || self.restart_admission.is_fenced()
+        {
+            return;
+        }
+        match command {
+            DataCommand::Dialog | DataCommand::Health => self.open_data_health(window, cx),
+            DataCommand::Backup => {
+                if self.data_health.staging() || self.data_health.cleanup_failure().is_some() || !self.data_health_allowed()
+                    || !self.data_health_host_current(window, cx)
+                {
+                    return;
+                }
+                self.open_data_health(window, cx);
+                if let Some(view) = self.data_health.view.as_mut()
+                    && view.host == window.window_handle().window_id()
+                    && view.mount.is_current()
+                    && view.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+                    && view.report.request_backup()
+                {
+                    self.ensure_data_health_driver(cx);
+                    let settings = &self.external_launch_preferences;
+                    if settings.enable_toasts {
+                        let duration = settings.toast_duration;
+                        let ticket = NEXT_DATA_FOLDER_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+                        self.external_notification(ticket, 0, "Backup requested".into(), false, duration, window, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            DataCommand::OpenFolder => self.start_checked_data_folder(action, source, generation, index, query, window, cx),
+            _ => {}
+        }
+    }
+
+    fn start_checked_data_folder(
+        &mut self,
+        action: Action,
+        source: ActivationSource,
+        generation: u64,
+        index: usize,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.data_health_host_current(window, cx) || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+            || folder_visibility_pending(&self.root_visibility) {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.revoke_data_folder();
+        let epoch = self.claim_search_command_epoch();
+        let gate = Arc::new(external_launch::EffectGate::default());
+        let guard = external_launch::OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: gate.clone(), visibility: self.root_visibility.clone(), revision, native,
+            admission: self.restart_admission.clone(),
+        };
+        self.data_health.folder_guard = Some(guard.clone());
+        let blur_gate = gate.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| { blur_gate.revoke_pending(); });
+        let activation_gate = gate.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { activation_gate.revoke_pending(); }
+        });
+        let generation_signal = self.launcher_results.generation_signal.clone();
+        let epoch_signal = self.search_command_epoch_signal.clone();
+        let worker_guard = guard.clone();
+        let path = self.app_data_root.path().to_owned();
+        let settings = self.external_launch_preferences.clone();
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: settings.clear_query_after_run,
+            hide_after_run: settings.hide_after_run,
+            refocus: self.panel_stack.is_empty() && self.floating_workspace.mounted_order().is_empty(),
+        };
+        let worker_action = action.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || generation_signal.load(Ordering::Acquire) == generation
+                && epoch_signal.load(Ordering::Acquire) == epoch
+                && worker_guard.current() && !folder_visibility_pending(&worker_guard.visibility);
+            let result = open_data_folder_with(&path, &current, || worker_guard.effect_gate.claim(&current), |path, claim| {
+                multi_launcher::actions::exec::launch_association_if_current(path, claim)
+            });
+            if !current() && !worker_guard.effect_gate.is_entered() { return None; }
+            Some(CommandBus.complete_checked_data_folder(&worker_action, source, preferences, result))
+        });
+        let root = cx.entity().downgrade();
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _guards = (blur, activation, permit);
+            let work = task.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let current = guard.lease.load(Ordering::Acquire)
+                        && root.native_window.is_some_and(|native| native.identity == guard.native.identity)
+                        && native_window_is_valid(guard.native)
+                        && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                        && root.root_visibility.visible.load(Ordering::Acquire)
+                        && !folder_visibility_pending(&root.root_visibility)
+                        && !root.restart_admission.is_fenced()
+                        && root.data_health_allowed()
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && !root.root_menu_or_dialog_open(&window.context_stack())
+                        && root.search_command_epoch == epoch
+                        && root.launcher_results.resolve_result(generation, index, &query)
+                            .is_some_and(|row| row.action == action)
+                        && root.query.read(cx).value().as_str() == query
+                        && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                        && folder_focus_current(
+                            window.is_window_active(),
+                            root.external_owner_is_current(Some(&focus), window, cx),
+                            guard.effect_gate.is_entered(),
+                            work.as_ref().is_some_and(Result::is_ok),
+                            current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity),
+                        );
+                    if root.data_health.folder_guard.as_ref().is_some_and(|live| Arc::ptr_eq(&live.lease, &guard.lease)) {
+                        root.data_health.folder_guard.take();
+                    }
+                    if !current { return; }
+                    let Some(work) = work else { return; };
+                    let ticket = NEXT_DATA_FOLDER_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+                    match work {
+                        Err(error) => {
+                            if settings.show_inline_errors { root.launcher_search_error = Some(format!("Failed: {error}")); }
+                            if settings.enable_toasts && settings.show_error_toasts {
+                                root.external_notification(ticket, 0, format!("Failed: {error}"), true, settings.toast_duration, window, cx);
+                            }
+                        }
+                        Ok(outcome) => {
+                            if outcome.focus && window.is_window_active()
+                                && root.panel_stack.is_empty() && root.floating_workspace.mounted_order().is_empty()
+                            {
+                                root.query.focus_handle(cx).focus(window, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
     pub(super) fn defer_data_recovery_quit(&mut self, cx: &mut Context<Self>) -> bool {
         match self.data_health.defer_quit() {
             Ok(false) => return false,
@@ -963,7 +1213,7 @@ pub(super) fn render_current_frame(
             let current = state.report.snapshots.published;
             let target = state.mount.clone();
             let owner = cx.weak_entity();
-            data_backups_view::render_backups(
+            let list = data_backups_view::render_backups(
                 &state.report.snapshots.rows,
                 state.report.snapshots.selected.as_deref(),
                 state.report.busy(),
@@ -989,7 +1239,16 @@ pub(super) fn render_current_frame(
                         });
                     }
                 },
-            )
+            );
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .children(state.report.backup_summary.as_ref().map(|summary| {
+                    Label::new(summary.clone()).id("data-backup-summary")
+                }))
+                .child(list)
+                .into_any_element()
         }
         Section::Recovery => recovery::render(state, cx),
         Section::Diagnostics => data_health_view::render_diagnostics(
@@ -1068,8 +1327,101 @@ mod tests {
         MountOwner, Plugin, Report, ReportAction, Scan, Section, current_row,
     };
     use std::collections::{HashMap, HashSet};
+
     #[test]
-    fn data_health_exact_stock_rows_exclude_backup_folder_and_stale_authority() {
+    fn folder_completion_accepts_only_owned_focus_or_successful_entered_shell_handoff() {
+        use super::folder_focus_current;
+        assert!(folder_focus_current(true, true, false, false, false));
+        assert!(!folder_focus_current(true, false, true, true, true));
+        assert!(folder_focus_current(false, false, true, true, true));
+        assert!(!folder_focus_current(false, false, false, true, true));
+        assert!(!folder_focus_current(false, false, true, false, true));
+        assert!(!folder_focus_current(false, false, true, true, false));
+    }
+
+    #[test]
+    fn explicit_backup_is_serialized_and_only_its_current_completion_refreshes() {
+        use multi_launcher::persistence::{DataServiceFailure, BackupEngine, PersistenceCatalog};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::settings::Settings;
+
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        std::fs::write(&settings_path, b"{}").unwrap();
+        let root = AppDataRoot::from_settings_path(&settings_path).unwrap();
+        let mut settings = Settings::default();
+        settings.dashboard.config_path = Some(temp.path().join("dashboard.json").display().to_string());
+        let catalog = PersistenceCatalog::new(&root, &settings);
+        let engine = BackupEngine::new(&root, &catalog);
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let mut report = Report::default();
+        report.open();
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::ScanHealth);
+            Ok(DataRequestId(1))
+        });
+        assert!(report.request_backup());
+        assert!(!report.request_backup());
+        report.submit_next(|_| panic!("read is active"));
+        assert!(report.accept(&mount, DataServiceCompletion {
+            request_id: DataRequestId(1), request: DataServiceRequest::ScanHealth,
+            result: Ok(DataServiceResult::Health(Vec::new())),
+        }));
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::CreateSnapshot);
+            Ok(DataRequestId(2))
+        });
+        let completion = |id, result| DataServiceCompletion {
+            request_id: DataRequestId(id), request: DataServiceRequest::CreateSnapshot, result,
+        };
+        assert!(!report.accept(&mount, completion(3, Err(DataServiceFailure::Panicked))));
+        let snapshot = engine.create_snapshot().unwrap();
+        assert!(report.accept(&mount, completion(2, Ok(DataServiceResult::Snapshot(snapshot)))));
+        assert!(report.backup_summary.as_deref().unwrap().contains("finished"));
+        assert!(report.scan.queued && report.snapshots.list.queued);
+        assert!(report.request_backup());
+        report.submit_next(|_| Ok(DataRequestId(4)));
+        assert!(report.accept(&mount, completion(4, Err(DataServiceFailure::Operation("fixture failure".into())))));
+        assert!(report.backup_summary.as_deref().unwrap().contains("fixture failure"));
+        assert!(report.request_backup());
+        report.submit_next(|_| Ok(DataRequestId(5)));
+        owner.retire();
+        assert!(!report.accept(&mount, completion(5, Err(DataServiceFailure::Panicked))));
+        assert_eq!(std::fs::read(settings_path).unwrap().as_slice(), b"{}");
+    }
+
+    #[test]
+    fn data_folder_checks_current_path_and_effect_claim_without_shell() {
+        use std::cell::Cell;
+        use super::open_data_folder_with;
+        let temp = tempfile::tempdir().unwrap();
+        let current = Cell::new(true);
+        let claimed = Cell::new(false);
+        let result = open_data_folder_with(temp.path(), &|| current.get(), || {
+            claimed.set(true);
+            true
+        }, |path, claim| {
+            assert_eq!(path, temp.path());
+            current.set(false);
+            anyhow::ensure!(claim(), "retired");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!claimed.get());
+        assert!(open_data_folder_with(temp.path(), &|| false, || true, |_, _| panic!("stale" )).is_err());
+        assert!(open_data_folder_with(&temp.path().join("missing"), &|| true, || true, |_, _| panic!("missing")).is_err());
+        assert!(open_data_folder_with(temp.path(), &|| true, || true, |_, claim| {
+            anyhow::ensure!(claim(), "claim denied");
+            Ok(())
+        }).is_ok());
+        assert!(open_data_folder_with(temp.path(), &|| true, || false, |_, claim| {
+            anyhow::ensure!(claim(), "claim denied");
+            Ok(())
+        }).is_err());
+    }
+    #[test]
+    fn data_health_exact_stock_rows_reject_stale_and_disabled_authority() {
         let rows = DataPlugin.search("data");
         assert_eq!(rows.len(), 4);
         let allowed = rows
@@ -1077,7 +1429,12 @@ mod tests {
             .filter(|row| current_row("data", row, None, None))
             .map(|row| row.action.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(allowed, ["data:dialog", "data:health"]);
+        assert_eq!(allowed, ["data:dialog", "data:health", "data:backup", "data:folder"]);
+        assert!(current_row("data backup", &rows[2], None, None));
+        assert!(current_row("data folder", &rows[3], None, None));
+        assert!(!current_row("data folder", &rows[2], None, None));
+        assert!(!current_row("data backup", &rows[2], Some(&HashSet::new()), None));
+        assert!(!current_row("data folder", &rows[3], None, Some(&HashMap::from([("data".into(), vec![])]))));
         let health = &rows[1];
         assert!(current_row("DATA HEALTH !id:unrelated", health, None, None));
         assert!(!current_row(

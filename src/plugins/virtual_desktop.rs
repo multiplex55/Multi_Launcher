@@ -192,6 +192,42 @@ pub struct VirtualDesktopPlugin {
 }
 
 impl VirtualDesktopPlugin {
+    /// Queries whose rows can be projected from a single desktop snapshot.
+    pub fn is_bounded_search(query: &str) -> bool {
+        strip_command(query.trim(), "vd").is_some_and(|rest| {
+            rest.is_empty() || ["list", "current", "next", "previous"]
+                .iter().any(|command| rest.eq_ignore_ascii_case(command))
+                || strip_command(rest, "switch").is_some()
+        })
+    }
+
+    /// Project the stock rows without enumerating Windows on the caller's thread.
+    pub fn search_bounded_snapshot(query: &str, snapshot: &VirtualDesktopSnapshot) -> Vec<Action> {
+        let Some(rest) = strip_command(query.trim(), "vd") else { return Vec::new() };
+        if !Self::is_bounded_search(query) { return Vec::new(); }
+        if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return vec![row]; }
+        if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
+            return Self::overview(snapshot).into_iter().filter(|row| {
+                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch")
+                    || row.action == "query:vd "
+            }).collect();
+        }
+        if rest.eq_ignore_ascii_case("current") {
+            return snapshot.current().ok().map(|current| vec![simple_action(
+                format!("Current Desktop: {} — Desktop {}", current.display_name(), current.index),
+                "Current virtual desktop", "vd:current",
+            )]).unwrap_or_default();
+        }
+        if rest.eq_ignore_ascii_case("next") || rest.eq_ignore_ascii_case("previous") {
+            let (label, action) = if rest.eq_ignore_ascii_case("next") {
+                ("Switch Next", "vd:next")
+            } else { ("Switch Previous", "vd:previous") };
+            return vec![simple_action(label, "Virtual Desktop", action)];
+        }
+        strip_command(rest, "switch").map(|filter| Self::desktop_actions(snapshot, filter, false)
+            .into_iter().filter(|row| row.action == "vd:switch").collect()).unwrap_or_default()
+    }
+
     pub(crate) fn new(
         workspace_catalog: Arc<crate::multi_manager::workspace_catalog::WorkspaceCatalog>,
         catalog: Arc<WindowCatalog>,
@@ -234,7 +270,7 @@ impl VirtualDesktopPlugin {
         }
     }
 
-    fn overview(&self, snapshot: &VirtualDesktopSnapshot) -> Vec<Action> {
+    fn overview(snapshot: &VirtualDesktopSnapshot) -> Vec<Action> {
         let mut rows = Vec::new();
         rows.extend(capability_diagnostics(snapshot));
         if let Ok(current) = snapshot.current() {
@@ -275,7 +311,7 @@ impl VirtualDesktopPlugin {
             ));
             rows.push(simple_action("Switch Next", "Virtual Desktop", "vd:next"));
         }
-        rows.extend(self.desktop_actions(snapshot, "", false));
+        rows.extend(Self::desktop_actions(snapshot, "", false));
         if snapshot.capabilities.window_membership {
             rows.push(query_action(
                 "Search Windows Across Desktops",
@@ -292,7 +328,6 @@ impl VirtualDesktopPlugin {
     }
 
     fn desktop_actions(
-        &self,
         snapshot: &VirtualDesktopSnapshot,
         filter: &str,
         move_only: bool,
@@ -686,7 +721,7 @@ impl Plugin for VirtualDesktopPlugin {
             return vec![row];
         }
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
-            return self.overview(&snapshot);
+            return Self::overview(&snapshot);
         }
         if rest.eq_ignore_ascii_case("current") {
             return snapshot
@@ -744,14 +779,13 @@ impl Plugin for VirtualDesktopPlugin {
             )];
         }
         if let Some(filter) = strip_command(rest, "switch") {
-            return self
-                .desktop_actions(&snapshot, filter, false)
+            return Self::desktop_actions(&snapshot, filter, false)
                 .into_iter()
                 .filter(|row| row.action == "vd:switch")
                 .collect();
         }
         if let Some(filter) = strip_command(rest, "move active") {
-            return self.desktop_actions(&snapshot, filter, true);
+            return Self::desktop_actions(&snapshot, filter, true);
         }
         if let Some(filter) = strip_command(rest, "windows details") {
             return self.window_detail_actions(&snapshot, filter);

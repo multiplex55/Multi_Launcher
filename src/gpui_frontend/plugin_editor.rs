@@ -811,9 +811,11 @@ impl PluginEditorView {
             }
             root.search_catalog.providers.processes.retire();
             root.search_catalog.providers.ip.retire();
+            root.search_catalog.providers.virtual_desktop.retire();
             root.external_launch.retire_media();
             root.external_launch.retire_task_manager();
             root.external_launch.retire_keys();
+            root.revoke_data_folder();
             root.external_launch.retire_provider_copy();
             // Serialize the transition with mutation admission. The slot lock
             // also prevents replacing the owner while authority is revoked.
@@ -962,9 +964,11 @@ impl PluginEditorView {
                             }
                             root.search_catalog.providers.processes.retire();
                             root.search_catalog.providers.ip.retire();
+                            root.search_catalog.providers.virtual_desktop.retire();
                             root.external_launch.retire_media();
                             root.external_launch.retire_task_manager();
                             root.external_launch.retire_keys();
+                            root.revoke_data_folder();
                             root.external_launch.retire_provider_copy();
                             root.radial_runtime.invalidate_query_configuration();
                             let hotfolder_committed = disposition.is_ok();
@@ -1132,6 +1136,7 @@ impl PluginEditorView {
                 expected_baseline: baseline,
                 desired,
             };
+            drop(providers);
             let receiver = root
                 .settings_save_workers
                 .begin_plugin_capability_save(root.settings_path.clone(), request)?;
@@ -1141,6 +1146,9 @@ impl PluginEditorView {
             if name == "ip" {
                 root.search_catalog.providers.ip.retire();
             }
+            if name == "virtual_desktop" {
+                root.search_catalog.providers.virtual_desktop.retire();
+            }
             if name == "media" {
                 root.external_launch.retire_media();
             }
@@ -1149,6 +1157,9 @@ impl PluginEditorView {
             }
             if name == "keys" {
                 root.external_launch.retire_keys();
+            }
+            if name == "data" {
+                root.revoke_data_folder();
             }
             if matches!(name.as_str(), "timestamp" | "ip") {
                 root.external_launch.retire_provider_copy();
@@ -1286,9 +1297,11 @@ impl PluginEditorView {
                     if root.enabled_capabilities != map {
                         root.search_catalog.providers.processes.retire();
                         root.search_catalog.providers.ip.retire();
+                        root.search_catalog.providers.virtual_desktop.retire();
                         root.external_launch.retire_media();
                         root.external_launch.retire_task_manager();
                         root.external_launch.retire_keys();
+                        root.revoke_data_folder();
                         root.external_launch.retire_provider_copy();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }

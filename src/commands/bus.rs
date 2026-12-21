@@ -34,6 +34,41 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Settle a snapshot-checked Virtual Desktop search action with launcher policy.
+    pub fn complete_checked_virtual_desktop_action(
+        &self, action: &Action, source: ActivationSource, preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use super::VirtualDesktopCommand;
+        let Ok(command @ Command::VirtualDesktop(
+            VirtualDesktopCommand::List | VirtualDesktopCommand::Current |
+            VirtualDesktopCommand::Switch { .. } | VirtualDesktopCommand::SwitchNext |
+            VirtualDesktopCommand::SwitchPrevious
+        )) = super::parse_action(action) else {
+            return Err(CommandError::new("launcher", "Invalid checked Virtual Desktop action"));
+        };
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter) {
+            return Err(CommandError::new("launcher", "Invalid Virtual Desktop activation"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
+    /// Settle an explicitly admitted stock Data Folder action after its checked open.
+    pub fn complete_checked_data_folder(
+        &self, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin;
+        let command = Command::Data(super::DataCommand::OpenFolder);
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || super::parse_action(action).ok() != Some(command.clone())
+            || !crate::plugins::data::DataPlugin.search("data folder").contains(action)
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Data Folder action"));
+        }
+        result.map_err(|error| CommandError::new("data", error.to_string()).with_gui_failure_policy())?;
+        Ok(CommandOutcome { focus: preferences.refocus, ..CommandOutcome::default() })
+    }
     /// Settle the exact stock Keys Search action after the guarded handoff.
     pub fn complete_checked_keys_search_action(
         &self, spec: &str, query: &str, action: &Action, source: ActivationSource,
@@ -720,6 +755,20 @@ impl CommandBus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn data_folder_checked_completion_preserves_stock_policies() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::commands::{ActivationSource, CommandOutcome};
+        use crate::plugin::Plugin;
+        let action = crate::plugins::data::DataPlugin.search("data folder").remove(0);
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        let outcome = CommandBus.complete_checked_data_folder(&action, ActivationSource::Click, preferences, Ok(())).unwrap();
+        assert_eq!(outcome, CommandOutcome { focus: true, ..CommandOutcome::default() });
+        assert!(CommandBus.complete_checked_data_folder(&action, ActivationSource::Click, preferences, Err(anyhow::anyhow!("failed"))).is_err());
+        let mut forged = action.clone();
+        forged.label.push('!');
+        assert!(CommandBus.complete_checked_data_folder(&forged, ActivationSource::Click, preferences, Ok(())).is_err());
+    }
     #[test]
     fn dashboard_recent_commands_completion_requires_original_external_action() {
         use super::{CommandBus, LauncherRunPreferences};

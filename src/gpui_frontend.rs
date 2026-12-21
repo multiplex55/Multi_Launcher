@@ -66,6 +66,7 @@ mod theme_settings;
 mod media_search;
 mod timestamp_search;
 mod task_manager_search;
+mod virtual_desktop_search;
 mod keys_search;
 mod ip_search;
 mod settings_browser_tabs;
@@ -2350,6 +2351,8 @@ fn provider_action_is_publishable(
         providers.sysinfo.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "processes" {
         providers.processes.current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "virtual_desktop" {
+        providers.virtual_desktop.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "shell" {
         shell_commands::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "media" {
@@ -11456,6 +11459,7 @@ impl RootWindow {
         self.search_catalog.providers.network.retire();
         self.search_catalog.providers.layout.retire();
         self.search_catalog.providers.ip.retire();
+        self.search_catalog.providers.virtual_desktop.retire();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -12910,6 +12914,9 @@ impl RootWindow {
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
+        if self.start_virtual_desktop_search(&query, scroll_to_search, cx) {
+            return false;
+        }
         if self.prepare_named_mkmacro_search(&query, scroll_to_search, cx) {
             return false;
         }
@@ -12955,6 +12962,7 @@ impl RootWindow {
             self.search_catalog.providers.plugins()
                 .filter(|plugin| plugin.name() != "sysinfo" || self.project_sysinfo(&query))
                 .filter(|plugin| plugin.name() != "processes" || self.project_processes(&query))
+                .filter(|plugin| plugin.name() != "virtual_desktop" || self.project_virtual_desktop(&query))
                 .filter(|plugin| plugin.name() != "ip" || self.project_ip(&query)),
             &query,
             effective.as_deref(),
@@ -15008,6 +15016,18 @@ impl RootWindow {
             }
             return;
         }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "virtual_desktop") {
+            #[cfg(windows)]
+            {
+                let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                if let Some(authority) = self.search_catalog.providers.virtual_desktop.identity(
+                    &query, &result.action, enabled.as_deref(), self.enabled_capabilities.as_ref(),
+                ) {
+                    self.start_virtual_desktop_action(result.action, authority, query, source, window, cx);
+                }
+            }
+            return;
+        }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "shell") {
             if shell_commands::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 && !self.restart_admission.is_fenced()
@@ -15122,10 +15142,10 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "data") {
-            if data_health_host::current_activation(
+            if let Some(command) = data_health_host::current_activation(
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {
-                self.open_data_health(window, cx);
+                self.activate_data(command, result.action, source, generation, index, query, window, cx);
             }
             return;
         }
@@ -18834,6 +18854,7 @@ impl RootWindow {
         self.search_catalog.providers.network.retire();
         self.search_catalog.providers.layout.retire();
         self.search_catalog.providers.ip.retire();
+        self.search_catalog.providers.virtual_desktop.retire();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         retiring_calculation_pad.extend(self.reference_native(cx));
         retiring_calculation_pad.extend(self.dependencies_native(cx));
@@ -19210,10 +19231,10 @@ impl RootWindow {
 
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.external_launch.retire_process_if_blocked(
-            window.has_active_dialog(cx) || window.has_active_prompt()
-                || self.root_menu_or_dialog_open(&window.context_stack()),
-        );
+        let command_blocked = window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack());
+        self.external_launch.retire_process_if_blocked(command_blocked);
+        if command_blocked { self.revoke_data_folder(); }
         self.reconcile_ocr_source(cx);
         let viewport = window.viewport_size();
         self.floating_workspace.set_client_viewport(AppliedWindowSize {
@@ -23608,6 +23629,7 @@ pub(crate) fn run_foundation_window(
                     root.search_catalog.providers.network.retire();
                     root.search_catalog.providers.layout.retire();
                     root.search_catalog.providers.ip.retire();
+                    root.search_catalog.providers.virtual_desktop.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     root.screen_recorder.retire();
@@ -24640,6 +24662,7 @@ pub(crate) fn run_foundation_window(
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
                             root.search_catalog.providers.ip.retire();
+                            root.search_catalog.providers.virtual_desktop.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -24680,6 +24703,7 @@ pub(crate) fn run_foundation_window(
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
                             root.search_catalog.providers.ip.retire();
+                            root.search_catalog.providers.virtual_desktop.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -26498,6 +26522,7 @@ pub(crate) fn run_foundation_window(
                                     root.search_catalog.providers.network.retire();
                                     root.search_catalog.providers.layout.retire();
                                     root.search_catalog.providers.ip.retire();
+                                    root.search_catalog.providers.virtual_desktop.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
@@ -26509,6 +26534,7 @@ pub(crate) fn run_foundation_window(
                                 root.search_catalog.providers.network.retire();
                                 root.search_catalog.providers.layout.retire();
                                 root.search_catalog.providers.ip.retire();
+                                root.search_catalog.providers.virtual_desktop.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
@@ -26944,6 +26970,7 @@ pub(crate) fn run_foundation_window(
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)
                                     || root.resume_processes(&query)
+                                    || root.project_virtual_desktop(&query)
                                     || root.resume_ip(&query)
                                 {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
@@ -29646,7 +29673,7 @@ mod tests {
     }
 
     #[test]
-    fn data_health_installed_search_only_activates_current_permitted_health_rows() {
+    fn data_health_installed_search_activates_current_permitted_stock_rows() {
         use super::{
             ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
             LauncherSearchResults, ResolvedQueryResultsLayout, data_health_host, search_providers,
@@ -29655,10 +29682,10 @@ mod tests {
         let denied = HashMap::from([("data".to_owned(), Vec::new())]);
         let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
         let search = |query| search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
-        assert!(search("data backup").is_empty());
-        assert!(search("data folder").is_empty());
+        assert_eq!(search("data backup")[0].1.action, "data:backup");
+        assert_eq!(search("data folder")[0].1.action, "data:folder");
         let rows = search("data");
-        assert_eq!(rows.iter().map(|(_, row)| row.action.as_str()).collect::<Vec<_>>(), ["data:dialog", "data:health"]);
+        assert_eq!(rows.iter().map(|(_, row)| row.action.as_str()).collect::<Vec<_>>(), ["data:dialog", "data:health", "data:backup", "data:folder"]);
         let query = "data health";
         let composed = catalog.compose(query, search(query), false);
         assert_eq!(composed.len(), 1);
@@ -29669,12 +29696,12 @@ mod tests {
         let activate = |origin, source, result: &super::LauncherSearchResult, capabilities| {
             data_health_host::current_activation(origin, source, query, result, Some(&enabled), capabilities)
         };
-        assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result, None));
-        assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result, None));
-        assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result, Some(&denied)));
-        assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result, None));
+        assert_eq!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result, None), Some(multi_launcher::commands::DataCommand::Health));
+        assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result, None), Some(multi_launcher::commands::DataCommand::Health));
+        assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result, Some(&denied)).is_none());
+        assert!(activate(Origin::DeferredGesture, ActivationSource::Gesture, &result, None).is_none());
         result.origin = LauncherResultOrigin::CachedCommand;
-        assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result, None));
+        assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result, None).is_none());
     }
 
     #[test]

@@ -847,6 +847,44 @@ pub(super) fn switch_to_guarded(target: &VirtualDesktopId, current: &dyn Fn() ->
         native_error("switch virtual desktop", e).context("desktop_id", target.to_string())
     })
 }
+
+pub(super) fn switch_to_snapshot_guarded(
+    target: &VirtualDesktopId,
+    expected: &VirtualDesktopSnapshot,
+    current: &dyn Fn() -> bool,
+) -> Result<(), VirtualDesktopError> {
+    let superseded = || VirtualDesktopError::new(
+        VirtualDesktopErrorKind::Native, "switch virtual desktop", "Desktop selection was superseded",
+    );
+    if !expected.capabilities.enumeration || !expected.capabilities.direct_switching || !current() {
+        return Err(superseded());
+    }
+    let session = InternalSession::open()?;
+    let count = unsafe { session.desktops.GetCount() }
+        .map_err(|e| native_error("read virtual desktop count", e))?;
+    if count as usize != expected.desktops.len() { return Err(superseded()); }
+    let expected_current = &expected.current()?.id;
+    let mut selected = None;
+    for (index, expected_desktop) in expected.desktops.iter().enumerate() {
+        let desktop = session.desktop(index as u32)?;
+        let id = id_from_guid(desktop_id(&desktop)
+            .map_err(|e| native_error("read virtual desktop identity", e))?);
+        if id != expected_desktop.id { return Err(superseded()); }
+        if id == *target { selected = Some(desktop); }
+    }
+    let selected = selected.ok_or_else(superseded)?;
+    // The current desktop can change while enumerating. Read it last using
+    // the same manager that owns the selected desktop and performs the switch.
+    let actual_current = session.manager.current()
+        .map_err(|e| native_error("query current virtual desktop", e))?;
+    let actual_current = id_from_guid(desktop_id(&actual_current)
+        .map_err(|e| native_error("read current virtual desktop identity", e))?);
+    if actual_current != *expected_current || !current() { return Err(superseded()); }
+    if actual_current == *target { return Ok(()); }
+    session.manager.switch(&selected).map_err(|e| {
+        native_error("switch virtual desktop", e).context("desktop_id", target.to_string())
+    })
+}
 pub(super) fn create() -> Result<VirtualDesktopInfo, VirtualDesktopError> {
     let session = InternalSession::open()?;
     let old_count = unsafe { session.desktops.GetCount() }
