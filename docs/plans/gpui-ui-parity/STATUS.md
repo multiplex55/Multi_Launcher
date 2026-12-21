@@ -568,3 +568,7 @@ Shell preset editing and WezTerm preferences use checked source and acknowledgem
 ## G06/G00/G05 Theme Settings and Media Search
 
 Theme Settings supports checked preview and persistence in the attached section. Media Search supports the four stock actions with checked execution. Cold popout destination handoff remains open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#theme-settings-and-media-search)
+
+## G05 Timestamp and IP Search
+
+Timestamp conversions and IP search use checked current provider results and one-shot copy. Native Windows, public fetch, live clipboard, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#timestamp-and-ip-search)

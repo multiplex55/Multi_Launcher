@@ -810,7 +810,9 @@ impl PluginEditorView {
                 root.search_catalog.providers.layout.retire();
             }
             root.search_catalog.providers.processes.retire();
+            root.search_catalog.providers.ip.retire();
             root.external_launch.retire_media();
+            root.external_launch.retire_provider_copy();
             // Serialize the transition with mutation admission. The slot lock
             // also prevents replacing the owner while authority is revoked.
             let todo_slot = root.todo_owner.clone();
@@ -957,7 +959,9 @@ impl PluginEditorView {
                                 root.search_catalog.providers.layout.retire();
                             }
                             root.search_catalog.providers.processes.retire();
+                            root.search_catalog.providers.ip.retire();
                             root.external_launch.retire_media();
+                            root.external_launch.retire_provider_copy();
                             root.radial_runtime.invalidate_query_configuration();
                             let hotfolder_committed = disposition.is_ok();
                             let hotfolder_uncertain = matches!(&disposition, Err(true));
@@ -1130,8 +1134,14 @@ impl PluginEditorView {
             if name == "processes" {
                 root.search_catalog.providers.processes.retire();
             }
+            if name == "ip" {
+                root.search_catalog.providers.ip.retire();
+            }
             if name == "media" {
                 root.external_launch.retire_media();
+            }
+            if matches!(name.as_str(), "timestamp" | "ip") {
+                root.external_launch.retire_provider_copy();
             }
             Ok::<_, String>((
                 receiver,
@@ -1265,7 +1275,9 @@ impl PluginEditorView {
                     }
                     if root.enabled_capabilities != map {
                         root.search_catalog.providers.processes.retire();
+                        root.search_catalog.providers.ip.retire();
                         root.external_launch.retire_media();
+                        root.external_launch.retire_provider_copy();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
                     root.enabled_capabilities = map;

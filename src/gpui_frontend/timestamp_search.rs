@@ -1,0 +1,92 @@
+//! Stock Timestamp Search projection and clipboard result admission.
+use multi_launcher::actions::Action;
+use multi_launcher::commands::{ClipboardCommand, Command, parse_action};
+use multi_launcher::plugin::Plugin;
+use multi_launcher::plugins::timestamp::TimestampPlugin;
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn classify(name: &str, action: &Action) -> Option<String> {
+    if name != "timestamp" || action.args.is_some()
+        || !matches!(action.desc.as_str(), "Timestamp" | "Midnight TS")
+    {
+        return None;
+    }
+    match parse_action(action).ok()? {
+        Command::Clipboard(ClipboardCommand::SetText { text })
+            if action.label == text && !text.contains('\0')
+                && action.action.strip_prefix("clipboard:") == Some(text.as_str()) => Some(text),
+        _ => None,
+    }
+}
+
+/// Compare the entire stock row after applying the same routing and capability
+/// filters used at publication. Timestamp conversion uses the local timezone.
+pub(super) fn is_current(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    classify("timestamp", action).is_some()
+        && super::search_providers::search_routed(
+            [&TimestampPlugin as &dyn Plugin], query, enabled, caps,
+        ).iter().any(|(name, row)| name == "timestamp" && row == action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify, is_current};
+    use chrono::{Local, TimeZone};
+    use multi_launcher::plugin::Plugin;
+    use multi_launcher::plugins::timestamp::TimestampPlugin;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn stock_timestamp_and_midnight_conversions_are_preserved() {
+        let local = |seconds| Local.timestamp_opt(seconds, 0).single().unwrap()
+            .format("%Y-%m-%d %H:%M:%S").to_string();
+        for (query, expected) in [
+            ("ts 0".to_owned(), local(0)),
+            ("TS 1700000000123".to_owned(), local(1_700_000_000)),
+            ("tsm 3723456".to_owned(), "01:02:03".into()),
+            ("tsm 86399999".to_owned(), "23:59:59".into()),
+            ("tsm 00:00".to_owned(), "0".into()),
+            ("tsm 01:02:03.456".to_owned(), "3723456".into()),
+            ("tsm 2024-01-02 01:02:03.456".to_owned(), "3723456".into()),
+            ("tsm 86400000".to_owned(), local(86_400)),
+        ] {
+            let row = TimestampPlugin.search(&query).remove(0);
+            assert_eq!(classify("timestamp", &row).as_deref(), Some(expected.as_str()));
+            assert!(is_current(&query, &row, None, None));
+        }
+        let date = "2024-01-02 01:02:03";
+        let naive = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S").unwrap();
+        if let Some(local_date) = Local.from_local_datetime(&naive).single() {
+            let row = TimestampPlugin.search(&format!("ts {date}")).remove(0);
+            assert_eq!(classify("timestamp", &row), Some(local_date.timestamp().to_string()));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_stale_forged_and_disabled_rows() {
+        for query in ["ts ", "ts invalid", "tsm -1", "tsm 25:00", "tsm invalid"] {
+            assert!(TimestampPlugin.search(query).is_empty(), "{query}");
+        }
+        // The minimum signed integer must be handled without overflow.
+        let _ = TimestampPlugin.search("ts -9223372036854775808");
+        let query = "tsm 01:02:03.456";
+        let row = TimestampPlugin.search(query).remove(0);
+        assert!(classify("other", &row).is_none());
+        assert!(!is_current("tsm 01:02:04", &row, None, None));
+        assert!(!is_current(query, &row, Some(&HashSet::new()), None));
+        let enabled = HashSet::from(["timestamp".to_owned()]);
+        let caps = HashMap::from([("timestamp".to_owned(), Vec::new())]);
+        assert!(!is_current(query, &row, Some(&enabled), Some(&caps)));
+        let mut forged = row.clone();
+        forged.args = Some(String::new());
+        assert!(!is_current(query, &forged, None, None));
+        forged = row;
+        forged.label.push('!');
+        assert!(classify("timestamp", &forged).is_none());
+    }
+}

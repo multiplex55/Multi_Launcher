@@ -64,6 +64,8 @@ mod settings_calculator;
 mod settings_shell;
 mod theme_settings;
 mod media_search;
+mod timestamp_search;
+mod ip_search;
 mod settings_browser_tabs;
 mod settings_virtual_network;
 mod settings_radial;
@@ -2350,6 +2352,10 @@ fn provider_action_is_publishable(
         shell_commands::current_provider(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "media" {
         media_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "timestamp" {
+        timestamp_search::is_current(query, action, enabled_plugins, enabled_capabilities)
+    } else if provider == "ip" {
+        providers.ip.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "network" {
         providers.network.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "layout" {
@@ -11439,6 +11445,7 @@ impl RootWindow {
         self.search_catalog.providers.browser_tabs.retire();
         self.search_catalog.providers.network.retire();
         self.search_catalog.providers.layout.retire();
+        self.search_catalog.providers.ip.retire();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
@@ -12937,7 +12944,8 @@ impl RootWindow {
         let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins()
                 .filter(|plugin| plugin.name() != "sysinfo" || self.project_sysinfo(&query))
-                .filter(|plugin| plugin.name() != "processes" || self.project_processes(&query)),
+                .filter(|plugin| plugin.name() != "processes" || self.project_processes(&query))
+                .filter(|plugin| plugin.name() != "ip" || self.project_ip(&query)),
             &query,
             effective.as_deref(),
             self.enabled_capabilities.as_ref(),
@@ -15006,6 +15014,25 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "media") {
             if media_search::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.start_media_search(result.action, query, source, window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "timestamp") {
+            if timestamp_search::is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                && let Some(text) = timestamp_search::classify("timestamp", &result.action)
+            {
+                let source_query = query.clone();
+                let source_action = result.action.clone();
+                let authority = Arc::new(move || timestamp_search::is_current(&source_query, &source_action, None, None));
+                self.start_checked_provider_copy(result.action, text, query, source, "timestamp", authority, window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "ip") {
+            if let Some(authority) = self.search_catalog.providers.ip.authority(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                let text = authority.value().to_owned();
+                let current = Arc::new(move || authority.live());
+                self.start_checked_provider_copy(result.action, text, query, source, "ip", current, window, cx);
             }
             return;
         }
@@ -18782,6 +18809,7 @@ impl RootWindow {
         self.search_catalog.providers.browser_tabs.retire();
         self.search_catalog.providers.network.retire();
         self.search_catalog.providers.layout.retire();
+        self.search_catalog.providers.ip.retire();
         let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
         retiring_calculation_pad.extend(self.reference_native(cx));
         retiring_calculation_pad.extend(self.dependencies_native(cx));
@@ -23229,6 +23257,7 @@ pub(crate) fn run_foundation_window(
     }
     let sysinfo_for_quit = launcher_search_catalog.providers.sysinfo.shutdown_handle();
     let processes_for_quit = launcher_search_catalog.providers.processes.shutdown_handle();
+    let ip_for_quit = launcher_search_catalog.providers.ip.shutdown_handle();
     let mut virtual_desktop_rules_startup = None;
     let virtual_desktop_rules = match multi_launcher::plugins::virtual_desktop::RuleRuntimeOwner::start() {
         Ok(owner) => {
@@ -23530,6 +23559,9 @@ pub(crate) fn run_foundation_window(
             let processes_task = processes_for_quit.take().map(|provider| {
                 app.background_executor().spawn(async move { drop(provider) })
             });
+            let ip_task = ip_for_quit.take().map(|provider| {
+                app.background_executor().spawn(async move { drop(provider) })
+            });
             let mut timer = None;
             let mut gesture = None;
             let mut pad_recovery = None;
@@ -23545,6 +23577,7 @@ pub(crate) fn run_foundation_window(
                     root.search_catalog.providers.browser_tabs.retire();
                     root.search_catalog.providers.network.retire();
                     root.search_catalog.providers.layout.retire();
+                    root.search_catalog.providers.ip.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
                     root.screen_recorder.retire();
@@ -23663,6 +23696,7 @@ pub(crate) fn run_foundation_window(
                 if let Some(shutdown) = pin_shutdown { trace_shutdown("pin", shutdown).await; }
                 if let Some(task) = sysinfo_task { trace_shutdown("sysinfo", task).await; }
                 if let Some(task) = processes_task { trace_shutdown("processes", task).await; }
+                if let Some(task) = ip_task { trace_shutdown("ip", task).await; }
                 if let Some(task) = cpu_list_task { trace_shutdown("cpu_list", task).await; }
                 if let Some(task) = data_health_task { trace_shutdown("data_health", task).await; }
                 if let Some(task) = network_task { trace_shutdown("network", task).await; }
@@ -24178,7 +24212,7 @@ pub(crate) fn run_foundation_window(
             }
             *network_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_network_watch(cx)));
             *layout_driver.borrow_mut() = Some(root.update(cx, |root, cx| root.start_layout_watch(cx)));
-            root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_process_search_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
+            root.update(cx, |root, cx| { root.start_sysinfo_watch(cx); root.start_process_search_watch(cx); root.start_ip_search_watch(cx); root.start_omni_watch(cx); root.rebuild_omni_catalog(cx); root.start_application_index(cx); root.start_notes_owner(cx); root.start_todo_wake(cx); root.start_calendar_wake(cx); root.start_dashboard_wake(dashboard_wake_for_root.clone(), cx); });
             #[cfg(windows)]
             {
                 let keypad_subscription = root.update(cx, |_, cx| {
@@ -24575,6 +24609,7 @@ pub(crate) fn run_foundation_window(
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
+                            root.search_catalog.providers.ip.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -24614,6 +24649,7 @@ pub(crate) fn run_foundation_window(
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
+                            root.search_catalog.providers.ip.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -26424,6 +26460,7 @@ pub(crate) fn run_foundation_window(
                                     root.search_catalog.providers.browser_tabs.retire();
                                     root.search_catalog.providers.network.retire();
                                     root.search_catalog.providers.layout.retire();
+                                    root.search_catalog.providers.ip.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
@@ -26434,6 +26471,7 @@ pub(crate) fn run_foundation_window(
                                 root.search_catalog.providers.browser_tabs.retire();
                                 root.search_catalog.providers.network.retire();
                                 root.search_catalog.providers.layout.retire();
+                                root.search_catalog.providers.ip.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
@@ -26869,6 +26907,7 @@ pub(crate) fn run_foundation_window(
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)
                                     || root.resume_processes(&query)
+                                    || root.resume_ip(&query)
                                 {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();

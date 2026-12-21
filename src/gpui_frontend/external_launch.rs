@@ -22,12 +22,38 @@ pub(super) fn copy_if_current(backend: &dyn multi_launcher::clipboard_modify::cl
     payload: &str, current: &dyn Fn() -> bool) -> Result<(), String> {
     if payload.contains('\0') { return Err("Cannot copy text containing a NUL character.".into()); }
     if !current() { return Err("Action was superseded.".into()); }
+    copy_at_write_boundary(backend, payload, current)
+}
+
+// The provider's predicate claims the one-shot effect at the writer boundary.
+// Its caller performs the separate, non-claiming preflight.
+fn copy_at_write_boundary(backend: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+    payload: &str, current: &dyn Fn() -> bool) -> Result<(), String> {
+    if payload.contains('\0') { return Err("Cannot copy text containing a NUL character.".into()); }
     #[cfg(windows)]
     let result = backend.write_text_acquired_if(payload, current);
     #[cfg(not(windows))]
     let result = backend.write_text_if(payload, current);
     match result { Ok(true) => Ok(()), Ok(false) => Err("Action was superseded.".into()),
         Err(error) => Err(format!("Could not copy: {error}")) }
+}
+
+fn checked_provider_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(matches!(source, ActivationSource::Click | ActivationSource::Enter),
+        "Invalid provider copy activation.");
+    anyhow::ensure!(action.args.is_none()
+        && action.action.strip_prefix("clipboard:") == Some(text)
+        && matches!(multi_launcher::commands::parse_action(action),
+            Ok(multi_launcher::commands::Command::Clipboard(
+                multi_launcher::commands::ClipboardCommand::SetText { text: parsed }
+            )) if parsed == text)
+        && !text.contains('\0'), "Invalid provider copy payload.");
+    anyhow::ensure!(current(), "The Search result was superseded.");
+    copy(text, &current).map_err(anyhow::Error::msg)
 }
 
 pub(super) fn saved_external(action: &Action) -> Option<ExternalCommand> {
@@ -728,6 +754,16 @@ impl DashboardAssociation {
 
 #[derive(Clone)]
 pub(super) enum RunCommand {
+    CheckedProviderCopy {
+        provider: &'static str,
+        text: String,
+        authority: Arc<dyn Fn() -> bool + Send + Sync>,
+        guard: OmniGuard,
+        generation: u64,
+        generation_signal: Arc<AtomicU64>,
+        input_epoch: u64,
+        input_epoch_signal: Arc<AtomicU64>,
+    },
     MediaSearch {
         guard: OmniGuard,
         generation: u64,
@@ -1062,6 +1098,7 @@ struct Pending {
     window_catalog: bool,
     process_switch: bool,
     media_effect: bool,
+    provider_copy: bool,
     clipboard_effect: bool,
     clipboard_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
     focus_guard: Option<gpui_kit::Subscription>,
@@ -1197,7 +1234,7 @@ impl ExternalLaunch {
     }
 
     pub(super) fn retire_process_if_blocked(&self, blocked: bool) {
-        if let Some(pending) = &self.pending && (pending.process_switch || pending.media_effect) && blocked {
+        if let Some(pending) = &self.pending && (pending.process_switch || pending.media_effect || pending.provider_copy) && blocked {
             if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
             if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
         }
@@ -1205,6 +1242,13 @@ impl ExternalLaunch {
 
     pub(super) fn retire_media(&self) {
         if let Some(pending) = &self.pending && pending.media_effect {
+            if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
+            if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+        }
+    }
+
+    pub(super) fn retire_provider_copy(&self) {
+        if let Some(pending) = &self.pending && pending.provider_copy {
             if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
             if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
         }
@@ -1239,7 +1283,7 @@ impl ExternalLaunch {
         stamp: Stamp,
         request: &Request,
     ) -> Option<u64> {
-        let clipboard = matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. });
+        let clipboard = matches!(&request.command, RunCommand::CheckedProviderCopy { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. });
         if self.pending.is_some()
             || request.query != stamp.query
             || (clipboard && self.clipboard_effect_pending())
@@ -1256,20 +1300,20 @@ impl ExternalLaunch {
             permit,
             window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..)),
             process_switch: matches!(&request.command, RunCommand::ProcessSwitch { .. }),
-            media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }),
-            clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
-            clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
+            media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }),
+            clipboard_effect: matches!(&request.command, RunCommand::CheckedProviderCopy { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
+            clipboard_lease: match &request.command { RunCommand::CheckedProviderCopy { guard, .. } => Some(guard.lease.clone()), RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
             omni_lease: match &request.command {
                 RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
-                RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+                RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            omni_gate: match &request.command { RunCommand::ProcessSwitch { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
             query_retire_lease: matches!(&request.command,
                 RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
-                | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+                | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1874,6 +1918,29 @@ fn execute_request(
                 }, effect,
             )
         }
+        RunCommand::CheckedProviderCopy { text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => {
+            let current = || guard.current()
+                && generation_signal.load(Ordering::Acquire) == *generation
+                && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                && authority();
+            let effect = checked_provider_copy_with(&request.action, request.source, text, current, |text, current| {
+                let entered = AtomicBool::new(false);
+                let claim = || {
+                    if !current() { return false; }
+                    if !entered.load(Ordering::Acquire) {
+                        if !guard.effect_gate.claim(current) { return false; }
+                        entered.store(true, Ordering::Release);
+                    }
+                    current()
+                };
+                copy_at_write_boundary(&multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend, text, &claim)
+            });
+            CommandBus.complete_checked_clipboard_text(text.clone(), &request.action, request.source, effect,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run, refocus: true,
+                })
+        }
         RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
             let command = multi_launcher::commands::parse_action(&request.action)
                 .map_err(|error| CommandError::new("media", error.to_string()))?;
@@ -2381,7 +2448,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-            RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
+            RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -2610,6 +2677,50 @@ impl RootWindow {
         self.start_run(entry.action.clone(), RunCommand::TimerSearchMutation {
             session, entry, generation, index, input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(), guard, _lane: lane,
+        }, query, source, None, window, cx);
+    }
+
+    fn checked_provider_copy_current(
+        &self, provider: &str, query: &str, action: &Action, generation: u64, cx: &Context<Self>,
+    ) -> bool {
+        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != provider)
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(provider))
+            && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), provider)
+            && self.query.read(cx).value().as_str() == query
+            && self.launcher_results.query == query
+            && self.launcher_results.generation == generation
+            && self.launcher_results.actions.iter().any(|row|
+                matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == provider)
+                    && &row.action == action)
+    }
+
+    pub(super) fn start_checked_provider_copy(
+        &mut self, action: Action, text: String, query: String, source: ActivationSource,
+        provider: &'static str, authority: Arc<dyn Fn() -> bool + Send + Sync>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+            || self.external_launch.pending.is_some() || window.has_active_prompt()
+            || self.dashboard_body_owned(cx) || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !self.checked_provider_copy_current(provider, &query, &action, self.launcher_results.generation, cx)
+            || !authority()
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let input_epoch = self.claim_search_command_epoch();
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native, admission: self.restart_admission.clone(),
+        };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider, text, authority, guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, source, None, window, cx);
     }
 
@@ -3737,7 +3848,7 @@ impl RootWindow {
         if let RunCommand::TimerSearchMutation { guard, .. }
         | RunCommand::ProcessSwitch { guard, .. }
         | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. }
-        | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } = &request.command
+        | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } = &request.command
         {
             let lease = guard.lease.clone();
             let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
@@ -3769,11 +3880,11 @@ impl RootWindow {
                 pending.query_guard = Some(guard);
             }
         }
-        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
-                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
+                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
                 let shell_focus = matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
@@ -3793,7 +3904,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::ProcessSwitch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+        if matches!(&request.command, RunCommand::ProcessSwitch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -3849,6 +3960,15 @@ impl RootWindow {
                                 RunCommand::DashboardClipboardCopy { origin, guard } => guard.current()
                                     && !window.has_active_dialog(cx) && origin.current()
                                     && root.dashboard_clipboard_history_origin_current(origin, window, cx),
+                                RunCommand::CheckedProviderCopy { provider, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => {
+                                    guard.current() && root.native_window == Some(guard.native)
+                                        && generation_signal.load(Ordering::Acquire) == *generation
+                                        && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                        && !root.dashboard_body_owned(cx)
+                                        && root.checked_provider_copy_current(provider, &request.query, &request.action, *generation, cx)
+                                        && authority()
+                                }
                                 RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
                                     guard.current() && root.native_window == Some(guard.native)
                                         && generation_signal.load(Ordering::Acquire) == *generation
@@ -3934,7 +4054,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -4125,6 +4245,14 @@ impl RootWindow {
             RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, .. } => guard.current()
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
                 && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session)),
+            RunCommand::CheckedProviderCopy { provider, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => guard.current()
+                && self.native_window == Some(guard.native)
+                && generation_signal.load(Ordering::Acquire) == *generation
+                && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && !self.dashboard_body_owned(cx)
+                && self.checked_provider_copy_current(provider, &receipt.request.query, &receipt.request.action, *generation, cx)
+                && authority(),
             RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => guard.current()
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
@@ -4476,7 +4604,7 @@ impl RootWindow {
                 format!("Stopwatch updated, but bookkeeping failed: {error}")
             } else if matches!(&receipt.request.command, RunCommand::TempfileCreate { .. }) {
                 format!("Temporary file opened, but bookkeeping failed: {error}")
-            } else if matches!(&receipt.request.command, RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::SnippetRun { .. }) {
+            } else if matches!(&receipt.request.command, RunCommand::Copy(_) | RunCommand::CheckedProviderCopy { .. } | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::SnippetRun { .. }) {
                 format!("Copied, but bookkeeping failed: {error}")
             } else {
                 format!("Application launched, but bookkeeping failed: {error}")
@@ -4719,6 +4847,49 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn checked_provider_copy_rejects_stale_and_forged_payloads() {
+        let action = Action {
+            label: "123".into(), desc: "Midnight TS".into(),
+            action: "clipboard:123".into(), args: None,
+        };
+        let copied = AtomicBool::new(false);
+        checked_provider_copy_with(&action, ActivationSource::Enter, "123", || true, |text, current| {
+            assert_eq!(text, "123");
+            assert!(current());
+            copied.store(true, Ordering::Release);
+            Ok(())
+        }).unwrap();
+        assert!(copied.load(Ordering::Acquire));
+        for (text, current) in [("456", true), ("123", false)] {
+            assert!(checked_provider_copy_with(&action, ActivationSource::Click, text, || current,
+                |_, _| panic!("Rejected rows must not copy")).is_err());
+        }
+        let live = AtomicBool::new(true);
+        assert!(checked_provider_copy_with(&action, ActivationSource::Click, "123", || live.load(Ordering::Acquire),
+            |_, current| {
+                live.store(false, Ordering::Release);
+                if current() { Ok(()) } else { Err("Superseded".into()) }
+            }).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn copy_preflight_does_not_acquire_a_writer_for_stale_actions() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        struct NoAccess;
+        impl ClipboardBackend for NoAccess {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected write") }
+            fn write_text_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                panic!("Unexpected writer access")
+            }
+            fn write_text_acquired_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                panic!("Unexpected acquired writer access")
+            }
+        }
+        assert!(copy_if_current(&NoAccess, "123", &|| false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
     fn process_switch_only_preserves_the_claimed_target_handoff() {
         let target = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
         let other = ForegroundIdentity { hwnd: 4, ..target };
@@ -4737,7 +4908,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "media".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: true,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: true, provider_copy: false,
             clipboard_effect: false, clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -4766,7 +4937,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "ps".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: true, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: true, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -5001,7 +5172,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
@@ -5025,7 +5196,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
@@ -5054,7 +5225,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -5086,7 +5257,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
             query_retire_lease: false, shell_handoff: true, history_effect: true,
@@ -5127,7 +5298,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, process_switch: false, media_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });

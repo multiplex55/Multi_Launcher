@@ -81,7 +81,7 @@ impl Plugin for TimestampPlugin {
                 return Vec::new();
             }
             if let Ok(num) = arg.parse::<i64>() {
-                let ts_sec = if num.abs() > 1_000_000_000_000 {
+                let ts_sec = if num.unsigned_abs() > 1_000_000_000_000 {
                     num / 1000
                 } else {
                     num

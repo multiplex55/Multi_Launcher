@@ -258,6 +258,13 @@ pub struct IpPlugin {
 }
 
 impl IpPlugin {
+    /// Construct an independently owned cache and notify its frontend on refresh.
+    pub fn with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(wake);
+        Self::with_updates(updates)
+    }
+
     pub(crate) fn with_updates(updates: Arc<PluginSearchUpdates>) -> Self {
         Self {
             public_ip: PublicIpCache::start(

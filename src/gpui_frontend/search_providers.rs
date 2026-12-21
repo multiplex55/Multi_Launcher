@@ -1084,6 +1084,7 @@ pub(super) struct InstalledLauncherProviders {
     pub(super) browser_tabs: super::browser_tabs::Owner,
     pub(super) sysinfo: super::sysinfo_search::Owner,
     pub(super) processes: super::process_search::Owner,
+    pub(super) ip: super::ip_search::Owner,
     pub(super) network: super::network_search::Owner,
     pub(super) layout: super::layout_preview::Owner,
     pub(super) history: super::history_search::Provider,
@@ -1094,6 +1095,7 @@ pub(super) struct InstalledLauncherProviders {
     favorites: super::favorite_search::Provider,
     activity: multi_launcher::plugins::activity::ActivityPlugin,
     media: multi_launcher::plugins::media::MediaPlugin,
+    timestamp: multi_launcher::plugins::timestamp::TimestampPlugin,
     notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1225,7 +1227,7 @@ impl InstalledLauncherProviders {
             )*};
         }
         stateless!(
-            hash_generator, settings, help, activity, media, notification_inbox,
+            hash_generator, settings, help, activity, media, timestamp, notification_inbox,
             json_utility, xml_toolkit, regex_tester, markdown_studio,
             diagram_studio, qr, table_utility, csv, image_crop, color_picker,
             screenshot, pinboard, screen_draw, timer, calendar, todo_view,
@@ -1248,6 +1250,10 @@ impl InstalledLauncherProviders {
             });
         }
         match name {
+            "ip" => {
+                let effective = multi_launcher::common::query::split_action_filters(query).0;
+                return Ok(Plugin::search(&self.ip, &effective));
+            }
             "favorites" => {
                 let browse = Plugin::search(&multi_launcher::plugins::fav::FavBrowsePlugin, query);
                 if !browse.is_empty() { return Ok(browse); }
@@ -1530,6 +1536,7 @@ impl InstalledLauncherProviders {
             browser_tabs: super::browser_tabs::Owner::default(),
             sysinfo: super::sysinfo_search::Owner::default(),
             processes: super::process_search::Owner::default(),
+            ip: super::ip_search::Owner::default(),
             network: super::network_search::Owner::default(),
             layout: super::layout_preview::Owner::default(),
             omni: Arc::new(omni),
@@ -1544,6 +1551,7 @@ impl InstalledLauncherProviders {
             favorites: super::favorite_search::Provider::new(watch_favorites),
             activity: multi_launcher::plugins::activity::ActivityPlugin,
             media: multi_launcher::plugins::media::MediaPlugin,
+            timestamp: multi_launcher::plugins::timestamp::TimestampPlugin,
             notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1686,6 +1694,8 @@ impl InstalledLauncherProviders {
             Some(&self.favorites as &dyn multi_launcher::plugin::Plugin),
             Some(&self.activity as &dyn multi_launcher::plugin::Plugin),
             Some(&self.media as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.timestamp as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.ip as &dyn multi_launcher::plugin::Plugin),
             Some(&self.notification_inbox as &dyn multi_launcher::plugin::Plugin),
             Some(&self.json_utility as &dyn multi_launcher::plugin::Plugin),
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
