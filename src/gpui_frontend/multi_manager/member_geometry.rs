@@ -35,7 +35,8 @@ impl MultiManagerView {
     }
 
     pub(super) fn retained_geometry_overlay(&self, index: usize, member: usize) -> Option<&PlacementOverlay> {
-        let committed = self.workspace_draft.snapshot()?.workspaces().get(index)?;
+        let snapshot = self.workspace_draft.snapshot()?;
+        let committed = snapshot.workspaces().get(index)?;
         self.geometry_binding.as_ref()?.placement(index, member, self.workspace_draft.revision(), committed)
     }
 
@@ -116,7 +117,7 @@ impl MultiManagerView {
                         && !view.editing()
                         && view.review.is_none()
                         && view.current(window, cx)
-                        && row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                        && row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     {
                         view.capture_member_geometry(index, expected.clone(), member, home, cx);
                     }
@@ -180,7 +181,7 @@ impl MultiManagerView {
                         && !view.editing()
                         && view.review.is_none()
                         && view.current(window, cx)
-                        && row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                        && row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     {
                         view.move_member(index, &expected, member, destination, window, cx);
                     }
@@ -212,7 +213,7 @@ impl MultiManagerView {
         let mut restored_row = None;
         let receipt = match &overlay.source {
             OverlaySource::Reconnect(overlay) => {
-                checked::BindingRowReceipt::from_reconnected(snapshot, index, overlay)
+                checked::BindingRowReceipt::from_reconnected(&snapshot, index, overlay)
             }
             OverlaySource::Catalog(plan) => checked::BindingRowReceipt::from_catalog(plan, index),
             OverlaySource::Startup(plan, owner) => {
@@ -227,7 +228,7 @@ impl MultiManagerView {
             }
         };
         if let Some(placement) = receipt.and_then(|receipt|
-            checked::MemberPlacement::from_draft(receipt, snapshot, index, row, member, destination))
+            checked::MemberPlacement::from_draft(receipt, &snapshot, index, row, member, destination))
         {
             self.place_windows(
                 PlacementRequest::Member {
@@ -272,7 +273,7 @@ impl MultiManagerView {
                     || !mount.is_current()
                     || !mount.matches(&view.mount)
                     || view.admission.is_fenced()
-                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     || view.geometry_binding(index, &expected, member) != Some(native)
                 {
                     return;

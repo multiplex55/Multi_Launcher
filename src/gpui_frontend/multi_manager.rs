@@ -9,6 +9,7 @@ mod member_edit;
 mod member_geometry;
 mod titles;
 mod workspace_draft;
+pub(super) use workspace_draft::WorkspaceDraftOwner;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
     model::{MmBindingStatus, MmWorkspace, PendingCaptureAction, new_workspace_id},
@@ -363,7 +364,7 @@ pub(super) struct MultiManagerView {
     all_home_focus: FocusHandle,
     review_cancel: FocusHandle,
     floating_body_scroll: ScrollHandle,
-    workspace_draft: workspace_draft::WorkspaceDraft,
+    workspace_draft: workspace_draft::WorkspaceDraftHandle,
     bindings_path: PathBuf,
     settings_path: PathBuf,
     settings_paths: multi_launcher::settings::MultiManagerPaths,
@@ -480,7 +481,7 @@ impl MultiManagerView {
             } else {
                 !self.current(window, cx)
             }
-            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
             || expected.id.is_empty()
             || expected.disabled
             || member.is_some_and(|member| expected.windows.get(member).is_none())
@@ -489,7 +490,7 @@ impl MultiManagerView {
         {
             return;
         }
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else {
+        let Some(snapshot) = self.workspace_draft.snapshot() else {
             return;
         };
         let Some(native) = self.native else {
@@ -670,7 +671,7 @@ impl MultiManagerView {
                 view.capture_slot = None;
                 view.focus_guard = None;
                 if !issued_lease.load(Ordering::Acquire) || view.admission.is_fenced()
-                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                     || !json_utility::native_host_current(&view.visibility, host_revision, Some(native), false) {
                     view.message = Some("Capture cancelled or superseded.".into());
                     view.recapture_queue = None;
@@ -687,7 +688,7 @@ impl MultiManagerView {
                                     && view.member_native(row_index, row, member_index) == Some(identity)
                             })
                         }) || (member.is_none()
-                            && overlay_has_live_identity(&view.overlays, view.workspace_draft.rows(), view.workspace_draft.revision(), identity, |native| {
+                            && overlay_has_live_identity(&view.overlays, &view.workspace_draft.rows(), view.workspace_draft.revision(), identity, |native| {
                                 multi_launcher::window_catalog::native_window_identity(native.hwnd) == Some(native)
                             }));
                         let workspace_id = expected.id.clone();
@@ -792,7 +793,7 @@ impl MultiManagerView {
         if self.pending
             || self.dirty()
             || !self.current(window, cx)
-            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
         {
             return;
         }
@@ -815,7 +816,7 @@ impl MultiManagerView {
     }
 
     fn place_windows(&mut self, request: PlacementRequest, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else {
+        let Some(snapshot) = self.workspace_draft.snapshot() else {
             return;
         };
         let Some(native) = self.native else {
@@ -954,11 +955,11 @@ impl MultiManagerView {
         if self.pending
             || self.dirty()
             || !self.current(window, cx)
-            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
         {
             return;
         }
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else {
+        let Some(snapshot) = self.workspace_draft.snapshot() else {
             return;
         };
         let Some(native) = self.native else {
@@ -1029,7 +1030,7 @@ impl MultiManagerView {
                     view.operation_lease = None;
                     view.focus_guard = None;
                     view.activation_guard = None;
-                    if !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    if !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                         || view.dirty()
                         || !issued_lease.load(Ordering::Acquire)
                         || !json_utility::native_host_current(
@@ -1109,11 +1110,11 @@ impl MultiManagerView {
         settings: &multi_launcher::settings::MultiManagerSettings,
         settings_path: &std::path::Path,
         auto: Arc<super::multi_manager_auto::Owner>,
+        workspace_draft: workspace_draft::WorkspaceDraftHandle,
     ) -> Self {
         let base = settings_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let workspace_path = state::resolve_relative_to(base, &settings.workspaces_path);
         let bindings_path = state::resolve_relative_to(base, &settings.bindings_path);
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
@@ -1141,7 +1142,7 @@ impl MultiManagerView {
             all_home_focus: cx.focus_handle(),
             review_cancel: cx.focus_handle(),
             floating_body_scroll: ScrollHandle::new(),
-            workspace_draft: workspace_draft::WorkspaceDraft::new(workspace_path),
+            workspace_draft,
             bindings_path,
             settings_path: settings_path.to_owned(),
             auto_save: settings.auto_save,
@@ -1206,7 +1207,7 @@ impl MultiManagerView {
             return;
         };
         let Some(snapshot) = self.workspace_draft.snapshot() else { return; };
-        if !plan.matches_raw_source(snapshot) { return; }
+        if !plan.matches_raw_source(&snapshot) { return; }
         let rows = plan.rows().iter().filter_map(|row| {
             self.workspace_draft.rows().get(row.index).cloned().map(|expected| PlacementOverlay {
                 index: row.index,
@@ -1230,9 +1231,9 @@ impl MultiManagerView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.pending || (self.open
+        self.pending || self.dirty() || (self.open
             && self.mount.is_current()
-            && (self.dirty() || self.editing() || self.review.is_some()))
+            && (self.editing() || self.review.is_some()))
     }
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity {
@@ -1429,7 +1430,7 @@ impl MultiManagerView {
 
     fn toolbar_restore_available(&self) -> bool {
         self.workspace_ready
-            && self.workspace_draft.snapshot().is_some()
+            && self.workspace_draft.has_snapshot()
             && self.binding_source.is_some()
             && !self.pending
             && !self.dirty()
@@ -1574,7 +1575,7 @@ impl MultiManagerView {
             }
             return;
         }
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else {
+        let Some(snapshot) = self.workspace_draft.snapshot() else {
             self.focus_guard = None;
             self.activation_guard = None;
             self.operation_lease = None;
@@ -1674,7 +1675,7 @@ impl MultiManagerView {
     }
     fn start_catalog(&mut self, mut intent: Option<RestoreIntent>, restored: Option<Arc<checked::RestorePlan>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.dirty() || self.editing() || self.review.is_some() || self.capture_slot.is_some() || !self.current(window, cx) { return; }
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else { self.message = Some("Load workspaces before reconnecting.".into()); cx.notify(); return; };
+        let Some(snapshot) = self.workspace_draft.snapshot() else { self.message = Some("Load workspaces before reconnecting.".into()); cx.notify(); return; };
         let Some(native) = self.native else { return; };
         let (permit, lease, receipt, visibility_revision) = if let Some(origin) = intent.as_mut() {
             let Some(permit) = origin.permit.take() else { return; };
@@ -1718,7 +1719,7 @@ impl MultiManagerView {
                     && view.visibility.request_revision.load(Ordering::Acquire) == visibility_revision
                     && intent.as_ref().is_none_or(|origin| view.restore_origin_current(origin, window, cx));
                 if current { match result {
-                    Ok(plan) if view.workspace_draft.snapshot().is_some_and(|snapshot| plan.matches_snapshot(snapshot)) => {
+                    Ok(plan) if view.workspace_draft.snapshot().is_some_and(|snapshot| plan.matches_snapshot(&snapshot)) => {
                         let plan = Arc::new(plan);
                         for row in plan.rows() {
                             view.reconnected_bindings.remove(&row.index);
@@ -1819,21 +1820,30 @@ impl MultiManagerView {
                     }
                     view.pending = false;
                     view.loading = false;
-                    let loaded = workspace.is_ok();
-                    view.workspace_ready = loaded;
+                    let mut loaded = workspace.is_ok();
                     match workspace {
                         Ok(snapshot) => {
                             view.reconnected_bindings.clear();
-                            view.workspace_draft.loaded(snapshot);
+                            // Opening an editor can attach to a dirty draft made
+                            // while it was hidden. Keep that draft and its CAS
+                            // basis; only accept a matching on-disk source.
+                            if matches!(reason, WorkspaceLoad::Open) && view.workspace_draft.dirty() {
+                                loaded = view.workspace_draft.snapshot().is_some_and(|current| {
+                                    current.path() == snapshot.path() && current.source() == snapshot.source()
+                                });
+                            } else {
+                                view.workspace_draft.loaded(snapshot);
+                            }
                             view.rename = None;
                             view.review = None;
                             view.expansion_overrides.clear();
-                            view.message = None;
+                            view.message = (!loaded).then(|| "Workspaces changed; reload or discard the retained draft.".into());
                         }
                         Err(error) => {
                             view.message = Some(format!("Could not load workspaces: {error:#}"))
                         }
                     }
+                    view.workspace_ready = loaded;
                     match bindings {
                         Ok(source) => {
                             view.binding_source = Some(source);
@@ -1918,13 +1928,13 @@ impl MultiManagerView {
     fn placement_receipts(&self, binding_source: Option<&checked::CheckedBindingSource>) -> Option<(Vec<checked::BindingRowReceipt>, Vec<Arc<super::multi_manager_auto::Owner>>)> {
         if !self.workspace_ready || self.pending || self.dirty() || self.editing()
             || self.review.is_some() || self.capture_slot.is_some() { return None; }
-        binding_receipts(self.workspace_draft.snapshot()?, binding_source, self.workspace_draft.rows(), &self.overlays, self.workspace_draft.revision())
+        binding_receipts(&self.workspace_draft.snapshot()?, binding_source, &self.workspace_draft.rows(), &self.overlays, self.workspace_draft.revision())
     }
 
     fn snapshot_available(&self) -> bool {
         self.workspace_ready && !self.pending && !self.dirty() && !self.editing()
             && self.review.is_none() && self.capture_slot.is_none()
-            && self.workspace_draft.snapshot().is_some() && self.binding_source.is_some()
+            && self.workspace_draft.has_snapshot() && self.binding_source.is_some()
             && self.workspace_draft.rows().iter().enumerate().any(|(index, row)| {
                 select_overlay(&self.overlays, index, row, self.workspace_draft.revision()).is_some()
             })
@@ -1973,7 +1983,7 @@ impl MultiManagerView {
             return false;
         }
         let (Some(snapshot), Some(binding_source)) =
-            (self.workspace_draft.snapshot().cloned(), self.binding_source.clone())
+            (self.workspace_draft.snapshot(), self.binding_source.clone())
         else {
             return false;
         };
@@ -2050,7 +2060,7 @@ impl MultiManagerView {
             cx.notify();
             return;
         };
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else { return; };
+        let Some(snapshot) = self.workspace_draft.snapshot() else { return; };
         let Some(binding_source) = self.binding_source.clone() else { return; };
         let Some(native) = self.native else { return; };
         let Some(permit) = self.admission.admit() else { return; };
@@ -2493,7 +2503,7 @@ impl MultiManagerView {
             || self.review.is_some()
             || self.editing()
             || !self.current(window, cx)
-            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
         {
             return;
         }
@@ -2691,13 +2701,13 @@ impl MultiManagerView {
         }
         match review {
             Review::Delete { index, expected, revision }
-                if row_current(self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
+                if row_current(&self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
             {
                 self.workspace_draft.rows_mut().remove(*index);
                 self.expansion_overrides.clear();
             }
             Review::DeleteMember { index, member, expected, revision }
-                if row_current(self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
+                if row_current(&self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
             {
                 self.retire_auto_reconnect();
                 let removed = self.workspace_draft.rows_mut()[*index].windows.remove(*member);
@@ -2748,7 +2758,7 @@ impl MultiManagerView {
                                     || view.rename_epoch != rename_epoch
                                     || !view.current(window, cx)
                                     || !row_current(
-                                        view.workspace_draft.rows(),
+                                        &view.workspace_draft.rows(),
                                         index,
                                         &expected,
                                         revision,
@@ -2802,7 +2812,7 @@ impl MultiManagerView {
         let row = draft.row;
         let member = draft.member;
         if !member_edit::member_current(
-            self.workspace_draft.rows(), row, &draft.expected_row, member, &draft.expected_row.windows[member],
+            &self.workspace_draft.rows(), row, &draft.expected_row, member, &draft.expected_row.windows[member],
             draft.revision, self.workspace_draft.revision(),
         )
             || draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))
@@ -2873,7 +2883,7 @@ impl MultiManagerView {
     ) -> bool {
         if self.pending || self.capture_slot.is_some() || self.review.is_some() || self.editing()
             || !receipt.is_current() || !receipt.matches(&self.mount) || !self.current(window, cx)
-            || !row_current(self.workspace_draft.rows(), index, row, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, row, revision, self.workspace_draft.revision())
             || self.root.upgrade().is_none_or(|root| {
                 let root = root.read(cx);
                 root.multi_manager_paths_uncertain || root.multi_manager_paths.as_ref().is_some_and(|paths| paths.read(cx).blocks_close(cx))
@@ -3088,7 +3098,7 @@ impl MultiManagerView {
     }
 
     fn workspace_save_status(&self, cx: &App) -> Option<Div> {
-        if self.pending || !self.workspace_ready || self.workspace_draft.snapshot().is_none() {
+        if self.pending || !self.workspace_ready || !self.workspace_draft.has_snapshot() {
             return None;
         }
         let (text, color) = if self.dirty() {
@@ -3115,7 +3125,7 @@ impl MultiManagerView {
                     .label("Add Workspace")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending || self.editing() || self.workspace_draft.snapshot().is_none())
+                    .disabled(self.pending || self.editing() || !self.workspace_draft.has_snapshot())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -3125,7 +3135,7 @@ impl MultiManagerView {
                                 && !view.pending
                                 && view.review.is_none()
                                 && !view.editing()
-                                && view.workspace_draft.snapshot().is_some()
+                                && view.workspace_draft.has_snapshot()
                                 && view.current(window, cx)
                             {
                                 view.retire_auto_reconnect();
@@ -3205,7 +3215,7 @@ impl MultiManagerView {
         let issued_overlay_revision = self.overlay_revision;
         let all_home_available = self.workspace_ready && !self.pending && !self.dirty()
             && !self.editing() && self.review.is_none() && self.capture_slot.is_none()
-            && self.workspace_draft.snapshot().is_some() && self.workspace_draft.rows().iter().enumerate().any(|(index, row)|
+            && self.workspace_draft.has_snapshot() && self.workspace_draft.rows().iter().enumerate().any(|(index, row)|
                 select_overlay(&self.overlays, index, row, self.workspace_draft.revision()).is_some());
         let mount = self.mount.clone();
         toolbar
@@ -3215,7 +3225,7 @@ impl MultiManagerView {
                     .label("Reconnect Windows")
                     .small()
                     .h(px(28.0))
-                    .disabled(self.pending || self.dirty() || self.workspace_draft.snapshot().is_none())
+                    .disabled(self.pending || self.dirty() || !self.workspace_draft.has_snapshot())
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
@@ -3341,7 +3351,7 @@ impl MultiManagerView {
                         if view.pending || view.capture_slot.is_some() || view.review.is_some()
                             || view.editing() || !mount.is_current() || !mount.matches(&view.mount)
                             || !view.current(window, cx)
-                            || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                            || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                         {
                             return;
                         }
@@ -3374,7 +3384,7 @@ impl MultiManagerView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
                     || !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
-                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                 {
                     return;
                 }
@@ -3405,7 +3415,7 @@ impl MultiManagerView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
                     || !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
-                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                 {
                     return;
                 }
@@ -3471,14 +3481,14 @@ impl MultiManagerView {
                 || match action {
                     RowAction::Capture | RowAction::CaptureMultiple => {
                         !self.capture_available(cx)
-                            || self.workspace_draft.snapshot().is_none()
+                            || !self.workspace_draft.has_snapshot()
                             || row.disabled
                             || !row.valid
                             || row.id.is_empty()
                             || self.workspace_draft.rows().iter().filter(|other| other.id == row.id).count() != 1
                     }
                     RowAction::Reconnect => {
-                        self.dirty() || self.workspace_draft.snapshot().is_none() || row.disabled || !row.valid
+                        self.dirty() || !self.workspace_draft.has_snapshot() || row.disabled || !row.valid
                     }
                     RowAction::Home | RowAction::Target => self.dirty() || !overlay_ready,
                     _ => false,
@@ -3700,7 +3710,7 @@ impl MultiManagerView {
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
                     for (binding_index, binding) in bindings.iter().enumerate().filter(|(_, binding)| {
                         multi_launcher::multi_manager::bindings::workspace_index_for_snapshot(
-                            self.workspace_draft.rows(), binding,
+                            &self.workspace_draft.rows(), binding,
                         ) == Some(index)
                     }) {
                         body = body.child(Label::new(format!(
@@ -4065,6 +4075,8 @@ impl RootWindow {
             let settings = self.search_catalog.multi_manager_settings.clone();
             let settings_path = self.search_catalog.multi_manager_settings_path.clone();
             let auto = self.multi_manager_auto.clone();
+            let Some(owner) = self.ensure_multi_manager_workspace_draft(cx) else { return; };
+            let workspace_draft = owner.read(cx).handle();
             let view = cx.new(|cx| {
                 MultiManagerView::new(
                     window,
@@ -4076,6 +4088,7 @@ impl RootWindow {
                     &settings,
                     &settings_path,
                     auto,
+                    workspace_draft,
                 )
             });
             view.update(cx, |view, cx| view.focus.focus(window, cx));
@@ -4088,6 +4101,19 @@ impl RootWindow {
         self.seed_multi_manager_attached_size(key);
         self.floating_workspace.raise(key);
         cx.notify();
+    }
+
+    fn ensure_multi_manager_workspace_draft(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkspaceDraftOwner>> {
+        let settings_path = &self.search_catalog.multi_manager_settings_path;
+        let base = settings_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let path = state::resolve_relative_to(base, &self.search_catalog.multi_manager_settings.workspaces_path);
+        if let Some(owner) = &self.multi_manager_workspace_draft {
+            if owner.read(cx).handle().path() == path { return Some(owner.clone()); }
+            if owner.read(cx).blocks_close() || self.multi_manager_view.is_some() { return None; }
+        }
+        let owner = cx.new(|_| WorkspaceDraftOwner::new(path));
+        self.multi_manager_workspace_draft = Some(owner.clone());
+        Some(owner)
     }
 
     fn retire_clean_multi_manager_paths(&mut self, cx: &mut Context<Self>) -> bool {

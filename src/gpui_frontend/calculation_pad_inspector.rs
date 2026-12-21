@@ -2,6 +2,42 @@
 use super::*;
 use multi_launcher::calculation_pad::{DocumentIncarnation, IntegerMode, IntegerWidth, InspectorAnnotation, ProgrammerInspector};
 use multi_launcher::common::numeric_base::NumericBase;
+use multi_launcher::calculation_pad::{ComparisonContext, ComparisonRequest, ComparisonResult, ComparisonResultRef, ComparisonSlot, CalculationValue, MAX_EXPRESSION_BYTES};
+
+#[derive(Default)]
+struct ComparisonPanel {
+    open: bool,
+    inputs: Option<[Entity<InputState>; 2]>,
+    subscriptions: Vec<Subscription>,
+    selected: [Option<ComparisonResultRef>; 2],
+    result: Option<ComparisonResult>,
+    selection: Option<(Option<LineId>, Option<SourceCaret>)>,
+    opening_caret: Option<SourceCaret>,
+}
+
+fn comparison_selected_line(live_result: Option<LineId>, live_caret: Option<LineId>,
+    caret_changed: bool, inspector_line: Option<LineId>) -> Option<LineId> {
+    live_result.or_else(|| if caret_changed { live_caret.or(inspector_line) }
+        else { inspector_line.or(live_caret) })
+}
+
+fn bounded_expression(mut text: String) -> String {
+    let mut end = text.len().min(MAX_EXPRESSION_BYTES);
+    while !text.is_char_boundary(end) { end -= 1; }
+    text.truncate(end);
+    text
+}
+
+fn comparison_current(open: bool, result: &ComparisonResult, context: &ComparisonContext,
+    request: &ComparisonRequest, selection: &(Option<LineId>, Option<SourceCaret>),
+    frozen_selection: Option<&(Option<LineId>, Option<SourceCaret>)>) -> bool {
+    open && result.context == *context && result.request == *request && frozen_selection == Some(selection)
+}
+
+fn comparison_copy(side: &multi_launcher::calculation_pad::ComparisonSide) -> String {
+    side.value.as_ref().ok().and_then(CalculationValue::canonical_result)
+        .unwrap_or_else(|| side.formatted())
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -17,6 +53,7 @@ pub(super) struct Panel {
     file_feedback: Option<String>,
     pending_labels: Option<(Vec<InspectorAnnotation>, (DocumentIncarnation, u64))>,
     file_lease: Option<Arc<AtomicBool>>,
+    comparison: ComparisonPanel,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +184,76 @@ impl Panel {
 }
 
 impl CalculationPadView {
+    fn inspector_comparison_selection(&self) -> (Option<LineId>, Option<SourceCaret>) {
+        (self.inspector_comparison_candidate().map(|reference| reference.line_id), self.source_caret.placed.clone())
+    }
+
+    fn inspector_comparison_candidate(&self) -> Option<ComparisonResultRef> {
+        let context = self.session.as_ref()?.comparison_context()?;
+        let caret_line = (|| {
+            let caret = self.source_caret.placed.as_ref()?;
+            if caret.basis != context.basis { return None; }
+            let session = self.session.as_ref()?;
+            let source = session.source()?;
+            let prefix = source.get(..caret.selection.start)?;
+            session.line_id(prefix.bytes().filter(|b| *b == b'\n').count())
+        })();
+        let result_line = self.result_context.and_then(|(basis, line, revision, _)| {
+            (basis == context.basis && revision == self.visibility.request_revision.load(Ordering::Acquire)).then_some(line)
+        });
+        let line = comparison_selected_line(result_line, caret_line,
+            self.source_caret.placed != self.inspector.comparison.opening_caret, self.inspector.line)?;
+        context.rows.iter().any(|row| row.id == line && matches!(row.outcome, LineOutcome::Value(_)))
+            .then_some(ComparisonResultRef { incarnation: context.incarnation, document_id: context.document_id, line_id: line })
+    }
+
+    fn inspector_comparison_request(&self, cx: &App) -> Option<ComparisonRequest> {
+        let panel = &self.inspector.comparison;
+        let inputs = panel.inputs.as_ref()?;
+        let slot = |index: usize| match panel.selected[index] {
+            Some(reference) => ComparisonSlot::Result(reference),
+            None => ComparisonSlot::Expression(bounded_expression(inputs[index].read(cx).value().to_string())),
+        };
+        Some(ComparisonRequest { left: slot(0), right: slot(1) })
+    }
+
+    fn inspector_comparison_current<'a>(&'a self, cx: &App) -> Option<&'a ComparisonResult> {
+        let panel = &self.inspector.comparison;
+        if !self.inspector.open || !panel.open { return None; }
+        let result = panel.result.as_ref()?;
+        let context = self.session.as_ref()?.comparison_context()?;
+        let request = self.inspector_comparison_request(cx)?;
+        comparison_current(self.inspector.open && panel.open, result, &context, &request, &self.inspector_comparison_selection(), panel.selection.as_ref())
+            .then_some(result)
+    }
+
+    pub(super) fn inspector_comparison_text(&self, basis: EvaluationBasis, right: bool, cx: &App) -> Option<String> {
+        let result = self.inspector_comparison_current(cx)?;
+        if result.context.basis != basis { return None; }
+        let side = if right { &result.right } else { &result.left };
+        Some(comparison_copy(side))
+    }
+
+    fn init_inspector_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.comparison.inputs.is_none() {
+            let inputs = std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx)));
+            for (index, input) in inputs.iter().enumerate() {
+                let sub = cx.subscribe_in(input, window, move |view, source, event: &InputEvent, window, cx| {
+                    if !matches!(event, InputEvent::Change) || !view.inspector.comparison.inputs.as_ref()
+                        .is_some_and(|inputs| inputs[index].entity_id() == source.entity_id()) { return; }
+                    let text = source.read(cx).value().to_string();
+                    let bounded = bounded_expression(text.clone());
+                    if bounded != text { source.update(cx, |input, cx| input.set_value(bounded, window, cx)); }
+                    view.inspector.comparison.selected[index] = None;
+                    view.revoke_copy();
+                    cx.notify();
+                });
+                self.inspector.comparison.subscriptions.push(sub);
+            }
+            self.inspector.comparison.inputs = Some(inputs);
+        }
+    }
+
     fn inspector_label_file(&mut self, action: LabelFileAction, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspector.epoch != epoch || self.inspector.file_busy || !self.parent_actions_available(window, cx) { return; }
         let Some(stamp) = self.session.as_ref().and_then(|s| s.document_incarnation().zip(s.revision())) else { return; };
@@ -277,6 +384,12 @@ impl CalculationPadView {
                 InputState::new(window, cx).default_value(["1", "0", "1", ""][index].to_owned())
             })));
         }
+        self.init_inspector_comparison(window, cx);
+        self.inspector.comparison.open = false;
+        self.inspector.comparison.result = None;
+        self.inspector.comparison.selection = None;
+        self.inspector.comparison.opening_caret = self.source_caret.placed.clone();
+        self.inspector.comparison.selected = [None; 2];
         self.inspector.epoch = self.inspector.epoch.wrapping_add(1);
         self.inspector.error = None;
         self.revoke_copy();
@@ -509,6 +622,17 @@ impl CalculationPadView {
         if let Some(error) = &panel.error {
             body = body.child(Label::new(error.clone()));
         }
+        body = body.child(Button::new("inspector-comparison-toggle").label("Compare two values")
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
+                    view.inspector.comparison.open = !view.inspector.comparison.open;
+                    view.revoke_copy();
+                    cx.notify();
+                }
+            })));
+        if panel.comparison.open {
+            body = body.child(self.render_inspector_comparison(cx));
+        }
         if let Some(basis) = self
             .session
             .as_ref()
@@ -551,11 +675,144 @@ impl CalculationPadView {
                 })),
         )
     }
+
+    fn render_inspector_comparison(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = &self.inspector.comparison;
+        let epoch = self.inspector.epoch;
+        let candidate = self.inspector_comparison_candidate();
+        let mut body = div().id("inspector-comparison").flex().flex_col().gap_2();
+        if let Some(inputs) = &panel.inputs {
+            for (index, input) in inputs.iter().enumerate() {
+                let mut row = div().flex().flex_wrap().items_center().gap_2()
+                    .child(Label::new(if index == 0 { "Left" } else { "Right" }));
+                if panel.selected[index].is_some() {
+                    row = row.child(Label::new("Selected result"))
+                        .child(Button::new(("inspector-comparison-expression", index)).label("Use expression").small()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
+                                    view.inspector.comparison.selected[index] = None;
+                                    view.revoke_copy();
+                                    cx.notify();
+                                }
+                            })));
+                } else {
+                    row = row.child(Input::new(input).small());
+                }
+                row = row.child(Button::new(("inspector-comparison-selected", index)).label("Use selected result").small()
+                    .disabled(candidate.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch == epoch && view.parent_actions_available(window, cx)
+                            && candidate.is_some() && view.inspector_comparison_candidate() == candidate {
+                            view.inspector.comparison.selected[index] = candidate;
+                            view.revoke_copy();
+                            cx.notify();
+                        }
+                    })));
+                body = body.child(row);
+            }
+        }
+        body = body.child(Button::new("inspector-comparison-run").label("Compare / Refresh")
+            .disabled(self.session.as_ref().and_then(|s| s.comparison_context()).is_none())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                let Some(context) = view.session.as_ref().and_then(|s| s.comparison_context()) else { return; };
+                let Some(request) = view.inspector_comparison_request(cx) else { return; };
+                let selection = view.inspector_comparison_selection();
+                view.revoke_copy();
+                view.inspector.comparison.result = Some(context.compare(request));
+                view.inspector.comparison.selection = Some(selection);
+                cx.notify();
+            })));
+        if let Some(result) = &panel.result {
+            let current = self.inspector_comparison_current(cx).is_some();
+            if !current { body = body.child(Label::new("Comparison is stale; refresh to use the current Pad and inputs.")); }
+            for (right, side) in [(false, &result.left), (true, &result.right)] {
+                body = body.child(Label::new(format!("{} ({}) {}", if right { "Right" } else { "Left" }, side.type_label(), side.formatted())));
+                let bits = match &side.value {
+                    Ok(CalculationValue::Integer(value)) => Some((value.bit_pattern(), value.formatted_decimal())),
+                    Ok(CalculationValue::ExactBase { value, .. }) => Some((*value, value.to_string())),
+                    _ => None,
+                };
+                if let Some((bits, decimal)) = bits {
+                    use multi_launcher::common::numeric_base::format_unsigned;
+                    body = body.child(Label::new(format!("dec {decimal}  bin {}  oct {}  hex {}",
+                        format_unsigned(bits, NumericBase::Binary), format_unsigned(bits, NumericBase::Octal),
+                        format_unsigned(bits, NumericBase::Hexadecimal))));
+                }
+                let basis = result.context.basis;
+                body = body.child(Button::new(("inspector-comparison-copy", usize::from(right)))
+                    .label(if right { "Copy right result" } else { "Copy left result" }).small()
+                    .disabled(self.inspector_comparison_text(basis, right, cx).is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch == epoch && view.parent_actions_available(window, cx)
+                            && view.inspector_comparison_text(basis, right, cx).is_some() {
+                            view.copy(CopyTarget::InspectorComparison { right }, basis, window, cx);
+                        }
+                    })));
+            }
+            body = body.child(Label::new(result.relation.description()));
+        }
+        body
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn comparison_freezes_inputs_context_and_selection_for_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("a = 1\nb = 2").unwrap();
+        session.evaluation();
+        let context = session.comparison_context().unwrap();
+        let line = context.rows[0].id;
+        let request = ComparisonRequest {
+            left: ComparisonSlot::Result(ComparisonResultRef { incarnation: context.incarnation, document_id: context.document_id, line_id: line }),
+            right: ComparisonSlot::Expression("fraction(3,2)".into()),
+        };
+        let result = context.compare(request.clone());
+        let selection = (Some(line), None);
+        assert!(comparison_current(true, &result, &context, &request, &selection, Some(&selection)));
+        assert!(!comparison_current(false, &result, &context, &request, &selection, Some(&selection)));
+        assert!(!comparison_current(true, &result, &context, &request, &(Some(context.rows[1].id), None), Some(&selection)));
+        let changed = ComparisonRequest { right: ComparisonSlot::Expression("3".into()), ..request.clone() };
+        assert!(!comparison_current(true, &result, &context, &changed, &selection, Some(&selection)));
+        assert_eq!(comparison_copy(&result.right), "fraction(3,2)");
+        session.replace_source("a = 4\nb = 2").unwrap();
+        session.evaluation();
+        assert!(!comparison_current(true, &result, &session.comparison_context().unwrap(), &request, &selection, Some(&selection)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn comparison_expression_limit_preserves_utf8() {
+        let text = format!("{}é", "a".repeat(MAX_EXPRESSION_BYTES - 1));
+        let bounded = bounded_expression(text);
+        assert_eq!(bounded.len(), MAX_EXPRESSION_BYTES - 1);
+        assert_eq!(bounded_expression("é".into()), "é");
+    }
+
+    #[::core::prelude::v1::test]
+    fn comparison_selects_distinct_live_results_after_inspector_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("u8(1)\nu8(2)").unwrap();
+        session.evaluation();
+        let context = session.comparison_context().unwrap();
+        let first = context.rows[0].id;
+        let second = context.rows[1].id;
+        assert_eq!(comparison_selected_line(None, Some(first), false, Some(first)), Some(first));
+        assert_eq!(comparison_selected_line(None, Some(second), true, Some(first)), Some(second));
+        assert_eq!(comparison_selected_line(Some(second), Some(first), false, Some(first)), Some(second));
+        let reference = |line_id| ComparisonSlot::Result(ComparisonResultRef {
+            incarnation: context.incarnation, document_id: context.document_id, line_id,
+        });
+        let result = context.compare(ComparisonRequest { left: reference(first), right: reference(second) });
+        assert_ne!(comparison_copy(&result.left), comparison_copy(&result.right));
+    }
 
     #[::core::prelude::v1::test]
     fn label_files_reject_stale_owners_and_preserve_labels_on_failure() {

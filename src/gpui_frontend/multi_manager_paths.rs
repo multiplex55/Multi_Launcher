@@ -647,10 +647,11 @@ impl PathsView {
         };
         let (permit, workers, path, admission) = {
             let root = root.read(cx);
-            if paths_changed && root
+            if paths_changed && (root
                 .multi_manager_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close())
+                || root.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close()))
             {
                 self.status =
                     Some("Close the MultiManager workspace before changing paths.".into());
@@ -725,12 +726,13 @@ impl PathsView {
                     match result {
                         Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms && ack.snapshot.auto_save == auto_save && ack.snapshot.save_on_exit == save_on_exit && ack.snapshot.hide_launcher_before_toggle == hide_launcher_before_toggle && ack.snapshot.diagnostics == diagnostics => {
                             let adopted = root.update(cx, |root, cx| {
-                                if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
+                                if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && (root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close()) || root.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close()))) { return false; }
                                 if paths_changed {
                                     root.multi_manager_auto.retire();
                                     root.search_catalog.multi_manager_settings.workspaces_path = desired.workspaces.clone();
                                     root.search_catalog.multi_manager_settings.bindings_path = desired.bindings.clone();
                                     root.multi_manager_view = None;
+                                    root.multi_manager_workspace_draft = None;
                                 }
                                 root.search_catalog.multi_manager_settings.auto_reconnect_on_load = auto_reconnect_on_load;
                                 root.search_catalog.multi_manager_settings.ignore_launcher_window_on_capture = ignore_launcher_capture;

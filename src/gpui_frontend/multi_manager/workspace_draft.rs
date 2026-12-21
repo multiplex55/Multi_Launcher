@@ -1,10 +1,11 @@
 //! Checked workspace source and the editable rows based on it.
 use super::*;
+use std::{cell::{RefCell, RefMut}, rc::Rc};
 
 pub(super) struct WorkspaceDraft {
     path: PathBuf,
     snapshot: Option<CheckedWorkspaceSnapshot>,
-    rows: Vec<MmWorkspace>,
+    rows: Arc<Vec<MmWorkspace>>,
     revision: u64,
     save_in_flight: Option<u64>,
 }
@@ -27,12 +28,12 @@ impl WorkspaceSaveRequest {
 
 impl WorkspaceDraft {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { path, snapshot: None, rows: Vec::new(), revision: 0, save_in_flight: None }
+        Self { path, snapshot: None, rows: Arc::new(Vec::new()), revision: 0, save_in_flight: None }
     }
     pub(super) fn path(&self) -> &std::path::Path { &self.path }
     pub(super) fn snapshot(&self) -> Option<&CheckedWorkspaceSnapshot> { self.snapshot.as_ref() }
     pub(super) fn rows(&self) -> &[MmWorkspace] { &self.rows }
-    pub(super) fn rows_mut(&mut self) -> &mut Vec<MmWorkspace> { &mut self.rows }
+    pub(super) fn rows_mut(&mut self) -> &mut Vec<MmWorkspace> { Arc::make_mut(&mut self.rows) }
     pub(super) fn revision(&self) -> u64 { self.revision }
     pub(super) fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
     pub(super) fn dirty(&self) -> bool {
@@ -40,20 +41,20 @@ impl WorkspaceDraft {
     }
     pub(super) fn loaded(&mut self, snapshot: CheckedWorkspaceSnapshot) {
         self.save_in_flight = None;
-        self.rows = snapshot.workspaces().to_vec();
+        self.rows = Arc::new(snapshot.workspaces().to_vec());
         self.snapshot = Some(snapshot);
         self.bump();
     }
     pub(super) fn discard(&mut self) {
         self.save_in_flight = None;
-        discard_draft(&mut self.rows, self.snapshot.as_ref());
+        discard_draft(Arc::make_mut(&mut self.rows), self.snapshot.as_ref());
         self.bump();
     }
     pub(super) fn begin_save(&mut self) -> Option<WorkspaceSaveRequest> {
         if self.save_in_flight.is_some() || !self.dirty() { return None; }
         let request = WorkspaceSaveRequest {
             snapshot: self.snapshot.clone()?,
-            rows: self.rows.clone(),
+            rows: self.rows.as_ref().clone(),
             revision: self.revision,
         };
         self.save_in_flight = Some(request.revision);
@@ -71,9 +72,50 @@ impl WorkspaceDraft {
     /// Rebase the source after a successful CAS while preserving newer edits.
     fn saved(&mut self, snapshot: CheckedWorkspaceSnapshot, revision: u64) -> bool {
         let unchanged = self.revision == revision;
-        if unchanged { self.rows = snapshot.workspaces().to_vec(); }
+        if unchanged { self.rows = Arc::new(snapshot.workspaces().to_vec()); }
         self.snapshot = Some(snapshot);
         unchanged
+    }
+}
+
+/// The root retains the entity even when its workspace editor is absent. Its
+/// handle is confined to the UI thread; workers receive immutable requests.
+pub(in crate::gpui_frontend) struct WorkspaceDraftOwner {
+    draft: WorkspaceDraftHandle,
+}
+
+impl WorkspaceDraftOwner {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { draft: WorkspaceDraftHandle(Rc::new(RefCell::new(WorkspaceDraft::new(path)))) }
+    }
+
+    pub(super) fn handle(&self) -> WorkspaceDraftHandle { self.draft.clone() }
+    pub(in crate::gpui_frontend) fn blocks_close(&self) -> bool {
+        let draft = self.draft.0.borrow();
+        draft.dirty() || draft.save_in_flight.is_some()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct WorkspaceDraftHandle(Rc<RefCell<WorkspaceDraft>>);
+
+impl WorkspaceDraftHandle {
+    pub(super) fn path(&self) -> PathBuf { self.0.borrow().path.clone() }
+    pub(super) fn has_snapshot(&self) -> bool { self.0.borrow().snapshot.is_some() }
+    pub(super) fn snapshot(&self) -> Option<CheckedWorkspaceSnapshot> { self.0.borrow().snapshot.clone() }
+    pub(super) fn rows(&self) -> Arc<Vec<MmWorkspace>> { self.0.borrow().rows.clone() }
+    pub(super) fn rows_mut(&self) -> RefMut<'_, Vec<MmWorkspace>> {
+        RefMut::map(self.0.borrow_mut(), WorkspaceDraft::rows_mut)
+    }
+    pub(super) fn revision(&self) -> u64 { self.0.borrow().revision() }
+    pub(super) fn bump(&self) { self.0.borrow_mut().bump(); }
+    pub(super) fn dirty(&self) -> bool { self.0.borrow().dirty() }
+    pub(super) fn loaded(&self, snapshot: CheckedWorkspaceSnapshot) { self.0.borrow_mut().loaded(snapshot); }
+    pub(super) fn discard(&self) { self.0.borrow_mut().discard(); }
+    pub(super) fn begin_save(&self) -> Option<WorkspaceSaveRequest> { self.0.borrow_mut().begin_save() }
+    pub(super) fn save_current(&self, revision: u64) -> bool { self.0.borrow().save_current(revision) }
+    pub(super) fn finish_save(&self, revision: u64, snapshot: Option<CheckedWorkspaceSnapshot>) -> Option<bool> {
+        self.0.borrow_mut().finish_save(revision, snapshot)
     }
 }
 
@@ -148,5 +190,27 @@ mod tests {
         draft.discard();
         assert_eq!(draft.finish_save(revision, Some(source)), None);
         assert!(!draft.dirty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_owner_and_reopened_editor_share_one_draft() {
+        let (_dir, source) = fixture();
+        let owner = WorkspaceDraftOwner::new(source.path().to_owned());
+        let first_editor = owner.handle();
+        first_editor.loaded(source);
+        let before_edit = first_editor.rows();
+        first_editor.rows_mut()[0].name = "Retained".into();
+        first_editor.bump();
+        let revision = first_editor.revision();
+        drop(first_editor);
+
+        assert!(owner.blocks_close());
+        let later_editor = owner.handle();
+        assert_eq!(later_editor.rows()[0].name, "Retained");
+        assert_eq!(later_editor.revision(), revision);
+        assert_eq!(before_edit[0].name, "One");
+        later_editor.discard();
+        assert!(!owner.blocks_close());
+        assert_eq!(owner.handle().rows()[0].name, "One");
     }
 }

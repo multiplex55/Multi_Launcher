@@ -212,6 +212,7 @@ enum CopyTarget {
     CanonicalAll,
     Comparison { right: bool },
     Inspector,
+    InspectorComparison { right: bool },
     CanonicalLine(LineId),
     FormattedLine { line: LineId, revision: u64 },
     OutputWatch { id: calculation_pad::OutputWatchId, expected_basis: EvaluationBasis, formatted: bool, format_revision: u64 },
@@ -654,7 +655,7 @@ fn copy_payload(
                 _ => value.canonical_result(),
             }
         }
-        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } | CopyTarget::Inspector => None,
+        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorComparison { .. } => None,
     }
 }
 
@@ -1001,7 +1002,7 @@ fn copy_target_format_revision(target: CopyTarget) -> Option<u64> {
     match target {
         CopyTarget::FormattedLine { revision, .. } => Some(revision),
         CopyTarget::OutputWatch { formatted: true, format_revision, .. } => Some(format_revision),
-        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::OutputWatch { formatted: false, .. } => None,
+        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorComparison { .. } | CopyTarget::OutputWatch { formatted: false, .. } => None,
     }
 }
 
@@ -1253,6 +1254,9 @@ impl CalculationPadView {
         let live = self.live_source_caret(cx);
         if self.source_caret.placed != live {
             self.source_caret.placed = live;
+            if let Some(lease) = &self.copy_lease {
+                lease.store(false, Ordering::Release);
+            }
             cx.notify();
         }
     }
@@ -4909,6 +4913,7 @@ impl CalculationPadView {
         let text = match target {
             CopyTarget::Comparison { right } => self.comparison_text(basis, right, cx),
             CopyTarget::Inspector => self.inspector_text(basis),
+            CopyTarget::InspectorComparison { right } => self.inspector_comparison_text(basis, right, cx),
             CopyTarget::OutputWatch { id, expected_basis, formatted, .. } => {
                 let Some(value) = self.session.as_ref().and_then(|session| {
                     session.output_watch_value_for_copy(id, expected_basis).ok()

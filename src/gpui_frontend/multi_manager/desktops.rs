@@ -181,7 +181,7 @@ impl MultiManagerView {
             || self.review.is_some()
             || self.editing()
             || !self.current(window, cx)
-            || !row_current(self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
+            || !row_current(&self.workspace_draft.rows(), index, expected, revision, self.workspace_draft.revision())
             || expected.virtual_desktop == binding
         {
             return;

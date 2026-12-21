@@ -612,3 +612,7 @@ WorkspaceDraft consolidates checked draft operations. Hidden retained ownership 
 ## G18/G24 Image Comparison camera and workspace save
 
 Image Comparison adds a shared viewport camera. WorkspaceDraft owns checked save admission and rebase. Retained hidden ownership, loading, autosave and bind remain pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#image-comparison-camera-and-workspace-save)
+
+## G15/G24 Programmer Inspector comparison and retained workspace
+
+Root retains a single workspace draft shared with the attached editor. Hidden load, save, autosave and bind/unbind remain pending. Inspector comparison uses frozen shared context and checked current selection. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#programmer-inspector-comparison-and-retained-workspace)

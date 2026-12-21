@@ -77,7 +77,7 @@ impl MultiManagerView {
                     || !mount.is_current()
                     || !mount.matches(&view.mount)
                     || !view.current(window, cx)
-                    || !row_current(view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
+                    || !row_current(&view.workspace_draft.rows(), index, &expected, revision, view.workspace_draft.revision())
                 {
                     return;
                 }
@@ -165,7 +165,7 @@ impl MultiManagerView {
             && self.current(window, cx)
             && self.hotkey_edit.as_ref().is_some_and(|draft| {
                 row_current(
-                    self.workspace_draft.rows(),
+                    &self.workspace_draft.rows(),
                     draft.index,
                     &draft.expected,
                     draft.revision,

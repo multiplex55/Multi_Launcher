@@ -3429,6 +3429,7 @@ struct RootWindow {
     note_print_retiring: Vec<RetiringHashWindow>,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
+    multi_manager_workspace_draft: Option<Entity<multi_manager::WorkspaceDraftOwner>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
     multi_manager_hotkeys: Arc<multi_manager_hotkeys::Owner>,
     multi_manager_paths: Option<Entity<multi_manager_paths::PathsView>>,
@@ -10418,7 +10419,8 @@ impl RootWindow {
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
         if !self.note_retiring_windows.is_empty() { return Err("A Note Editor native window has not retired.".into()); }
         if !allow_multi_manager_save
-            && self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            && (self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+                || self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close()))
         {
             return Err(multi_manager::WAIT.into());
         }
@@ -19163,7 +19165,7 @@ impl RootWindow {
         }
         if self.note_editors.blocks_close(cx) { return Some(RootCloseBlocker::NoteEditor); }
         if !self.note_retiring_windows.is_empty() { return Some(RootCloseBlocker::NoteEditorRetiring); }
-        if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
+        if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
         if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
             || !self.calculation_pad_retiring_windows.is_empty()
         {
@@ -24143,6 +24145,7 @@ pub(crate) fn run_foundation_window(
                 note_native_hosts: note_editor_host::HostOwner::default(),
                 note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
+                multi_manager_workspace_draft: None,
                 multi_manager_auto: multi_manager_auto_for_root.clone(),
                 multi_manager_hotkeys: multi_manager_hotkeys_for_root.clone(),
                 multi_manager_paths: None,

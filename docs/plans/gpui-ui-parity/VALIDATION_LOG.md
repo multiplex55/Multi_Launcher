@@ -6177,3 +6177,13 @@ Run 39d928a6-5eff-494e-8179-ab1598260fc2 passed 392/392, 11588 skipped. Build 1m
 WorkspaceDraft owns one in-flight save slot. Immutable source, rows and revision use the same CAS. Completion rebases newer edits, failure releases the slot, and stale discard/load is rejected. Visible host admission and continuations remain preserved. Retained entity, hidden load, autosave and bind remain pending.
 
 Image Comparison supports zoom 0.1–8, wheel, slider and Fit. Layers share a camera transform and viewport wipe. Capture-phase pan and activation cleanup preserve image pixels without recomputation. Native, visual and formal acceptance remain pending.
+
+## Programmer Inspector comparison and retained workspace
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(multi_manager) | test(workspace_draft) | test(calculation_pad_inspector) | test(calculation_pad::comparison)'`
+
+Run 931bc00c-2276-4d96-8fd1-82f51a17f50f passed 365/365, 11619 skipped. Build 2m08s, tests 24.279s, exit 0. Log gpui-workspace-programmer-inspector-verification-borrow-fix.log. E0308 member geometry snapshot borrow was corrected.
+
+Root retains one UI-thread WorkspaceDraft with immutable Arc row projections. The attached editor receives the same handle. Path, dirty and in-flight fencing check exact source on dirty reopen. Hidden dirty or in-flight state blocks close. Mount-independent load/save/autosave and hidden save/discard quit/restart continuation remain pending before bind/unbind.
+
+Inspector comparison shares frozen context and request. Live result and caret selection determine priority, with typed and base rendering, explicit refresh and stale banner, bounded UTF-8 and canonical copy rechecking source and selection. Caret changes revoke the lease. Original insertion source is retained. Native, visual and formal acceptance remain pending.
