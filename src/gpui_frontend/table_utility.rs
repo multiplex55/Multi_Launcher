@@ -1,5 +1,6 @@
 //! Retained Table Utility and CSV Viewer. The session owns all accepted data and jobs.
 use super::*;
+use gpui_kit::Focusable as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::select::SelectItem;
 use multi_launcher::table_utility::{
@@ -26,10 +27,12 @@ pub(super) struct CloseRequested(pub(super) MountReceipt);
 impl EventEmitter<CloseRequested> for TableUtilityView {}
 
 pub(super) struct TableUtilityView {
+    jump: super::table_jump::TableJump,
     root: WeakEntity<RootWindow>,
     owner: MountOwner,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
+    _jump_observers: Option<(Subscription, Subscription, Subscription)>,
     admission: Arc<RestartAdmission>,
     session: TableUtilitySession,
     wake: Arc<HashWakeSignal>,
@@ -116,7 +119,7 @@ impl Presentation {
 // A parse can replace a document without changing the draft or filter.
 // Include both accepted identities as well as the requested revisions.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Basis {
+pub(super) struct Basis {
     presentation: Presentation,
     lifetime: TableSessionLifetime,
     source: TableSourceRevision,
@@ -126,7 +129,7 @@ struct Basis {
     projection: Option<TableViewId>,
 }
 impl Basis {
-    fn capture(s: &TableSessionSnapshot, receipt: &MountReceipt) -> Self {
+    pub(super) fn capture(s: &TableSessionSnapshot, receipt: &MountReceipt) -> Self {
         Self {
             presentation: Presentation::capture(receipt),
             lifetime: s.lifetime,
@@ -140,7 +143,7 @@ impl Basis {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(super) enum Action {
     Header(bool),
     Parse,
     Diagnostics,
@@ -160,6 +163,99 @@ enum Action {
 }
 
 impl TableUtilityView {
+    fn return_jump_keys(&mut self, cx: &mut Context<Self>) {
+        let held = self.jump.take_owned_keys();
+        if !held.is_empty() {
+            let root = self.root.clone();
+            cx.defer(move |app| {
+                let _ = root.update(app, |root, _| root.search_jump_mode.held_owned_vkeys.extend(held));
+            });
+        }
+    }
+
+    fn leave_jump_context(&mut self, receipt: PhysicalKeydown, cx: &mut Context<Self>) -> bool {
+        let consumed = self.jump.consume_stale_key(receipt);
+        let was_active = self.jump.core.controller.is_active();
+        self.return_jump_keys(cx);
+        if was_active { cx.notify(); }
+        consumed
+    }
+
+    fn observe_jump(&self, mount: MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> (Subscription, Subscription, Subscription) {
+        let blur_mount = mount.clone();
+        let blur = cx.on_focus_out(&self.focus, window, move |view, _, _, cx| {
+            if blur_mount.is_current() && view.editors.as_ref().is_some_and(|e| e.receipt.matches(&blur_mount)) {
+                view.return_jump_keys(cx);
+                cx.notify();
+            }
+        });
+        let resize_mount = mount.clone();
+        let resize_blur = cx.on_focus_out(&self.resize_focus, window, move |view, _, _, cx| {
+            if resize_mount.is_current() && view.editors.as_ref().is_some_and(|e| e.receipt.matches(&resize_mount)) {
+                view.return_jump_keys(cx);
+                cx.notify();
+            }
+        });
+        let activation = cx.observe_window_activation(window, move |view, window, cx| {
+            if !window.is_window_active() && mount.is_current() && view.editors.as_ref().is_some_and(|e| e.receipt.matches(&mount)) {
+                view.return_jump_keys(cx);
+                cx.notify();
+            }
+        });
+        (blur, resize_blur, activation)
+    }
+
+    fn jump_action<E: IntoElement>(&self, element: E, name: String, label: &str, action: Action, app: &App) -> AnyElement {
+        self.jump.wrap(element, name, label, super::table_jump::Target::Action(action), 100, app)
+    }
+
+    pub(super) fn handle_table_jump(&mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(editors) = &self.editors else { return self.leave_jump_context(receipt, cx); };
+        let snapshot = self.session.snapshot();
+        let basis = Basis::capture(&snapshot, &editors.receipt);
+        if !self.current(basis.presentation, window, cx) || !self.owns_focus(window, cx) {
+            return self.leave_jump_context(receipt, cx);
+        }
+        if !self.jump.core.controller.should_process_key_down(receipt) { return false; }
+        let scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.is_some(), page: snapshot.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
+        if self.jump.scope != Some(scope) {
+            self.jump.core.controller.retire();
+            if self.jump.core.controller.owns_key(receipt.virtual_key) && receipt.held { return true; }
+            if self.jump.core.controller.owns_key(receipt.virtual_key) {
+                self.jump.core.controller.release_fresh_key(receipt);
+            }
+            cx.notify();
+            return false;
+        }
+        let frame_slot = self.jump.core.frame.clone();
+        let frame = frame_slot.borrow();
+        let retired = self.jump.core.controller.reconcile_frame(frame.as_ref());
+        let generation = self.jump.core.generation;
+        let outcome = self.jump.core.controller.process_key_down(receipt, frame.as_ref(), generation);
+        if let Some(id) = outcome.selected_target
+            && frame.as_ref().is_some_and(|frame| frame.has_target(&id))
+            && let Some(target) = self.jump.target(&id)
+        {
+            match target {
+                super::table_jump::Target::Source if self.pending_overwrite.is_none() =>
+                    self.editors.as_ref().unwrap().source.focus_handle(cx).focus(window, cx),
+                super::table_jump::Target::Filter if self.pending_overwrite.is_none() =>
+                    self.editors.as_ref().unwrap().filter.focus_handle(cx).focus(window, cx),
+                super::table_jump::Target::Delimiter if self.pending_overwrite.is_none() =>
+                    self.editors.as_ref().unwrap().delimiter.focus_handle(cx).focus(window, cx),
+                super::table_jump::Target::Width if self.pending_overwrite.is_none() =>
+                    if let Some(width) = &self.editors.as_ref().unwrap().width {
+                        width.focus_handle(cx).focus(window, cx);
+                    },
+                super::table_jump::Target::Close if self.pending_overwrite.is_none() =>
+                    cx.emit(CloseRequested(self.editors.as_ref().unwrap().receipt.clone())),
+                super::table_jump::Target::Action(action) => self.apply(basis, action, window, cx),
+                _ => {}
+            }
+        }
+        if retired || outcome.repaint { cx.notify(); }
+        outcome.consumed
+    }
     pub(super) fn new(
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -167,6 +263,7 @@ impl TableUtilityView {
         admission: Arc<RestartAdmission>,
         policy: Result<TableResourcePolicy, TableResourceError>,
         activity: multi_launcher::activity::ActivityCenter,
+        jump_controller: JumpModeController,
     ) -> Self {
         let mut session = TableUtilitySession::new_with_resource_policy(policy);
         session.attach_activity_center(activity);
@@ -192,10 +289,12 @@ impl TableUtilityView {
         })
         .detach();
         Self {
+            jump: super::table_jump::TableJump::new(jump_controller),
             root,
             owner: MountOwner::default(),
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            _jump_observers: None,
             admission,
             session,
             wake,
@@ -234,8 +333,10 @@ impl TableUtilityView {
         let signal = self.wake.clone();
         self.session
             .open_with_wake(Arc::new(move || signal.notify()))?;
+        self.return_jump_keys(cx);
         let receipt = self.owner.attach();
         self.editors = Some(self.make_editors(receipt.clone(), window, cx));
+        self._jump_observers = Some(self.observe_jump(receipt.clone(), window, cx));
         self.retire_stale_file_intents();
         cx.notify();
         Ok(receipt)
@@ -246,7 +347,9 @@ impl TableUtilityView {
         self.picker = None;
         self.pending_save = None;
         self.pending_overwrite = None;
+        self.return_jump_keys(cx);
         self.owner.retire();
+        self._jump_observers = None;
         self.editors = None;
         self.session.close();
         cx.notify();
@@ -764,13 +867,18 @@ impl TableUtilityView {
         let ready = snapshot.can_export() && self.active_picker.is_none() && self.pending_copy.is_none() && self.pending_save.is_none() && !self.saving && self.pending_overwrite.is_none() && self.picker.is_none();
         let mut controls = div().flex().flex_wrap().items_center().gap_2();
         let button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
-            Button::new(id)
+            let element = Button::new(id)
                 .small()
                 .label(label)
                 .disabled(!enabled || self.admission.is_fenced())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(basis, action, window, cx);
-                }))
+                }));
+            if enabled && !self.admission.is_fenced() {
+                self.jump_action(element, id.into(), label, action, cx)
+            } else {
+                element.into_any_element()
+            }
         };
         controls = controls.child(button("table-paste", "Paste Text", true, Action::Paste))
             .child(button("table-open-file", "Open File", self.active_picker.is_none() && self.picker.is_none(), Action::OpenFile(false)))
@@ -972,15 +1080,18 @@ impl Drop for TableUtilityView {
 
 fn check(
     owner: WeakEntity<TableUtilityView>,
+    jump: &super::table_jump::TableJump,
+    app: &App,
     basis: Basis,
     id: String,
     label: String,
     checked: bool,
     action: impl Fn(bool) -> Action + 'static,
 ) -> AnyElement {
-    Checkbox::new(SharedString::from(id))
+    let target = action(!checked);
+    let element = Checkbox::new(SharedString::from(id.clone()))
         .checked(checked)
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .on_change(move |state, _, window, app| {
             let _ = owner.update(app, |view, cx| {
                 view.apply(basis, action(state == CheckboxState::Checked), window, cx);
@@ -993,7 +1104,8 @@ fn check(
                 .border_1()
                 .child(if checked { "✓" } else { "" }),
         )
-        .into_any_element()
+        ;
+    jump.wrap(element, id, &label, super::table_jump::Target::Action(target), 200, app)
 }
 
 impl TableUtilityView {
@@ -1012,14 +1124,14 @@ impl TableUtilityView {
             .gap_2()
             .child(
                 div().w(px(145.)).child(
-                    Select::new(&e.delimiter)
+                    self.jump.wrap(Select::new(&e.delimiter)
                         .small()
                         .id("table-delimiter")
-                        .accessibility_label("Delimiter"),
+                        .accessibility_label("Delimiter"), "delimiter".into(), "Delimiter", super::table_jump::Target::Delimiter, 2, cx),
                 ),
             )
             .child(check(
-                cx.entity().downgrade(),
+                cx.entity().downgrade(), &self.jump, cx,
                 basis,
                 "table-header".into(),
                 "Has Header".into(),
@@ -1030,22 +1142,22 @@ impl TableUtilityView {
         row = if let Some(width) = &e.width {
             row.child(
                 div().w(px(165.)).child(
-                    Select::new(width)
+                    self.jump.wrap(Select::new(width)
                         .small()
                         .id("table-width")
-                        .accessibility_label("Row widths"),
+                        .accessibility_label("Row widths"), "width".into(), "Row widths", super::table_jump::Target::Width, 3, cx),
                 ),
             )
         } else {
             row.child("Strict row widths")
         };
         row.child(
-            Button::new("table-parse")
+            self.jump_action(Button::new("table-parse")
                 .small()
                 .label("Parse / Refresh")
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(basis, Action::Parse, window, cx)
-                })),
+                })), "table-parse".into(), "Parse / Refresh", Action::Parse, cx),
         )
         .into_any_element()
     }
@@ -1086,7 +1198,7 @@ impl TableUtilityView {
                 };
                 body = body.child(
                     div().flex().child(
-                        Button::new("table-diagnostics")
+                        self.jump_action(Button::new("table-diagnostics")
                             .small()
                             .text()
                             .label(format!(
@@ -1096,7 +1208,7 @@ impl TableUtilityView {
                             ))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.apply(basis, Action::Diagnostics, window, cx)
-                            })),
+                            })), "table-diagnostics".into(), "Parse diagnostics", Action::Diagnostics, cx),
                     ),
                 );
                 if self.diagnostics {
@@ -1142,20 +1254,26 @@ impl TableUtilityView {
             let start = page.start_row();
             let next = page.next_row();
             let previous = self.file_history.last().copied();
+            let previous_button = Button::new("table-file-prev").small().label("Previous").disabled(previous.is_none() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| if let Some(previous) = previous { view.apply(basis, Action::FilePage(previous), window, cx) }));
+            let next_button = Button::new("table-file-next").small().label("Next").disabled(next >= source.row_count() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| view.apply(basis, Action::FilePage(next), window, cx)));
             let navigation = div().flex().gap_2()
-                .child(Button::new("table-file-prev").small().label("Previous").disabled(previous.is_none() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| if let Some(previous) = previous { view.apply(basis, Action::FilePage(previous), window, cx) })))
-                .child(Button::new("table-file-next").small().label("Next").disabled(next >= source.row_count() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| view.apply(basis, Action::FilePage(next), window, cx))));
+                .child(if let Some(previous) = previous.filter(|_| !s.file_page_pending) {
+                    self.jump_action(previous_button, "file-prev".into(), "Previous page", Action::FilePage(previous), cx)
+                } else { previous_button.into_any_element() })
+                .child(if next < source.row_count() && !s.file_page_pending {
+                    self.jump_action(next_button, "file-next".into(), "Next page", Action::FilePage(next), cx)
+                } else { next_button.into_any_element() });
             body = body.child(navigation);
             let mut columns = div().id("table-file-columns").max_h(px(80.)).overflow_scroll().flex().gap_2();
             for column in 0..source.column_count() {
                 let label = source.headers().and_then(|h| h.get(column)).and_then(Option::as_deref).unwrap_or("Column");
-                columns = columns.child(check(cx.entity().downgrade(), basis, format!("table-file-column-{column}"), format!("{label} {}", column + 1), s.selected_columns.contains(&column), move |selected| Action::Column(column, selected)));
+                columns = columns.child(check(cx.entity().downgrade(), &self.jump, cx, basis, format!("table-file-column-{column}"), format!("{label} {}", column + 1), s.selected_columns.contains(&column), move |selected| Action::Column(column, selected)));
             }
             body = body.child(columns);
             let mut rows = div().id("table-file-page").max_h(px(350.)).overflow_scroll();
             for (index, row) in page.rows().iter().enumerate() {
                 let id = row.id();
-                let mut cells = div().flex().gap_2().child(check(cx.entity().downgrade(), basis, format!("table-file-row-{}", start + index as u64), format!("Row {}", start + index as u64 + 1), s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)), move |selected| Action::FileRow(id, selected)));
+                let mut cells = div().flex().gap_2().child(check(cx.entity().downgrade(), &self.jump, cx, basis, format!("table-file-row-{}", start + index as u64), format!("Row {}", start + index as u64 + 1), s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)), move |selected| Action::FileRow(id, selected)));
                 for column in page.source_columns().iter().copied() {
                     if let Some(cell) = row.cell_for_source_column(page, column) {
                         cells = cells.child(div().w(px(160.)).overflow_hidden().child(bounded_cell_preview(cell, 128)));
@@ -1220,9 +1338,9 @@ impl TableUtilityView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(button)
+                .child(self.jump_action(button, format!("table-sort-{column}"), &label, Action::Sort(column), cx))
                     .child(check(
-                        cx.entity().downgrade(),
+                        cx.entity().downgrade(), &self.jump, cx,
                         basis,
                         format!("table-column-{column}"),
                         format!("Include {label} in selected-column output"),
@@ -1232,20 +1350,22 @@ impl TableUtilityView {
             );
         }
         let owner = cx.entity().downgrade();
+        let row_owner = owner.clone();
         let rows = projection.clone();
         let document = doc.clone();
         let selected = s.selected_rows.clone();
         let list =
-            gpui_kit::uniform_list("table-results", count, move |range, _, _| {
+            gpui_kit::uniform_list("table-results", count, move |range, _, app| {
                 range
                     .filter_map(|index| {
+                        let entity = row_owner.upgrade()?;
                         let id = *rows.visible_rows().get(index)?;
                         let checked = selected
                             .as_ref()
                             .is_none_or(|selection| selection.contains(&id));
                         let mut row = div().flex().items_center().h(px(32.)).w_full().child(
                             div().w(px(36.)).child(check(
-                                owner.clone(),
+                                owner.clone(), &entity.read(app).jump, app,
                                 basis,
                                 format!("table-row-{}", id.source_index()),
                                 format!("Select displayed row {}", index + 1),
@@ -1309,6 +1429,30 @@ impl Render for TableUtilityView {
         let lifetime = s.lifetime;
         let receipt = e.receipt.clone();
         let basis = Basis::capture(&s, &receipt);
+        let jump_scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.is_some(), page: s.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
+        self.jump.begin(jump_scope);
+        let jump_publisher = self.jump.draft.clone().map(|draft| {
+            let mount = receipt.clone();
+            let host = e.host;
+            self.jump.core.publish(draft, cx, move |view: &mut TableUtilityView, frame, window, cx, geometry_changed| {
+                if !mount.is_current() || !view.editors.as_ref().is_some_and(|editors|
+                    editors.receipt.matches(&mount) && editors.host == host
+                        && host == window.window_handle().window_id()
+                        && Basis::capture(&view.session.snapshot(), &editors.receipt) == basis)
+                    || view.jump.scope != Some(jump_scope)
+                { return; }
+                if view.admission.is_fenced() || !view.owns_focus(window, cx) || !window.is_window_active() {
+                    let changed = view.jump.core.controller.is_active() || !view.jump.core.controller.held_owned_vkeys.is_empty();
+                    view.return_jump_keys(cx);
+                    if changed { cx.notify(); }
+                    return;
+                }
+                let retired = view.jump.core.controller.reconcile_frame(Some(frame));
+                if retired || (geometry_changed && view.jump.core.controller.is_active() && frame.matches_active_session) {
+                    cx.notify();
+                }
+            })
+        });
         let presentation = basis.presentation;
         let border = cx.theme().border;
         let mode = match s.projection.as_ref().and_then(|p| p.effective_sort_mode()) {
@@ -1340,10 +1484,10 @@ impl Render for TableUtilityView {
             )
             .child(if s.source_is_editable() {
                 div().w(px(280.)).max_w_full().h(px(106.)).child(
-                    Textarea::new(&e.source)
+                    self.jump.wrap_source(Textarea::new(&e.source)
                         .h_full()
                         .readonly(self.admission.is_fenced())
-                        .aria_label("Source"),
+                        .aria_label("Source"), cx),
                 )
             } else {
                 div().child(format!(
@@ -1363,10 +1507,10 @@ impl Render for TableUtilityView {
                     .child("Filter visible rows:")
                     .child(
                         div().w(px(240.)).max_w_full().child(
-                            Input::new(&e.filter)
+                            self.jump.wrap(Input::new(&e.filter)
                                 .small()
                                 .disabled(self.admission.is_fenced())
-                                .aria_label("Filter visible rows"),
+                                .aria_label("Filter visible rows"), "filter".into(), "Filter", super::table_jump::Target::Filter, 1, cx),
                         ),
                     )
                     .child(mode),
@@ -1374,7 +1518,7 @@ impl Render for TableUtilityView {
             .child(self.grid(&s, basis, cx))
             .child(
                 div().flex().border_t_1().border_color(border).pt_2().child(
-                    Button::new("table-close")
+                    self.jump.wrap(Button::new("table-close")
                         .small()
                         .label("Close")
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -1383,7 +1527,7 @@ impl Render for TableUtilityView {
                             {
                                 cx.emit(CloseRequested(receipt.clone()));
                             }
-                        })),
+                        })), "close".into(), "Close", super::table_jump::Target::Close, 999, cx),
                 ),
             )
             .child(format!(
@@ -1401,6 +1545,7 @@ impl Render for TableUtilityView {
             .min_h(px(0.))
             .overflow_y_scrollbar()
             .child(body)
+            .children(jump_publisher)
             .into_any_element()
     }
 }
@@ -1531,6 +1676,8 @@ impl TableUtilityView {
     }
 
     pub(super) fn shutdown(&mut self) {
+        self.jump.retire();
+        self._jump_observers = None;
         self.owner.retire();
         self.editors = None;
         self.wake.close();
@@ -1571,6 +1718,7 @@ impl RootWindow {
                     self.restart_admission.clone(),
                     self.table_resources.to_policy(),
                     self.activity_center.clone(),
+                    self.search_jump_mode.fresh(),
                 )
             });
             cx.subscribe_in(

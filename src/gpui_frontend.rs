@@ -172,6 +172,7 @@ mod xml_schema;
 mod xml_save;
 mod json_tree;
 mod json_jump;
+mod table_jump;
 mod scoped_jump;
 mod xml_jump;
 mod hotkey_directory;
@@ -11424,7 +11425,7 @@ impl RootWindow {
         self.drain_clipboard_modify_geometry(cx, true);
         self.drain_snippets_geometry(cx, true);
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
-        if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = &self.clipboard_history { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.xml_view { view.update(cx, |view, cx| view.shutdown(cx)); }
@@ -18762,7 +18763,7 @@ impl RootWindow {
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
         if let Some(view) = &self.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
-        if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = &self.clipboard_history { view.update(cx, |view, cx| view.shutdown(cx)); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
         if let Some(view) = &self.hotkey_directory { view.update(cx, |view, cx| view.shutdown(cx)); }
         retiring_search.extend(std::mem::take(&mut self.hotkey_directory_retiring));
@@ -23463,7 +23464,7 @@ pub(crate) fn run_foundation_window(
                     if let Some(view) = &root.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
                     if let Some(view) = &root.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
-                    if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
+                    if let Some(view) = &root.clipboard_history { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                     #[cfg(windows)]

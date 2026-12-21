@@ -2,6 +2,7 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::ContextMenuExt;
+use multi_launcher::launcher::jump_mode::TargetKind;
 use multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend;
 use multi_launcher::common::persistence::{LoadState, PersistenceError};
 use multi_launcher::plugins::clipboard::{
@@ -9,6 +10,8 @@ use multi_launcher::plugins::clipboard::{
     replace_history_guarded,
 };
 use std::path::{Path, PathBuf};
+#[path = "clipboard_history/jump.rs"]
+mod jump;
 
 pub(super) fn current_provider(
     query: &str,
@@ -117,6 +120,8 @@ pub(super) struct RestartDraft {
     decision: Option<EditReceipt>,
 }
 pub(super) struct ClipboardHistory {
+    jump: jump::ClipboardJump,
+    _jump_observers: (Subscription, Subscription),
     pub open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
@@ -152,7 +157,7 @@ pub(super) struct ClipboardHistory {
 }
 impl ClipboardHistory {
     fn new(
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         root: WeakEntity<RootWindow>,
         path: PathBuf,
@@ -160,10 +165,15 @@ impl ClipboardHistory {
         visibility: RootVisibility,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
+        jump_controller: JumpModeController,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let receipt = owner.attach();
+        let focus = cx.focus_handle();
+        let jump_observers = jump::observe(&focus, receipt.clone(), window, cx);
         Self {
+            jump: jump::ClipboardJump::new(jump_controller),
+            _jump_observers: jump_observers,
             open: false,
             popout: false,
             rehosting: false,
@@ -176,7 +186,7 @@ impl ClipboardHistory {
             receipt,
             root,
             path,
-            focus: cx.focus_handle(),
+            focus,
             decision_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             copy_focus: cx.focus_handle(),
@@ -223,9 +233,11 @@ impl ClipboardHistory {
             self.preserve_unreadable = self.version.map(|version| (version, self.rows.clone()));
         }
         self.receipt = self.owner.attach();
+        self.jump.rehost();
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
+        self._jump_observers = jump::observe(&self.focus, self.receipt.clone(), window, cx);
         self.decision_focus = cx.focus_handle();
         self.save_focus = cx.focus_handle();
         self.copy_focus = cx.focus_handle();
@@ -308,7 +320,8 @@ impl ClipboardHistory {
         .detach();
         cx.notify();
     }
-    pub(super) fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.return_jump_keys(cx);
         self.open = false;
         self.owner.retire();
         self.effect_epoch.fetch_add(1, Ordering::AcqRel);
@@ -542,6 +555,7 @@ impl ClipboardHistory {
         let expected_epoch = epoch.load(Ordering::Acquire);
         let visibility = self.visibility.clone();
         let popout = self.popout;
+        self.return_jump_keys(cx);
         let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = self.admission.clone();
         let path = self.path.clone();
@@ -678,7 +692,7 @@ impl ClipboardHistory {
                 root.drain_clipboard_native_geometry(cx, true)
             });
         }
-        self.shutdown();
+        self.shutdown(cx);
         if popout {
             window.remove_window();
             cx.notify();
@@ -693,7 +707,7 @@ impl ClipboardHistory {
     }
 }
 impl Render for ClipboardHistory {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.open && !self.loading && self.version != Some(clipboard_version()) {
             self.refresh(cx);
         }
@@ -703,8 +717,12 @@ impl Render for ClipboardHistory {
         let edit_instance = self.edit.as_ref().map(|edit| edit.instance);
         let key_mount = receipt.clone();
         let rehost_mount = receipt.clone();
+        let jump_scope = jump::Scope::new(self);
+        let jump_draft = self.jump.begin(jump_scope);
+        let jump_publisher = jump_draft.clone().map(|draft| self.jump.publish(draft, cx, receipt.clone(), self.host.window_id(), jump_scope));
         let mut panel = div()
             .id("clipboard-history")
+            .key_context("ClipboardHistoryWindow")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !view.current_event(&key_mount, window)
@@ -805,13 +823,16 @@ impl Render for ClipboardHistory {
             let Some(editor) = &self.editor else {
                 return panel;
             };
+            self.jump.register("entry", editor.focus_handle(cx));
+            self.jump.register("save", self.save_focus.clone());
             panel = panel
-                .child(
+                .child(self.jump.core.wrap_filling(
                     Textarea::new(editor)
                         .readonly(self.busy || self.rehosting)
                         .aria_label("Edit clipboard entry"),
-                )
-                .child(
+                    "entry".into(), "Edit clipboard entry", TargetKind::TextEntry, 0, jump_draft.clone(), cx,
+                ))
+                .child(self.jump.wrap(
                     Button::new("clipboard-edit-save")
                         .label("Save")
                         .track_focus(&self.save_focus)
@@ -841,9 +862,9 @@ impl Render for ClipboardHistory {
                                 view.effect(Effect::Save(edit.clone(), text), window, cx);
                             })
                         }),
-                )
-                .child(
-                    Button::new("clipboard-edit-cancel")
+                  "save".into(), "Save", TargetKind::Button, 1, if self.valid(edit) { jump_draft.clone() } else { None }, cx))
+                .child(self.jump.wrap(
+                    Button::new("clipboard-edit-cancel").track_focus(&self.jump.focus("cancel", cx))
                         .label("Cancel")
                         .disabled(self.busy || self.rehosting)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -861,7 +882,7 @@ impl Render for ClipboardHistory {
                                 cx.notify();
                             }
                         })),
-                );
+                  "cancel".into(), "Cancel", TargetKind::Button, 2, jump_draft.clone(), cx));
         } else if let Some(decision) = &self.decision {
             let confirm = decision.clone();
             let cancel = decision.clone();
@@ -878,8 +899,8 @@ impl Render for ClipboardHistory {
                             "Remove this entry? {}",
                             preview(&decision.rows[decision.index])
                         )))
-                        .child(
-                            Button::new("clipboard-remove-confirm")
+                        .child(self.jump.wrap(
+                            Button::new("clipboard-remove-confirm").track_focus(&self.jump.focus("confirm", cx))
                                 .label("Confirm remove")
                                 .disabled(self.busy || !self.valid(decision))
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -891,9 +912,9 @@ impl Render for ClipboardHistory {
                                         view.effect(Effect::Remove(confirm.clone()), window, cx);
                                     }
                                 })),
-                        )
-                        .child(
-                            Button::new("clipboard-remove-cancel")
+                          "confirm".into(), "Confirm remove", TargetKind::Button, 1, if self.valid(decision) { jump_draft.clone() } else { None }, cx))
+                        .child(self.jump.wrap(
+                            Button::new("clipboard-remove-cancel").track_focus(&self.jump.focus("cancel", cx))
                                 .label("Cancel")
                                 .disabled(self.busy || self.rehosting)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -912,7 +933,7 @@ impl Render for ClipboardHistory {
                                         cx.notify();
                                     }
                                 })),
-                        ),
+                          "cancel".into(), "Cancel", TargetKind::Button, 2, jump_draft.clone(), cx)),
                 );
         } else {
             let rows = self.rows.clone();
@@ -926,8 +947,10 @@ impl Render for ClipboardHistory {
             let selected = self.selected;
             let owner = cx.entity().downgrade();
             let row_receipt = receipt.clone();
+            let row_draft = jump_draft.clone();
             let list =
-                gpui_kit::uniform_list("clipboard-history-rows", rows.len(), move |range, _, _| {
+                gpui_kit::uniform_list("clipboard-history-rows", rows.len(), move |range, _, app| {
+                    let Some(entity) = owner.upgrade() else { return Vec::new(); };
                     range
                         .filter_map(|index| {
                             let entry = rows.get(index)?;
@@ -947,6 +970,13 @@ impl Render for ClipboardHistory {
                                 rows: rows.clone(),
                                 instance,
                             });
+                            let select_name = format!("row-{generation}-{index}-select");
+                            let edit_name = format!("row-{generation}-{index}-edit");
+                            let select_focus = entity.read(app).jump.focus(&select_name, app);
+                            let edit_focus = entity.read(app).jump.focus(&edit_name, app);
+                            if ready && let Some(item) = &menu_item {
+                                entity.read(app).jump.register_select(&select_name, item.clone());
+                            }
                             let row_live =
                                 move |view: &ClipboardHistory,
                                       receipt: &utility_mount::MountReceipt,
@@ -973,10 +1003,11 @@ impl Render for ClipboardHistory {
                                     .h(px(36.))
                                     .flex()
                                     .gap_2()
-                                    .child(
+                                    .child(entity.read(app).jump.wrap(
                                         Button::new(SharedString::from(format!(
                                             "clipboard-select-{generation}-{index}"
                                         )))
+                                        .track_focus(&select_focus)
                                         .label(label)
                                         .selected(selected == Some((generation, index)))
                                         .disabled(!ready)
@@ -998,11 +1029,13 @@ impl Render for ClipboardHistory {
                                                 });
                                             },
                                         ),
-                                    )
-                                    .child(
+                                        select_name, "History entry", TargetKind::Button, 10 + index as u64 * 2, if ready { row_draft.clone() } else { None }, app,
+                                    ))
+                                    .child(entity.read(app).jump.wrap(
                                         Button::new(SharedString::from(format!(
                                             "clipboard-edit-{generation}-{index}"
                                         )))
+                                        .track_focus(&edit_focus)
                                         .label("Edit")
                                         .disabled(!ready)
                                         .on_click(
@@ -1050,7 +1083,8 @@ impl Render for ClipboardHistory {
                                                     });
                                             },
                                         ),
-                                    )
+                                        edit_name, "Edit entry", TargetKind::Button, 11 + index as u64 * 2, if ready { row_draft.clone() } else { None }, app,
+                                    ))
                                     .context_menu(move |mut menu, _, _| {
                                         if ready {
                                             if let Some(item) = &menu_item {
@@ -1090,11 +1124,12 @@ impl Render for ClipboardHistory {
                     let remove = item.clone();
                     let copy_mount = receipt.clone();
                     let remove_mount = receipt.clone();
+                    self.jump.register("copy", self.copy_focus.clone());
                     panel = panel.child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(
+                            .child(self.jump.wrap(
                                 Button::new("clipboard-copy-selected")
                                     .label("Copy")
                                     .track_focus(&self.copy_focus)
@@ -1104,9 +1139,10 @@ impl Render for ClipboardHistory {
                                             view.effect(Effect::Copy(copy.clone()), window, cx);
                                         }
                                     })),
-                            )
-                            .child(
-                                Button::new("clipboard-remove-selected")
+                                "copy".into(), "Copy", TargetKind::Button, 1, if self.valid(&item) { jump_draft.clone() } else { None }, cx,
+                            ))
+                            .child(self.jump.wrap(
+                                Button::new("clipboard-remove-selected").track_focus(&self.jump.focus("remove", cx))
                                     .label("Remove…")
                                     .disabled(!ready)
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1128,23 +1164,24 @@ impl Render for ClipboardHistory {
                                             cx.notify();
                                         }
                                     })),
-                            ),
+                                "remove".into(), "Remove", TargetKind::Button, 2, if self.valid(&item) { jump_draft.clone() } else { None }, cx,
+                            )),
                     );
                 }
             }
             panel = panel.child(
-                Button::new("clipboard-history-close")
+                self.jump.wrap(Button::new("clipboard-history-close").track_focus(&self.jump.focus("close", cx))
                     .disabled(self.busy || self.rehosting)
                     .label("Close")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.current_event(&close, window) {
                             view.close(window, cx);
                         }
-                    })),
+                    })), "close".into(), "Close", TargetKind::Button, 3, jump_draft.clone(), cx),
             );
         }
         panel = panel.child(
-            Button::new("clipboard-rehost")
+            self.jump.wrap(Button::new("clipboard-rehost").track_focus(&self.jump.focus("host", cx))
                 .label(if self.popout { "Dock" } else { "Pop Out" })
                 .disabled(self.busy || self.rehosting)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -1157,7 +1194,7 @@ impl Render for ClipboardHistory {
                     {
                         view.request_rehost(!view.popout, cx);
                     }
-                })),
+                })), "host".into(), "Change presentation", TargetKind::Button, 4, jump_draft.clone(), cx),
         );
         if let Some(error) = &self.presentation_error {
             panel = panel.child(Label::new(error.clone()));
@@ -1165,7 +1202,7 @@ impl Render for ClipboardHistory {
         if let Some(error) = &self.geometry_error {
             panel = panel.child(Label::new(error.clone()));
         }
-        panel
+        panel.children(jump_publisher)
     }
 }
 impl RootWindow {
@@ -1246,7 +1283,7 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let view = self.clipboard_history.clone().unwrap_or_else(|| {
             cx.new(|cx| {
-                ClipboardHistory::new(window, cx, root, path, admission, visibility, host, native)
+                ClipboardHistory::new(window, cx, root, path, admission, visibility, host, native, self.search_jump_mode.fresh())
             })
         });
         let was_open = view.read(cx).open;

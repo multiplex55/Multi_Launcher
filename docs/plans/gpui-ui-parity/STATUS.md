@@ -540,3 +540,7 @@ Downloads prepares checked Copy/Move review in the docked File Operations Center
 ## G18/G21 Image Compare paste and Hot Folder summaries
 
 Image Compare supports guarded Paste A/B and original-pixel Wipe. Hot Folder tests provide checked passive capability summaries. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#image-compare-paste-and-hot-folder-summaries)
+
+## G22 Clipboard History and Table Utility Jump
+
+Scoped Jump covers clipboard browsing and Table Utility navigation with ownership and held-key retirement. Native keyboard, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#clipboard-history-and-table-utility-jump)

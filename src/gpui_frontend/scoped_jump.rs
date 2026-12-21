@@ -265,12 +265,14 @@ pub(super) fn dispatch(
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
     let paste = context_stack_has_primary(contexts, "PasteSequencesPane");
+    let clipboard = context_stack_has_primary(contexts, "ClipboardHistoryWindow");
+    let table = context_stack_has_primary(contexts, "TableUtilityPane");
     let image = context_stack_has_primary(contexts, "NoteImageViewer");
     let timer = context_stack_has_primary(contexts, "TimerWindow");
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
     let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
         || context_stack_has_primary(contexts, "DashboardSlotRemove");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !image && !timer && !dashboard && !dashboard_review {
+    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !clipboard && !table && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
@@ -278,6 +280,8 @@ pub(super) fn dispatch(
     let mut timer_view = None;
     let mut dashboard_editor = None;
     let mut paste_view = None;
+    let mut clipboard_view = None;
+    let mut table_view = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -377,6 +381,27 @@ pub(super) fn dispatch(
             }
             return false;
         }
+        if clipboard {
+            if let Some(view) = &root.clipboard_history {
+                let state = view.read(cx);
+                if state.is_mounted_in(window.window_handle().window_id(), state.popout)
+                    && exact_host(root, root.clipboard_popup.as_ref(), state.popout, receipt, window)
+                {
+                    clipboard_view = Some(view.clone());
+                }
+            }
+            return false;
+        }
+        if table {
+            if let Some(view) = &root.table_utility_view
+                && root.floating_workspace_host_is_current()
+                && view.read(cx).mount().is_some_and(|mount| root.floating_workspace_mount_is_current(table_utility::FLOATING_KEY, mount, cx))
+                && exact_host(root, None, false, receipt, window)
+            {
+                table_view = Some(view.clone());
+            }
+            return false;
+        }
         if xml {
             let Some(view) = root.xml_view.clone() else {
                 return false;
@@ -393,6 +418,12 @@ pub(super) fn dispatch(
     // These editors revalidate the root owner outside its update.
     if let Some(view) = paste_view {
         return view.update(app, |view, cx| view.handle_paste_jump(receipt, window, cx));
+    }
+    if let Some(view) = clipboard_view {
+        return view.update(app, |view, cx| view.handle_clipboard_jump(receipt, window, cx));
+    }
+    if let Some(view) = table_view {
+        return view.update(app, |view, cx| view.handle_table_jump(receipt, window, cx));
     }
     if let Some(view) = dashboard_editor {
         return view.update(app, |view, cx| {

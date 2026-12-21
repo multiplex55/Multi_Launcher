@@ -6001,3 +6001,13 @@ Run b2f7fbda-182a-4f86-9c17-b140cf7f5e9b passed 109/109, 11740 skipped. Build 11
 Explicit Paste A/B uses a shared bounded worker and checks per-side revision, native host, restart, focus and modal revocation before and after acquisition, read and publication. Failure preserves the old image. Independent leases survive atlas retirement. Wipe clips original RGBA pixels with stock endpoints and slider.
 
 Hot Folder passive tests project real launcher and macro capability snapshots and exact ID summaries. Freshness is checked through completion and display. No dispatch occurs. Native, visual and formal acceptance remain pending.
+
+## Clipboard History and Table Utility Jump
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(clipboard_history) | test(table_jump) | test(table_utility) | test(scoped_jump) | test(jump_mode_clipboard)'`
+
+Run 2f7681ec-3a64-45b4-bc0d-5eab99900149 passed 91/91, 11766 skipped. Build 1m56s, tests 35.606s, exit 0. Log gpui-clipboard-history-table-jump-verification-label-fix.log. E0521 source label lifetime and review findings were corrected.
+
+Clipboard browse selects exact rows by EditReceipt version and occurrence. Copy, Remove, scoped edit and confirmation use existing effects. Presentation controls and mount, focus, activation and close retire held-key transfer.
+
+Table Jump scopes source, filter, parse, export, settings, sort, columns, virtual rows, page and overwrite state. Basis, mount, source and page are checked with stale geometry and held-repeat retirement. Root native dispatch occurs outside root update. Native keyboard, visual and formal acceptance remain pending.

@@ -620,7 +620,7 @@ impl HostedUtility for super::clipboard_history::ClipboardHistory {
     }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         if let Some(view) = root.clipboard_history.clone() {
-            view.update(cx, |view, _| view.shutdown());
+            view.update(cx, |view, cx| view.shutdown(cx));
         }
     }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
@@ -678,8 +678,8 @@ impl HostedUtility for super::clipboard_history::ClipboardHistory {
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_editor(window, cx);
     }
-    fn shutdown(&mut self, _: &mut Context<Self>) {
-        super::clipboard_history::ClipboardHistory::shutdown(self);
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        super::clipboard_history::ClipboardHistory::shutdown(self, cx);
     }
     fn pinned(_: &RootWindow) -> bool {
         false
