@@ -5931,3 +5931,13 @@ Run b6179614-367f-472f-be37-8001eb747490 passed 197/197, 11620 skipped. Build 1.
 The combined integration run required an E0502 focus clone correction. The next attempt failed with OS error 5 replacing target/fast-dev/multi_launcher.exe, held by PID 28184. Log gpui-global-macro-prompt-hidden-gesture-verification-borrow-fix.log. Twelve integration constructors were migrated and reviewed. Integration execution remains pending.
 
 The exclusive typed prompt checks foreground handback, route and target, surfaces errors and retires invalid origins. Owned run acknowledges completion. Top-level outputs remain unsupported. Gesture capture checks origin and visibility at press and release, with existing hidden-root dispatch. Physical release, native, visual and formal acceptance remain pending.
+
+## Dashboard Calendar, History and Quick Tools
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(pinned_query_results) | test(pinned_results_properties) | test(history_search) | test(calendar_view) | test(dashboard_quick_tool_auto) | test(recent_commands) | test(external_launch) | test(indexed_applications) | test(todo_search)'`
+
+Run aa39889a-231b-462f-9da6-1bb646d53c5c passed 112/112, 11707 skipped. Build 2m00s, tests 6.417s, exit 0. Log gpui-dashboard-pinned-calendar-history-quick-tools-verification-app-fix.log. An E0425 unqualified App reference was corrected. Independent reviews cleared corrections.
+
+Calendar stock intent projection permits checked Run for plain Open and Fill Query for other intents. History checks exact snapshot and canonical uniquely saved target receipt. Worker source validation is separate from completion layout to permit its own audit. Arbitrary history Run remains unavailable.
+
+Quick Tools uses existing activation for exact ordinary saved, indexed, folder, bookmark, Note and Todo first rows with current snapshot, host and focus checks and synchronous terminal settlement. Async and Omni remain pending. Native, visual and formal acceptance remain pending.

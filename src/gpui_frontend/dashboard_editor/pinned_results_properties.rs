@@ -573,6 +573,14 @@ impl Editor {
                 )
         };
         let mut choices = Vec::new();
+        if enabled("calendar")
+            && root.calendar_owner.lock().ok().and_then(|owner| owner.clone()).is_some_and(|owner| owner.is_ok())
+        {
+            choices.push("calendar".to_owned());
+        }
+        if enabled("history") && multi_launcher::history::with_history(|_| ()).is_some() {
+            choices.push("history".to_owned());
+        }
         if enabled("folders") && root.search_catalog.providers.pinned_folders().is_some() {
             choices.push("folders".to_owned());
         }

@@ -9,3 +9,5 @@ G23 owns `dashboard-widget-command_history`. The `CommandHistoryWidget::settings
 Select `jump_mode_dashboard_commands_history_targets_keep_provenance_and_filter_focus`, `history_resolution_preserves_duplicate_order_and_exact_args` and `failed_pin_reload_retains_last_good_then_recovers`. Use inert generated history.
 
 Native and GPUI remain pending.
+
+GPUI checks exact history snapshots and unique canonical saved target receipts. Arbitrary history Run remains unavailable. [Verification](../VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)

@@ -512,3 +512,7 @@ Radial package publication uses fenced replacement and managed audition. Explici
 ## G18/G24 global macro prompt and gesture origin
 
 The checked macro broker owns typed prompts and verifies native foreground handback, route and target. Gesture capture records origin and visibility at press and release. Top-level outputs remain unsupported. Integration testing awaits stable executable unlock. Physical release, native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#global-macro-prompt-and-gesture-origin)
+
+## G23 dashboard Calendar, History and Quick Tools
+
+Calendar checked Run covers plain Open and other intents fill the query. History checks exact snapshot and unique canonical saved target. Quick Tools checks synchronous first-row activation for supported sources. Async and Omni remain pending, alongside native, visual and formal acceptance. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)

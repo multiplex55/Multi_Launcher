@@ -9,3 +9,5 @@ G23 owns `dashboard-widget-calendar`. The `CalendarWidget::settings_ui` callback
 Select `jump_mode_dashboard_simple_controls_calendar_focus_and_fresh_actions` and `missing_calendar_state_initializes_but_malformed_update_is_rejected`. Use a temporary Calendar without reminders and leave Add inactive in passive review.
 
 Native and GPUI remain pending.
+
+GPUI projects stock intents with checked plain Open and query filling for other intents. [Verification](../VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)

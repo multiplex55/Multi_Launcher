@@ -35,6 +35,30 @@ struct Submission {
     command_epoch: u64,
 }
 
+enum FirstResult {
+    Utility(InstalledSearchInvocation),
+    SearchRow,
+}
+
+// Only routes with an existing checked activation owner are eligible. The owner
+// revalidates its source when the published row is dispatched.
+fn supported_search_row(row: &LauncherSearchResult) -> bool {
+    match &row.origin {
+        LauncherResultOrigin::Saved => {
+            #[cfg(windows)]
+            if row.saved_shortcut().is_some() { return true; }
+            row.saved_external().is_some() || row.saved_url().is_some()
+                || row.saved_document().is_some() || saved_folder::candidate(&row.action).is_some()
+        }
+        LauncherResultOrigin::Indexed { .. } | LauncherResultOrigin::Note { .. }
+        | LauncherResultOrigin::TodoEdit(_) => true,
+        LauncherResultOrigin::Provider(name) if name == "folders" || name == "bookmarks" => {
+            external_launch::provider_association(&row.origin, &row.action).is_some()
+        }
+        _ => false,
+    }
+}
+
 impl Submission {
     fn new(query: String, previous: u64, dashboard_epoch: u64, command_epoch: u64) -> Self {
         Self {
@@ -52,7 +76,7 @@ impl Submission {
         terminal: bool,
         dashboard_epoch: u64,
         command_epoch: u64,
-    ) -> Result<Option<InstalledSearchInvocation>, &'static str> {
+    ) -> Result<Option<FirstResult>, &'static str> {
         if self.dashboard_epoch != dashboard_epoch || self.command_epoch != command_epoch {
             return Ok(None);
         }
@@ -65,6 +89,9 @@ impl Submission {
             return Ok(None);
         }
         let Some(row) = results.actions.first() else { return Ok(None); };
+        if supported_search_row(row) {
+            return Ok(Some(FirstResult::SearchRow));
+        }
         if matches!(row.origin, LauncherResultOrigin::Saved | LauncherResultOrigin::CachedCommand
             | LauncherResultOrigin::Provider(_))
             && let Ok(installed) = parse_installed_search_invocation(
@@ -73,13 +100,39 @@ impl Submission {
             && matches!(installed.route, InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help
                 | InstalledSearchRoute::QuerySet(_))
         {
-            return Ok(Some(installed));
+            return Ok(Some(FirstResult::Utility(installed)));
         }
         Err("The first result doesn't support auto submit. Choose a result in Search.")
     }
 }
 
 impl RootWindow {
+    fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
+        match &row.origin {
+            LauncherResultOrigin::Saved => self.search_catalog.saved_actions().contains(&row.action)
+                && (saved_folder::candidate(&row.action).is_none()
+                    || self.search_catalog.verified_folders.contains(&row.action)),
+            LauncherResultOrigin::Indexed { .. } => indexed_applications::admitted_result(
+                row, self.indexed_applications.snapshot.as_ref(),
+                &self.search_catalog.actions[self.search_catalog.saved_count..],
+            ).is_some(),
+            LauncherResultOrigin::Provider(name) if name == "folders" => {
+                !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
+                    && self.search_catalog.providers.folder_row_is_current(
+                        query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    )
+            }
+            LauncherResultOrigin::Provider(name) if name == "bookmarks" => {
+                !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "bookmarks")
+                    && self.search_catalog.providers.bookmark_row_is_current(
+                        query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    )
+            }
+            LauncherResultOrigin::Note { .. } | LauncherResultOrigin::TodoEdit(_) => true,
+            _ => false,
+        }
+    }
+
     pub(in crate::gpui_frontend) fn consume_quick_tool_search_echo(&mut self, query: &str) -> bool {
         SearchEcho::consume(
             &mut self.dashboard_ui.quick_tool_echo, query, self.launcher_results.generation,
@@ -152,7 +205,17 @@ impl RootWindow {
         match submission.first(&self.launcher_results, terminal, self.dashboard_epoch, self.search_command_epoch) {
             Ok(None) => return,
             Err(error) => self.launcher_search_error = Some(error.into()),
-            Ok(Some(installed)) => {
+            Ok(Some(FirstResult::SearchRow)) => {
+                let Some(row) = self.launcher_results.resolve_result(
+                    self.launcher_results.generation, 0, &actual,
+                ) else { return; };
+                if !self.quick_tool_row_current(&row, &actual) { return; }
+                self.activate_launcher_result(
+                    self.launcher_results.generation, 0, ActivationSource::Dashboard,
+                    LauncherResultActivationOrigin::DashboardQuickTool, window, cx,
+                );
+            }
+            Ok(Some(FirstResult::Utility(installed))) => {
                 let Some(permit) = self.restart_admission.admit() else { return; };
                 let replaces_query = matches!(installed.route, InstalledSearchRoute::QuerySet(_));
                 if let Err(error) = self.dispatch_search_utility(installed, permit, window, cx) {
@@ -196,13 +259,45 @@ mod tests {
                 "app query witness".into(), vec![first.clone(), action("query:wrong")],
                 Default::default(), 10,
             );
-            let installed = submission.first(&results, true, 8, 9).unwrap().unwrap();
+            let Some(FirstResult::Utility(installed)) = submission.first(&results, true, 8, 9).unwrap() else {
+                panic!("expected a utility route");
+            };
             assert_eq!(installed.invocation.source, ActivationSource::Dashboard);
             assert_eq!(installed.invocation.original_action, first);
             if let InstalledSearchRoute::QuerySet(outcome) = installed.route {
                 assert_eq!(query_set_outcome_text(&outcome), Some("  exact  "));
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_auto_selects_only_the_current_supported_first_row() {
+        let mut results = LauncherSearchResults::default();
+        let previous = results.generation;
+        let mut folder = LauncherSearchResult {
+            action: action("queryexec:wrong"),
+            origin: LauncherResultOrigin::Provider("folders".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        // A provider name alone cannot authorize an unrelated command.
+        assert!(!supported_search_row(&folder));
+        folder.origin = LauncherResultOrigin::Provider("unknown".into());
+        results.replace("query".into(), vec![folder], Default::default(), 10);
+        assert!(Submission::new("query".into(), previous, 7, 9)
+            .first(&results, true, 8, 9).is_err());
+        let row = LauncherSearchResult {
+            action: action("https://example.com/"),
+            origin: LauncherResultOrigin::Provider("bookmarks".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        let previous = results.generation;
+        results.replace("query".into(), vec![row], Default::default(), 10);
+        assert!(matches!(Submission::new("query".into(), previous, 7, 9)
+            .first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+        assert!(Submission::new("query".into(), previous, 7, 9)
+            .first(&results, true, 9, 9).unwrap().is_none());
     }
 
     #[::core::prelude::v1::test]

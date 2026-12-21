@@ -645,6 +645,35 @@ pub(super) enum DashboardAssociation {
     Weather(super::dashboard::WeatherOrigin),
 }
 
+#[derive(Clone)]
+pub(super) enum DashboardHistoryOrigin {
+    Recent(super::dashboard::RecentCommandOrigin),
+    Pinned(super::dashboard::PinnedResultOrigin),
+}
+
+impl DashboardHistoryOrigin {
+    fn layout_current(&self) -> bool {
+        match self {
+            Self::Recent(origin) => origin.layout_current(),
+            Self::Pinned(origin) => origin.layout_current(),
+        }
+    }
+
+    fn effect_current(&self) -> bool {
+        self.layout_current() && match self {
+            Self::Recent(_) => true,
+            Self::Pinned(origin) => origin.history_snapshot_current(),
+        }
+    }
+
+    fn current(&self, root: &RootWindow, window: &Window, cx: &gpui_kit::App) -> bool {
+        match self {
+            Self::Recent(origin) => root.dashboard_recent_command_origin_current(origin, window, cx),
+            Self::Pinned(origin) => origin.current(root, window, cx),
+        }
+    }
+}
+
 impl DashboardAssociation {
     fn revision(&self) -> u64 {
         match self {
@@ -735,7 +764,7 @@ pub(super) enum RunCommand {
         receipt: Arc<super::history_search::Receipt>,
         epoch: Arc<AtomicU64>,
         guard: OmniGuard,
-        dashboard: Option<super::dashboard::RecentCommandOrigin>,
+        dashboard: Option<DashboardHistoryOrigin>,
     },
     DashboardDocument {
         command: ExternalCommand,
@@ -1842,7 +1871,7 @@ fn execute_request(
         RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => {
             let current = || guard.current()
                 && epoch.load(Ordering::Acquire) == receipt.canonical_revision
-                && dashboard.as_ref().is_none_or(|origin| origin.layout_current());
+                && dashboard.as_ref().is_none_or(DashboardHistoryOrigin::effect_current);
             let effect = (|| -> anyhow::Result<()> {
                 anyhow::ensure!(current(), "History result changed; search History again");
                 if dashboard.is_some() {
@@ -3045,7 +3074,39 @@ impl RootWindow {
         let epoch = self.search_catalog.canonical_epoch.clone();
         self.start_run(
             receipt.entry.action.clone(),
-            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: Some(origin) },
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: Some(DashboardHistoryOrigin::Recent(origin)) },
+            query, ActivationSource::Dashboard, None, window, cx,
+        );
+    }
+
+    pub(super) fn start_pinned_history_replay(
+        &mut self,
+        receipt: Arc<super::history_search::Receipt>,
+        origin: super::dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !origin.current(self, window, cx)
+            || !origin.history_receipt().is_some_and(|current| Arc::ptr_eq(&current, &receipt))
+        {
+            return;
+        }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: origin.revision(),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        let epoch = self.search_catalog.canonical_epoch.clone();
+        self.start_run(
+            receipt.entry.action.clone(),
+            RunCommand::HistoryReplay { receipt, epoch, guard, dashboard: Some(DashboardHistoryOrigin::Pinned(origin)) },
             query, ActivationSource::Dashboard, None, window, cx,
         );
     }
@@ -3519,7 +3580,7 @@ impl RootWindow {
                                     && super::history_clear::current_provider(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
                                 RunCommand::HistoryReplay { receipt, epoch, guard, dashboard } => guard.current()
                                     && epoch.load(Ordering::Acquire) == receipt.canonical_revision
-                                    && dashboard.as_ref().is_none_or(|origin| root.dashboard_recent_command_origin_current(origin, window, cx)),
+                                    && dashboard.as_ref().is_none_or(|origin| origin.current(root, window, cx)),
                                 RunCommand::FavoriteAssociation { guard, origin, .. } => guard.current()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                     && !root.dashboard_body_owned(cx)

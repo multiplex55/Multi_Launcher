@@ -204,6 +204,7 @@ enum DetailsAction {
 enum OpenRoute {
     Search { action: Action, origin: LauncherResultOrigin },
     Dashboard(dashboard::CalendarOpenOrigin),
+    Pinned(dashboard::PinnedResultOrigin),
 }
 
 struct OpenReceipt {
@@ -555,6 +556,11 @@ impl CalendarView {
         {
             return;
         }
+        if let OpenRoute::Pinned(origin) = &receipt.route
+            && (!origin.calendar_source_current() || !origin.current(root, window, cx))
+        {
+            return;
+        }
         if let OpenRoute::Search { action, origin } = &receipt.route
             && (root.launcher_results.query != receipt.query
             || !root
@@ -634,6 +640,11 @@ impl CalendarView {
         {
             return;
         }
+        if let OpenRoute::Pinned(origin) = &receipt.route
+            && (!snapshot.actionable || !origin.calendar_source_current())
+        {
+            return;
+        }
         if receipt
             .source
             .as_ref()
@@ -657,6 +668,7 @@ impl CalendarView {
                 lease.load(Ordering::Acquire)
                     && match &receipt.route {
                         OpenRoute::Dashboard(origin) => origin.source_current(&snapshot),
+                        OpenRoute::Pinned(origin) => origin.calendar_source_current(),
                         OpenRoute::Search { .. } => true,
                     }
                     && receipt
@@ -1377,6 +1389,18 @@ impl RootWindow {
         if origin.current(self, cx) {
             let query = self.query.read(cx).value().to_string();
             self.mount_calendar_view(query, OpenRoute::Dashboard(origin), None, window, cx);
+        }
+    }
+
+    pub(super) fn open_pinned_calendar(
+        &mut self,
+        origin: dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if origin.calendar_source_current() && origin.current(self, window, cx) {
+            let query = self.query.read(cx).value().to_string();
+            self.mount_calendar_view(query, OpenRoute::Pinned(origin), None, window, cx);
         }
     }
 

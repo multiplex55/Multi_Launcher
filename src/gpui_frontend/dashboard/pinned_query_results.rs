@@ -135,6 +135,12 @@ impl Apps {
 
 #[derive(Clone)]
 enum Engine {
+    Calendar,
+    History {
+        canonical: Arc<[Action]>,
+        revision: u64,
+        folders: Arc<[Action]>,
+    },
     Omni(Arc<omni_search::Provider>),
     OmniApps(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
@@ -150,6 +156,8 @@ enum Engine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stamp {
+    Calendar(u64),
+    History(u64),
     Disabled,
     Unavailable,
     Folders(u64),
@@ -202,6 +210,12 @@ impl Provider {
                 id,
             );
         let engine = match id {
+            "calendar" => Engine::Calendar,
+            "history" => Engine::History {
+                canonical: root.search_catalog.canonical_saved.clone(),
+                revision: root.search_catalog.canonical_revision,
+                folders: root.search_catalog.verified_folders.clone().into(),
+            },
             "omni_search" if apps_only => root
                 .omni_search
                 .app_lease()
@@ -246,6 +260,8 @@ impl Provider {
         }
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
+            Engine::Calendar => Stamp::Calendar(multi_launcher::plugins::calendar::calendar_version()),
+            Engine::History { revision, .. } => Stamp::History(*revision),
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
             Engine::Bookmarks(_) => Stamp::Bookmarks(self.watch.bookmarks_revision.load(Ordering::Acquire)),
@@ -316,8 +332,28 @@ impl Provider {
         let mut bookmarks = None;
         let mut notes = Vec::new();
         let mut todos = Vec::new();
+        let mut history = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
+                Engine::Calendar if id == "calendar" => {
+                    Ok((multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query), None))
+                }
+                Engine::History { canonical, revision, folders } if id == "history" => {
+                    if let Some(action) = multi_launcher::plugins::history::clear_action(query) {
+                        return Ok((vec![action], None));
+                    }
+                    let snapshot = multi_launcher::history::with_history(|rows| Arc::new(rows.clone()))
+                        .ok_or("History snapshot unavailable")?;
+                    let rows = multi_launcher::plugins::history::project_history_rows(query, &snapshot);
+                    let actions = rows.iter().map(|row| row.action.clone()).collect();
+                    for row in rows {
+                        let receipt = super::super::history_search::Receipt::from_snapshot(
+                            snapshot.clone(), row.index, canonical.clone(), *revision, folders,
+                        );
+                        history.push((row.action, snapshot.clone(), receipt));
+                    }
+                    Ok((actions, None))
+                }
                 Engine::OmniApps(apps)
                     if matches!(config, Spec::QueryList(_))
                         && apps.owner.name() == id
@@ -396,6 +432,14 @@ impl Provider {
                     .or_else(|| direct_folder_source(folders.as_ref()?, &action))
                     .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
                 let source = source.or_else(|| {
+                    let (_, snapshot, receipt) = history.iter().find(|(row, _, _)| row == &action)?;
+                    Some(RowSource::History { snapshot: snapshot.clone(), receipt: receipt.clone().map(Arc::new) })
+                });
+                let source = source.or_else(|| {
+                    (matches!(self.engine, Engine::Calendar) && action.action == "calendar:open" && action.args.is_none())
+                        .then_some(RowSource::CalendarOpen)
+                });
+                let source = source.or_else(|| {
                     let (_, (version, note)) = notes.iter().find(|(row, _)| row == &action)?;
                     Some(RowSource::Note { version: *version, note: note.clone() })
                 });
@@ -444,6 +488,11 @@ impl Provider {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
+    CalendarOpen,
+    History {
+        snapshot: Arc<std::collections::VecDeque<multi_launcher::history::HistoryEntry>>,
+        receipt: Option<Arc<super::super::history_search::Receipt>>,
+    },
     Omni(OmniSource),
     Todo(super::super::todo_view::TodoSearchEntry),
     TodoNavigation,
@@ -800,6 +849,27 @@ impl Origin {
             && self.publication.provider.stamp() == self.publication.stamp
             && self.scope.live()
     }
+
+    pub(in crate::gpui_frontend) fn history_snapshot_current(&self) -> bool {
+        match &self.row.source {
+            Some(RowSource::History { snapshot, .. }) => multi_launcher::history::with_history(|rows| rows == snapshot.as_ref()).unwrap_or(false),
+            _ => true,
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn calendar_source_current(&self) -> bool {
+        matches!(self.row.source, Some(RowSource::CalendarOpen))
+            && self.scope.config.engine() == Some("calendar")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && self.layout_current()
+    }
+
+    pub(in crate::gpui_frontend) fn history_receipt(&self) -> Option<Arc<super::super::history_search::Receipt>> {
+        let RowSource::History { receipt: Some(receipt), .. } = self.row.source.as_ref()? else { return None; };
+        (self.published_row() && self.scope.config.engine() == Some("history")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && self.history_snapshot_current()).then(|| receipt.clone())
+    }
     pub(in crate::gpui_frontend) fn current(
         &self,
         root: &RootWindow,
@@ -830,6 +900,7 @@ impl Origin {
         enabled
             && self.authority.load(Ordering::Acquire)
             && self.publication.stamp == installed
+            && self.history_snapshot_current()
             && self.published_row()
             && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
@@ -837,6 +908,8 @@ impl Origin {
                 || self.note_source().is_some()
                 || self.todo_source().is_some()
                 || self.todo_navigation().is_some()
+                || self.calendar_source_current()
+                || self.history_receipt().is_some()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -1424,6 +1497,10 @@ impl RootWindow {
                         window,
                         cx,
                     );
+                } else if origin.calendar_source_current() {
+                    self.open_pinned_calendar(origin, window, cx);
+                } else if let Some(receipt) = origin.history_receipt() {
+                    self.start_pinned_history_replay(receipt, origin, window, cx);
                 } else if let Some(command) = origin.document(self) {
                     self.start_dashboard_document(
                         command,
@@ -1491,6 +1568,29 @@ mod tests {
             watch: Arc::new(omni_search::AssociationWatch::default()),
             actions: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    #[test]
+    fn calendar_rows_preserve_stock_intents_and_only_open_is_executable() {
+        let mut provider = provider();
+        provider.engine = Engine::Calendar;
+        let mut config = multi_launcher::dashboard::widgets::PinnedQueryResultsConfig {
+            engine: "calendar".into(),
+            query: "cal".into(),
+            ..Default::default()
+        };
+        let rows = provider.query(&Spec::Pinned(config.clone())).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action.action, "calendar:open");
+        assert!(matches!(rows[0].source, Some(super::RowSource::CalendarOpen)));
+        config.query = "cal add tomorrow all-day Test".into();
+        let rows = provider.query(&Spec::Pinned(config.clone())).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].action.action.starts_with("calendar:add:"));
+        assert!(rows[0].source.is_none());
+        provider.enabled = false;
+        assert_eq!(provider.stamp(), Stamp::Disabled);
+        assert!(provider.query(&Spec::Pinned(config)).is_err());
     }
 
     #[cfg(windows)]

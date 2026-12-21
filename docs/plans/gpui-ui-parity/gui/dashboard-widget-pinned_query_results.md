@@ -41,3 +41,5 @@ Direct Bookmarks selection now uses the enabled installed provider and checks th
 Direct Notes queries use isolated projections with current note, feature and Todo stamps. Checked Open revalidates the exact origin. Native interaction remains pending. See [verification](../VALIDATION_LOG.md#dashboard-notes-and-searchreplace-modes).
 
 Direct Todo queries use checked stock rows and unique current IDs. Dialog/View navigation checks the exact publication and focus epoch. Fill Query remains independent. Mutation routes and native verification remain pending. See [verification](../VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results).
+
+Supported synchronous Quick Tools check the current first row, host and focus. Async and Omni remain pending. [Verification](../VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)
