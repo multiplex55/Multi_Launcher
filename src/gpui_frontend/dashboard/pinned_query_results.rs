@@ -139,7 +139,7 @@ enum Engine {
     OmniApps(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
     Bookmarks(Arc<bookmarks::BookmarksPlugin>),
-    Todos(search_providers::TodoOwnerSlot),
+    Todos(search_providers::TodoOwnerSlot, Arc<AtomicU64>, u64),
     Notes {
         owner: Arc<search_providers::QuickNotesBare>,
         todos: search_providers::TodoOwnerSlot,
@@ -218,7 +218,7 @@ impl Provider {
                 .unwrap_or(Engine::Unavailable),
             "omni_search" => Engine::Omni(providers.omni.clone()),
             "bookmarks" => providers.pinned_bookmarks().map(Engine::Bookmarks).unwrap_or(Engine::Unavailable),
-            "todo" if enabled => Engine::Todos(root.todo_owner.clone()),
+            "todo" if enabled && root.todo_membership_enabled() => Engine::Todos(root.todo_owner.clone(), root.todo_membership_epoch.clone(), root.todo_membership_epoch.load(Ordering::Acquire)),
             "notes" => providers.pinned_notes()
                 .map(|notes| Engine::Notes {
                     owner: Arc::new(notes),
@@ -249,7 +249,8 @@ impl Provider {
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
             Engine::Bookmarks(_) => Stamp::Bookmarks(self.watch.bookmarks_revision.load(Ordering::Acquire)),
-            Engine::Todos(slot) => Stamp::Todos(super::super::todo_view::pinned_todo_snapshot(slot).map(|(_, snapshot)| snapshot.generation)),
+            Engine::Todos(slot, epoch, revision) if epoch.load(Ordering::Acquire) == *revision => Stamp::Todos(super::super::todo_view::pinned_todo_snapshot(slot).map(|(_, snapshot)| snapshot.generation)),
+            Engine::Todos(..) => Stamp::Unavailable,
             Engine::Notes { owner, todos, query } => {
                 let (version, backlinks, aliases, templates, todo_generation) = owner.pinned_stamp(query, todos);
                 Stamp::Notes(version, backlinks, aliases, templates, todo_generation)
@@ -342,8 +343,10 @@ impl Provider {
                     };
                     Ok((rows, None))
                 }
-                Engine::Todos(slot) if id == "todo" => {
-                    let rows = super::super::todo_view::project_pinned_todos(slot, query);
+                Engine::Todos(slot, epoch, revision) if id == "todo" => {
+                    if epoch.load(Ordering::Acquire) != *revision { return Err("Todo membership changed."); }
+                    let mut rows = super::super::todo_view::project_pinned_todos(slot, query);
+                    for (_, entry) in &mut rows { entry.bind_membership(epoch, *revision); }
                     if rows.is_empty() {
                         return Ok((super::super::todo_view::pinned_todo_navigation(query), None));
                     }
@@ -403,7 +406,7 @@ impl Provider {
                     Some(RowSource::Todo(entry.clone()))
                 });
                 let source = source.or_else(|| {
-                    if config.click() != ClickBehavior::RunAction || !matches!(self.engine, Engine::Todos(_)) {
+                    if config.click() != ClickBehavior::RunAction || !matches!(self.engine, Engine::Todos(..)) {
                         return None;
                     }
                     let navigation = super::super::todo_view::pinned_todo_navigation(config.query());
@@ -910,7 +913,7 @@ impl Origin {
         (self.published_row()
             && self.scope.config.engine() == Some("todo")
             && self.scope.config.click() == ClickBehavior::RunAction
-            && matches!(self.publication.provider.engine, Engine::Todos(_))
+            && matches!(self.publication.provider.engine, Engine::Todos(..))
             && matches!(self.publication.stamp, Stamp::Todos(Some(_))))
             .then_some(entry)
     }
@@ -920,7 +923,7 @@ impl Origin {
             || !self.published_row()
             || self.scope.config.engine() != Some("todo")
             || self.scope.config.click() != ClickBehavior::RunAction
-            || !matches!(self.publication.provider.engine, Engine::Todos(_))
+            || !matches!(self.publication.provider.engine, Engine::Todos(..))
         { return None; }
         match multi_launcher::commands::parse_action(self.action()).ok()? {
             multi_launcher::commands::Command::Todo(command @ (multi_launcher::commands::TodoCommand::Dialog | multi_launcher::commands::TodoCommand::View)) => Some(command),

@@ -74,6 +74,16 @@ impl From<&TimerRow> for Occurrence {
     }
 }
 
+pub(super) fn occurrence_index(rows: &[TimerRow], occurrence: Occurrence) -> Option<usize> {
+    let mut matches = rows.iter().enumerate().filter(|(_, row)| row.id == occurrence.id);
+    let (index, row) = matches.next()?;
+    (matches.next().is_none() && Occurrence::from(row) == occurrence).then_some(index)
+}
+
+pub(super) fn current_occurrence(session: &TimerSession, occurrence: Occurrence) -> Option<usize> {
+    occurrence_index(&session.try_rows()?, occurrence)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SearchRow {
     pub action: Action,
@@ -83,6 +93,7 @@ pub(super) struct SearchRow {
 }
 
 impl SearchRow {
+    pub(super) fn occurrence(&self) -> Option<Occurrence> { self.occurrence }
     pub(super) fn command(&self) -> TimerCommand {
         self.operation.command(self.id)
     }
@@ -560,6 +571,23 @@ mod tests {
         }
         assert!(!selected.matches_binding(&forged));
         assert!(routed_rows("timer pause 12", &[original], Some(&HashSet::new()), None).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn show_selection_requires_unique_current_occurrence() {
+        let original = row(12, 7, TimerKind::Countdown, false);
+        let occurrence = super::Occurrence::from(&original);
+        assert_eq!(super::occurrence_index(&[original.clone()], occurrence), Some(0));
+        assert_eq!(super::occurrence_index(&[original.clone(), original.clone()], occurrence), None);
+        for replacement in [
+            row(12, 8, TimerKind::Countdown, false),
+            row(12, 7, TimerKind::Alarm, false),
+            row(12, 7, TimerKind::Countdown, true),
+            row(13, 7, TimerKind::Countdown, false),
+        ] {
+            assert_eq!(super::occurrence_index(&[replacement], occurrence), None);
+        }
+        assert_eq!(super::occurrence_index(&[], occurrence), None);
     }
 
     #[::core::prelude::v1::test]

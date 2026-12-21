@@ -1,5 +1,12 @@
 # Validation log
 
+## Todo membership and Timer Show
+
+Run 52347ce1-91a7-4c5e-9b0c-4d2b5214f4be exited 0 with 287 passed and 11430 skipped across three binaries. Build 5m28s, tests 18.747s. Log gpui-todo-membership-designer-timer-show-verification-final.log, VERIFY_EXIT 0.
+
+The initial build required membership witnesses in two test fixtures. The retry passed 286/287 and exposed an existing edit/toggle rename ordering defect. The final source reread now follows authority checking, matching append/remove. The unchanged regression passed. Native selection, focus, timing and formal acceptance remain pending.
+
+
 ## Clipboard Modify preferences and plugin membership
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(snippets) | test(clipboard_modify) | test(scoped_preferences) | test(settings_actions) | test(settings_navigation) | test(utility_host) | test(radial_runtime) | test(external_launch)'`

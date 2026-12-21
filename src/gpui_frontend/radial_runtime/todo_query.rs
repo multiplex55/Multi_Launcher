@@ -4,6 +4,7 @@ use super::super::{
     LauncherResultOrigin, LauncherSearchResult, search_providers, todo_links, todo_view,
 };
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use multi_launcher::plugins::todo::{CheckedTodoOwner, CheckedTodoSnapshot};
 
 type NoteOwner = multi_launcher::plugins::note::NotePlugin;
@@ -11,6 +12,7 @@ type NoteSlot = Arc<std::sync::Mutex<Option<Arc<NoteOwner>>>>;
 
 pub(in crate::gpui_frontend) struct Request {
     query: String,
+    membership: Option<(Arc<AtomicU64>, u64)>,
     slot: search_providers::TodoOwnerSlot,
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
@@ -36,13 +38,15 @@ impl Request {
         if !root.todo_edit_search_enabled() {
             return None;
         }
-        Self::capture_sources(
+        let mut request = Self::capture_sources(
             query,
             root.todo_owner.clone(),
             root.search_catalog.providers.notes_owner(),
             root.enabled_plugins.clone(),
             root.enabled_capabilities.clone(),
-        )
+        )?;
+        request.membership = Some((root.todo_membership_epoch.clone(), root.todo_membership_epoch.load(Ordering::Acquire)));
+        Some(request)
     }
 
     fn capture_sources(
@@ -61,6 +65,7 @@ impl Request {
         let (owner, snapshot) = todo_view::pinned_todo_snapshot(&todo_slot)?;
         Some(Self {
             query: query.into(),
+            membership: None,
             slot: todo_slot,
             owner,
             snapshot,
@@ -71,7 +76,8 @@ impl Request {
     }
 
     fn current(&self) -> bool {
-        self.snapshot.actionable
+        self.membership.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)
+            && self.snapshot.actionable
             && Arc::ptr_eq(&self.snapshot, &self.owner.snapshot())
             && self.notes.as_ref().is_none_or(|(slot, owner)| {
                 slot.lock()
@@ -93,7 +99,7 @@ impl Request {
         let mut direct = Vec::new();
         let mut links = None;
         if todo_links::is_query(&self.query) {
-            let projection = todo_links::Request::pinned(&self.query, self.owner.clone(), self.snapshot.clone())
+            let projection = todo_links::Request::pinned(&self.query, self.owner.clone(), self.snapshot.clone()).with_membership(self.membership.clone())
                 .project()
                 .ok_or_else(|| "Todo Links source is unavailable or changed".to_owned())?;
             if !projection.radial_complete() {
@@ -121,7 +127,9 @@ impl Request {
             for (_, action) in routed {
                 let (_, entry) = entries.iter().find(|(candidate, _)| candidate == &action)
                     .ok_or_else(|| "Todo result has no unique source".to_owned())?;
-                direct.push((action, entry.clone()));
+                let mut entry = entry.clone();
+                if let Some((epoch, revision)) = &self.membership { entry.bind_membership(epoch, *revision); }
+                direct.push((action, entry));
             }
         } else {
             return Err("Unsupported Todo query".into());
@@ -301,8 +309,10 @@ mod tests {
         let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
         let slot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
         let notes: NoteSlot = Arc::new(std::sync::Mutex::new(None));
-        let mut projection = Request::capture_sources("todo edit review", slot.clone(), notes, None, None)
-            .unwrap().project().unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut request = Request::capture_sources("todo edit review", slot.clone(), notes, None, None).unwrap();
+        request.membership = Some((epoch.clone(), 0));
+        let mut projection = request.project().unwrap();
         let row = LauncherSearchResult {
             action: projection.rows()[0].1.clone(),
             origin: LauncherResultOrigin::Provider("todo".into()),
@@ -314,6 +324,9 @@ mod tests {
             selected_action: row.action.clone(), action_id: action_ids::RESULT_EXECUTE, identity: None,
         };
         assert!(selected.matches_binding(&binding));
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!projection.current());
+        assert!(!projection.durable_current(|| true));
         projection.direct.push(projection.direct[0].clone());
         assert!(projection.select(&row).is_none());
         *slot.lock().unwrap() = None;
@@ -362,8 +375,10 @@ mod tests {
         let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
         let snapshot = owner.snapshot();
         let slot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
+        let membership = Arc::new(AtomicU64::new(0));
         let request = |query: &str| Request {
             query: query.into(),
+            membership: Some((membership.clone(), membership.load(Ordering::Acquire))),
             slot: slot.clone(),
             owner: owner.clone(),
             snapshot: snapshot.clone(),
@@ -438,8 +453,10 @@ mod tests {
         let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
         let snapshot = owner.snapshot();
         let slot = Arc::new(std::sync::Mutex::new(Some(Ok(owner.clone()))));
+        let membership = Arc::new(AtomicU64::new(0));
         let request = |query: &str| Request {
             query: query.into(),
+            membership: Some((membership.clone(), membership.load(Ordering::Acquire))),
             slot: slot.clone(),
             owner: owner.clone(),
             snapshot: snapshot.clone(),

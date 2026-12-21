@@ -124,6 +124,7 @@ pub(super) struct TimerView {
     pause_focus_guard: Option<Subscription>,
     pause_active_guard: Option<Subscription>,
     painted_rows: Vec<TimerRow>,
+    selected_row: Option<(super::timer_search::Occurrence, FocusHandle)>,
 }
 
 impl TimerView {
@@ -194,7 +195,23 @@ impl TimerView {
             pause_focus_guard: None,
             pause_active_guard: None,
             painted_rows: Vec::new(),
+            selected_row: None,
         }
+    }
+
+    pub(super) fn select_checked_row(
+        &mut self,
+        occurrence: super::timer_search::Occurrence,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.selected_row = Some((occurrence, focus));
+        self.collapsed = false;
+        self.body_scroll.scroll_to_top_of_item(index + 1 + usize::from(self.feedback.is_some()));
+        cx.notify();
     }
 
     fn create_inputs(
@@ -211,6 +228,7 @@ impl TimerView {
     }
 
     pub(super) fn reset_fresh_form(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_row = None;
         self.mount = self.owner.attach();
         self.jump = jump::TimerJump::new(self.jump.core.controller.fresh(), &self.focus, window, cx);
         self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
@@ -1658,6 +1676,11 @@ impl Render for TimerView {
                     } else {
                         format!("{} ({}s left)", row.label, row.remaining.as_secs())
                     }));
+                if let Some((selected, focus)) = &self.selected_row
+                    && *selected == super::timer_search::Occurrence::from(&row)
+                {
+                    item = item.track_focus(focus).child(Label::new("Selected"));
+                }
                 if countdown {
                     item = item.child(Button::new(pause_button_id(id))
                         .label(if paused { "Resume" } else { "Pause" })
@@ -1684,6 +1707,112 @@ impl Render for TimerView {
 }
 
 impl RootWindow {
+    pub(super) fn show_timer_checked(
+        &mut self,
+        occurrence: super::timer_search::Occurrence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.timer_session.clone() else { return false; };
+        if super::timer_search::current_occurrence(&session, occurrence).is_none() { return false; }
+        let Some(native) = self.native_window else { return false; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if self.restart_admission.is_fenced() || self.timer_busy.load(Ordering::Acquire)
+            || !window.is_window_active() || window.has_active_dialog(cx) || self.action_sheet.is_some()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || current_foreground_identity() != Some(native.identity)
+            || !json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+        { return false; }
+        if let Some(view) = self.timer_view.clone() {
+            let state = view.read(cx);
+            if !Arc::ptr_eq(&state.session, &session) || state.rehosting || state.recovery_pending()
+                || state.native_close_requested { return false; }
+            if state.host_popout {
+                let Some(popup) = self.timer_popup.as_ref() else { return false; };
+                let Some(target) = popup.native else { return false; };
+                let host = popup.window;
+                if !state.is_mounted_in(host.window_id(), true) || state.host_native != Some(target)
+                    || !native_window_is_valid(target) { return false; }
+                let Ok(visible) = native_window_is_visible(target) else { return false; };
+                let was_hidden = !visible;
+                let shown = set_native_window_visible(target, true).is_ok()
+                    && activate_native_window(target).is_ok()
+                    && current_foreground_identity() == Some(target.identity);
+                let admitted = shown && update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    if !window.is_window_active() || window.has_active_dialog(cx)
+                        || window.window_handle().window_id() != host.window_id()
+                        || !view.is_mounted_in(host.window_id(), true)
+                        || view.rehosting || view.recovery_pending() || view.busy.load(Ordering::Acquire)
+                        || current_foreground_identity() != Some(target.identity)
+                    { return false; }
+                    let Some(index) = super::timer_search::current_occurrence(&view.session, occurrence) else { return false; };
+                    view.select_checked_row(occurrence, index, window, cx);
+                    true
+                }).unwrap_or(false);
+                if !admitted && native_window_is_valid(target)
+                    && self.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && matches!(current_foreground_identity(), Some(id) if id == target.identity || id == native.identity)
+                {
+                    if was_hidden { let _ = set_native_window_visible(target, false); }
+                    if current_foreground_identity() == Some(target.identity) { let _ = activate_native_window(native); }
+                }
+                if admitted { self.ensure_timer_tick(cx); }
+                return admitted;
+            }
+            if state.host.window_id() != window.window_handle().window_id() { return false; }
+            if state.open && (!state.mount.is_current() || state.host_native != Some(native)
+                || !self.floating_workspace.is_mounted(FLOATING_KEY, state.floating_mount_identity()))
+            { return false; }
+            let Some(rows) = session.try_rows() else { return false; };
+            let was_open = state.open;
+            if !with_show_row(&rows, occurrence, |index| {
+                // Reattach a closed form without clearing its draft.
+                if !was_open {
+                    view.update(cx, |view, _| {
+                        view.mount = view.owner.attach();
+                        view.open = true;
+                        view.host_native = Some(native);
+                        view.host_visibility_revision = revision;
+                    });
+                }
+                let mount = view.read(cx).floating_mount_identity();
+                self.floating_workspace.mount(FLOATING_KEY, mount);
+                self.floating_workspace.raise(FLOATING_KEY);
+                view.update(cx, |view, cx| view.select_checked_row(occurrence, index, window, cx));
+            }) { return false; }
+        } else {
+            let Some(index) = super::timer_search::current_occurrence(&session, occurrence) else { return false; };
+            if !self.open_timer_checked(false, window, cx) { return false; }
+            let Some(view) = self.timer_view.clone() else { return false; };
+            view.update(cx, |view, cx| view.select_checked_row(occurrence, index, window, cx));
+        }
+        self.ensure_timer_tick(cx);
+        cx.notify();
+        true
+    }
+
+    fn ensure_timer_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.timer_view.clone() else { return; };
+        if !view.update(cx, |view, _| claim_timer_tick(view.open, &mut view.tick_running)) { return; }
+        let weak = view.downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = weak.update(cx, |view, cx| {
+                    if !view.open {
+                        view.tick_running = false;
+                        return false;
+                    }
+                    if !view.busy.load(Ordering::Acquire) && view.presentation_visible(cx) {
+                        cx.notify();
+                    }
+                    true
+                }).unwrap_or(false);
+                if !keep { break; }
+            }
+        }).detach();
+    }
+
     pub(super) fn start_timer_wake(
         &mut self,
         restore: Arc<Mutex<Option<Result<(), String>>>>,
@@ -1852,43 +1981,7 @@ impl RootWindow {
             self.timer_view = Some(view);
             initial_size = Some(preferred_size);
         }
-        if let Some(view) = &self.timer_view {
-            let start_tick = view.update(cx, |view, _| {
-                if view.tick_running {
-                    false
-                } else {
-                    view.tick_running = true;
-                    true
-                }
-            });
-            if start_tick {
-                let weak = view.downgrade();
-                cx.spawn(async move |_, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_secs(1)).await;
-                        let keep = weak
-                            .update(cx, |view, cx| {
-                                if !view.open {
-                                    view.tick_running = false;
-                                    return false;
-                                }
-                                if view.busy.load(Ordering::Acquire) {
-                                    return true;
-                                }
-                                if view.presentation_visible(cx) {
-                                    cx.notify();
-                                }
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-        }
+        self.ensure_timer_tick(cx);
         if let Some(view) = &self.timer_view {
             let mount = view.read(cx).floating_mount_identity();
             self.floating_workspace.mount(FLOATING_KEY, mount);
@@ -1900,6 +1993,18 @@ impl RootWindow {
         cx.notify();
         true
     }
+}
+
+fn with_show_row(rows: &[TimerRow], occurrence: super::timer_search::Occurrence, show: impl FnOnce(usize)) -> bool {
+    let Some(index) = super::timer_search::occurrence_index(rows, occurrence) else { return false; };
+    show(index);
+    true
+}
+
+fn claim_timer_tick(open: bool, running: &mut bool) -> bool {
+    if !open || *running { return false; }
+    *running = true;
+    true
 }
 
 fn timer_open_admitted(fenced: bool, has_view: bool, busy: bool, rehosting: bool, recovering: bool) -> bool {
@@ -1938,6 +2043,44 @@ mod tests {
     use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn timer_tick_restarts_after_close_without_duplicate_loops() {
+        let mut running = false;
+        assert!(!super::claim_timer_tick(false, &mut running));
+        assert!(super::claim_timer_tick(true, &mut running));
+        assert!(!super::claim_timer_tick(true, &mut running));
+        // The tick loop releases its claim when it observes the closed view.
+        running = false;
+        assert!(super::claim_timer_tick(true, &mut running));
+        assert!(!super::claim_timer_tick(true, &mut running));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejected_show_preserves_draft_and_workspace() {
+        let row = TimerRow { id: 42, generation: 7, label: "Timer".into(),
+            remaining: Duration::from_secs(60), start_ts: 1_900_000_000,
+            kind: TimerKind::Countdown, paused: false };
+        let occurrence = super::super::timer_search::Occurrence::from(&row);
+        let mut draft = String::from("unfinished draft");
+        let mut workspace = vec!["existing"];
+        let mut replacement = row.clone();
+        replacement.generation += 1;
+        for rows in [vec![], vec![replacement], vec![row.clone(), row.clone()]] {
+            assert!(!super::with_show_row(&rows, occurrence, |_| {
+                draft.clear();
+                workspace.push("timer");
+            }));
+            assert_eq!(draft, "unfinished draft");
+            assert_eq!(workspace, ["existing"]);
+        }
+        assert!(super::with_show_row(&[row], occurrence, |index| {
+            assert_eq!(index, 0);
+            workspace.push("timer");
+        }));
+        assert_eq!(draft, "unfinished draft");
+        assert_eq!(workspace, ["existing", "timer"]);
+    }
 
     #[test]
     fn timer_open_declines_busy_rehosting_recovery_and_restart() {

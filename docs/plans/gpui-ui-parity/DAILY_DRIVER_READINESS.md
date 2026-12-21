@@ -1,5 +1,8 @@
 # Daily-Driver Readiness
 
+P0.14 Todo membership and G20 Timer Show have focused automated evidence. Native selection, focus and timing remain pending. [Verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
+
+
 P0.14 Snippets and Clipboard Modify membership and P0.07 Clipboard Modify layout preferences have focused automated evidence. Native clipboard and visual replay remain open. [Verification](VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
 
 [The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.

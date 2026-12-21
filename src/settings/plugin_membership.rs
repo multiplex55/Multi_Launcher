@@ -65,6 +65,7 @@ pub enum PluginMembershipTarget {
     Stateless(StatelessPlugin),
     HotFolder,
     Snippets,
+    Todo,
     ClipboardModify,
     MultiManager,
     MouseGestures,
@@ -80,6 +81,7 @@ impl PluginMembershipTarget {
             Self::Stateless(plugin) => plugin.id(),
             Self::HotFolder => <crate::plugins::hotfolder::HotFolderPlugin as BuiltinIdentity>::ID,
             Self::Snippets => <crate::plugins::snippets::SnippetsPlugin as BuiltinIdentity>::ID,
+            Self::Todo => <crate::plugins::todo::TodoPlugin as BuiltinIdentity>::ID,
             Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
             Self::MouseGestures => <crate::plugins::mouse_gestures::MouseGesturesPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
@@ -89,6 +91,7 @@ impl PluginMembershipTarget {
     pub fn from_id(id: &str) -> Option<Self> {
         if id == Self::HotFolder.id() { Some(Self::HotFolder) }
         else if id == Self::Snippets.id() { Some(Self::Snippets) }
+        else if id == Self::Todo.id() { Some(Self::Todo) }
         else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
         else if id == Self::MouseGestures.id() { Some(Self::MouseGestures) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
@@ -429,6 +432,7 @@ mod tests {
     fn stateful_membership_preserves_settings_and_requires_review() {
         for (plugin, id) in [
             (PluginMembershipTarget::Snippets, "snippets"),
+            (PluginMembershipTarget::Todo, "todo"),
             (PluginMembershipTarget::ClipboardModify, "clipboard_modify"),
             (PluginMembershipTarget::MultiManager, "MultiManager"),
             (PluginMembershipTarget::MouseGestures, "mouse_gestures"),
@@ -449,6 +453,25 @@ mod tests {
             assert!(enabled.snapshot.enabled.unwrap().contains(id));
             assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
         }
+    }
+
+    #[test]
+    fn todo_membership_preserves_unknown_legacy_ids_and_raw_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"enabled_plugins":["todo","Todo","todos","custom"],"plugin_settings":{"todo":{"opaque":123456789012345678901}},"enabled_capabilities":{"todo":["search"]}}"#).unwrap();
+        assert!(PluginMembershipTarget::from_id("Todo").is_none());
+        assert!(PluginMembershipTarget::from_id("todos").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin: PluginMembershipTarget::Todo, enabled: false, reviewed_all_to_explicit: false };
+        let disabled = Settings::save_plugin_membership_checked(&path, &baseline, request, || true).unwrap();
+        assert_eq!(disabled.snapshot.enabled, Some(HashSet::from(["Todo".into(), "todos".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let restored = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert!(restored.snapshot.enabled.unwrap().contains("todo"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("123456789012345678901"));
+        assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get("todo"), Some(&vec!["search".to_owned()]));
     }
 
     fn disable(plugin: StatelessPlugin, reviewed: bool) -> PluginMembershipRequest {

@@ -1,5 +1,8 @@
 # G20 — Radial runtime and Radial Designer
 
+Timer Show now selects the exact live occurrence through guarded workspace admission. Existing drafts are preserved, rejected popup admission rolls back, and reopened workspaces restart their single-flight tick. Focused verification passed 287/287. Native selection, focus and timing remain pending. [Verification](../VALIDATION_LOG.md#todo-membership-and-timer-show)
+
+
 ## Designer Missing query
 
 Designer binds the first stock-ranked unique custom Ready or Uncertain row to checked repair admission. Canonical source and receipt checks precede delivery, and rejected admission preserves visibility rollback. A completed clean scan alone permits empty fallback. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)

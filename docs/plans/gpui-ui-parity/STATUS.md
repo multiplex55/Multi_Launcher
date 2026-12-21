@@ -1,5 +1,10 @@
 # GPUI parity continuation status
 
+## Todo membership and Timer Show
+
+P0.14 Todo membership uses checked owner reservations and transition epochs, preserving shared Notes and Dashboard data. G20 Timer Show selects the exact occurrence, preserves drafts, rolls back rejected popup admission and restarts the single-flight tick. Focused verification passed 287/287. Native selection, focus, timing and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
+
+
 ## Clipboard Modify preferences and plugin membership
 
 P0.14 adds checked Snippets and Clipboard Modify membership. Exact typed IDs, persistence comparison, transition epochs and prompt and effect guards prevent pending changes from reviving stale operations. Busy hidden editors and prompts refuse membership changes. P0.07 adds sparse Clipboard Modify layout preferences and fresh popout sizing. Retained geometry wins, and size preference states preserve stock behavior. Navigation and split values remain stored without runtime consumers in stock.

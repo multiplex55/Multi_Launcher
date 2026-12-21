@@ -51,6 +51,7 @@ pub(super) struct TodoSearchEntry {
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
     id: String,
+    membership: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl std::fmt::Debug for TodoSearchEntry {
@@ -67,6 +68,11 @@ impl PartialEq for TodoSearchEntry {
         Arc::ptr_eq(&self.owner, &other.owner)
             && Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && self.id == other.id
+            && match (&self.membership, &other.membership) {
+                (Some((a, x)), Some((b, y))) => Arc::ptr_eq(a, b) && x == y,
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -77,8 +83,13 @@ impl TodoSearchEntry {
         (self.owner.clone(), self.snapshot.clone(), self.id.clone())
     }
 
+    pub(super) fn bind_membership(&mut self, epoch: &Arc<AtomicU64>, revision: u64) {
+        self.membership = Some((epoch.clone(), revision));
+    }
+
     pub(super) fn is_current(&self, root: &RootWindow) -> bool {
-        root.todo_edit_search_enabled()
+        self.membership.as_ref().is_none_or(|(epoch, revision)| Arc::ptr_eq(epoch, &root.todo_membership_epoch) && epoch.load(Ordering::Acquire) == *revision)
+            && root.todo_edit_search_enabled()
             && Arc::ptr_eq(&self.snapshot, &self.owner.snapshot())
             && root.todo_owner.lock().ok().and_then(|slot| slot.clone())
                 .is_some_and(|current| current.is_ok_and(|current| Arc::ptr_eq(&current, &self.owner)))
@@ -136,7 +147,7 @@ pub(super) fn todo_search_rows_for_snapshot(
     .filter_map(|(index, action)| {
         let id = &snapshot.entries[index].id;
         (!id.trim().is_empty() && id_counts.get(id.as_str()) == Some(&1)).then(|| {
-            (action, TodoSearchEntry { owner: owner.clone(), snapshot: snapshot.clone(), id: id.clone() })
+            (action, TodoSearchEntry { owner: owner.clone(), snapshot: snapshot.clone(), id: id.clone(), membership: None })
         })
     })
     .collect()
@@ -246,6 +257,12 @@ pub(super) struct TodoView {
 }
 
 impl TodoView {
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.open || self.busy || self.rehosting || self.draft.is_some() || self.transfer.is_some()
+            || self.note_handoff.is_some() || self.note_reveal.is_some() || self.note_picker.is_some()
+            || self.priority_drag.is_some() || self.pending_draft_reveal.is_some()
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         owner: Arc<Mutex<Option<Result<Arc<CheckedTodoOwner>, String>>>>,
@@ -1557,6 +1574,21 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn todo_membership_transition_revokes_retained_effects() {
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first = super::todo_membership_guard(epoch.clone(), true);
+        let disabled = super::todo_membership_guard(epoch.clone(), false);
+        assert!(first());
+        assert!(!disabled());
+        epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(!first());
+        let restored = super::todo_membership_guard(epoch, true);
+        assert!(restored());
+        assert!(!first());
+        assert!(!disabled());
+    }
+
+    #[test]
     fn todo_entry_inline_position_uses_visible_unique_identity_after_reorder() {
         let row = |id: &str| TodoEntry {
             id: id.to_owned(),
@@ -1671,10 +1703,23 @@ mod tests {
     }
 }
 
+fn todo_membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let revision = epoch.load(Ordering::Acquire);
+    Arc::new(move || enabled && epoch.load(Ordering::Acquire) == revision)
+}
+
 impl RootWindow {
+    pub(super) fn todo_membership_enabled(&self) -> bool {
+        !self.plugin_membership_uncertain && self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "todo")
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("todo"))
+    }
+
+    pub(super) fn todo_membership_guard(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        todo_membership_guard(self.todo_membership_epoch.clone(), self.todo_membership_enabled())
+    }
+
     pub(super) fn todo_edit_search_enabled(&self) -> bool {
-        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "todo")
-            && super::todo_links::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        self.todo_membership_enabled() && super::todo_links::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
 
     pub(super) fn project_todo_edit_rows(
@@ -1690,7 +1735,12 @@ impl RootWindow {
         };
         self.todo_owner.lock().ok().and_then(|slot| slot.clone())
             .and_then(Result::ok)
-            .map_or_else(Vec::new, |owner| todo_search_rows(owner, filter))
+            .map_or_else(Vec::new, |owner| {
+                let revision = self.todo_membership_epoch.load(Ordering::Acquire);
+                let mut rows = todo_search_rows(owner, filter);
+                for (_, entry) in &mut rows { entry.bind_membership(&self.todo_membership_epoch, revision); }
+                rows
+            })
     }
 
     pub(super) fn start_todo_wake(&mut self, cx: &mut Context<Self>) {
@@ -1856,7 +1906,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.restart_admission.is_fenced()
+        if (handoff.is_none() && !self.todo_membership_enabled()) || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)

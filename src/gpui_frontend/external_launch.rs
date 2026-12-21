@@ -766,7 +766,7 @@ pub(super) enum RunCommand {
     },
     RecycleClean { delivery: super::recycle_clean::Delivery, guard: OmniGuard },
     BrowserSwitch { delivery: super::browser_tabs::Delivery, guard: OmniGuard },
-    Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard },
+    Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, membership: Arc<dyn Fn() -> bool + Send + Sync> },
     CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
     Copy(String),
     WindowSwitch(multi_launcher::window_activation::CheckedWindowSwitch),
@@ -2036,13 +2036,13 @@ fn execute_request(
                 effect,
             )
         }
-        RunCommand::Todo { owner, receipt, scope, revision, guard } => {
+        RunCommand::Todo { owner, receipt, scope, revision, guard, membership } => {
             let command = multi_launcher::commands::parse_action(&request.action).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
             let checked = AtomicBool::new(false);
             let entered = AtomicBool::new(false);
             owner.toggle(receipt, || {
                 todo_effect_current(&checked, &entered,
-                    || scope.load(Ordering::Acquire) == *revision && guard.current(),
+                    || membership() && scope.load(Ordering::Acquire) == *revision && guard.current(),
                     || guard.effect_current())
             }).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
             let invocation = multi_launcher::commands::CommandInvocation { command, original_action: request.action.clone(), query_override: None, source: request.source };
@@ -3351,7 +3351,9 @@ impl RootWindow {
         );
     }
     pub(super) fn start_omni_todo(&mut self, action: Action, owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard }, query, source, None, window, cx);
+        if !self.todo_membership_enabled() { return; }
+        let membership = self.todo_membership_guard();
+        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard, membership }, query, source, None, window, cx);
     }
     pub(super) fn start_calendar_jump(&mut self, action: Action, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         self.start_run(action, RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day }, query, source, None, window, cx);
@@ -3834,7 +3836,8 @@ impl RootWindow {
                     && self.dashboard_tempfile_origin_current(&origin.card, window, cx)
             }
             RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
-            RunCommand::Todo { guard, scope, revision, .. } | RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,
+            RunCommand::Todo { guard, scope, revision, membership, .. } => membership() && guard.current() && scope.load(Ordering::Acquire) == *revision,
+            RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,
             _ => true,
         };
         let local_focus_owned = self.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx);

@@ -750,6 +750,9 @@ impl PluginEditorView {
                 return Err("Plugin membership changed or another action is pending.".to_owned());
             }
             let provider_busy = match plugin {
+                PluginMembershipTarget::Todo => root.todo_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
+                    || root.todo_list_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
+                    || root.todo_popup.is_some() || !root.todo_retiring.is_empty(),
                 PluginMembershipTarget::Snippets => root.snippets_search.pending
                     || root.snippets_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
                     || root.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).pending),
@@ -797,8 +800,23 @@ impl PluginEditorView {
             if plugin.id() == "layout" {
                 root.search_catalog.providers.layout.retire();
             }
+            // Serialize the transition with mutation admission. The slot lock
+            // also prevents replacing the owner while authority is revoked.
+            let todo_slot = root.todo_owner.clone();
+            let todo_slot_guard = if plugin == PluginMembershipTarget::Todo {
+                Some(todo_slot.lock().map_err(|_| "Todo owner is unavailable.".to_owned())?)
+            } else { None };
+            let todo_reservation = match todo_slot_guard.as_ref().and_then(|slot| slot.as_ref()).and_then(|owner| owner.as_ref().ok()) {
+                Some(owner) => Some(owner.reserve_membership_change().ok_or_else(|| "Wait for the current Todo operation to finish.".to_owned())?),
+                None => None,
+            };
+            if plugin == PluginMembershipTarget::Todo {
+                root.todo_membership_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
+            drop(todo_reservation);
+            drop(todo_slot_guard);
             if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
             if plugin == PluginMembershipTarget::MultiManager {
                 root.multi_manager_auto.retire();
@@ -1887,12 +1905,12 @@ mod tests {
     #[test]
     fn pending_stateful_membership_hides_only_its_provider() {
         use multi_launcher::settings::PluginMembershipTarget;
-        let canonical = HashSet::from(["snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "mouse_gestures".to_owned(), "custom".to_owned()]);
-        for plugin in [PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager, PluginMembershipTarget::MouseGestures] {
+        let canonical = HashSet::from(["todo".to_owned(), "snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "mouse_gestures".to_owned(), "custom".to_owned()]);
+        for plugin in [PluginMembershipTarget::Todo, PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager, PluginMembershipTarget::MouseGestures] {
             let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
             assert!(!pending.contains(plugin.id()));
             assert!(pending.contains("custom"));
-            assert_eq!(pending.len(), 4);
+            assert_eq!(pending.len(), canonical.len() - 1);
             assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
         }
     }
@@ -1901,6 +1919,7 @@ mod tests {
     fn stateful_membership_refreshes_the_same_query() {
         let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
         for (plugin, query) in [
+            (multi_launcher::settings::PluginMembershipTarget::Todo, "todo view"),
             (multi_launcher::settings::PluginMembershipTarget::Snippets, "cs"),
             (multi_launcher::settings::PluginMembershipTarget::ClipboardModify, "cm"),
             (multi_launcher::settings::PluginMembershipTarget::MultiManager, "mm"),

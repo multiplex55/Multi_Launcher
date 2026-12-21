@@ -5,7 +5,8 @@ use super::*;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::MutexGuard;
 
 #[derive(Clone, Debug)]
 pub struct CheckedTodoSnapshot {
@@ -215,10 +216,32 @@ pub struct CheckedTodoOwner {
     watcher: Mutex<Option<JsonWatcher>>,
     callback_gate: Mutex<()>,
     operation_gate: Mutex<()>,
+    mutation_admission: Mutex<()>,
+    mutations: AtomicUsize,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+struct MutationGuard<'a>(&'a AtomicUsize);
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
 impl CheckedTodoOwner {
+    fn begin_mutation(&self) -> MutationGuard<'_> {
+        let _admission = self.mutation_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mutations.fetch_add(1, Ordering::AcqRel);
+        MutationGuard(&self.mutations)
+    }
+
+    pub fn mutation_pending(&self) -> bool { self.mutations.load(Ordering::Acquire) != 0 }
+
+    /// Hold admission while revoking provider authority. Existing mutations
+    /// make the transition unavailable. Shared consumers may resume afterward.
+    pub fn reserve_membership_change(&self) -> Option<MutexGuard<'_, ()>> {
+        let admission = self.mutation_admission.try_lock().ok()?;
+        (!self.mutation_pending()).then_some(admission)
+    }
     /// Start off the UI thread. This never invokes the legacy lazy migrator.
     pub fn start(
         root: &crate::platform::app_data::AppDataRoot,
@@ -241,6 +264,8 @@ impl CheckedTodoOwner {
             watcher: Mutex::new(None),
             callback_gate: Mutex::new(()),
             operation_gate: Mutex::new(()),
+            mutation_admission: Mutex::new(()),
+            mutations: AtomicUsize::new(0),
             wake,
         });
         let weak = Arc::downgrade(&owner);
@@ -497,6 +522,7 @@ impl CheckedTodoOwner {
         current: impl Fn() -> bool,
         mutate: impl FnOnce(&mut TodoEntry),
     ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        let _mutation = self.begin_mutation();
         let _operation = self
             .operation_gate
             .lock()
@@ -531,7 +557,7 @@ impl CheckedTodoOwner {
             raw[index] = patch_edit_row(actual, &basis.entry, entry)?;
             let bytes = serde_json::to_vec_pretty(&raw)?;
             crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
-                self.read_source().ok().flatten().as_ref() == Some(&source) && valid()
+                valid() && self.read_source().ok().flatten().as_ref() == Some(&source)
             })?;
             bytes
         };
@@ -575,6 +601,7 @@ impl CheckedTodoOwner {
         priority: u8,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
+        let _mutation = self.begin_mutation();
         let _operation = self.operation_gate.lock()
             .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
         let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
@@ -647,6 +674,7 @@ impl CheckedTodoOwner {
         current: impl Fn() -> bool,
         select: impl FnOnce(&[TodoEntry]) -> anyhow::Result<HashSet<usize>>,
     ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        let _mutation = self.begin_mutation();
         let _operation = self.operation_gate.lock()
             .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
         let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
@@ -731,6 +759,7 @@ impl CheckedTodoOwner {
         receipt: &CheckedTodoReceipt,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        let _mutation = self.begin_mutation();
         let _operation = self
             .operation_gate
             .lock()
@@ -778,7 +807,7 @@ impl CheckedTodoOwner {
         raw[receipt.index] = serde_json::value::RawValue::from_string(updated)?;
         let bytes = serde_json::to_vec_pretty(&raw)?;
         crate::common::atomic_file::save_atomic_if(&self.path, &bytes, || {
-            self.read_source().ok().flatten().as_ref() == Some(&source) && valid()
+            valid() && self.read_source().ok().flatten().as_ref() == Some(&source)
         })?;
         let mut state = self
             .state
@@ -826,6 +855,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn membership_reservation_serializes_mutation_admission() {
+        use std::sync::{Barrier, atomic::AtomicU64};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        std::fs::write(&path, "[]").unwrap();
+        let owner = Arc::new(fixture(path.clone()));
+        let admitted = owner.begin_mutation();
+        assert!(owner.reserve_membership_change().is_none());
+        drop(admitted);
+
+        let reservation = owner.reserve_membership_change().unwrap();
+        assert!(owner.mutation_admission.try_lock().is_err());
+        let epoch = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let worker = {
+            let owner = owner.clone();
+            let epoch = epoch.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                owner.append("Revoked".into(), "", 1, || epoch.load(Ordering::Acquire) == 0)
+            })
+        };
+        barrier.wait();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        drop(reservation);
+        assert!(worker.join().unwrap().is_err());
+        assert!(!owner.mutation_pending());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+        // Shared Notes/Dashboard consumers retain access after the transition.
+        owner.append("Shared".into(), "", 1, || true).unwrap();
+        assert!(!owner.mutation_pending());
+    }
+
+    #[test]
+    fn mutation_admission_is_busy_until_all_guards_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = fixture(dir.path().join(TODO_FILE));
+        assert!(!owner.mutation_pending());
+        let first = owner.begin_mutation();
+        let second = owner.begin_mutation();
+        assert!(owner.mutation_pending());
+        drop(first);
+        assert!(owner.mutation_pending());
+        drop(second);
+        assert!(!owner.mutation_pending());
+        assert!(owner.append("Task".into(), "", 1, || false).is_err());
+        assert!(!owner.mutation_pending());
+    }
+
+    #[test]
     fn checked_todo_durable_snapshot_refuses_unpublished_changes_and_revoked_reads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(TODO_FILE);
@@ -868,6 +948,8 @@ mod tests {
             watcher: Mutex::new(None),
             callback_gate: Mutex::new(()),
             operation_gate: Mutex::new(()),
+            mutation_admission: Mutex::new(()),
+            mutations: AtomicUsize::new(0),
             wake: Arc::new(|| {}),
         }
     }

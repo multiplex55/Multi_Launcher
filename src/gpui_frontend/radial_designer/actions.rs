@@ -598,6 +598,10 @@ enum DesignerTodoTest {
 enum DesignerTimerTest {
     Empty(super::super::timer_search::RadialProjection),
     Dialog,
+    Show {
+        projection: super::super::timer_search::RadialProjection,
+        occurrence: super::super::timer_search::Occurrence,
+    },
     StopwatchEmpty(super::super::stopwatch_search::DesignerProjection),
 }
 
@@ -1341,8 +1345,18 @@ impl RootWindow {
                     Err(error) => { root.launcher_search_error = Some(error); cx.notify(); return; }
                 };
                 if selected.as_ref().is_some_and(|selected| selected.is_show()) {
-                    root.launcher_search_error = Some("Timer row selection is unavailable in the Timer workspace.".into());
-                    cx.notify();
+                    let Some(occurrence) = selected.as_ref().and_then(|row| row.occurrence()) else { return; };
+                    let Some(projection) = projection else { return; };
+                    let command = Command::Query(QueryCommand::Set { query: query.clone(), argument: None });
+                    let reveal = QueryReveal { foreground: native.identity, revision: destination.revision,
+                        designer, host, receipt, configuration, epoch: destination.epoch,
+                        previous_query: destination.previous_query, action: row.action, command, permit,
+                        calculator_fallback: None, file: None, window_test: None,
+                        timer_test: Some(DesignerTimerTest::Show { projection, occurrence }),
+                        todo_test: None, relationship_test: None, missing_test: None, tempfile_test: None };
+                    if root.designer_query_current(&reveal, window, cx) {
+                        root.root_visibility.queue_visible(RootVisibilityRequest::DesignerQuery(reveal));
+                    }
                     return;
                 }
                 let Ok(Command::Timer(command)) = multi_launcher::commands::parse_action(&row.action) else { return; };
@@ -1782,6 +1796,18 @@ impl RootWindow {
                 return Err(Stale("The Timer test binding changed.".into()));
             };
             match test {
+                DesignerTimerTest::Show { projection, occurrence } => {
+                    let (selected, row) = self.freeze_designer_timer_first(query, Some(projection)).map_err(Stale)?;
+                    if !selected.is_some_and(|selected| selected.is_show() && selected.occurrence() == Some(*occurrence))
+                        || row.action != reveal.action
+                        || reveal.command != Command::Query(QueryCommand::Set { query: query.clone(), argument: None })
+                        || !self.show_timer_checked(*occurrence, window, cx)
+                    {
+                        return Err(Stale("The selected Timer changed.".into()));
+                    }
+                    self.claim_search_command_epoch();
+                    return Ok(());
+                }
                 DesignerTimerTest::StopwatchEmpty(projection) => {
                     if !projection.rows().is_empty() || !projection.root_current(self, query)
                         || !self.freeze_designer_stopwatch_first(query, projection)

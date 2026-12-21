@@ -1,5 +1,8 @@
 # Radial Designer
 
+Timer Show has checked exact-occurrence selection and preserves existing drafts. Native selection and focus remain pending. [Verification](../VALIDATION_LOG.md#todo-membership-and-timer-show)
+
+
 ## Missing Items ExecuteFirst
 
 The isolated scan binds the first supported stock-ranked custom row to checked repair admission. A completed clean scan permits empty fallback. Stale delivery preserves visibility rollback. [Verification](../VALIDATION_LOG.md#designer-missing-and-dashboard-volume)

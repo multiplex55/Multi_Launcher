@@ -95,6 +95,8 @@ pub(super) struct TodoListView {
 }
 
 impl TodoListView {
+    pub(super) fn blocks_membership_change(&self) -> bool { self.open || self.pending.is_some() || self.drag.is_some() }
+
     fn new(
         root: WeakEntity<RootWindow>,
         owner: OwnerSlot,
@@ -610,7 +612,7 @@ impl RootWindow {
     }
 
     fn open_todo_list_view_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.restart_admission.is_fenced()
+        if !self.todo_membership_enabled() || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || self
                 .root_window

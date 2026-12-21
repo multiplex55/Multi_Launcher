@@ -50,6 +50,7 @@ pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<S
 
 pub(super) struct Request {
     query: String,
+    membership: Option<(Arc<AtomicU64>, u64)>,
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
 }
@@ -118,7 +119,12 @@ fn destination(row: &Action, todos: &[todo::TodoEntry], notes: &[Note]) -> Optio
 
 impl Request {
     pub(super) fn pinned(query: &str, owner: Arc<CheckedTodoOwner>, snapshot: Arc<CheckedTodoSnapshot>) -> Self {
-        Self { query: query.to_owned(), owner, snapshot }
+        Self { query: query.to_owned(), membership: None, owner, snapshot }
+    }
+
+    pub(super) fn with_membership(mut self, membership: Option<(Arc<AtomicU64>, u64)>) -> Self {
+        self.membership = membership;
+        self
     }
 
     pub(super) fn project(self) -> Option<Projection> {
@@ -145,7 +151,8 @@ impl Request {
 
 impl Source {
     fn current(&self) -> bool {
-        self.version == note::note_version() && self.request.snapshot.actionable
+        self.request.membership.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)
+            && self.version == note::note_version() && self.request.snapshot.actionable
             && Arc::ptr_eq(&self.request.snapshot, &self.request.owner.snapshot())
     }
 
@@ -172,7 +179,7 @@ impl Receipt {
 
     pub(super) fn durable_current(&self, current: impl Fn() -> bool) -> bool {
         let request = &self.source.request;
-        request.owner.durable_snapshot_current(&request.snapshot, current).unwrap_or(false)
+        request.owner.durable_snapshot_current(&request.snapshot, || self.source.current() && current()).unwrap_or(false)
     }
 
     fn current(self: &Arc<Self>, root: &RootWindow, generation: u64, index: usize) -> bool {
@@ -253,7 +260,7 @@ impl RootWindow {
             || self.search_catalog.providers.notes_owner().lock().ok()?.is_none() { return None; }
         let owner = self.todo_owner.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
         let snapshot = owner.snapshot();
-        snapshot.actionable.then(|| Request { query: query.to_owned(), owner, snapshot })
+        snapshot.actionable.then(|| Request { query: query.to_owned(), owner, snapshot, membership: Some((self.todo_membership_epoch.clone(), self.todo_membership_epoch.load(Ordering::Acquire))) })
     }
 
     pub(super) fn install_todo_links(&mut self, projection: Projection) -> bool {
@@ -357,9 +364,16 @@ mod tests {
         let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
         let snapshot = owner.snapshot();
         let project = |query: &str| Request {
-            owner: owner.clone(), snapshot: snapshot.clone(), query: query.into(),
+            owner: owner.clone(), snapshot: snapshot.clone(), query: query.into(), membership: None,
         }.project();
         let query = "todo links id:legacy source";
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guarded = Request::pinned(query, owner.clone(), snapshot.clone())
+            .with_membership(Some((epoch.clone(), 0))).project().unwrap();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!guarded.radial_current());
+        assert!(!guarded.radial_rows()[0].durable_current(|| true));
+        assert!(owner.snapshot().actionable);
         let before = project(query).unwrap();
         let targets: Vec<_> = before.rows.iter().filter(|row|
             matches!(row.destination, Destination::Set(_))).collect();

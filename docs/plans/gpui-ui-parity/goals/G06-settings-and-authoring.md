@@ -1,5 +1,8 @@
 # G06 — Settings, plugins, action authoring, and recovery
 
+Todo membership uses checked persistence and a shared mutation reservation. Transition epochs revoke stale provider effects while preserving shared Notes and Dashboard data. Focused verification passed 287/287. Native acceptance remains pending. [Verification](../VALIDATION_LOG.md#todo-membership-and-timer-show)
+
+
 **Status:** GPUI Settings Menu, bare typed entry and retained Autocomplete passed scoped Windows and Rust verification. Live Actions and Feedback, Search Results and typed navigation to mounted controls have focused evidence. Matched replay, remaining controls, child surfaces and the full round trip remain in implementation. [First native Settings save](../gui/settings-main.md#first-native-settings-save) · [Typed Settings checkpoint](../CHECKPOINTS.md#g06-typed-settings-navigation)
 
 Data & Recovery Storage Health now has an attached GPUI view using the canonical scan service. Paired Windows verified direct and bare Search, missing-to-healthy Refresh and title Close against disposable stores. Diagnostics, Backup, restore/reset admission and folder routes retain their own acceptance criteria. [Paired Storage Health](../evidence/visual/data-health/README.md#paired-windows-read-only-health)
