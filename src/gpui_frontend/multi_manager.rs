@@ -2195,10 +2195,10 @@ impl MultiManagerView {
         };
         let manual = window.is_some();
         let notification_window = window.as_ref().map(|window| window.window_handle());
-        let Some(snapshot) = self.workspace_draft.snapshot().cloned() else {
+        let Some(permit) = self.admission.admit() else {
             return false;
         };
-        let Some(permit) = self.admission.admit() else {
+        let Some(request) = self.workspace_draft.begin_save() else {
             return false;
         };
         self.overlays.clear();
@@ -2224,15 +2224,14 @@ impl MultiManagerView {
         }
         let receipt = self.mount.clone();
         let worker_receipt = receipt.clone();
-        let revision = self.workspace_draft.revision();
+        let revision = request.revision();
         let visibility = self.visibility.clone();
         let native = self.native;
         let host_revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = self.admission.clone();
-        let rows = self.workspace_draft.rows().to_vec();
         let root = self.root.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = store::save_checked_workspaces(&snapshot, &rows, || {
+            let result = request.execute(|| {
                 worker_receipt.is_current()
                     && !admission.is_fenced()
                     && lease.load(Ordering::Acquire)
@@ -2249,6 +2248,7 @@ impl MultiManagerView {
             let outcome = weak.update(cx, |view, cx| {
                 if !attempt_current(&receipt, &view.mount, attempt, view.attempt)
                     || (!member_autosave && view.workspace_draft.revision() != revision)
+                    || !view.workspace_draft.save_current(revision)
                 {
                     return None;
                 }
@@ -2263,7 +2263,7 @@ impl MultiManagerView {
                             .into_values()
                             .filter_map(|binding| binding.rebase_reconnect(&snapshot))
                             .collect();
-                        let unchanged = view.workspace_draft.saved(snapshot, revision);
+                        let unchanged = view.workspace_draft.finish_save(revision, Some(snapshot))?;
                         if unchanged {
                             if let Some(draft) = &mut view.member_edit {
                                 draft.expected_row = view.workspace_draft.rows()[draft.row].clone();
@@ -2276,6 +2276,7 @@ impl MultiManagerView {
                         Ok(())
                     }
                     Err(error) => {
+                        view.workspace_draft.finish_save(revision, None)?;
                         let message = format!("Could not save workspaces: {error:#}");
                         view.message = Some(message.clone());
                         Err(message)

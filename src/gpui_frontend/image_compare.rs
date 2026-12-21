@@ -14,7 +14,7 @@ use multi_launcher::{
 };
 use utility_mount::{MountOwner, MountReceipt};
 mod presentation;
-use presentation::{Frame, Mode, PairKey};
+use presentation::{Camera, Frame, Mode, PairKey};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ImageCompare;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -548,11 +548,21 @@ pub(super) struct CompareView {
     failed: Option<(PairKey, String)>,
     mode: Mode,
     wipe: f32,
+    camera: Camera,
+    zoom_slider: Entity<SliderState>,
+    _zoom_subscription: Subscription,
+    pan: Option<Pan>,
     wipe_slider: Entity<SliderState>,
     _wipe_subscription: Subscription,
     paste_guards: [Option<PasteGuard>; 2],
     notice: Option<String>,
     picking: bool,
+}
+
+struct Pan {
+    key: PairKey,
+    last: Point<Pixels>,
+    _activation: Subscription,
 }
 
 struct PasteGuard {
@@ -584,13 +594,22 @@ impl CompareView {
         root: WeakEntity<RootWindow>,
         mount: MountReceipt,
         session: Arc<ImageCompareSession>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let wipe_slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(50.));
-        let subscription = cx.subscribe(&wipe_slider, |view, _, event: &SliderEvent, cx| {
+        let subscription = cx.subscribe_in(&wipe_slider, window, |view, _, event: &SliderEvent, window, cx| {
+            if !view.current(window, cx) || view.mode != Mode::Wipe { return; }
             if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
                 if value.is_finite() { view.wipe = (value / 100.).clamp(0., 1.); }
+                cx.notify();
+            }
+        });
+        let zoom_slider = cx.new(|_| SliderState::new().min(10.).max(800.).step(1.).default_value(100.));
+        let zoom_subscription = cx.subscribe_in(&zoom_slider, window, |view, _, event: &SliderEvent, window, cx| {
+            if !view.current(window, cx) || view.frame.is_none() { return; }
+            if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
+                view.camera.zoom_to(value / 100.);
                 cx.notify();
             }
         });
@@ -606,11 +625,58 @@ impl CompareView {
             failed: None,
             mode: Mode::Difference,
             wipe: 0.5,
+            camera: Camera::default(),
+            zoom_slider,
+            _zoom_subscription: zoom_subscription,
+            pan: None,
             wipe_slider,
             _wipe_subscription: subscription,
             paste_guards: [None, None],
             notice: None,
             picking: false,
+        }
+    }
+
+    fn frame_current(&self, key: Option<PairKey>) -> bool {
+        key.is_some() && self.frame.as_ref().map(|frame| frame.key) == key
+    }
+
+    fn sync_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = (self.camera.zoom * 100.).round();
+        if self.zoom_slider.read(cx).value().end() != value {
+            self.zoom_slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+    }
+
+    fn start_pan(&mut self, key: PairKey, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.frame_current(Some(key)) { return; }
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() { view.pan = None; cx.notify(); }
+        });
+        self.pan = Some(Pan { key, last: position, _activation: activation });
+        cx.notify();
+    }
+
+    fn update_pan(&mut self, key: Option<PairKey>, position: Point<Pixels>, button: Option<MouseButton>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.pan.is_none() { return; }
+        if !self.frame_current(key) || !self.current(window, cx) || button != Some(MouseButton::Left)
+            || self.pan.as_ref().is_some_and(|pan| Some(pan.key) != key) {
+            self.pan = None;
+            cx.notify();
+            return;
+        }
+        if let Some(pan) = self.pan.as_mut() {
+            self.camera.move_by(((position.x - pan.last.x).as_f32(), (position.y - pan.last.y).as_f32()));
+            pan.last = position;
+            cx.notify();
+        }
+    }
+
+    fn end_pan(&mut self, key: Option<PairKey>, cx: &mut Context<Self>) {
+        if self.pan.as_ref().is_some_and(|pan| Some(pan.key) == key) {
+            self.pan = None;
+            cx.notify();
         }
     }
 
@@ -640,6 +706,7 @@ impl CompareView {
     }
 
     fn release_frame(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.pan = None;
         if let Some(frame) = self.frame.take() {
             frame.retire(window, cx);
         }
@@ -899,6 +966,29 @@ impl Render for CompareView {
                 ))
                 .id("image-compare-inputs"),
             );
+        if let Some(key) = self.frame.as_ref().map(|frame| frame.key) {
+            body = body.child(div().flex().items_center().gap_1()
+                .child(Label::new("Zoom"))
+                .child(Slider::new(&self.zoom_slider).accessibility_label("Image zoom")
+                    .w(px(180.)).h(px(24.)).flex().items_center()
+                    .child(SliderTrack::new(&self.zoom_slider).w_full().h(px(24.)).flex().items_center()
+                        .child(SliderIndicator::new(&self.zoom_slider).relative().w_full().h(px(8.))
+                            .bg(cx.theme().primary).rounded(px(4.))
+                            .child(SliderThumb::new(&self.zoom_slider).absolute()
+                                .left(gpui::relative((self.camera.zoom * 100. - 10.) / 790.))
+                                .top(px(-7.)).ml(px(-8.)).w(px(16.)).h(px(22.))
+                                .rounded(px(4.)).bg(cx.theme().primary)))))
+                .child(Label::new(format!("{:.2}×", self.camera.zoom)))
+                .child(Button::new("image-zoom-reset").label("Fit").small()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.current(window, cx) && view.frame_current(Some(key)) {
+                            view.camera = Camera::default();
+                            view.pan = None;
+                            view.sync_zoom(window, cx);
+                            cx.notify();
+                        }
+                    }))));
+        }
         if self.mode == Mode::Wipe && self.frame.is_some() {
             body = body.child(div().flex().items_center().gap_1()
                 .child(Label::new("A to B wipe"))
@@ -950,7 +1040,9 @@ impl Render for CompareView {
             self.frame.as_ref().map(Arc::downgrade),
             self.mode,
             self.wipe,
+            self.camera,
             cx.weak_entity(),
+            cx,
         ))
     }
 }

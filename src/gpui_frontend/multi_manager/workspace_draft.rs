@@ -6,11 +6,28 @@ pub(super) struct WorkspaceDraft {
     snapshot: Option<CheckedWorkspaceSnapshot>,
     rows: Vec<MmWorkspace>,
     revision: u64,
+    save_in_flight: Option<u64>,
+}
+
+/// Immutable source and rows for an admitted save. The UI may continue editing
+/// while this request is running; completion rebases the current draft.
+pub(super) struct WorkspaceSaveRequest {
+    snapshot: CheckedWorkspaceSnapshot,
+    rows: Vec<MmWorkspace>,
+    revision: u64,
+}
+
+impl WorkspaceSaveRequest {
+    pub(super) fn revision(&self) -> u64 { self.revision }
+
+    pub(super) fn execute(self, current: impl Fn() -> bool) -> anyhow::Result<CheckedWorkspaceSnapshot> {
+        store::save_checked_workspaces(&self.snapshot, &self.rows, current)
+    }
 }
 
 impl WorkspaceDraft {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { path, snapshot: None, rows: Vec::new(), revision: 0 }
+        Self { path, snapshot: None, rows: Vec::new(), revision: 0, save_in_flight: None }
     }
     pub(super) fn path(&self) -> &std::path::Path { &self.path }
     pub(super) fn snapshot(&self) -> Option<&CheckedWorkspaceSnapshot> { self.snapshot.as_ref() }
@@ -22,16 +39,37 @@ impl WorkspaceDraft {
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.workspaces() != self.rows.as_slice())
     }
     pub(super) fn loaded(&mut self, snapshot: CheckedWorkspaceSnapshot) {
+        self.save_in_flight = None;
         self.rows = snapshot.workspaces().to_vec();
         self.snapshot = Some(snapshot);
         self.bump();
     }
     pub(super) fn discard(&mut self) {
+        self.save_in_flight = None;
         discard_draft(&mut self.rows, self.snapshot.as_ref());
         self.bump();
     }
+    pub(super) fn begin_save(&mut self) -> Option<WorkspaceSaveRequest> {
+        if self.save_in_flight.is_some() || !self.dirty() { return None; }
+        let request = WorkspaceSaveRequest {
+            snapshot: self.snapshot.clone()?,
+            rows: self.rows.clone(),
+            revision: self.revision,
+        };
+        self.save_in_flight = Some(request.revision);
+        Some(request)
+    }
+
+    pub(super) fn finish_save(&mut self, revision: u64, snapshot: Option<CheckedWorkspaceSnapshot>) -> Option<bool> {
+        if !self.save_current(revision) { return None; }
+        self.save_in_flight = None;
+        Some(snapshot.is_some_and(|snapshot| self.saved(snapshot, revision)))
+    }
+    pub(super) fn save_current(&self, revision: u64) -> bool {
+        self.save_in_flight == Some(revision)
+    }
     /// Rebase the source after a successful CAS while preserving newer edits.
-    pub(super) fn saved(&mut self, snapshot: CheckedWorkspaceSnapshot, revision: u64) -> bool {
+    fn saved(&mut self, snapshot: CheckedWorkspaceSnapshot, revision: u64) -> bool {
         let unchanged = self.revision == revision;
         if unchanged { self.rows = snapshot.workspaces().to_vec(); }
         self.snapshot = Some(snapshot);
@@ -77,17 +115,38 @@ mod tests {
         draft.loaded(source.clone());
         draft.rows_mut()[0].name = "Saved".into();
         draft.bump();
-        let issued = draft.revision();
-        let saved_rows = draft.rows().to_vec();
+        let request = draft.begin_save().unwrap();
+        let issued = request.revision();
         draft.rows_mut()[0].name = "Newer".into();
         draft.bump();
-        let committed = store::save_checked_workspaces(&source, &saved_rows, || true).unwrap();
-        assert!(!draft.saved(committed.clone(), issued));
+        assert!(draft.begin_save().is_none());
+        let committed = request.execute(|| true).unwrap();
+        assert_eq!(draft.finish_save(issued, Some(committed.clone())), Some(false));
         assert_eq!(draft.rows()[0].name, "Newer");
         assert_eq!(draft.snapshot().unwrap().workspaces(), committed.workspaces());
         assert!(draft.dirty());
-        let revision = draft.revision();
-        assert!(draft.saved(committed, revision));
+        let request = draft.begin_save().unwrap();
+        let revision = request.revision();
+        let saved = request.execute(|| true).unwrap();
+        assert_eq!(draft.finish_save(revision, Some(saved)), Some(true));
+        assert!(!draft.dirty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_request_releases_slot_and_discard_rejects_stale_completion() {
+        let (_dir, source) = fixture();
+        let mut draft = WorkspaceDraft::new(source.path().to_owned());
+        draft.loaded(source.clone());
+        draft.rows_mut()[0].name = "Changed".into();
+        draft.bump();
+        let request = draft.begin_save().unwrap();
+        let revision = request.revision();
+        assert!(request.execute(|| false).is_err());
+        assert_eq!(draft.finish_save(revision, None), Some(false));
+        assert!(draft.dirty());
+        assert!(draft.begin_save().is_some());
+        draft.discard();
+        assert_eq!(draft.finish_save(revision, Some(source)), None);
         assert!(!draft.dirty());
     }
 }

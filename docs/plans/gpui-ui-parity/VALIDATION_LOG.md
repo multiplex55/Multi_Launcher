@@ -6167,3 +6167,13 @@ Run f610c0f4-d1c2-470d-a31d-58b3ae7b572f passed 369/369, 11608 skipped. Build 1m
 WorkspaceDraft owns path, snapshot, rows and revision. Callers use checked load, discard, dirty, wrapping and rebase operations that preserve newer rows. Existing pending, mount, autosave and CAS behavior remains. Hidden retained owner and Virtual Desktop bind/unbind remain pending.
 
 Volume uses exact session identity, immediate slider updates and coalesced latest Set, Mute and readback. One shared lane includes master volume. Revocable mount, native, visibility, provider and modal leases check COM claims. Cancellation rollback has priority, refresh disables stale controls, and quit drains work. Tests use fake effects and temporary data. Native and formal acceptance remain pending.
+
+## Image Comparison camera and workspace save
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(multi_manager) | test(workspace_draft) | test(image_compare)'`
+
+Run 39d928a6-5eff-494e-8179-ab1598260fc2 passed 392/392, 11588 skipped. Build 1m56s, tests 26.267s, exit 0. Log gpui-workspace-image-compare-verification-import-fix.log. E0433 missing Camera import was corrected.
+
+WorkspaceDraft owns one in-flight save slot. Immutable source, rows and revision use the same CAS. Completion rebases newer edits, failure releases the slot, and stale discard/load is rejected. Visible host admission and continuations remain preserved. Retained entity, hidden load, autosave and bind remain pending.
+
+Image Comparison supports zoom 0.1–8, wheel, slider and Fit. Layers share a camera transform and viewport wipe. Capture-phase pan and activation cleanup preserve image pixels without recomputation. Native, visual and formal acceptance remain pending.

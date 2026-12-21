@@ -608,3 +608,7 @@ Timer sound preview and Virtual Desktop launch use checked ownership and receipt
 ## G24 WorkspaceDraft and G23 session volume
 
 WorkspaceDraft consolidates checked draft operations. Hidden retained ownership and Virtual Desktop bind/unbind remain pending. Volume session UI uses checked shared audio ownership. Native and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#workspace-draft-and-session-volume)
+
+## G18/G24 Image Comparison camera and workspace save
+
+Image Comparison adds a shared viewport camera. WorkspaceDraft owns checked save admission and rebase. Retained hidden ownership, loading, autosave and bind remain pending. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#image-comparison-camera-and-workspace-save)
