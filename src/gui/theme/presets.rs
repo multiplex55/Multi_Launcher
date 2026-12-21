@@ -6,7 +6,7 @@
 use crate::settings::{ColorScheme, ThemeColor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PaletteFamily {
+pub enum PaletteFamily {
     Oled,
     Charcoal,
     Midnight,
@@ -15,7 +15,7 @@ pub(crate) enum PaletteFamily {
 }
 
 impl PaletteFamily {
-    pub(crate) const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::Oled,
         Self::Charcoal,
         Self::Midnight,
@@ -23,7 +23,7 @@ impl PaletteFamily {
         Self::Light,
     ];
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Oled => "OLED / True Black",
             Self::Charcoal => "Charcoal / Graphite",
@@ -35,22 +35,22 @@ impl PaletteFamily {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaletteAppearance {
+pub enum PaletteAppearance {
     Dark,
     Light,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CuratedPreset {
-    pub(crate) id: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) family: PaletteFamily,
-    pub(crate) appearance: PaletteAppearance,
+pub struct CuratedPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub family: PaletteFamily,
+    pub appearance: PaletteAppearance,
     recipe: PaletteRecipe,
 }
 
 impl CuratedPreset {
-    pub(crate) fn scheme(self) -> ColorScheme {
+    pub fn scheme(self) -> ColorScheme {
         match self.recipe {
             PaletteRecipe::Legacy(legacy) => legacy.scheme(),
             PaletteRecipe::Generated(recipe) => recipe.scheme(self.appearance),
@@ -281,7 +281,7 @@ macro_rules! generated {
     };
 }
 
-pub(crate) const CURATED_PRESETS: &[CuratedPreset] = &[
+pub const CURATED_PRESETS: &[CuratedPreset] = &[
     generated!(
         "obsidian-lime",
         "Obsidian Lime",
@@ -782,11 +782,11 @@ pub(crate) const CURATED_PRESETS: &[CuratedPreset] = &[
     ),
 ];
 
-pub(crate) fn curated_presets() -> &'static [CuratedPreset] {
+pub fn curated_presets() -> &'static [CuratedPreset] {
     CURATED_PRESETS
 }
 
-pub(crate) fn find_curated_preset(id: &str) -> Option<&'static CuratedPreset> {
+pub fn find_curated_preset(id: &str) -> Option<&'static CuratedPreset> {
     CURATED_PRESETS.iter().find(|preset| preset.id == id)
 }
 

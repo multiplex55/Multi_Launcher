@@ -34,6 +34,31 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Settle a completed Media Search effect using the ordinary launcher policy.
+    pub fn complete_checked_media_search_action(
+        &self,
+        command: super::MediaCommand,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin;
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || super::parse_action(action).ok() != Some(Command::Media(command))
+            || !crate::plugins::media::MediaPlugin.search("media").contains(action)
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Media Search action"));
+        }
+        let invocation = CommandInvocation {
+            command: Command::Media(command),
+            original_action: action.clone(),
+            query_override: None,
+            source,
+        };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
+
     /// Complete an already admitted typed Timer or Alarm creation.
     pub fn complete_checked_timer_start(
         &self,

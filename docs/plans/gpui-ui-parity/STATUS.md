@@ -564,3 +564,7 @@ Programmer Inspector supports checked result inspection and editing. Note Graph 
 ## G13/G06/G24 Shell presets and WezTerm settings
 
 Shell preset editing and WezTerm preferences use checked source and acknowledgement ownership. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#shell-presets-and-wezterm-settings)
+
+## G06/G00/G05 Theme Settings and Media Search
+
+Theme Settings supports checked preview and persistence in the attached section. Media Search supports the four stock actions with checked execution. Cold popout destination handoff remains open. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#theme-settings-and-media-search)

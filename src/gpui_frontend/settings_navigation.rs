@@ -50,6 +50,7 @@ pub(super) enum Target {
     JumpReset,
     LauncherIcon,
     LauncherTitle,
+    Theme,
     FollowMouse,
     StaticPosition,
     StaticX,
@@ -127,6 +128,7 @@ impl Target {
             "mouse_gestures.no_match_behavior" => Self::Gesture(GestureTarget::NoMatchBehavior),
             "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
+            ids::LAUNCHER_THEME_SETTINGS => Self::Theme,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
             ids::HOTKEY_QUIT_ENABLED | ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey,
             ids::HOTKEY_HELP_ENABLED | ids::HOTKEY_HELP_VALUE => Self::HelpHotkey,
@@ -263,7 +265,7 @@ impl Target {
             Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
-            Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
@@ -1039,6 +1041,9 @@ impl NavigationDelivery {
                     };
                     view.update(cx, |view, cx| view.select_stock(shortcut, true, cx) && view.focus_control(window, cx))
                 }),
+                MainSection::LauncherWindow if self.target == Target::Theme => root.settings_theme.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
@@ -1083,6 +1088,24 @@ impl NavigationDelivery {
 }
 
 impl RootWindow {
+    pub(super) fn open_settings_theme_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.settings_editor.shell_receipt() else { return; };
+        if !self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            || self.restart_admission.is_fenced() || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        { return; }
+        let section = MainSection::LauncherWindow;
+        self.settings_editor.reveal_section(section);
+        let revision = self.settings_editor.disclosure_revision();
+        let entry = self.settings_entry_epoch.receipt();
+        let root = cx.weak_entity();
+        window.refresh();
+        window.on_next_frame(move |window, app| {
+            deliver_theme_section(root, entry, revision, 16, window, app);
+        });
+        cx.notify();
+    }
+
     pub(super) fn open_settings_playback_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = Target::PasteSequences;
         let Some(section) = target.main_section() else { return; };
@@ -1101,6 +1124,38 @@ impl RootWindow {
     }
 }
 
+fn deliver_theme_section(
+    root: WeakEntity<RootWindow>,
+    entry: settings_host::EntryReceipt,
+    revision: u64,
+    retries: u8,
+    window: &mut Window,
+    app: &mut App,
+) {
+    if !entry.is_current() || retries == 0 { return; }
+    let retry = root.update(app, |root, cx| {
+        let host = window.window_handle().window_id();
+        if !window.is_window_active() || window.has_active_dialog(cx)
+            || root.restart_admission.is_fenced()
+            || root.settings_editor.disclosure_revision() != revision
+            || !root.settings_editor.section_expanded(MainSection::LauncherWindow)
+            || !root.settings_editor.shell_receipt().is_some_and(|shell| root.settings_shell_host_current(&shell, host, cx))
+        { return false; }
+        if !root.settings_editor.disclosure_rendered(host, revision) { return true; }
+        let Some(view) = root.settings_theme.clone() else { return false; };
+        if !view.update(cx, |view, cx| view.focus_control(window, cx)) { return true; }
+        if let Some(item) = MainSection::LauncherWindow.scroll_item(|section| root.settings_section_present(section)) {
+            root.settings_panel_scroll.scroll_to_top_of_item(item);
+        }
+        window.refresh();
+        cx.notify();
+        false
+    }).unwrap_or(false);
+    if retry {
+        window.on_next_frame(move |window, app| deliver_theme_section(root, entry, revision, retries - 1, window, app));
+    }
+}
+
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     if matches!(target, Target::Gesture(_)) {
         return root.gesture_owner.is_some();
@@ -1108,6 +1163,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     match target.main_section() {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::LauncherWindow) if target == Target::Theme => root.settings_theme.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
@@ -1564,6 +1620,16 @@ mod tests {
             assert_eq!(target, Target::FileSearch(field));
             assert_eq!(target.main_section(), Some(MainSection::FileSearch));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_settings_search_routes_to_launcher_appearance() {
+        let catalog = SettingsCatalog::default();
+        let entry = catalog.search("theme settings").into_iter()
+            .find(|entry| entry.id.as_str() == ids::LAUNCHER_THEME_SETTINGS)
+            .expect("the stock Theme Settings entry is searchable");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::Theme));
+        assert_eq!(Target::Theme.main_section(), Some(MainSection::LauncherWindow));
     }
 
     #[test]

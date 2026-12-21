@@ -48,6 +48,18 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) type RawSettingsObject = BTreeMap<String, Box<serde_json::value::RawValue>>;
 
+#[derive(Debug)]
+pub enum ThemeSaveError {
+    Conflict,
+    Store(String),
+}
+
+impl From<anyhow::Error> for ThemeSaveError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Store(format!("{error:#}"))
+    }
+}
+
 /// Root and optional feature preferences owned by the ordinary launcher close.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LauncherClosePreferences {
@@ -411,6 +423,51 @@ fn plugin_capability_snapshot(settings: &Settings, provider: &str, leaf: PluginC
 static SETTINGS_TRANSACTION: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 impl Settings {
+    /// Replace only the theme, provided it still matches the editor's baseline.
+    pub fn save_theme_checked(
+        path: &str,
+        baseline: &super::ThemeSettings,
+        desired: &super::ThemeSettings,
+    ) -> Result<super::ThemeSettings, ThemeSaveError> {
+        let _transaction = transaction_guard();
+        let bytes = read_exact_bytes(Path::new(path))?;
+        let settings = parse_effective_settings(Path::new(path), &bytes)
+            .map_err(|error| ThemeSaveError::Store(error.to_string()))?;
+        if &settings.theme != baseline {
+            return Err(ThemeSaveError::Conflict);
+        }
+        let mut desired = desired.clone();
+        desired.normalize_typography_scales_for_save();
+        let mut root = if bytes.iter().all(u8::is_ascii_whitespace) {
+            raw_object(raw_value(&settings)?.as_ref())?
+        } else {
+            match serde_json::from_slice::<RawSettingsObject>(&bytes) {
+                Ok(root) => root,
+                Err(_) => raw_object(raw_value(&settings)?.as_ref())?,
+            }
+        };
+        let mut theme = raw_object_with_replacements(root.get("theme").map(Box::as_ref), &desired)?;
+        // Preserve unknown preference fields as well as unknown theme fields.
+        let mut theme_object = raw_object(theme.as_ref())?;
+        let existing_preferences = root.get("theme")
+            .and_then(|raw| raw_object(raw.as_ref()).ok())
+            .and_then(|object| object.get("preferences").cloned());
+        let preferences = raw_object_with_replacements(existing_preferences.as_deref(), &desired.preferences)?;
+        theme_object.insert("preferences".into(), preferences);
+        theme = raw_value(&theme_object)?;
+        root.insert("theme".into(), theme);
+        let candidate = serde_json::to_vec(&root).map_err(anyhow::Error::from)?;
+        let validated = parse_effective_settings(Path::new(path), &candidate)
+            .map_err(|error| ThemeSaveError::Store(error.to_string()))?;
+        save_json_atomic(path, &root).map_err(anyhow::Error::from)?;
+        let saved = read_exact_bytes(Path::new(path))?;
+        let committed = parse_effective_settings(Path::new(path), &saved)
+            .map_err(|error| ThemeSaveError::Store(format!("Could not verify saved theme: {error}")))?;
+        if committed.theme != validated.theme {
+            return Err(ThemeSaveError::Store("The saved theme could not be verified. Reload before continuing.".into()));
+        }
+        Ok(committed.theme)
+    }
     /// Mutate one utility envelope while retaining the raw values owned by
     /// other Settings writers. The candidate is validated before committing.
     pub(super) fn update_utility_envelope<T>(

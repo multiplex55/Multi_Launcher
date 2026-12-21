@@ -956,7 +956,7 @@ fn execute_browser_tab(command: BrowserTabCommand, original: &Action) -> anyhow:
     }
 }
 
-fn execute_media(command: MediaCommand) -> anyhow::Result<()> {
+pub fn execute_media(command: MediaCommand) -> anyhow::Result<()> {
     match command {
         MediaCommand::Play => crate::actions::media::play(),
         MediaCommand::Pause => crate::actions::media::pause(),

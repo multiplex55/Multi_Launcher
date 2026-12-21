@@ -9,9 +9,11 @@ use multi_launcher::{
     settings::{ThemeColor, ThemeMode, ThemeSettings},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct AppAppearance {
     pub resolved: ResolvedTheme,
+    settings: ThemeSettings,
+    system: SystemAppearance,
 }
 
 impl Global for AppAppearance {}
@@ -38,6 +40,26 @@ pub(crate) fn current(cx: &App) -> ResolvedTheme {
     cx.global::<AppAppearance>().resolved
 }
 
+pub(crate) fn current_system(cx: &App) -> SystemAppearance {
+    cx.global::<AppAppearance>().system
+}
+
+pub(crate) fn apply_current_system_appearance(appearance: SystemAppearance, cx: &mut App) {
+    let current = cx.global::<AppAppearance>();
+    let settings = current.settings.clone();
+    if should_observe_system(&settings) {
+        apply_saved_theme(&settings, appearance, cx);
+    } else {
+        let resolved = current.resolved;
+        cx.set_global(AppAppearance { resolved, settings, system: appearance });
+    }
+}
+
+pub(crate) fn apply_theme_to_current_system(settings: &ThemeSettings, cx: &mut App) {
+    let system = cx.global::<AppAppearance>().system;
+    apply_saved_theme(settings, system, cx);
+}
+
 pub(crate) fn apply_saved_theme(
     settings: &ThemeSettings,
     appearance: SystemAppearance,
@@ -50,7 +72,7 @@ pub(crate) fn apply_saved_theme(
     KitTheme::change(kit_mode(resolved.appearance), None, cx);
     KitTheme::sync_scrollbar_appearance(cx);
     KitTheme::update(cx, |theme| apply_theme_values(theme, resolved));
-    cx.set_global(AppAppearance { resolved });
+    cx.set_global(AppAppearance { resolved, settings: settings.clone(), system: appearance });
     resolved
 }
 

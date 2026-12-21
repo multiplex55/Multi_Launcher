@@ -6061,3 +6061,13 @@ Run 84d7ea73-6616-4e4e-8192-cc87296085ea passed 104/104, 11797 skipped. Build 15
 Bare sh opens the exact provider modal for browse, Add, Edit and confirmed Remove. Flags, Unicode originals and unknown fields are preserved. Reviewed rows check prewrite authority under the existing lock, with exact render revision, draft and mutation lease. Pending implicit dismissal is disabled. Local cancel and close retire stale effects. Failed async saves retain drafts and refresh version. Shell execution is unchanged.
 
 WezTerm uses canonical exact navigation and typed sparse settings preserving unrelated JSON. Live preferences update only after exact acknowledgement and session checks. Failure retains draft, with restart, close and host gates. Native, visual and formal acceptance remain pending.
+
+## Theme Settings and Media Search
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(theme_settings) | test(settings_navigation) | test(settings_host) | test(appearance) | test(theme) | test(media_search) | test(media_modal) | test(external_launch) | test(plugins::media)'`
+
+Run 8f1067a6-9440-429c-85a8-6e23f7d815ea passed 180/180, 11731 skipped. Build 13m57s, tests 13.449s, exit 0. Log gpui-theme-settings-media-search-verification-compile-fix.log. E0308 navigation and E0599 unit result corrections preceded the pass. Reviews cleared corrections.
+
+Theme uses the stock provider action and exact attached LauncherWindow settings target. Curated colors, mode, density and typography use owner-bound preview rollback and dynamic system appearance. Checked save, conflict, reload and failure preserve raw data and verify readback, rendered revision, busy state and host input transfer. Existing popup navigation works in source. Cold popout still needs a typed post-rehost destination.
+
+Media Search covers four stock actions with exact provider, source, native and epoch checks. Shared typed execution uses the normal external-launch single-effect gate and history/visibility completion. Modal and membership retirement are covered with a fake executor. Cached arbitrary Media commands remain unexposed. Native, visual and formal acceptance remain pending.

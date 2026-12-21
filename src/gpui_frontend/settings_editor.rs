@@ -823,6 +823,7 @@ impl RootWindow {
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
             calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
             shell: visible.then(|| self.settings_shell.clone()).flatten(),
+            theme: visible.then(|| self.settings_theme.clone()).flatten(),
             virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
             network: visible.then(|| self.settings_network.clone()).flatten(),
             browser_tabs: visible.then(|| self.settings_browser_tabs.clone()).flatten(),
@@ -974,6 +975,7 @@ pub(super) struct SettingsEditorPanel {
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
     pub shell: Option<Entity<settings_shell::ShellSettings>>,
+    pub theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
     pub virtual_desktop: Option<Entity<settings_virtual_network::Section>>,
     pub network: Option<Entity<settings_virtual_network::Section>>,
@@ -1087,7 +1089,12 @@ impl RenderOnce for SettingsEditorPanel {
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
-            projection(settings_search::Projection::Launcher),
+            projection(settings_search::Projection::Launcher).map(|launcher| {
+                div().flex().flex_col().gap_2()
+                    .when_some(self.theme, |panel, theme| panel.child(theme))
+                    .child(launcher)
+                    .into_any_element()
+            }),
             projection(settings_search::Projection::Search),
             self.actions.map(IntoElement::into_any_element),
             self.omni.map(IntoElement::into_any_element),

@@ -7,7 +7,7 @@ use eframe::egui::style::WidgetVisuals;
 use eframe::egui::{self, Plugin, RawInput, Style, Theme, ThemePreference};
 use std::sync::Arc;
 
-pub(crate) mod presets;
+pub mod presets;
 pub(crate) mod widgets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +138,7 @@ pub fn resolve_theme(
     }
 }
 
-pub(crate) fn effective_color_scheme(
+pub fn effective_color_scheme(
     settings: &ThemeSettings,
     system_appearance: SystemAppearance,
 ) -> ColorScheme {

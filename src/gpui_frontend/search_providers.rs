@@ -1093,6 +1093,7 @@ pub(super) struct InstalledLauncherProviders {
     help: multi_launcher::plugins::help::HelpPlugin,
     favorites: super::favorite_search::Provider,
     activity: multi_launcher::plugins::activity::ActivityPlugin,
+    media: multi_launcher::plugins::media::MediaPlugin,
     notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1224,7 +1225,7 @@ impl InstalledLauncherProviders {
             )*};
         }
         stateless!(
-            hash_generator, settings, help, activity, notification_inbox,
+            hash_generator, settings, help, activity, media, notification_inbox,
             json_utility, xml_toolkit, regex_tester, markdown_studio,
             diagram_studio, qr, table_utility, csv, image_crop, color_picker,
             screenshot, pinboard, screen_draw, timer, calendar, todo_view,
@@ -1542,6 +1543,7 @@ impl InstalledLauncherProviders {
             help: multi_launcher::plugins::help::HelpPlugin,
             favorites: super::favorite_search::Provider::new(watch_favorites),
             activity: multi_launcher::plugins::activity::ActivityPlugin,
+            media: multi_launcher::plugins::media::MediaPlugin,
             notification_inbox: multi_launcher::plugins::notification_inbox::NotificationInboxPlugin,
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
@@ -1683,6 +1685,7 @@ impl InstalledLauncherProviders {
             Some(&self.help as &dyn multi_launcher::plugin::Plugin),
             Some(&self.favorites as &dyn multi_launcher::plugin::Plugin),
             Some(&self.activity as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.media as &dyn multi_launcher::plugin::Plugin),
             Some(&self.notification_inbox as &dyn multi_launcher::plugin::Plugin),
             Some(&self.json_utility as &dyn multi_launcher::plugin::Plugin),
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
