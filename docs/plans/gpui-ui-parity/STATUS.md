@@ -421,3 +421,9 @@ G20 adds guarded Designer query reveal and immediate utility first-result testin
 G20 projects exact Windows identities and checks switch and close through native ownership and existing Cancel-first confirmation. Direct dispatch rechecks source, destination, modal and visibility authority after projection. Empty results retain the existing fallback. Existing native fake tests cover scoped behavior without establishing native acceptance.
 
 G23 Todo Focus preserves stock normalized selection and legacy configuration, checked shared Toggle/Open with query overrides, typed sparse Properties and action feedback. Source reviews cleared corrections. Focused Nextest passed 348/348 after two missing test imports were corrected. [Receipt](VALIDATION_LOG.md#designer-windows-and-dashboard-todo-focus). Other G20 routes and native, visual and formal acceptance remain pending. Coordinator acceptance remains pending.
+
+## Designer Temporary Files and Dashboard session volume
+
+G20 checks Temporary Files through isolated projection and exact checked dispatch, preserving Clear confirmation. Strict scans reject uncertain matching entries while legacy scans retain their behavior. Creation, removal and alias changes remain pending.
+
+G23 adds checked per-session level and mute controls using endpoint, session instance and process birth identity. Unavailable rows are isolated, duplicate and expired identities reject writes, and one-shot writes verify readback. Mute-active, slider interaction, native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)

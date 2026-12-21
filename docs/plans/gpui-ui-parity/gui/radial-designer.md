@@ -96,3 +96,7 @@ ExecuteFirst supports Todo edit and exact Todo links using shared Todo projectio
 ## Checked Note relationships
 
 Backlinks and mentions use isolated stock projections. Durable mention validation precedes reveal and rejected delivery restores visibility. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
+
+## Temporary Files
+
+Checked ExecuteFirst binds the exact projected file and preserves Clear confirmation. Strict scanning rejects uncertain matching entries. Creation, removal and alias changes remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)

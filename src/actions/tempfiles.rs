@@ -194,7 +194,7 @@ pub fn list_dashboard_checked_in(
     dir: &Path,
     current: impl Fn() -> bool,
 ) -> anyhow::Result<Vec<ListedDashboardTempFile>> {
-    let rows = scan_checked_in(dir, ListProjection::Dashboard, &current)?;
+    let rows = scan_checked_in(dir, ListProjection::Dashboard, &current, false)?;
     let rows = rows
         .into_iter()
         .map(|mut open| {
@@ -257,6 +257,16 @@ pub(crate) fn dashboard_alias_for(path: &Path) -> Option<String> {
 /// Scan without creating a missing storage directory. The caller owns query
 /// generation and can revoke the scan between entries.
 pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
+    list_checked_with_completeness(dir, query, current, false)
+}
+
+/// A terminal search must distinguish an empty directory from entries that
+/// could not be inspected safely.
+pub fn list_complete_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
+    list_checked_with_completeness(dir, query, current, true)
+}
+
+fn list_checked_with_completeness(dir: &Path, query: &str, current: impl Fn() -> bool, require_complete: bool) -> anyhow::Result<Vec<ListedTempFile>> {
     let projection = if let Some(filter) = crate::plugins::tempfile::remove_filter(query) {
         ListProjection::SearchRemove(filter)
     } else if let Some((file, alias)) = crate::plugins::tempfile::alias_parts(query) {
@@ -264,10 +274,10 @@ pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> a
     } else if let Some(filter) = crate::plugins::tempfile::list_filter(query) {
         ListProjection::SearchList(filter)
     } else { return Ok(Vec::new()); };
-    scan_checked_in(dir, projection, &current)
+    scan_checked_in(dir, projection, &current, require_complete)
 }
 
-fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
+fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() -> bool, require_complete: bool) -> anyhow::Result<Vec<ListedTempFile>> {
     anyhow::ensure!(current(), "Temp file search was superseded");
     let metadata = match std::fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
@@ -288,13 +298,19 @@ fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() ->
     let scan_guard = open_storage_root(dir, false)?;
     anyhow::ensure!(file_identity(&scan_guard) == Some(root_identity), "Temp file storage changed during search");
     let mut rows = Vec::new();
+    macro_rules! uncertain_entry {
+        () => {{
+            anyhow::ensure!(!require_complete, "Could not verify a matching temporary file");
+            continue;
+        }};
+    }
     for entry in std::fs::read_dir(&canonical)? {
         anyhow::ensure!(current(), "Temp file search was superseded");
         anyhow::ensure!(root_matches(dir, root_identity, &canonical), "Temp file storage changed during search");
         let entry = entry?;
         let path = dir.join(entry.file_name());
         if !projection.matches(&path) { continue; }
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue; };
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { uncertain_entry!(); };
         if !metadata.file_type().is_file() || is_reparse(&metadata) { continue; }
         #[cfg(windows)]
         let file = {
@@ -303,27 +319,27 @@ fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() ->
         };
         #[cfg(not(windows))]
         let file = std::fs::File::open(&path);
-        let Ok(file) = file else { continue; };
-        let Ok(opened) = file.metadata() else { continue; };
-        if !opened.is_file() || is_reparse(&opened) { continue; }
+        let Ok(file) = file else { uncertain_entry!(); };
+        let Ok(opened) = file.metadata() else { uncertain_entry!(); };
+        if !opened.is_file() || is_reparse(&opened) { uncertain_entry!(); }
         #[cfg(windows)]
         let resolved_path = match crate::file_operations::final_path_for_handle_verbatim(&file) {
             Ok(path) => path,
-            Err(_) => continue,
+            Err(_) => { uncertain_entry!(); },
         };
         #[cfg(windows)]
-        if resolved_path.parent() != Some(canonical.as_path()) { continue; }
+        if resolved_path.parent() != Some(canonical.as_path()) { uncertain_entry!(); }
         // A file swapped or redirected during enumeration is not a candidate.
-        let Ok(resolved) = std::fs::canonicalize(&path) else { continue; };
+        let Ok(resolved) = std::fs::canonicalize(&path) else { uncertain_entry!(); };
         #[cfg(windows)]
-        if resolved.parent() != Some(canonical.as_path()) { continue; }
+        if resolved.parent() != Some(canonical.as_path()) { uncertain_entry!(); }
         #[cfg(not(windows))]
-        if resolved.parent() != Some(canonical.as_path()) { continue; }
-        let Some(identity) = file_identity(&file) else { continue; };
+        if resolved.parent() != Some(canonical.as_path()) { uncertain_entry!(); }
+        let Some(identity) = file_identity(&file) else { uncertain_entry!(); };
         #[cfg(windows)]
-        if open_published_guard(&path, Some(identity.0)).is_none() { continue; }
+        if open_published_guard(&path, Some(identity.0)).is_none() { uncertain_entry!(); }
         #[cfg(not(windows))]
-        if !same_published_file(&file, &path) { continue; }
+        if !same_published_file(&file, &path) { uncertain_entry!(); }
         let (action, operation) = match &projection {
             ListProjection::SearchList(_) | ListProjection::Dashboard => (crate::plugins::tempfile::list_action(&path), ListedOperation::Open),
             ListProjection::SearchRemove(_) => (crate::plugins::tempfile::remove_action(&path), ListedOperation::Remove),
@@ -683,6 +699,29 @@ pub fn set_alias(path: &str, alias: &str) -> anyhow::Result<()> {
 mod checked_creation_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn complete_scan_distinguishes_clean_empty_from_disappearing_match() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(list_complete_checked_in(root.path(), "tmp list", || true).unwrap().is_empty());
+        let path = root.path().join("matching.txt");
+        std::fs::write(&path, "content").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = list_complete_checked_in(root.path(), "tmp list", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { std::fs::remove_file(&path).unwrap(); }
+            true
+        });
+        assert!(result.is_err());
+        std::fs::write(&path, "content").unwrap();
+        calls.set(0);
+        let legacy = list_checked_in(root.path(), "tmp list", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { std::fs::remove_file(&path).unwrap(); }
+            true
+        });
+        assert!(legacy.unwrap().is_empty());
+    }
 
     #[test]
     fn listed_files_match_stock_unicode_without_creating_missing_directory() {

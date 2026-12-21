@@ -1,6 +1,7 @@
 use sysinfo::System;
 
 pub mod master_volume;
+pub mod session_volume;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PowerPlan {

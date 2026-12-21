@@ -329,6 +329,38 @@ fn publication_allowed(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn freeze_designer_tempfile_first(
+        &self, query: &str, projection: &super::super::tempfile_search::RadialProjection,
+    ) -> Result<(FrozenBinding, LauncherSearchResult, Command), String> {
+        let effective = super::super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        let (selection, row) = self.freeze_radial_projected_first(
+            query, None, None, None, None, None, None, None, Some(projection),
+        )?;
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "tempfile") {
+            return Err("The first result requires its own checked test destination".into());
+        }
+        let command = projection.command(query, &row.action, effective.as_deref(), self.enabled_capabilities.as_ref())
+            .ok_or("Temporary file result changed")?;
+        if !matches!(&command, Command::External(_) | Command::Query(QueryCommand::Set { .. })
+            | Command::Storage(multi_launcher::commands::StorageCommand::TempfileClear
+                | multi_launcher::commands::StorageCommand::TempfileDialog
+                | multi_launcher::commands::StorageCommand::TempfileOpen))
+            || matches!(&command, Command::External(_)) && projection.select(&row.action).is_none()
+            || !matches!(&selection.binding, FrozenBinding::Runtime { selected_action, action_id, .. }
+                if selected_action == &row.action && *action_id == action_ids::RESULT_EXECUTE)
+        { return Err("Temporary file operation requires a different checked destination".into()); }
+        Ok((selection.binding, row, command))
+    }
+
+    pub(in crate::gpui_frontend) fn designer_tempfile_empty(
+        &self, query: &str, projection: &super::super::tempfile_search::RadialProjection,
+    ) -> bool {
+        let effective = super::super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        super::super::tempfile_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+            && projection.completed_empty(query)
+            && terminal_provider_rows(self, query, None, None, None, None, None, None, None, Some(projection))
+                .is_ok_and(|rows| rows.rows.is_empty())
+    }
     pub(in crate::gpui_frontend) fn freeze_designer_missing_first(
         &self, query: &str, projection: &super::super::missing_search::RadialProjection,
     ) -> Result<(FrozenBinding, LauncherSearchResult, usize), String> {

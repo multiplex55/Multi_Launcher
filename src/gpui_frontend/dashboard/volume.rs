@@ -1,7 +1,8 @@
 //! Visible Dashboard audio snapshots and checked master output writes.
 use super::*;
 use multi_launcher::actions::system::master_volume::{self, MasterSnapshot};
-use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode, read_process_volumes, ProcessVolumeObservation};
+use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode};
+use multi_launcher::actions::system::session_volume::{self, SessionSnapshot, SessionAction, SessionScan};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -17,7 +18,7 @@ struct Card {
     busy: bool,
     config: VolumeConfig,
     master: Option<MasterSnapshot>,
-    processes: Result<Vec<ProcessVolumeObservation>, String>,
+    processes: Result<SessionScan, String>,
     error: Option<String>,
     guard: Option<Subscription>,
 }
@@ -58,14 +59,18 @@ impl State {
     }
 }
 
-fn process_labels(processes: &Result<Vec<ProcessVolumeObservation>, String>) -> Vec<String> {
+fn mute_label(muted: Option<bool>) -> &'static str {
+    match muted { Some(true) => " · muted", Some(false) => "", None => " · mute unavailable" }
+}
+
+fn process_labels(processes: &Result<SessionScan, String>) -> Vec<String> {
     match processes {
         Err(error) => vec![format!("Audio sessions unavailable: {error}")],
-        Ok(rows) if rows.is_empty() => vec!["No audio sessions found.".into()],
-        Ok(rows) => rows.iter().map(|process| {
-            let mute = match process.muted { Some(true) => " · muted", Some(false) => "", None => " · mute unavailable" };
-            format!("{} (PID {}) · {}%{}", process.name, process.pid, process.value, mute)
-        }).collect(),
+        Ok(scan) if scan.rows.is_empty() && scan.unavailable == 0 => vec!["No audio sessions found.".into()],
+        Ok(scan) => scan.rows.iter().map(|process| {
+            let mute = mute_label(process.muted);
+            format!("{} (PID {}) · {}%{}", process.name, process.pid(), process.value, mute)
+        }).chain((scan.unavailable > 0).then(|| format!("{} audio sessions unavailable", scan.unavailable))).collect(),
     }
 }
 
@@ -98,8 +103,8 @@ impl RootWindow {
             let generation = snapshot.generation;
             let task = cx.background_executor().spawn(async move {
                 let master = master_volume::read_default();
-                let mut processes = read_process_volumes();
-                if let Ok(rows) = &mut processes { rows.sort_by(|a,b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid))); }
+                let mut processes = session_volume::read_default();
+                if let Ok(scan) = &mut processes { scan.rows.sort_by(|a,b| a.name.cmp(&b.name).then(a.pid().cmp(&b.pid()))); }
                 (master, processes)
             });
             cx.spawn(async move |root, cx| {
@@ -155,6 +160,19 @@ impl RootWindow {
         }
         tile = tile.child(Label::new("Audio sessions"));
         for label in process_labels(&card.processes) { tile = tile.child(Label::new(label)); }
+        if let Ok(rows) = &card.processes {
+            for (index, row) in rows.rows.iter().enumerate() {
+                let mut controls = div().flex().flex_row().gap_1().child(Label::new(format!("{} (PID {})", row.name, row.pid())));
+                let actions = [("−5", SessionAction::Level(row.value.saturating_sub(5))), ("−1", SessionAction::Level(row.value.saturating_sub(1))), ("+1", SessionAction::Level(row.value.saturating_add(1).min(100))), ("+5", SessionAction::Level(row.value.saturating_add(5).min(100)))];
+                for (label, action) in actions.into_iter().chain(row.muted.map(|muted| (if muted { "Unmute" } else { "Mute" }, SessionAction::Mute(!muted)))) {
+                    let id = id.clone();
+                    let basis = row.clone();
+                    controls = controls.child(Button::new(SharedString::from(format!("{widget_id}-session-{index}-{label}"))).small().label(label).disabled(card.busy || matches!(action, SessionAction::Level(value) if value == row.value))
+                        .on_click(cx.listener(move |root, _, window, cx| root.set_dashboard_session(&id, generation, epoch, revision, &basis, action, window, cx))));
+                }
+                tile = tile.child(controls);
+            }
+        }
         tile.into_any_element()
     }
 
@@ -207,21 +225,74 @@ impl RootWindow {
             });
         }).detach();
     }
+
+    fn set_dashboard_session(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, basis: &SessionSnapshot, action: SessionAction, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || !self.dashboard_volume_enabled() || !self.dashboard_action_current(generation, id, epoch, revision, window, cx) { return; }
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
+        if card.busy || !card.processes.as_ref().is_ok_and(|rows| rows.rows.iter().filter(|row| *row == basis).count() == 1) { return; }
+        let Ok(request) = basis.request(action) else { return; };
+        card.busy = true;
+        let lease = card.lease.clone();
+        let operation = Arc::new(AtomicBool::new(true));
+        let blur = operation.clone();
+        let inactive = operation.clone();
+        card.guard = Some(Subscription::join(cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release)),
+            cx.observe_window_activation(window, move |_, window, _| { if !window.is_window_active() { inactive.store(false, Ordering::Release); } })));
+        let source = self.dashboard_source.clone();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let command_epoch = self.search_command_epoch_signal.clone();
+        let expected_epoch = command_epoch.load(Ordering::Acquire);
+        let target = id.clone();
+        let completed = target.clone();
+        let completed_lease = lease.clone();
+        let selected_basis = basis.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            session_volume::set_checked(&request, || operation.swap(false, Ordering::AcqRel)
+                && lease.load(Ordering::Acquire) && !admission.is_fenced()
+                && command_epoch.load(Ordering::Acquire) == expected_epoch
+                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity)
+                && source.claim(|snapshot| current_slot(snapshot, generation, &target)))
+        });
+        cx.spawn(async move |root, cx| {
+            let outcome = task.await;
+            let _ = root.update(cx, |root, cx| {
+                let Some(card) = root.dashboard_ui.volume.slots.get_mut(&completed) else { return; };
+                if !Arc::ptr_eq(&card.lease, &completed_lease) { return; }
+                card.guard = None;
+                card.busy = false;
+                match outcome {
+                    Ok(observed) => { if let Ok(rows) = &mut card.processes { if let Some(row) = rows.rows.iter_mut().find(|row| **row == selected_basis) { *row = observed; } } card.error = None; }
+                    Err(error) => { card.processes = Err(error.clone()); card.error = Some(error); card.pending = true; }
+                }
+                root.dashboard_tick(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{wait, process_labels};
-    use multi_launcher::dashboard::widgets::ProcessVolumeObservation;
+    use super::{wait, process_labels, mute_label, SessionScan};
+
     use multi_launcher::dashboard::widgets::{VolumeConfig, RefreshMode};
     use std::time::{Duration, Instant};
 
     #[test]
     fn process_read_error_empty_and_unknown_mute_remain_distinct() {
         assert_eq!(process_labels(&Err("failed".into())), vec!["Audio sessions unavailable: failed"]);
-        assert_eq!(process_labels(&Ok(vec![])), vec!["No audio sessions found."]);
-        let row = ProcessVolumeObservation { pid: 4, name: "app".into(), value: 29, muted: None };
-        assert!(process_labels(&Ok(vec![row]))[0].contains("mute unavailable"));
+        assert_eq!(process_labels(&Ok(SessionScan::default())), vec!["No audio sessions found."]);
+        assert_eq!(process_labels(&Ok(SessionScan { rows: vec![], unavailable: 2 })), vec!["2 audio sessions unavailable"]);
+        assert_eq!(mute_label(None), " · mute unavailable");
+        assert_eq!(mute_label(Some(false)), "");
+
     }
 
     #[test]

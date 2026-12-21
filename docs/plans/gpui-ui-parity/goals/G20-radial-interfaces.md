@@ -218,3 +218,7 @@ Terminal Pause/Resume retains exact occurrence authority. TimerBare opens the ex
 ## Designer Note relationship commands
 
 ExecuteFirst supports Note backlinks and mentions through isolated stock projections. Exact source and selected action are revalidated. Durable mention validation precedes reveal, and rejected checked dispatch restores prior visibility. Query-only mention destinations retain their checked launcher admission. Other commands and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
+
+## Designer Temporary Files
+
+ExecuteFirst uses isolated strict scanning, exact ranked binding and checked dispatch. Clear retains the existing confirmation. Uncertain matching entries cannot establish an empty result. Creation, removal and alias changes remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)

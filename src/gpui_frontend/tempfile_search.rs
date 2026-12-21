@@ -91,24 +91,37 @@ pub(super) struct RadialProjection {
     query: String,
     rows: Vec<ListedTempFile>,
     immediate: Vec<Action>,
+    complete: bool,
 }
 impl RadialProjection {
     pub(super) fn project(query: &str, current: impl Fn() -> bool) -> Result<Self, String> {
         Self::project_in(&multi_launcher::plugins::tempfile::storage_dir(), query, current)
     }
+    pub(super) fn project_complete(query: &str, current: impl Fn() -> bool) -> Result<Self, String> {
+        Self::project_with_completeness(&multi_launcher::plugins::tempfile::storage_dir(), query, current, true)
+    }
     fn project_in(dir: &std::path::Path, query: &str, current: impl Fn() -> bool) -> Result<Self, String> {
+        Self::project_with_completeness(dir, query, current, false)
+    }
+    fn project_with_completeness(dir: &std::path::Path, query: &str, current: impl Fn() -> bool, complete: bool) -> Result<Self, String> {
         let (effective, _) = multi_launcher::common::query::split_action_filters(query);
-        let rows = if supported_query(query) { multi_launcher::actions::tempfiles::list_checked_in(
-            dir, &effective, &current,
-        ).map_err(|error| error.to_string())? } else { Vec::new() };
+        let rows = if supported_query(query) {
+            let result = if complete {
+                multi_launcher::actions::tempfiles::list_complete_checked_in(dir, &effective, &current)
+            } else {
+                multi_launcher::actions::tempfiles::list_checked_in(dir, &effective, &current)
+            };
+            result.map_err(|error| error.to_string())?
+        } else { Vec::new() };
         if !current() { return Err("Temporary files request retired".into()); }
-        Ok(Self { query: query.to_owned(), rows, immediate: search_providers::tempfile_rows(&effective, None, None) })
+        Ok(Self { query: query.to_owned(), rows, immediate: search_providers::tempfile_rows(&effective, None, None), complete })
     }
     pub(super) fn rows(&self) -> Vec<Action> {
         self.rows.iter().map(|row| row.action.clone()).chain(self.immediate.iter().cloned()).collect()
     }
     pub(super) fn command(&self, query: &str, action: &Action, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<Command> {
-        if self.query != query || !enabled(plugins, caps) { return None; }
+        if self.query != query || !enabled(plugins, caps)
+            || self.rows().iter().filter(|row| *row == action).count() != 1 { return None; }
         let command = parse_action(action).ok()?;
         let immediate = self.immediate.contains(action) && search_providers::tempfile_rows(query, plugins, caps).contains(action);
         let valid = match &command {
@@ -123,7 +136,13 @@ impl RadialProjection {
         valid.then_some(command)
     }
     pub(super) fn select(&self, action: &Action) -> Option<ListedTempFile> {
-        self.rows.iter().find(|row| row.action == *action).cloned()
+        let mut matches = self.rows.iter().filter(|row| row.action == *action);
+        let row = matches.next()?;
+        matches.next().is_none().then(|| row.clone())
+    }
+
+    pub(super) fn completed_empty(&self, query: &str) -> bool {
+        self.complete && self.query == query && self.rows.is_empty() && self.immediate.is_empty()
     }
 }
 /// Execute through the same checked storage effects and command completions as Search.
@@ -293,6 +312,19 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn designer_tempfile_empty_and_duplicate_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut projection = super::RadialProjection::project_in(directory.path(), "tmp", || true).unwrap();
+        let stock = projection.rows()[0].clone();
+        assert!(!projection.completed_empty("tmp"));
+        projection.immediate.push(stock.clone());
+        assert!(projection.command("tmp", &stock, None, None).is_none());
+        let empty = super::RadialProjection { query: "tmp list".into(), rows: Vec::new(), immediate: Vec::new(), complete: true };
+        assert!(empty.completed_empty("tmp list"));
+        assert!(!empty.completed_empty("tmp"));
+        assert!(super::RadialProjection::project_in(directory.path(), "tmp list", || false).is_err());
+    }
     #[::core::prelude::v1::test]
     fn radial_command_admission_rejects_nonstock_stale_and_disabled_rows() {
         let directory = tempfile::tempdir().unwrap();

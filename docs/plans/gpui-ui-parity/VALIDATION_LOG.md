@@ -5784,3 +5784,13 @@ cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin m
 Run 8e5a8da7-883f-446f-8a98-1214e0884f86 passed 290/290 across three binaries, with 11,394 skipped. Build 11m42s, tests 19.601s, VERIFY_EXIT=0. Log gpui-radial-note-relationships-dashboard-gesture-health-verification-retry.log. Initial compilation exited 101 due to a shadowed test attribute macro, corrected by explicit imports.
 
 Independent reviews cleared durable validation before reveal and synchronous rejection rollback, and embedded Add name normalization and mount, native, visibility and snapshot checks. Existing and remembered popout Add remain pending. Native, visual and formal acceptance remain pending.
+
+## Designer Temporary Files and Dashboard session volume
+
+```text
+cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(radial_designer) | test(radial_runtime) | test(radial::authoring) | test(radial_saved_actions) | test(tempfile_search) | test(tempfiles) | test(session_volume) | test(dashboard::volume) | test(master_volume) | test(volume_data)'
+```
+
+Run 3a0cca73-72b5-405d-8b31-13bc240ff8a7 passed 259/259 across three binaries, with 11,436 skipped. Build 16m55s, tests 16.954s, VERIFY_EXIT=0. Log gpui-radial-tempfiles-dashboard-session-volume-verification-retry.log. Initial compilation exited 101 with E0618 from a shadowed local scan binding, corrected before retry after the earlier build drained.
+
+Source review cleared strict matching-entry uncertainty, checked Clear confirmation and session duplicate, expired and unavailable handling. Native, visual and formal acceptance remain pending.

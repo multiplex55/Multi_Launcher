@@ -14,3 +14,7 @@ G23 owns `dashboard-widget-volume`. The `VolumeWidget::settings_ui` callback own
 Use a synthetic volume snapshot and fake dispatch. Select `migrated_volume_power_and_todo_cases_use_owned_commands`, `search_mute_active` and `search_pid_level`.
 
 Native and GPUI remain pending.
+
+## Session controls
+
+Level and mute controls bind endpoint, session instance and process birth. Unavailable rows are isolated, duplicate and expired identities reject writes, and one-shot writes verify readback. Mute-active, sliders and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)

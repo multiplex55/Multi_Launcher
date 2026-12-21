@@ -119,3 +119,7 @@ Notes Tags preserves stock case-sensitive tag occurrences and ranking. Typed spa
 ## Gesture Health
 
 The dashboard uses shared gesture statistics and bounded visible refresh. Fixed editor destinations use checked admission. Embedded Add collects a cancellable name and checks current mount, native window, visibility and successful snapshot before mutation. Existing and remembered popout Add remain pending, along with native, visual and formal acceptance. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
+
+## Dashboard session volume
+
+Checked session level and mute controls bind endpoint, session instance and process birth. Duplicate and expired identities reject writes. Unavailable sessions are isolated, and writes use single-use admission and readback. Mute-active, sliders and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
