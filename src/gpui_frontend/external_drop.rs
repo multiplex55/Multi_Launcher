@@ -9,6 +9,7 @@ struct QueuedAlias { entry: FolderEntry, native: NativeWindow, revision: u64, fo
 pub(super) struct State { serial: u64, pending: bool, pointer_down: bool, lease: Option<Arc<AtomicBool>>, alias: Option<QueuedAlias> }
 impl State {
     pub(super) fn busy(&self) -> bool { self.pending }
+    pub(super) fn blocks_folder_membership_change(&self) -> bool { self.pending || self.alias.is_some() }
     pub(super) fn pointer_down(&mut self) { self.pointer_down = true; self.revoke_inflight(); }
     pub(super) fn pointer_up(&mut self) { self.pointer_down = false; }
     pub(super) fn revoke_inflight(&mut self) {
@@ -103,7 +104,8 @@ impl RootWindow {
     }
 
     pub(super) fn receive_external_drop(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.external_drop.busy() || !self.app_editor.external_drop_safe() { return; }
+        if paths.is_empty() || self.external_drop.busy() || !self.app_editor.external_drop_safe()
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::Folders) { return; }
         let Some(native) = self.native_window else { return; };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let origin = window.focused(cx); let issued_draft = self.app_editor.drop_draft_id();

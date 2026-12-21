@@ -62,6 +62,24 @@ pub struct WindowNativeIdentity {
     pub tid: u32,
 }
 
+/// The process creation FILETIME distinguishes reused process and window IDs.
+#[cfg(windows)]
+pub fn process_creation_filetime(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return None; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let result = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok()?;
+    let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (birth != 0 && exited.dwHighDateTime == 0 && exited.dwLowDateTime == 0).then_some(birth)
+}
+
+#[cfg(not(windows))]
+pub fn process_creation_filetime(_: u32) -> Option<u64> { None }
+
 /// Enriched identity captured for a stock Switch row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSwitchIdentity {

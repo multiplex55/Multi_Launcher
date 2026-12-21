@@ -53,6 +53,7 @@ pub struct BookmarkEntry {
 }
 
 pub struct BookmarksPlugin {
+    path: String,
     matcher: SkimMatcherV2,
     data: Arc<Mutex<Vec<BookmarkEntry>>>,
     cache: Arc<Mutex<LruCache<String, Vec<Action>>>>,
@@ -133,11 +134,17 @@ impl BookmarksPlugin {
         })
         .ok();
         Self {
+            path: path.clone(),
             matcher: SkimMatcherV2::default(),
             data,
             cache,
             watcher,
         }
+    }
+
+    /// Refresh the shared last-good snapshot without replacing its watcher.
+    pub fn refresh_from_persisted(&self) -> anyhow::Result<bool> {
+        reload_bookmark_snapshot(&self.path, &self.data, &self.cache)
     }
 
     fn search_internal(&self, trimmed: &str) -> Vec<Action> {
@@ -736,6 +743,7 @@ mod tests {
             Some("Old"),
         )]));
         let plugin = BookmarksPlugin {
+            path: String::new(),
             matcher: SkimMatcherV2::default(),
             data: Arc::clone(&data),
             cache: Arc::new(Mutex::new(LruCache::new(4))),
@@ -765,6 +773,7 @@ mod tests {
             bookmark("https://plain.example", None),
         ];
         let plugin = BookmarksPlugin {
+            path: String::new(),
             matcher: SkimMatcherV2::default(),
             data: Arc::new(Mutex::new(entries.clone())),
             cache: Arc::new(Mutex::new(LruCache::new(4))),
@@ -815,6 +824,7 @@ mod tests {
         })
         .join();
         let plugin = BookmarksPlugin {
+            path: String::new(),
             matcher: SkimMatcherV2::default(),
             data,
             cache: Arc::new(Mutex::new(LruCache::new(4))),

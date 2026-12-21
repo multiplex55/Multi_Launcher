@@ -351,6 +351,7 @@ pub struct RadialController {
     deferred_resolution: Option<PendingDeferredSelection>,
     deferred_bridge: Option<DeferredResolutionBridge>,
     last_external: Option<WindowIdentity>,
+    observed_external: Option<(WindowIdentity, crate::window_catalog::WindowNativeIdentity, u64)>,
     deadline_scheduler: Option<HandoffDeadlineScheduler>,
     deadline_wake: Option<mpsc::Sender<()>>,
     queued_item_activation: Option<QueuedItemActivation>,
@@ -451,6 +452,7 @@ impl RadialController {
             deferred_resolution: None,
             deferred_bridge: None,
             last_external: None,
+            observed_external: None,
             deadline_scheduler: None,
             deadline_wake: None,
             queued_item_activation: None,
@@ -632,15 +634,29 @@ impl RadialController {
     }
 
     fn capture_context(&mut self, token: u64) -> InvocationContext {
+        let observed = super::context::capture_current_strict(token, self.last_external.clone());
         let context = InvocationContext::capture_current(
             token,
             self.last_external.clone(),
             std::process::id(),
         );
+        if let Some(foreground) = observed.foreground {
+            if let Some(native) = crate::window_catalog::native_window_identity(foreground.hwnd)
+                .filter(|native| native.pid == foreground.pid) {
+                if let Some(birth) = crate::window_catalog::process_creation_filetime(native.pid)
+                    .filter(|_| crate::window_catalog::native_window_identity(native.hwnd) == Some(native)) {
+                    self.observed_external = Some((foreground, native, birth));
+                }
+            }
+        }
         if let Some(foreground) = context.foreground.clone() {
             self.last_external = Some(foreground);
         }
         context
+    }
+
+    pub fn observed_external(&self) -> Option<(WindowIdentity, crate::window_catalog::WindowNativeIdentity, u64)> {
+        self.observed_external.clone()
     }
     pub fn disable(&mut self) {
         self.stop_for_lifecycle(CloseReason::FeatureDisabled);

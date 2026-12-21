@@ -131,6 +131,10 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn designer_last_external(&self) -> Option<(multi_launcher::radial::context::WindowIdentity, multi_launcher::window_catalog::WindowNativeIdentity, u64)> {
+        self.controller.observed_external()
+    }
+
     pub(super) fn start(
         owner: &invocation::Owner,
         settings: &Settings,

@@ -694,7 +694,7 @@ impl<'a> RadialBindingResolver<'a> {
     }
 }
 
-fn selected_window<'a>(
+pub fn selected_window<'a>(
     invocation: &'a InvocationContext,
     selector: &TargetSelector,
 ) -> Option<&'a WindowIdentity> {

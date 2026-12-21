@@ -105,3 +105,5 @@ Backlinks and mentions use isolated stock projections. Durable mention validatio
 Checked ExecuteFirst binds the exact projected file and preserves Clear confirmation. Strict scanning rejects uncertain matching entries. Creation, removal and alias changes remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
 
 Designer Timer cancel/remove and Stopwatch operations now use checked occurrence authority. Timer list/show exact row selection remains unsupported. Native acceptance is pending. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)
+
+Contextual Designer Test captures pre-open foreground and pointer, including the actual prior radial LastExternal target. Unavailable targets and cursor failures reject admission. Checked switch and close bind native identity including process birth, explicit exact-target confirmation and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)

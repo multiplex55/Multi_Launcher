@@ -229,3 +229,7 @@ ExecuteFirst uses isolated strict scanning, exact ranked binding and checked dis
 P0.18 direct gesture Execute supports checked shortcut, HTTP(S), document and folder targets. Focused verification passed. Physical gesture replay remains pending.
 
 Designer Timer cancel/remove checks occurrence kind, generation and paused state under lock. Stopwatch uses isolated stock rows and guarded operations. Timer list/show exact row selection remains unsupported. [Verification](../VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)
+
+## Contextual Test
+
+Contextual Test captures the foreground and pointer before opening, including the actual prior radial LastExternal target. Missing targets and cursor failures reject admission. Checked switch and close use native identity including process birth, exact-target confirmation and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)

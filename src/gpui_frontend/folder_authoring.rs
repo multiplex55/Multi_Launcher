@@ -80,7 +80,7 @@ impl RootWindow {
     }
     pub(super) fn folder_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.folder_presentation_current(receipt, window, cx)
-            && receipt.search.as_ref().is_none_or(|search| match &search.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&search.query, &search.action, multi_launcher::plugins::omni_search::OmniSource::Folder, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => self.search_catalog.providers.folder_row_is_current(&search.query, &search.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) })
+            && receipt.search.as_ref().is_none_or(|search| match &search.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&search.query, &search.action, multi_launcher::plugins::omni_search::OmniSource::Folder, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.folder_row_is_current(&search.query, &search.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) })
     }
     fn folder_presentation_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.folder_authoring.pending && self.folder_authoring.serial == receipt.serial

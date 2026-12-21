@@ -9,6 +9,94 @@ use multi_launcher::universal_actions::{
     ActionTarget, ResolvedActionTarget, PersistedUniversalActionRef, UniversalActionRegistry,
 };
 
+/// Targets observed before opening the Designer, with native identities pinned at capture.
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct ContextualTestTargets {
+    invocation: multi_launcher::radial::context::InvocationContext,
+    native: [Option<PinnedContextualTarget>; 3],
+}
+
+#[derive(Clone)]
+struct PinnedContextualTarget {
+    window: multi_launcher::window_catalog::WindowSwitchIdentity,
+    process_birth: u64,
+}
+
+impl ContextualTestTargets {
+    pub(in crate::gpui_frontend) fn capture(last: Option<(multi_launcher::radial::context::WindowIdentity, multi_launcher::window_catalog::WindowNativeIdentity, u64)>) -> Self {
+        use multi_launcher::radial::context::capture_current_strict;
+        use multi_launcher::window_catalog::current_switch_window;
+        let last_birth = last.as_ref().map(|(_, _, birth)| *birth);
+        let last = last.and_then(|(window, native, birth)| current_switch_window(native.hwnd)
+            .filter(|(_, identity)| identity.native == native && native.pid == window.pid
+                && native.hwnd == window.hwnd && native.pid != std::process::id()
+                && multi_launcher::window_catalog::process_creation_filetime(native.pid) == Some(birth)
+                && identity.descriptor.executable == window.process_name
+                && identity.descriptor.process_path == window.process_path
+                && identity.descriptor.class_name == window.class_name).map(|_| window));
+        let invocation = capture_current_strict(0, last);
+        let capture = |selector| {
+            let window = multi_launcher::radial::bindings::selected_window(&invocation, &selector)?;
+            let (_, identity) = current_switch_window(window.hwnd)?;
+            let descriptor = &identity.descriptor;
+            let birth = multi_launcher::window_catalog::process_creation_filetime(identity.native.pid)?;
+            if matches!(selector, TargetSelector::LastExternal) && Some(birth) != last_birth { return None; }
+            (identity.native.pid != std::process::id() && identity.native.pid == window.pid
+                && multi_launcher::window_catalog::native_window_identity(window.hwnd) == Some(identity.native)
+                && descriptor.executable == window.process_name && descriptor.process_path == window.process_path
+                && descriptor.class_name == window.class_name).then_some(PinnedContextualTarget { window: identity, process_birth: birth })
+        };
+        let native = [capture(TargetSelector::CapturedForeground), capture(TargetSelector::UnderPointer), capture(TargetSelector::LastExternal)];
+        Self { invocation, native }
+    }
+
+    fn selected(&self, selector: &TargetSelector) -> Option<&PinnedContextualTarget> {
+        self.native[match selector {
+            TargetSelector::CapturedForeground => 0,
+            TargetSelector::UnderPointer => 1,
+            TargetSelector::LastExternal => 2,
+        }].as_ref()
+    }
+
+    fn close_review_target(&self, binding: &ActionBinding) -> Option<String> {
+        let ActionBinding::Contextual { selector, action_id } = binding else { return None; };
+        if *action_id != multi_launcher::universal_actions::action_ids::WINDOW_CLOSE { return None; }
+        let selected = multi_launcher::radial::bindings::selected_window(&self.invocation, selector)?;
+        let pinned = self.selected(selector)?;
+        let (descriptor, live) = multi_launcher::window_catalog::current_switch_window(selected.hwnd)?;
+        let birth = multi_launcher::window_catalog::process_creation_filetime(selected.pid)?;
+        if !contextual_identity_current(selected, pinned, &live, Some(birth), std::process::id())
+            || descriptor.title != selected.title { return None; }
+        Some(contextual_review_target_label(&descriptor.title, selected.process_name.as_deref(), selector))
+    }
+}
+
+fn contextual_review_target_label(title: &str, process: Option<&str>, selector: &TargetSelector) -> String {
+    format!("{} · {} · {:?}", title, process.unwrap_or("Process unavailable"), selector)
+}
+
+fn contextual_identity_current(
+    selected: &multi_launcher::radial::context::WindowIdentity,
+    pinned: &PinnedContextualTarget,
+    live: &multi_launcher::window_catalog::WindowSwitchIdentity,
+    live_birth: Option<u64>,
+    own_pid: u32,
+) -> bool {
+    pinned.process_birth != 0 && live_birth == Some(pinned.process_birth) && &pinned.window == live
+        && live.native.hwnd != 0 && live.native.pid != 0 && live.native.tid != 0
+        && live.native.hwnd == selected.hwnd && live.native.pid == selected.pid
+        && live.native.pid != own_pid && live.descriptor.executable == selected.process_name
+        && live.descriptor.process_path == selected.process_path && live.descriptor.class_name == selected.class_name
+}
+
+fn contextual_effect_claim(live: &std::sync::atomic::AtomicBool, claimed: &std::sync::atomic::AtomicBool) -> bool {
+    live.load(Ordering::Acquire) && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+fn contextual_review_admitted(closing: bool, required: bool, confirmed: bool) -> bool {
+    !closing || !required || confirmed
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Primary,
@@ -109,6 +197,7 @@ pub(super) struct TestReceipt {
     picker: Option<gpui::EntityId>,
     binding: ActionBinding,
     claimed: Arc<std::sync::atomic::AtomicBool>,
+    effect_claimed: Arc<std::sync::atomic::AtomicBool>,
     live: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -116,7 +205,7 @@ impl TestReceipt {
     fn new(session: &RadialAuthoringSession, selection: StableSelection, slot: Slot,
         picker: Option<gpui::EntityId>, binding: ActionBinding) -> Self {
         Self { selection, session: session.editor_session(), generation: session.generation,
-            slot, picker, binding, claimed: Default::default(), live: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
+            slot, picker, binding, claimed: Default::default(), effect_claimed: Default::default(), live: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
     }
 
     fn matches(&self, session: &RadialAuthoringSession, picker: Option<gpui::EntityId>,
@@ -459,6 +548,80 @@ impl Designer {
             return;
         }
         if let Some(previous) = self.test_authority.replace(receipt.clone()) { previous.retire(); }
+        let needs_review = matches!(&receipt.binding, ActionBinding::Contextual { action_id, .. }
+            if *action_id == multi_launcher::universal_actions::action_ids::WINDOW_CLOSE)
+            && self.root.upgrade().is_some_and(|root| root.read(cx).require_confirm_destructive);
+        if needs_review {
+            let Some(target) = self.contextual_targets.close_review_target(&receipt.binding) else {
+                receipt.retire();
+                self.status = Some("The contextual window changed. Reopen the Designer to capture it again.".into());
+                cx.notify();
+                return;
+            };
+            self.review_contextual_test(receipt.clone(), target, window, cx);
+            return;
+        }
+        self.dispatch_test_action(receipt, false, window, cx);
+    }
+
+    fn review_contextual_test(&mut self, receipt: TestReceipt, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let focus = cx.focus_handle();
+        let cancel_focus = cx.focus_handle();
+        let first = std::cell::Cell::new(true);
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) { cancel_focus.focus(window, cx); }
+            let cancel = {
+                let live = live.clone();
+                let receipt = receipt.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    if super::super::radial_saved_actions::claim_close_review(&live, true) {
+                        receipt.retire();
+                        window.close_dialog(cx);
+                    }
+                }
+            };
+            let escape = cancel.clone();
+            let panel = div().id("designer-contextual-close-review").track_focus(&focus)
+                .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| { cx.stop_propagation(); escape(window, cx); });
+            let accept_view = view.clone();
+            let accept_receipt = receipt.clone();
+            let claim = live.clone();
+            let confirm_focus = focus.clone();
+            let confirm = Button::new("designer-contextual-close-confirm").on_click(move |_, window, cx| {
+                let admitted = window.is_window_active() && window.has_active_dialog(cx)
+                    && confirm_focus.contains_focused(window, cx) && accept_receipt.live.load(Ordering::Acquire)
+                    && !context_stack_has_primary(&window.context_stack(), "PopupMenu");
+                if !super::super::radial_saved_actions::claim_close_review(&claim, admitted) { return; }
+                window.close_dialog(cx);
+                let view = accept_view.clone();
+                let receipt = accept_receipt.clone();
+                window.defer(cx, move |window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| view.dispatch_test_action(&receipt, true, window, cx));
+                    }
+                });
+            });
+            let close = cancel.clone();
+            super::super::destructive_review::Review {
+                kind: multi_launcher::gui::DestructiveAction::CloseWindow, source: ActivationSource::RadialRelease,
+                stale: (!receipt.live.load(Ordering::Acquire)).then_some("The test changed. Cancel and test again."),
+                confirm, cancel: Button::new("designer-contextual-close-cancel").track_focus(&cancel_focus).on_click(move |_, window, cx| cancel(window, cx)),
+                close: Button::new("designer-contextual-close-dismiss").on_click(move |_, window, cx| close(window, cx)),
+            }.render_with_target(dialog, panel, Some(&target), cx)
+        });
+    }
+
+    fn dispatch_test_action(&mut self, receipt: &TestReceipt, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = match &self.action_picker {
+            Some(picker) if picker.slot == receipt.slot => candidate_as_rendered(picker, cx),
+            Some(_) => None,
+            None => current_binding(&self.session, &receipt.selection, receipt.slot),
+        };
+        if !self.action_picker_admitted() || !window.is_window_active() || window.has_active_dialog(cx)
+            || !receipt.matches(&self.session, self.action_picker.as_ref().map(|p| p.value.entity_id()), current.as_ref()) { return; }
+        let picker_id = self.action_picker.as_ref().map(|picker| picker.value.entity_id());
         let candidate = if picker_id.is_some() { self.picker_candidate(cx) }
             else { Ok(receipt.binding.clone()) };
         let result = candidate.and_then(|binding| {
@@ -471,7 +634,7 @@ impl Designer {
                 return Err("Keep the Designer active while testing.".into());
             }
             let result = update_kit_window_content(host, &root, cx, |root, window, cx| {
-                root.test_designer_binding(designer_id, designer_host, native, receipt, binding, window, cx)
+                root.test_designer_binding(designer_id, designer_host, native, receipt, binding, self.contextual_targets.clone(), confirmed, window, cx)
             }).map_err(|error| error.to_string())?;
             result
         });
@@ -1922,9 +2085,92 @@ impl RootWindow {
         }, reveal.permit, window, cx).map_err(QueryDeliveryError::Dispatched)
     }
 
+    fn test_contextual_binding(&mut self, designer: gpui::EntityId, host: WindowId, native: NativeWindow,
+        receipt: &TestReceipt, binding: ActionBinding, targets: ContextualTestTargets, confirmed: bool,
+        configuration: QueryConfigurationWitness, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        use multi_launcher::commands::SystemCommand;
+        use multi_launcher::radial::bindings::{RadialBindingResolver, selected_window};
+        use multi_launcher::window_catalog::{WindowNativeIdentity, current_switch_window};
+        use multi_launcher::universal_actions::UniversalActionOperation;
+        let ActionBinding::Contextual { selector, .. } = &binding else { return Err("The test binding changed.".into()); };
+        if !self.designer_source_current(designer, host, receipt, window, cx)
+            || current_foreground_identity() != Some(native.identity) || !native_window_is_valid(native)
+            || window.has_active_prompt() || window.has_active_dialog(cx) || !configuration.current() {
+            return Err("The Designer test is no longer current.".into());
+        }
+        let selected = selected_window(&targets.invocation, selector).ok_or("The contextual target was unavailable when the Designer opened.")?;
+        let pinned = targets.selected(selector).ok_or("The contextual target was not captured.")?.clone();
+        let (descriptor, live) = current_switch_window(selected.hwnd).ok_or("The contextual window is no longer available.")?;
+        let birth = multi_launcher::window_catalog::process_creation_filetime(selected.pid);
+        if !contextual_identity_current(selected, &pinned, &live, birth, std::process::id()) {
+            return Err("The contextual window changed. Reopen the Designer to capture it again.".into());
+        }
+        let catalog = self.radial_catalog("", receipt.generation.0).0;
+        let resolved = RadialBindingResolver::new(&catalog, &UniversalActionRegistry)
+            .resolve(&binding, &targets.invocation, "").map_err(|error| format!("{error:?}"))?;
+        if resolved.action.target != (ActionTarget::Window { hwnd: selected.hwnd as isize }) {
+            return Err("The contextual action target changed.".into());
+        }
+        let UniversalActionOperation::Command { command, .. } = resolved.action.operation else {
+            return Err("The contextual action has no checked window owner.".into());
+        };
+        let closing = match command {
+            Command::System(SystemCommand::WindowSwitch(hwnd)) if hwnd == selected.hwnd as isize => false,
+            Command::System(SystemCommand::WindowClose(hwnd)) if hwnd == selected.hwnd as isize => true,
+            _ => return Err("The contextual action changed.".into()),
+        };
+        if closing && descriptor.title != selected.title {
+            return Err("The contextual window title changed. Reopen the Designer to capture it again.".into());
+        }
+        if !contextual_review_admitted(closing, self.require_confirm_destructive, confirmed) {
+            return Err("Closing this window requires confirmation.".into());
+        }
+        let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
+        if !contextual_effect_claim(&receipt.live, &receipt.effect_claimed) {
+            return Err("The contextual test was already dispatched or canceled.".into());
+        }
+        let initiating = WindowNativeIdentity { hwnd: native.identity.hwnd, pid: native.identity.process_id, tid: native.identity.thread_id };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let live = receipt.live.clone();
+        let target_pid = pinned.window.native.pid;
+        let target_birth = pinned.process_birth;
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || live.load(Ordering::Acquire)
+            && configuration.current() && !admission.is_fenced() && visibility.request_revision.load(Ordering::Acquire) == revision
+            && multi_launcher::window_catalog::process_creation_filetime(target_pid) == Some(target_birth));
+        let action = Action { label: descriptor.title.clone(), desc: "Windows".into(),
+            action: format!("window:{}:{}", if closing { "close" } else { "switch" }, selected.hwnd), args: None };
+        let preferences = self.external_launch_preferences.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            if !current() { return Err("The contextual target changed before dispatch.".to_owned()); }
+            let prefs = multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: false };
+            let outcome = if closing {
+                let hwnd = pinned.window.native.hwnd as isize;
+                let effect = multi_launcher::window_close::post_checked_window_close(multi_launcher::window_close::CheckedWindowClose {
+                    initiating, selected: pinned.window, published_title: descriptor.title, is_current: current,
+                }).map_err(anyhow::Error::new);
+                multi_launcher::commands::CommandBus.complete_checked_window_close(hwnd, &action, ActivationSource::RadialRelease, effect, prefs)
+            } else {
+                let hwnd = pinned.window.native.hwnd as isize;
+                let effect = multi_launcher::window_activation::activate_checked_window_switch(multi_launcher::window_activation::CheckedWindowSwitch {
+                    initiating, selected: pinned.window, is_current: current,
+                }).map_err(anyhow::Error::new);
+                multi_launcher::commands::CommandBus.complete_checked_window_switch(hwnd, &action, ActivationSource::RadialRelease, effect, prefs)
+            };
+            RootWindow::bookkeep_radial_outcome(outcome, action, String::new(), ActivationSource::RadialRelease, preferences.history_limit)
+        });
+        cx.spawn(async move |root, cx| {
+            if let Err(error) = task.await { let _ = root.update(cx, |root, cx| { root.launcher_search_error = Some(error); cx.notify(); }); }
+        }).detach();
+        Ok(())
+    }
+
     fn test_designer_binding(
         &mut self, designer: gpui::EntityId, designer_host: WindowId,
-        native: NativeWindow, receipt: &TestReceipt, binding: ActionBinding, window: &mut Window, cx: &mut Context<Self>,
+        native: NativeWindow, receipt: &TestReceipt, binding: ActionBinding, targets: ContextualTestTargets,
+        confirmed: bool, window: &mut Window, cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.restart_admission.is_fenced()
             || !self.radial_designer.as_ref().is_some_and(|(host, view)|
@@ -1936,6 +2182,10 @@ impl RootWindow {
         }
 
         let configuration = QueryConfigurationWitness::capture(self);
+        if matches!(binding, ActionBinding::Contextual { .. }) {
+            return self.test_contextual_binding(designer, designer_host, native, receipt, binding,
+                targets, confirmed, configuration, window, cx);
+        }
         if let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &binding {
             let effective = multi_launcher::common::query::split_action_filters(query).0;
             if super::super::tempfile_search::supported_query(query)
@@ -2085,6 +2335,79 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contextual_fixture() -> (multi_launcher::radial::context::WindowIdentity, multi_launcher::window_catalog::WindowSwitchIdentity) {
+        use multi_launcher::radial::context::WindowIdentity;
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let window = WindowIdentity { hwnd: 42, pid: 7, process_name: Some("editor.exe".into()),
+            process_path: Some("editor.exe".into()), class_name: Some("Editor".into()), title: "Document".into() };
+        let identity = WindowSwitchIdentity {
+            native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+            descriptor: WindowTargetIdentity { hwnd: 42, pid: 7, executable: window.process_name.clone(),
+                process_path: window.process_path.clone(), class_name: window.class_name.clone() },
+        };
+        (window, identity)
+    }
+
+    #[::core::prelude::v1::test]
+    fn contextual_selectors_use_only_their_captured_target() {
+        let (window, identity) = contextual_fixture();
+        let mut invocation = multi_launcher::radial::context::InvocationContext::empty(1);
+        invocation.foreground = Some(window.clone());
+        let targets = ContextualTestTargets { invocation, native: [Some(PinnedContextualTarget { window: identity, process_birth: 123 }), None, None] };
+        assert!(targets.selected(&TargetSelector::CapturedForeground).is_some());
+        assert!(targets.selected(&TargetSelector::UnderPointer).is_none());
+        assert!(targets.selected(&TargetSelector::LastExternal).is_none());
+        assert!(multi_launcher::radial::bindings::selected_window(&targets.invocation, &TargetSelector::UnderPointer).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn contextual_identity_rejects_reused_handles_processes_and_own_windows() {
+        let (window, identity) = contextual_fixture();
+        let pinned = PinnedContextualTarget { window: identity.clone(), process_birth: 123 };
+        assert!(contextual_identity_current(&window, &pinned, &identity, Some(123), 99));
+        assert!(!contextual_identity_current(&window, &pinned, &identity, Some(123), 7));
+        assert!(!contextual_identity_current(&window, &pinned, &identity, Some(124), 99));
+        assert!(!contextual_identity_current(&window, &pinned, &identity, None, 99));
+        let mut replaced = identity.clone();
+        replaced.native.tid += 1;
+        assert!(!contextual_identity_current(&window, &pinned, &replaced, Some(123), 99));
+        replaced = identity.clone();
+        replaced.native.pid += 1;
+        assert!(!contextual_identity_current(&window, &pinned, &replaced, Some(123), 99));
+        replaced = identity.clone();
+        replaced.descriptor.process_path = Some("other.exe".into());
+        assert!(!contextual_identity_current(&window, &pinned, &replaced, Some(123), 99));
+        replaced = identity;
+        replaced.native.hwnd += 1;
+        assert!(!contextual_identity_current(&window, &pinned, &replaced, Some(123), 99));
+    }
+
+    #[::core::prelude::v1::test]
+    fn contextual_close_review_identifies_exact_target() {
+        let label = contextual_review_target_label("Document", Some("editor.exe"), &TargetSelector::LastExternal);
+        assert!(label.contains("Document"));
+        assert!(label.contains("editor.exe"));
+        assert!(label.contains("LastExternal"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn contextual_test_receipt_rejects_canceled_or_duplicate_claims() {
+        let claimed = std::sync::atomic::AtomicBool::new(false);
+        let live = std::sync::atomic::AtomicBool::new(true);
+        assert!(contextual_effect_claim(&live, &claimed));
+        assert!(!contextual_effect_claim(&live, &claimed));
+        live.store(false, Ordering::Release);
+        assert!(!contextual_effect_claim(&live, &Default::default()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn contextual_close_requires_configured_confirmation() {
+        assert!(!contextual_review_admitted(true, true, false));
+        assert!(contextual_review_admitted(true, true, true));
+        assert!(contextual_review_admitted(true, false, false));
+        assert!(contextual_review_admitted(false, true, false));
+    }
 
     #[::core::prelude::v1::test]
     fn failed_relationship_probe_never_queues_a_reveal() {

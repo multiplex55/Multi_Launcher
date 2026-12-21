@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Bookmark and Folder membership and contextual Designer Test
+
+P0.14 checked Bookmarks and Folders membership retains owner and watcher authority. Checked authoring, drop and repair guard transitions, and off-thread reconciliation refreshes the exact expected state before settlement. Malformed data retains the last good projection. Omni settings remain independent.
+
+G20 contextual Test captures the pre-open foreground and pointer, including the actual prior radial LastExternal target. Unavailable targets and cursor failures are rejected. Checked switching and closing bind native identity including process birth, with explicit exact-target confirmation and one-shot admission. Focused verification passed 359 tests. Other contextual shapes, native evidence and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)
+
 ## Todo membership and Timer Show
 
 P0.14 Todo membership uses checked owner reservations and transition epochs, preserving shared Notes and Dashboard data. G20 Timer Show selects the exact occurrence, preserves drafts, rolls back rejected popup admission and restarts the single-flight tick. Focused verification passed 287/287. Native selection, focus, timing and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#todo-membership-and-timer-show)

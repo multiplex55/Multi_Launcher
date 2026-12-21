@@ -153,6 +153,15 @@ fn normalize(value: Option<&str>) -> Option<String> {
 }
 
 pub fn capture_current(token: u64, last_external: Option<WindowIdentity>) -> InvocationContext {
+    capture_current_with_fallback(token, last_external, true)
+}
+
+/// Capture only directly observed targets. Designer tests must not infer a foreground.
+pub fn capture_current_strict(token: u64, last_external: Option<WindowIdentity>) -> InvocationContext {
+    capture_current_with_fallback(token, last_external, false)
+}
+
+fn capture_current_with_fallback(token: u64, last_external: Option<WindowIdentity>, fallback: bool) -> InvocationContext {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::{HWND, POINT};
@@ -178,22 +187,26 @@ pub fn capture_current(token: u64, last_external: Option<WindowIdentity>) -> Inv
             })
         }
         let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
+        let cursor_available = GetCursorPos(&mut point).is_ok();
         let foreground = identity(GetForegroundWindow())
-            .or_else(|| last_external.clone())
+            .or_else(|| fallback.then(|| last_external.clone()).flatten())
             .or_else(|| {
+                if !fallback { return None; }
                 crate::active_window::resolve_previous_active_window()
                     .ok()
                     .and_then(|hwnd| identity(HWND(hwnd as *mut _)))
             });
-        let under_pointer = identity(WindowFromPoint(point));
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let under_pointer = if !fallback && !cursor_available { None } else if fallback { identity(WindowFromPoint(point)) } else {
+            use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+            identity(GetAncestor(WindowFromPoint(point), GA_ROOT))
+        };
+        let monitor = if fallback || cursor_available { Some(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)) } else { None };
         InvocationContext {
             token,
             foreground,
             under_pointer,
             last_external,
-            monitor_id: format!("monitor:{:x}", monitor.0 as usize),
+            monitor_id: monitor.map_or_else(|| "monitor:unknown".into(), |monitor| format!("monitor:{:x}", monitor.0 as usize)),
             pointer_physical: (point.x, point.y),
         }
     }
@@ -201,7 +214,7 @@ pub fn capture_current(token: u64, last_external: Option<WindowIdentity>) -> Inv
     {
         InvocationContext {
             token,
-            foreground: last_external.clone(),
+            foreground: if fallback { last_external.clone() } else { None },
             under_pointer: None,
             last_external,
             monitor_id: "monitor:unknown".into(),

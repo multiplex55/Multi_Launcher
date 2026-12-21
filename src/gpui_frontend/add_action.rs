@@ -517,6 +517,10 @@ pub(super) struct AddAppSnapshot {
 }
 
 impl AppEditorState {
+    pub(super) fn has_folder_repair_draft(&self) -> bool {
+        self.open && matches!(self.draft.as_ref().map(|draft| &draft.mode),
+            Some(DraftMode::Repair { selected, .. }) if selected.is_folder_entry())
+    }
     pub(super) fn new(cx: &mut Context<RootWindow>) -> Self {
         let saved_group_focus = cx.focus_handle();
         let catalog_list = ListState::new(1, ListAlignment::Top, px(800.0));
@@ -1757,6 +1761,11 @@ impl RootWindow {
             return;
         };
         let selected = selected.clone();
+        if selected.is_folder_entry()
+            && self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::Folders)
+        {
+            return;
+        }
         if self.app_editor.catalog_stale && !selected.is_folder_entry() {
             return;
         }

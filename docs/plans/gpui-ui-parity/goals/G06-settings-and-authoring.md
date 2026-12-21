@@ -83,3 +83,7 @@ Every G06-owned general settings, shell, plugin-management, and authoring row ha
 P0.07 adds sparse layout preference editing with stock bounds and size preference handling. P0.14 adds typed Snippets and Clipboard Modify membership, checked persistence and transition guards. Focused tests passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
 
 P0.14 MultiManager membership uses the checked plugin settings transaction and retires pending hotkey and startup reconnect authority. Focused tests passed. Native hotkey replay remains pending.
+
+## Bookmarks and Folders membership
+
+P0.14 uses retained owner and watcher authority for checked membership. Authoring, drop and repair guard transitions. Off-thread reconciliation refreshes the exact expected state before settlement and preserves the last good projection on malformed data. Omni settings remain independent. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)

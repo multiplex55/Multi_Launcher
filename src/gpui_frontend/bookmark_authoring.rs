@@ -86,7 +86,7 @@ impl RootWindow {
     }
     pub(super) fn bookmark_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.bookmark_presentation_current(receipt, window, cx)
-            && match &receipt.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&receipt.query, &receipt.action, multi_launcher::plugins::omni_search::OmniSource::Bookmark, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => self.search_catalog.providers.bookmark_row_is_current(&receipt.query, &receipt.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) }
+            && match &receipt.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&receipt.query, &receipt.action, multi_launcher::plugins::omni_search::OmniSource::Bookmark, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.bookmark_row_is_current(&receipt.query, &receipt.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) }
     }
     fn bookmark_presentation_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.bookmark_authoring.pending && self.bookmark_authoring.serial == receipt.serial

@@ -3003,6 +3003,24 @@ impl RootWindow {
         source: ActivationSource, association: Option<AssociationKind>, history_label: Option<String>,
         root_policy: RootLauncherPolicy, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        // Direct provider launches must still be offered by the current
+        // membership. A pending launch prevents a membership transition until
+        // its worker receipt is consumed.
+        let enabled = super::plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+        );
+        let current = match association {
+            Some(AssociationKind::Bookmark) => !self.plugin_membership_uncertain
+                && self.search_catalog.providers.bookmark_row_is_current(
+                    &query, &action, enabled.as_deref(), self.enabled_capabilities.as_ref(),
+                ),
+            Some(AssociationKind::Folder) => !self.plugin_membership_uncertain
+                && self.search_catalog.providers.folder_row_is_current(
+                    &query, &action, enabled.as_deref(), self.enabled_capabilities.as_ref(),
+                ),
+            _ => true,
+        };
+        if !current { return; }
         self.start_run(action, RunCommand::External { command, association, root_policy }, query, source, history_label, window, cx);
     }
 

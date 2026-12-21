@@ -764,6 +764,11 @@ impl PluginEditorView {
                     || !root.gesture_retiring.is_empty() || !root.gesture_settings_retiring.is_empty()
                     || root.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open || view.read(cx).blocks_root_close(cx))
                     || root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).open() || view.read(cx).busy() || view.read(cx).rehosting()),
+                PluginMembershipTarget::Bookmarks => root.bookmark_authoring.busy()
+                    || root.external_launch.auxiliary_effect_pending(),
+                PluginMembershipTarget::Folders => root.folder_authoring.busy() || root.external_drop.blocks_folder_membership_change()
+                    || root.app_editor.has_folder_repair_draft()
+                    || root.external_launch.auxiliary_effect_pending() || root.external_launch.usage_repair_pending(),
                 PluginMembershipTarget::MultiManager => root.multi_manager_view.as_ref()
                     .is_some_and(|view| view.read(cx).open || view.read(cx).blocks_close())
                     || root.multi_manager_paths_uncertain
@@ -815,6 +820,7 @@ impl PluginEditorView {
             }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
+            root.search_catalog.providers.fence_association_membership(plugin);
             drop(todo_reservation);
             drop(todo_slot_guard);
             if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
@@ -830,9 +836,10 @@ impl PluginEditorView {
                 root.settings_path.clone(),
                 current,
                 host,
+                root.search_catalog.providers.association_membership_refresh(plugin),
             ))
         });
-        let (permit, workers, settings_path, current, host) =
+        let (permit, workers, settings_path, current, host, association_refresh) =
             match start {
                 Ok(Ok(start)) => start,
                 Ok(Err(error)) => {
@@ -880,7 +887,23 @@ impl PluginEditorView {
                     Ok(value) => value,
                     Err(error) => { view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
-                let task = cx.background_executor().spawn(async move { receiver.recv() });
+                let expected_membership = desired.clone();
+                let expected_dirs = baseline.plugin_dirs.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let result = receiver.recv();
+                    // Keep membership pending until the exact retained owner has
+                    // reread the latest committed store. The owner's transaction
+                    // lock serializes this read with local writes and watcher reloads.
+                    if let Ok(Ok(ack)) = &result
+                        && ack.snapshot.enabled.as_ref() == Some(&expected_membership)
+                        && ack.snapshot.plugin_dirs == expected_dirs
+                        && expected_membership.contains(plugin.id())
+                        && let Some(refresh) = association_refresh
+                    {
+                        refresh();
+                    }
+                    result
+                });
                 cx.spawn(async move |weak, cx| {
                     let _permit = permit;
                     let result = task.await;

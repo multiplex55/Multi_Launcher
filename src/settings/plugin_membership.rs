@@ -69,6 +69,8 @@ pub enum PluginMembershipTarget {
     ClipboardModify,
     MultiManager,
     MouseGestures,
+    Bookmarks,
+    Folders,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -84,6 +86,8 @@ impl PluginMembershipTarget {
             Self::Todo => <crate::plugins::todo::TodoPlugin as BuiltinIdentity>::ID,
             Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
             Self::MouseGestures => <crate::plugins::mouse_gestures::MouseGesturesPlugin as BuiltinIdentity>::ID,
+            Self::Bookmarks => <crate::plugins::bookmarks::BookmarksPlugin as BuiltinIdentity>::ID,
+            Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -94,6 +98,8 @@ impl PluginMembershipTarget {
         else if id == Self::Todo.id() { Some(Self::Todo) }
         else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
         else if id == Self::MouseGestures.id() { Some(Self::MouseGestures) }
+        else if id == Self::Bookmarks.id() { Some(Self::Bookmarks) }
+        else if id == Self::Folders.id() { Some(Self::Folders) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -472,6 +478,35 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("123456789012345678901"));
         assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get("todo"), Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn bookmark_folder_membership_preserves_unknown_ids_and_detects_conflicts() {
+        for (plugin, id) in [(PluginMembershipTarget::Bookmarks, "bookmarks"), (PluginMembershipTarget::Folders, "folders")] {
+            assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
+            assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            let original = format!(r#"{{"enabled_plugins":["{id}","{id}-legacy","custom"],"enabled_capabilities":{{"{id}":["search"]}},"opaque":123456789012345678901}}"#);
+            std::fs::write(&path, &original).unwrap();
+            let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+            let request = PluginMembershipRequest { plugin, enabled: false, reviewed_all_to_explicit: false };
+            let disabled = Settings::save_plugin_membership_checked(&path, &baseline, request, || true).unwrap();
+            assert_eq!(disabled.snapshot.enabled, Some(HashSet::from([format!("{id}-legacy"), "custom".into()])));
+            assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+            let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+            assert!(enabled.snapshot.enabled.unwrap().contains(id));
+            assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+            assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get(id), Some(&vec!["search".to_owned()]));
+
+            std::fs::write(&path, "{}").unwrap();
+            let implicit = Settings::plugin_membership_snapshot(&path).unwrap();
+            assert_eq!(implicit.propose(request), Err(PluginMembershipError::ReviewRequired));
+            let explicit = Settings::save_plugin_membership_checked(&path, &implicit, PluginMembershipRequest { reviewed_all_to_explicit: true, ..request }, || true).unwrap();
+            let members = explicit.snapshot.enabled.unwrap();
+            assert!(!members.contains(id));
+            assert!(members.contains(if id == "bookmarks" { "folders" } else { "bookmarks" }));
+        }
     }
 
     fn disable(plugin: StatelessPlugin, reviewed: bool) -> PluginMembershipRequest {

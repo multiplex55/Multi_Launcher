@@ -5837,3 +5837,11 @@ P0.14 checked Mouse Gestures membership uses an independent admission ticket to 
 G20 adds checked Timer cancel/remove with exact kind, generation and paused state under the owner lock. Stopwatch uses isolated stock rows and guarded distinct operations. Timer list/show cannot select the exact requested row in the existing workspace and remains unsupported. Native, visual, integration acceptance and formal gates remain pending.
 
 Focused Nextest db064b49-2039-4746-94fc-3f5b7d3837d8 passed 344 tests, with 11,366 skipped across three binaries. Build 53.09s, tests 24.062s, exit 0. Log gpui-gesture-membership-designer-timer-stopwatch-verification-final.log. Earlier compilation required a TimerKind test import and the atomic operation was updated to try_update. The unsupported bare mg test fixture was corrected to mg edit and independently reviewed.
+
+## Bookmark and Folder membership and contextual Designer Test
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(search_providers) | test(bookmarks) | test(folders) | test(bookmark_authoring) | test(folder_authoring) | test(external_drop) | test(external_launch) | test(radial_designer) | test(radial_runtime) | test(radial_saved_actions) | test(radial::context) | test(radial::controller) | test(radial::bindings) | test(window_catalog)'`
+
+Run c7a0fae7-dbf7-4a25-a4b6-ed2e7fa13691 passed 359 tests, with 11,365 skipped. Build 10m43s, tests 23.364s, exit 0. Log gpui-bookmark-folder-membership-contextual-test-verification.log.
+
+Source reviews cleared the corrected membership and contextual Test guards. Native and visual evidence and formal acceptance remain pending.

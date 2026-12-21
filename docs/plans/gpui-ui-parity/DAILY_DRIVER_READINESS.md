@@ -80,3 +80,9 @@ P0.18 checked Gesture Query+Execute now covers saved shortcuts, HTTP(S) URLs, do
 P0.14 MultiManager membership and P0.18 direct gesture shortcut, URL, document and folder execution passed focused verification. Physical gesture and hotkey replay remain open. [Verification](VALIDATION_LOG.md#multimanager-membership-and-direct-gesture-associations)
 
 Focused P0.14 Mouse Gestures membership and G20 Designer Timer cancel/remove and Stopwatch operations passed 344/344. Native hook lifecycle, physical replay and Timer row selection remain pending. [Verification](VALIDATION_LOG.md#mouse-gestures-membership-and-designer-timerstopwatch)
+
+## Bookmark and Folder membership and contextual Designer Test
+
+P0.14 checked Bookmarks and Folders membership retains the owner and watchers through transitions. Checked authoring, drop and repair guard the current state. Off-thread reconciliation refreshes the exact expected state before settlement, and malformed data preserves the last good projection. Omni settings remain independent.
+
+G20 contextual Test captures foreground and pointer before opening, including the actual prior radial LastExternal target. Unavailable targets and cursor failures reject admission. Checked switch and close bind native identity including process birth. Explicit confirmation binds the exact target and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)

@@ -124,7 +124,7 @@ fn mention_command_matches(selected: &Action, expected: &Action, command: &Comma
         (Ok(Command::Query(parsed @ multi_launcher::commands::QueryCommand::Set { .. })), Command::Query(actual)) if parsed == *actual)
 }
 
-fn claim_close_review(live: &AtomicBool, admitted: bool) -> bool {
+pub(super) fn claim_close_review(live: &AtomicBool, admitted: bool) -> bool {
     admitted && live.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 

@@ -1438,12 +1438,8 @@ impl InstalledLauncherProviders {
         use super::omni_search::{AssociationWatch, Source};
         let watch = Arc::new(AssociationWatch::default());
         Self::with_providers(
-            enabled_plugins
-                .is_none_or(|enabled| enabled.contains("folders") || enabled.contains("omni_search"))
-                .then(|| multi_launcher::plugins::folders::FoldersPlugin::new_with_wake(watch.callback(Source::Folder))),
-            enabled_plugins
-                .is_none_or(|enabled| enabled.contains("bookmarks") || enabled.contains("omni_search"))
-                .then(|| multi_launcher::plugins::bookmarks::BookmarksPlugin::new_with_wake(watch.callback(Source::Bookmark))),
+            Some(multi_launcher::plugins::folders::FoldersPlugin::new_with_wake(watch.callback(Source::Folder))),
+            Some(multi_launcher::plugins::bookmarks::BookmarksPlugin::new_with_wake(watch.callback(Source::Bookmark))),
             enabled_plugins.is_none_or(|enabled| enabled.contains("favorites")),
             watch,
         )
@@ -1563,6 +1559,45 @@ impl InstalledLauncherProviders {
 
     pub(super) fn pinned_folders(&self) -> Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>> {
         self.folders.clone()
+    }
+
+    /// Invalidate direct and pinned receipts before a membership transition.
+    /// The watched owners remain shared with Omni.
+    pub(super) fn fence_association_membership(&self, plugin: multi_launcher::settings::PluginMembershipTarget) {
+        use multi_launcher::settings::PluginMembershipTarget as Target;
+        let source = match plugin {
+            Target::Bookmarks => super::omni_search::Source::Bookmark,
+            Target::Folders => super::omni_search::Source::Folder,
+            _ => return,
+        };
+        (self.association_watch.callback(source))();
+    }
+
+    /// Capture the exact retained owner for a background membership refresh.
+    /// Invalid or removed stores retain their last good data.
+    pub(super) fn association_membership_refresh(
+        &self,
+        plugin: multi_launcher::settings::PluginMembershipTarget,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        use multi_launcher::settings::PluginMembershipTarget as Target;
+        let refresh: Box<dyn Fn() -> anyhow::Result<bool> + Send + Sync> = match plugin {
+            Target::Bookmarks => {
+                let owner = self.bookmarks.clone()?;
+                Box::new(move || owner.refresh_from_persisted())
+            }
+            Target::Folders => {
+                let owner = self.folders.clone()?;
+                Box::new(move || owner.refresh_from_persisted())
+            }
+            _ => return None,
+        };
+        let source = if plugin == Target::Bookmarks { super::omni_search::Source::Bookmark } else { super::omni_search::Source::Folder };
+        let wake = self.association_watch.callback(source);
+        Some(Arc::new(move || match refresh() {
+            Ok(true) => wake(),
+            Err(error) => tracing::warn!(%error, "association refresh retained last-good state"),
+            Ok(false) => {}
+        }))
     }
 
     pub(super) fn plugins<'a>(
@@ -1858,6 +1893,60 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn association_membership_fences_receipts_and_refreshes_shared_owners() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{bookmarks, folders};
+        use multi_launcher::settings::PluginMembershipTarget as Target;
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bookmark_path = dir.path().join("bookmarks.json");
+        let folder_path = dir.path().join("folders.json");
+        let bookmark_path = bookmark_path.to_str().unwrap();
+        let folder_path = folder_path.to_str().unwrap();
+        let initial_bookmark = bookmarks::BookmarkEntry { url: "https://old.example".into(), alias: Some("Old".into()) };
+        let initial_folder = folders::FolderEntry { label: "Old".into(), path: "old-folder".into(), alias: None };
+        bookmarks::save_bookmarks(bookmark_path, &[initial_bookmark]).unwrap();
+        folders::save_folders(folder_path, &[initial_folder]).unwrap();
+        let watch = Arc::new(super::super::omni_search::AssociationWatch::default());
+        let providers = super::InstalledLauncherProviders::with_providers(
+            Some(folders::FoldersPlugin::new_for_path_with_wake(folder_path, Some(watch.callback(super::super::omni_search::Source::Folder)))),
+            Some(bookmarks::BookmarksPlugin::new_for_path_with_wake(bookmark_path, Some(watch.callback(super::super::omni_search::Source::Bookmark)))),
+            false, watch.clone(),
+        );
+        let bookmark_owner = providers.pinned_bookmarks().unwrap();
+        let folder_owner = providers.pinned_folders().unwrap();
+        let bookmark_revision = watch.bookmarks_revision.load(Ordering::Acquire);
+        let folder_revision = watch.folders_revision.load(Ordering::Acquire);
+        let enabled = HashSet::from(["bookmarks".to_owned(), "folders".to_owned(), "omni_search".to_owned()]);
+        let pending = super::super::plugin_editor::effective_membership(Some(&enabled), Some(Target::Bookmarks)).unwrap();
+        assert!(!providers.bookmark_row_is_current("bm Old", &bookmark_owner.search("bm Old")[0], Some(&pending), None));
+        assert!(pending.contains("folders") && pending.contains("omni_search"));
+        providers.fence_association_membership(Target::Bookmarks);
+        assert_ne!(watch.bookmarks_revision.load(Ordering::Acquire), bookmark_revision);
+        assert_eq!(watch.folders_revision.load(Ordering::Acquire), folder_revision);
+        providers.fence_association_membership(Target::Folders);
+        assert_ne!(watch.folders_revision.load(Ordering::Acquire), folder_revision);
+
+        std::fs::write(bookmark_path, serde_json::to_vec(&[bookmarks::BookmarkEntry {
+            url: "https://new.example".into(), alias: Some("New".into()),
+        }]).unwrap()).unwrap();
+        std::fs::write(folder_path, serde_json::to_vec(&[folders::FolderEntry {
+            label: "New".into(), path: "new-folder".into(), alias: None,
+        }]).unwrap()).unwrap();
+        providers.association_membership_refresh(Target::Bookmarks).unwrap()();
+        providers.association_membership_refresh(Target::Folders).unwrap()();
+        assert!(Arc::ptr_eq(&bookmark_owner, &providers.pinned_bookmarks().unwrap()));
+        assert!(Arc::ptr_eq(&folder_owner, &providers.pinned_folders().unwrap()));
+        assert!(bookmark_owner.search("bm New").iter().any(|row| row.action == "https://new.example"));
+        assert!(folder_owner.search("f New").iter().any(|row| row.action == "new-folder"));
+        assert!(!providers.bookmark_row_is_current("bm New", &bookmark_owner.search("bm New")[0], Some(&pending), None));
+        assert!(providers.bookmark_row_is_current("bm New", &bookmark_owner.search("bm New")[0], Some(&enabled), None));
+    }
+
     #[test]
     fn mouse_gesture_inspection_requires_a_whole_explicit_command() {
         for (query, expected) in [

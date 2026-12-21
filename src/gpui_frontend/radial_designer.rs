@@ -43,6 +43,7 @@ pub(super) struct Designer {
     gallery: gallery::Gallery,
     action_picker: Option<actions::ActionPicker>,
     test_authority: Option<actions::TestReceipt>,
+    contextual_targets: actions::ContextualTestTargets,
     tree_filter: Entity<InputState>,
     bulk_input: Entity<InputState>,
     bulk_field: Option<(authoring::menu::BulkCellEditRequest, String, String)>,
@@ -66,7 +67,7 @@ impl Designer {
         !self.retired
     }
 
-    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, admission: Arc<crate::gpui_restart::RestartAdmission>, mut work_area: work_area::WorkArea, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(root: WeakEntity<RootWindow>, client: AuthoringClient, skins: bool, admission: Arc<crate::gpui_restart::RestartAdmission>, mut work_area: work_area::WorkArea, contextual_targets: actions::ContextualTestTargets, window: &mut Window, cx: &mut Context<Self>) -> Self {
         work_area.restore(window);
         let bounds_subscription = Some(cx.observe_window_bounds(window, |view, window, _| {
             view.work_area.capture(window);
@@ -94,7 +95,7 @@ impl Designer {
         let item_input_focus = cx.focus_handle();
         let designer_focus = cx.focus_handle();
         let skins = skins || work_area.preferences.show_skins;
-        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
+        Self { root, client, session, name, name_receipt: None, property_receipt: None, query, radius, execute_first: false, prompt_close: false, delete_target: None, skins, retired: false, status: None, style_input, simple_input, style_field: None, style_widgets: Default::default(), style_picker: None, style_resource_token: None, font_catalog_requested: false, packages: Default::default(), preview: Default::default(), gallery: Default::default(), action_picker: None, test_authority: None, contextual_targets, tree_filter, bulk_input, bulk_field: None, bulk_input_scope: None, bulk_picker_token: None, item_input: None, item_input_text, item_input_focus, designer_focus, admission, work_area, bounds_subscription }
     }
 
     fn send(&mut self, request: Result<authoring::AuthoringRequest, authoring::AuthoringError>) {
@@ -770,6 +771,7 @@ impl RootWindow {
             return;
         };
         let root = cx.weak_entity();
+        let contextual_targets = actions::ContextualTestTargets::capture(self.radial_runtime.designer_last_external());
         let admission = self.restart_admission.clone();
         let work_area = work_area::WorkArea::load(self.settings_path.clone());
         let options = WindowOptions {
@@ -779,7 +781,7 @@ impl RootWindow {
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, app| {
-            let view = app.new(|cx| Designer::new(root, client, skins, admission, work_area, window, cx));
+            let view = app.new(|cx| Designer::new(root, client, skins, admission, work_area, contextual_targets, window, cx));
             let close_view = view.downgrade();
             window.on_window_should_close(app, move |window, app| {
                 let Some(view) = close_view.upgrade() else { return true; };

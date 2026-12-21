@@ -424,6 +424,7 @@ pub fn set_alias(path: &str, folder: &str, alias: &str) -> anyhow::Result<()> {
 }
 
 pub struct FoldersPlugin {
+    path: String,
     matcher: SkimMatcherV2,
     data: Arc<Mutex<Vec<FolderEntry>>>,
     #[allow(dead_code)]
@@ -528,10 +529,17 @@ impl FoldersPlugin {
         })
         .ok();
         Self {
+            path,
             matcher: SkimMatcherV2::default(),
             data,
             watcher,
         }
+    }
+
+    /// Refresh the shared last-good snapshot without replacing its watcher.
+    pub fn refresh_from_persisted(&self) -> anyhow::Result<bool> {
+        let _permit = crate::common::repair_watch::require_persisted_read(Path::new(&self.path))?;
+        reload_folder_snapshot(&self.path, &self.data)
     }
 }
 
@@ -805,6 +813,7 @@ mod tests {
             Some("Old"),
         )]));
         let plugin = FoldersPlugin {
+            path: String::new(),
             matcher: SkimMatcherV2::default(),
             data: Arc::clone(&data),
             watcher: None,
@@ -843,6 +852,7 @@ mod tests {
             folder("Birch", r"C:\shared\birch", Some("Second alias")),
         ];
         let plugin = FoldersPlugin {
+            path: String::new(),
             matcher: SkimMatcherV2::default(),
             data: Arc::new(Mutex::new(entries.clone())),
             watcher: None,
