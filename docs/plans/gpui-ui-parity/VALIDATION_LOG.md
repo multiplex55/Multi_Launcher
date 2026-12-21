@@ -6207,3 +6207,13 @@ Run a1eb7f10-3d71-4a3c-bb8f-66ef2ce77cfe passed 723/723, 11272 skipped. Build 9m
 Bindings use root-retained draft basis, owner, revision, raw source and rows with exact desktop snapshot. Stock multiword navigation retains stable ID and original basis. Direct typed projection works while hidden without revealing the editor and preserves visible siblings. Off-thread source and desktop validation precede final one-shot UI claim. Manual and configured autosave use CAS and hidden exit handling. Visible and hidden settlement and pending effect completion trigger refresh.
 
 Regex bounds UTF-8 preview to 128 bytes while preserving oversized drafts across history, presets and rehost. Clear checks exact epoch and mount. Hidden input receives no focus and stale clipboard work is invalidated. Native, visual and formal acceptance remain pending.
+
+## DateTime Refresh and Image Comparison docking
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(image_compare) | test(utility_host) | test(utility_mount) | test(date_time_studio)'`
+
+Run 4d41478a-a941-4937-8923-26e984b6c4b8 passed 97/97, 11902 skipped. Build 1m31s, tests 6.125s, exit 0. Log gpui-image-utility-datetime-verification.log.
+
+DateTime Refresh captures Local::now once across modes including Between and Schedule, preserving explicit dates, drafts and mode. Mount, host and restart checks guard refresh. Deterministic tests cover the explicit action.
+
+Image Comparison uses a registered HostedUtility with one retained view, session, frame, camera and mode. Native mount, rehost and pending gates guard transfer. GPU eviction preserves the CPU frame. Driver host, picker and paste checks follow staged Pop Out and Dock acknowledgements and root focus, Escape, close, restart and geometry handling. Manual native close pre-drains and leaves retirement to the exact registered observer. Fake tests cover transfer eligibility and stale mount receipts. Native, visual and formal acceptance remain pending.

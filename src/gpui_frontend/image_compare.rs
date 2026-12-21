@@ -85,6 +85,8 @@ pub(super) struct Host {
     subscription: Option<Subscription>,
     picker: Option<Arc<AtomicBool>>,
     pub(super) view: Option<Entity<CompareView>>,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
 }
 
 impl Default for Host {
@@ -101,6 +103,8 @@ impl Default for Host {
             subscription: None,
             picker: None,
             view: None,
+            popup: None,
+            retiring: Vec::new(),
         }
     }
 }
@@ -110,14 +114,25 @@ impl Host {
         self.picker.is_some()
     }
 
+    pub(super) fn blocks_close(&self, cx: &App) -> bool {
+        self.picker_pending() || self.view.as_ref().is_some_and(|view| view.read(cx).rehosting)
+            || self.retiring.iter().any(|retiring| retiring.native_window.is_none_or(native_window_is_valid))
+    }
+
     pub(super) fn retire(&mut self, window: Option<&mut Window>, cx: &mut Context<RootWindow>) {
         if let Some(picker) = self.picker.take() {
             picker.store(false, Ordering::Release);
         }
         self.owner.retire();
         self.subscription = None;
+        if let Some(popup) = self.popup.take() {
+            self.retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         if let Some(view) = self.view.take() {
             view.update(cx, |view, cx| {
+                view.open = false;
+                view.rehosting = false;
+                view.transfer_source = None;
                 view.paste_guards = [None, None];
                 view.release_frame(window, cx);
             });
@@ -146,6 +161,7 @@ struct Picker {
     native: NativeWindow,
     visibility_revision: u64,
     live: Arc<AtomicBool>,
+    popout: bool,
 }
 
 impl Picker {
@@ -162,6 +178,15 @@ impl Picker {
 }
 
 impl RootWindow {
+    pub(super) fn sync_image_compare_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let view = self.image_compare.view.as_ref()?.read(cx);
+        if view.popout || !view.open { return None; }
+        let mount = view.mount()?;
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        }
+        Some(mount)
+    }
     pub(super) fn open_image_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self
@@ -177,6 +202,11 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return;
         };
+        if self.image_compare.popup.is_some() {
+            self.reveal_hosted_popup::<CompareView>(window, cx);
+            return;
+        }
+        if self.image_compare.blocks_close(cx) { return; }
         if let Err(error) = self.image_compare.session.reopen() {
             self.launcher_search_error = Some(format!(
                 "Image Comparison: {error}. Open again after it retires."
@@ -185,20 +215,28 @@ impl RootWindow {
             return;
         }
         self.launcher_search_error = None;
+        let fresh = self.image_compare.view.is_none();
         let view = if let Some(view) = &self.image_compare.view {
             view.clone()
         } else {
             let receipt = self.image_compare.owner.attach();
             let root = cx.weak_entity();
             let session = self.image_compare.session.clone();
-            let view = cx.new(|cx| CompareView::new(root, receipt, session, window, cx));
-            self.image_compare.subscription = Some(cx.subscribe_in(
-                &view,
-                window,
-                |root, view, event: &FileRequest, window, cx| {
-                    root.begin_image_compare_picker(view, event, window, cx);
-                },
-            ));
+            let owner = self.image_compare.owner.clone();
+            let admission = self.restart_admission.clone();
+            let wake = self.image_compare.wake.clone();
+            let view = cx.new(|cx| CompareView::new(root, owner, receipt, session, admission, wake, window, cx));
+            self.image_compare.subscription = Some(cx.subscribe(&view, |_, view, event: &FileRequest, cx| {
+                let view = view.clone();
+                let event = event.clone();
+                let root = cx.weak_entity();
+                let host = view.read(cx).host_handle;
+                cx.defer(move |app| {
+                    let _ = host.update(app, |_, window, app| {
+                        let _ = root.update(app, |root, cx| root.begin_image_compare_picker(&view, &event, window, cx));
+                    });
+                });
+            }));
             self.image_compare.view = Some(view.clone());
             view
         };
@@ -210,6 +248,12 @@ impl RootWindow {
         self.floating_workspace.raise(KEY);
         self.ensure_image_compare_driver(window, cx);
         view.update(cx, |view, cx| view.focus_start(window, cx));
+        let prefers_popup = UtilityToolKey::parse("image-comparison").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if fresh && prefers_popup {
+            let weak = view.downgrade();
+            window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(window, cx)); });
+        }
         cx.notify();
     }
 
@@ -243,24 +287,37 @@ impl RootWindow {
             return false;
         };
         let presenter = view.read(cx);
+        let popout = presenter.popout;
+        let presentation_current = if popout {
+            self.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == presenter.host && popup.native == presenter.native)
+                && presenter.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native) && current_foreground_identity() == Some(native.identity))
+        } else {
+            presenter.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+                && self.floating_workspace_host_is_current()
+                && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        };
 
         if !receipt.is_current()
             || !presenter.mount.matches(receipt)
             || presenter.host != window.window_handle().window_id()
-            || !presenter
-                .mount()
-                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
-            || !self.floating_workspace_host_is_current()
+            || presenter.rehosting || presenter.picking || !presentation_current
             || !window.is_window_active()
             || window.has_active_prompt()
             || window.has_active_dialog(cx)
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
             return false;
         }
-        self.image_compare.retire(Some(window), cx);
-        self.floating_workspace.unmount(KEY);
-        self.focus_focused_floating_window(window, cx);
+        if popout {
+            // Keep the registered close observer and session alive until this
+            // exact native window closes. Persist its last geometry now, while
+            // the source window is still available.
+            self.drain_host_geometry::<CompareView>(cx, false);
+            window.remove_window();
+        } else {
+            self.image_compare.retire(Some(window), cx);
+            self.floating_workspace.unmount(KEY);
+            self.focus_focused_floating_window(window, cx);
+        }
         cx.notify();
         true
     }
@@ -294,98 +351,50 @@ impl RootWindow {
 }
 
 impl RootWindow {
-    fn ensure_image_compare_driver(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.image_compare.driver.is_some() {
-            return;
-        }
+    fn ensure_image_compare_driver(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.image_compare.driver.is_some() { return; }
         let wake = self.image_compare.wake.clone();
-        // One coalesced receiver survives warm reopen. Only display conversion
-        // runs here. The shared session owns the sole file and comparison worker.
-        self.image_compare.driver = Some(cx.spawn_in(window, async move |root, cx| {
+        // The same driver follows the retained view to its current native host.
+        self.image_compare.driver = Some(cx.spawn(async move |root, cx| {
             while wake.wait().await {
-                let Ok(job) = root.update_in(cx, |root, window, cx| {
-                    let host = &root.image_compare;
-                    let view = host.view.as_ref()?;
+                let Ok(Some((view, host, session))) = root.update(cx, |root, cx| {
+                    let view = root.image_compare.view.clone()?;
                     let state = view.read(cx);
-                    let mount = state.mount()?;
-                    if !root.floating_workspace.is_mounted(KEY, mount) {
-                        return None;
-                    }
-                    let snapshot = host.session.snapshot();
-                    view.update(cx, |state, cx| {
-                        state.retire_settled_pastes(&snapshot);
-                        cx.notify();
-                        let key = PairKey::of(&snapshot)?;
-                        if state.frame.as_ref().is_some_and(|frame| frame.key == key)
-                            || state
-                                .failed
-                                .as_ref()
-                                .is_some_and(|(failed, _)| *failed == key)
-                        {
-                            return None;
-                        }
-                        // Reserve before dispatch so a peak-budget refusal can
-                        // synchronously evict the old GPUI atlas on its owner.
-                        let lease = Frame::reserve(&host.session, &snapshot, || {
-                            if state.frame.is_none()
-                                || PairKey::of(&host.session.snapshot()) != Some(key)
-                            {
-                                return false;
-                            }
-                            state.release_frame(Some(window), cx);
-                            true
-                        });
-                        match lease {
-                            Ok(lease) => Some((lease, state.mount.clone(), snapshot, key)),
-                            Err(error) => {
-                                state.failed = Some((key, error));
-                                None
-                            }
-                        }
-                    })
-                }) else {
-                    break;
-                };
-                let Some((lease, ticket, snapshot, key)) = job else {
-                    continue;
-                };
-                let check = ticket.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { Frame::prepare(lease, &snapshot, key, &check) })
-                    .await;
-                let _ = root.update_in(cx, |root, window, cx| {
-                    if !ticket.is_current() {
-                        return;
-                    }
-                    let Some(view) = &root.image_compare.view else {
-                        return;
-                    };
-                    if !view.read(cx).mount.matches(&ticket)
-                        || !view
-                            .read(cx)
-                            .mount()
-                            .is_some_and(|id| root.floating_workspace.is_mounted(KEY, id))
-                        || PairKey::of(&root.image_compare.session.snapshot()) != Some(key)
-                    {
-                        return;
-                    }
-                    view.update(cx, |state, cx| {
-                        match result {
-                            Ok(frame) => {
-                                state.release_frame(Some(window), cx);
-                                state.frame = Some(Arc::new(frame));
-                                state.failed = None;
-                            }
-                            Err(error) => state.failed = Some((key, error)),
-                        }
-                        cx.notify();
+                    if !state.open || state.rehosting || !state.mount.is_current() { return None; }
+                    Some((view.clone(), state.host_handle, root.image_compare.session.clone()))
+                }) else { continue; };
+                let snapshot = session.snapshot();
+                let Ok(Some((lease, ticket, key))) = update_kit_window_content(host, &view, cx, |state, window, cx| {
+                    if state.rehosting || !state.mount.is_current() || state.host != host.window_id() { return None; }
+                    state.retire_settled_pastes(&snapshot);
+                    cx.notify();
+                    let key = PairKey::of(&snapshot)?;
+                    if state.frame.as_ref().is_some_and(|frame| frame.key == key)
+                        || state.failed.as_ref().is_some_and(|(failed, _)| *failed == key) { return None; }
+                    let lease = Frame::reserve(&session, &snapshot, || {
+                        if state.frame.is_none() || PairKey::of(&session.snapshot()) != Some(key) { return false; }
+                        state.release_frame(Some(window), cx);
+                        true
                     });
+                    match lease {
+                        Ok(lease) => Some((lease, state.mount.clone(), key)),
+                        Err(error) => { state.failed = Some((key, error)); None }
+                    }
+                }) else { continue; };
+                let check = ticket.clone();
+                let result = cx.background_executor().spawn(async move { Frame::prepare(lease, &snapshot, key, &check) }).await;
+                let _ = update_kit_window_content(host, &view, cx, |state, window, cx| {
+                    if !ticket.is_current() || state.rehosting || !state.mount.matches(&ticket)
+                        || state.host != host.window_id() || PairKey::of(&session.snapshot()) != Some(key) { return; }
+                    match result {
+                        Ok(frame) => { state.release_frame(Some(window), cx); state.frame = Some(Arc::new(frame)); state.failed = None; }
+                        Err(error) => state.failed = Some((key, error)),
+                    }
+                    cx.notify();
                 });
             }
         }));
     }
-
     fn image_picker_current(
         &self,
         picker: &Picker,
@@ -401,26 +410,21 @@ impl RootWindow {
                     &state.mount,
                     self.image_compare.session.snapshot().revisions(),
                 )
-                && state
-                    .mount()
-                    .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+                && !state.rehosting && state.popout == picker.popout
+                && if picker.popout {
+                    self.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == state.host && popup.native == Some(picker.native))
+                } else {
+                    state.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+                        && self.floating_workspace.focused_window() == Some(KEY)
+                }
         }) && !self.restart_admission.is_fenced()
-            && self.floating_workspace.focused_window() == Some(KEY)
-            && self
-                .root_window
-                .is_some_and(|host| host.window_id() == window.window_handle().window_id())
             && checked_native_window(window).ok().flatten() == Some(picker.native)
-            && self.native_window == Some(picker.native)
-            && self
-                .root_visibility
-                .request_revision
-                .load(Ordering::Acquire)
-                == picker.visibility_revision
-            && self.floating_workspace_host_is_current()
+            && json_utility::native_host_current(&self.root_visibility, picker.visibility_revision, Some(picker.native), picker.popout)
+            && (picker.popout || (self.native_window == Some(picker.native) && self.floating_workspace_host_is_current()))
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
-            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && (picker.popout || self.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
             && self
                 .enabled_plugins
                 .as_ref()
@@ -444,13 +448,12 @@ impl RootWindow {
         if self.image_compare.picker_pending() {
             return;
         }
-        let (Some(native), Some(host), Some(permit)) = (
-            self.native_window,
-            self.root_window,
-            self.restart_admission.admit(),
-        ) else {
+        let state = view.read(cx);
+        let (Some(native), Some(permit)) = (state.native, self.restart_admission.admit()) else {
             return;
         };
+        let host = state.host_handle;
+        let popout = state.popout;
         let visibility = self.root_visibility.clone();
         let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
         let live = Arc::new(AtomicBool::new(true));
@@ -460,6 +463,7 @@ impl RootWindow {
             live: live.clone(),
             native,
             visibility_revision,
+            popout,
         };
         if !self.image_picker_current(&picker, window, cx) {
             return;
@@ -483,7 +487,7 @@ impl RootWindow {
                     &visibility,
                     visibility_revision,
                     Some(native),
-                    false,
+                    popout,
                 ))
             .then(|| dialog.pick_file())
             .flatten()
@@ -539,6 +543,15 @@ impl FileRequest {
 pub(super) struct CompareView {
     root: WeakEntity<RootWindow>,
     host: WindowId,
+    host_handle: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    owner: MountOwner,
+    admission: Arc<RestartAdmission>,
+    wake: Arc<HashWakeSignal>,
+    open: bool,
+    popout: bool,
+    rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     mount: MountReceipt,
     session: Arc<ImageCompareSession>,
     focus: FocusHandle,
@@ -590,10 +603,66 @@ impl Drop for PasteLease {
 impl EventEmitter<FileRequest> for CompareView {}
 
 impl CompareView {
+    pub(super) fn receipt(&self) -> MountReceipt { self.mount.clone() }
+    pub(super) fn is_mounted_in(&self, host: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host == host && self.popout == popout
+    }
+    fn rehost_ready(&self) -> bool {
+        let snapshot = self.session.snapshot();
+        let settled_frame = PairKey::of(&snapshot).is_none_or(|key| self.frame.as_ref().is_some_and(|frame| frame.key == key)
+            || self.failed.as_ref().is_some_and(|(failed, _)| *failed == key));
+        transfer_allowed(self.open, self.picking || self.paste_guards.iter().any(Option::is_some),
+            [ImageSide::A, ImageSide::B].into_iter().any(|side| matches!(snapshot.status(side), ImageLoadStatus::Loading { .. })),
+            settled_frame, self.mount.is_current(), self.admission.is_fenced())
+    }
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) || !self.rehost_ready() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(source) = self.native.filter(|native| native_window_is_valid(*native) && current_foreground_identity() == Some(native.identity)) else { return; };
+        let gesture = hash_dock::Gesture { source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
+        let target = !self.popout;
+        let receipt = self.mount.clone();
+        self.rehosting = true;
+        self.transfer_source = Some((self.host, gesture, self.popout));
+        self.pan = None;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<CompareView>(target, Some(gesture), receipt, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+    fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(frame) = &self.frame { frame.evict_cached_images(cx); }
+        self.mount = self.owner.attach();
+        self.host = host.window_id();
+        self.host_handle = host;
+        self.native = native;
+        self.pan = None;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.open_focus = cx.focus_handle();
+        self._wipe_subscription = cx.subscribe_in(&self.wipe_slider, window, |view, _, event: &SliderEvent, window, cx| {
+            if !view.current(window, cx) || view.mode != Mode::Wipe { return; }
+            if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
+                if value.is_finite() { view.wipe = (value / 100.).clamp(0., 1.); }
+                cx.notify();
+            }
+        });
+        self._zoom_subscription = cx.subscribe_in(&self.zoom_slider, window, |view, _, event: &SliderEvent, window, cx| {
+            if !view.current(window, cx) || view.frame.is_none() { return; }
+            if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
+                view.camera.zoom_to(value / 100.);
+                cx.notify();
+            }
+        });
+    }
     fn new(
         root: WeakEntity<RootWindow>,
+        owner: MountOwner,
         mount: MountReceipt,
         session: Arc<ImageCompareSession>,
+        admission: Arc<RestartAdmission>,
+        wake: Arc<HashWakeSignal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -618,6 +687,15 @@ impl CompareView {
             mount,
             session,
             host: window.window_handle().window_id(),
+            host_handle: window.window_handle(),
+            native: checked_native_window(window).ok().flatten(),
+            owner,
+            admission,
+            wake,
+            open: true,
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             open_focus: cx.focus_handle(),
@@ -727,7 +805,8 @@ impl CompareView {
         let Some(root_entity) = self.root.upgrade() else { return; };
         let root = root_entity.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
-        let Some(native) = root.native_window else { return; };
+        let Some(native) = self.native else { return; };
+        let popout = self.popout;
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = root.restart_admission.clone();
@@ -748,8 +827,12 @@ impl CompareView {
         let host = window.window_handle();
         let workspace = cx.observe(&root_entity, move |_, root, cx| {
             let root = root.read(cx);
-            if root.floating_workspace.focused_window() != Some(KEY)
-                || !root.floating_workspace_mount_is_current(KEY, identity, cx)
+            let presented = if popout {
+                root.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
+            } else {
+                root.floating_workspace.focused_window() == Some(KEY) && root.floating_workspace_mount_is_current(KEY, identity, cx)
+            };
+            if !presented
                 || root.restart_admission.is_fenced()
                 || host.update(cx, |_, window, cx| window.has_active_dialog(cx) || window.has_active_prompt()).unwrap_or(true)
             { workspace_live.store(false, Ordering::Release); }
@@ -759,7 +842,7 @@ impl CompareView {
             let _keep_permit = &permit;
             live.load(Ordering::Acquire) && mount.is_current() && !admission.is_fenced()
                 && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && json_utility::native_host_current(&visibility, revision, Some(native), popout)
         });
         match self.session.paste_image_if(side, current) {
             Ok(revision) => {
@@ -782,25 +865,30 @@ impl CompareView {
         let Some(mount) = self.mount() else {
             return false;
         };
-        !self.picking
+        self.open && !self.rehosting && !self.picking
             && self.host == window.window_handle().window_id()
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.root_window
-                    .is_some_and(|host| host.window_id() == self.host)
+                let presented = if self.popout {
+                    root.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == self.native)
+                        && json_utility::native_host_current(&root.root_visibility, root.root_visibility.request_revision.load(Ordering::Acquire), self.native, true)
+                } else {
+                    root.root_window.is_some_and(|host| host.window_id() == self.host)
+                        && root.floating_workspace.is_mounted(KEY, mount)
+                        && root.floating_workspace.focused_window() == Some(KEY)
+                        && root.floating_workspace_host_is_current()
+                        && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                };
+                presented
                     && root
                         .image_compare
                         .view
                         .as_ref()
                         .is_some_and(|view| view.entity_id() == cx.entity_id())
-                    && root.floating_workspace.is_mounted(KEY, mount)
-                    && root.floating_workspace.focused_window() == Some(KEY)
-                    && root.floating_workspace_host_is_current()
                     && !root.restart_admission.is_fenced()
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             })
     }
 
@@ -839,6 +927,83 @@ impl CompareView {
         }
         Some(messages.join("  "))
     }
+}
+
+impl utility_host::HostedUtility for CompareView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::ImageCompare;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "image-comparison";
+    const TITLE: &'static str = "Image Comparison";
+    const INITIAL: (f32, f32) = (1100., 760.);
+    const MINIMUM: (f32, f32) = (620., 430.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.image_compare.view.clone() }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> { root.image_compare.popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> { &mut root.image_compare.popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.image_compare.retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.image_compare.view.clone() { view.update(cx, |view, cx| { view.notice = message; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: multi_launcher::settings::RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout { root.floating_workspace.unmount(KEY); }
+        else { root.sync_image_compare_mount(cx); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.image_compare.view.as_ref().is_some_and(|view| destination.matches(&view.read(cx).mount)) && root.sync_image_compare_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.floating_workspace.unmount(KEY); cx.notify(); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_image_compare_mount(cx); cx.notify(); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.image_compare.retire(None, cx); root.floating_workspace.unmount(KEY); }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        self.transfer_source.is_some_and(|(host, gesture, popout)| {
+            !modal && !window.has_active_prompt() && host == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(gesture.source)
+                && current_foreground_identity() == Some(gesture.source.identity)
+                && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
+                && !root.restart_admission.is_fenced()
+        })
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.open && self.popout && self.rehosting && self.mount.is_current()
+            && root.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == self.native)
+            && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }
+    fn close_blocked(&self, _: &App) -> bool { self.rehosting || self.picking }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.image_compare.view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, true))
+            && root.image_compare.popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+    }
+    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; cx.notify(); }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() || self.root.upgrade().is_none() || self.session.snapshot().is_closed() }
+    fn receipt(&self) -> MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.transfer_source = None; }
+        if !value { self.wake.notify(); }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.notice = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.notice = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.open = false; self.owner.retire(); self.paste_guards = [None, None]; self.release_frame(None, cx); self.session.close(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
+fn transfer_allowed(open: bool, picker_or_paste: bool, loading: bool, frame_settled: bool, mount_current: bool, fenced: bool) -> bool {
+    open && !picker_or_paste && !loading && frame_settled && mount_current && !fenced
 }
 
 fn input_label(snapshot: &ImageCompareSnapshot, side: ImageSide, name: &str) -> String {
@@ -948,12 +1113,14 @@ impl Render for CompareView {
             .p_2()
             .gap_1()
             .overflow_hidden()
+            .when(self.popout, |element| element.track_focus(&self.focus).key_context("ImageComparePane"))
             .child(
                 div().flex().child(
                     Button::new("image-pop-out")
                         .small()
-                        .label("Pop Out")
-                        .disabled(true),
+                        .label(if self.popout { "Dock" } else { "Pop Out" })
+                        .disabled(self.rehosting || !self.rehost_ready())
+                        .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
                 ),
             )
             .child(inputs)
@@ -1053,6 +1220,7 @@ pub(super) fn render_current_frame(
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
+    root.sync_image_compare_mount(cx)?;
     let key = KEY;
     let view = root.image_compare.view.as_ref()?;
     let state = view.read(cx);
@@ -1199,6 +1367,33 @@ pub(super) fn render_current_frame(
 mod tests {
     use super::{FileRequest, ImageLoadStatus, ImageSide, MountOwner, PasteLease, Picker};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    #[::core::prelude::v1::test]
+    fn transfer_requires_current_settled_source_without_pending_effects() {
+        use super::transfer_allowed;
+        assert!(transfer_allowed(true, false, false, true, true, false));
+        assert!(!transfer_allowed(true, true, false, true, true, false));
+        assert!(!transfer_allowed(true, false, true, true, true, false));
+        assert!(!transfer_allowed(true, false, false, false, true, false));
+        assert!(!transfer_allowed(true, false, false, true, false, false));
+        assert!(!transfer_allowed(true, false, false, true, true, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn transfer_mount_round_trip_revokes_old_picker_and_frame_receipts() {
+        use super::transfer_allowed;
+        let owner = MountOwner::default();
+        let docked = owner.attach();
+        let request = FileRequest { mount: docked.clone(), revisions: [1, 2], side: ImageSide::A };
+        assert!(request.current(&docked, [1, 2]));
+        let native = owner.attach();
+        assert!(!request.current(&native, [1, 2]));
+        assert!(!transfer_allowed(true, false, false, true, docked.is_current(), false));
+        let restored = owner.attach();
+        assert!(!native.is_current());
+        assert!(restored.is_current());
+        assert!(transfer_allowed(true, false, false, true, restored.is_current(), false));
+    }
 
     #[test]
     fn paste_leases_retire_only_the_settled_side_and_revision() {

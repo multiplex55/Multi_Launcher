@@ -200,6 +200,7 @@ impl Inputs {
                     let visible = field_visible(session.extra.mode, index, session.extra.include_time);
                     if authorized && visible {
                         let reference = session.reference;
+                        if session.extra.fields[index] != text { session.reference_refreshed = false; }
                         session.extra.edit(index, text, reference);
                         None
                     } else {
@@ -253,6 +254,7 @@ impl BetweenPresenter {
     pub(super) fn extra_change(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft)) {
         if self.current(window, cx) && let Ok(mut session) = self.session.lock()
             && session.extra.mode == mode {
+            session.reference_refreshed = false;
             change(&mut session.extra);
         }
         cx.notify();
@@ -265,24 +267,21 @@ impl BetweenPresenter {
             return None;
         }
         if mode == Mode::Schedule {
-            return Some(self.render_schedule(cx));
+            let mut body = div().flex().flex_col().gap_2()
+                .child(Label::new(format!("Frozen reference: {}", reference.format("%Y-%m-%d %H:%M:%S%.f"))))
+                .child(self.refresh_reference_button(cx));
+            if self.session.lock().is_ok_and(|s| s.reference_refreshed) {
+                body = body.child(Label::new("Reference refreshed. Existing inputs are unchanged."));
+            }
+            return Some(body.child(self.render_schedule(cx)).into_any_element());
         }
         let mut body = div().flex().flex_col().gap_2().p_2().w_full()
             .child(self.studio_mode_buttons(cx))
             .child(Label::new(format!("Frozen reference: {}", reference.format("%Y-%m-%d %H:%M:%S%.f"))));
-        let owner = cx.weak_entity();
-        body = body.child(Button::new("date-studio-refresh").small().label("Refresh now")
-            .on_click(move |_, window, app| {
-                let _ = owner.update(app, |view, cx| {
-                    if view.current(window, cx) && let Ok(mut session) = view.session.lock() {
-                        session.reference = Local::now().naive_local();
-                        let reference = session.reference;
-                        session.extra.sync_anchor(reference);
-                    }
-                    view.sync_extra_inputs(usize::MAX, window, cx);
-                    cx.notify();
-                });
-            }));
+        body = body.child(self.refresh_reference_button(cx));
+        if self.session.lock().is_ok_and(|s| s.reference_refreshed) {
+            body = body.child(Label::new("Reference refreshed. Existing inputs are unchanged."));
+        }
         let indices: &[usize] = if mode == Mode::Offset {
             if draft.include_time { &[0, 7, 2, 1] } else { &[0, 7, 1] }
         } else { &[3, 4, 5, 6] };

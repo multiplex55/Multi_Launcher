@@ -23,6 +23,10 @@ const DAYS_WEEKS_ID: &str = "date-time-studio-between-days-weeks";
 const CALENDAR_SPAN_ID: &str = "date-time-studio-between-calendar-span";
 const VALIDATION_ID: &str = "date-time-studio-between-validation";
 
+fn refresh_current(receipt: &utility_mount::MountReceipt, mounted: &utility_mount::MountReceipt, authorized: bool) -> bool {
+    authorized && receipt.is_current() && receipt.matches(mounted)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BetweenDraft {
     start_date: String,
@@ -56,6 +60,7 @@ impl BetweenDraft {
 #[derive(Clone, Debug, PartialEq)]
 struct BetweenSession {
     reference: NaiveDateTime,
+    reference_refreshed: bool,
     draft: BetweenDraft,
     result: Result<DateBetweenResult, String>,
     extra: offset_zones::Draft,
@@ -75,6 +80,7 @@ impl BetweenSession {
         let result = calculate_between(&draft);
         Self {
             reference,
+            reference_refreshed: false,
             draft,
             result,
             extra: offset_zones::Draft::new(reference),
@@ -82,8 +88,14 @@ impl BetweenSession {
     }
 
     fn update(&mut self, draft: BetweenDraft) {
+        self.reference_refreshed = false;
         self.result = calculate_between(&draft);
         self.draft = draft;
+    }
+
+    fn refresh_reference(&mut self, reference: NaiveDateTime) {
+        self.reference = reference;
+        self.reference_refreshed = true;
     }
 
     // Commit only the editor that raised this event. A rejected or hidden input
@@ -99,6 +111,7 @@ impl BetweenSession {
             return Some(accepted.clone());
         }
         *accepted = text;
+        self.reference_refreshed = false;
         self.result = calculate_between(&self.draft);
         None
     }
@@ -400,10 +413,25 @@ impl BetweenPresenter {
                 let root = root.read(cx);
                 root.root_window
                     .is_some_and(|host| host.window_id() == self.host)
+                    && !root.restart_admission.is_fenced()
                     && root.floating_workspace.is_mounted(KEY, mount)
                     && root.floating_workspace.focused_window() == Some(KEY)
                     && root.floating_workspace_host_is_current()
                     && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            })
+    }
+
+    fn refresh_reference_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = cx.weak_entity();
+        let receipt = self.mount.clone();
+        Button::new("date-studio-refresh").small().label("Refresh now")
+            .on_click(move |_, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if !refresh_current(&receipt, &view.mount, view.current(window, cx)) { return; }
+                    let now = Local::now().naive_local();
+                    if let Ok(mut session) = view.session.lock() { session.refresh_reference(now); }
+                    cx.notify();
+                });
             })
     }
 
@@ -444,7 +472,7 @@ impl Render for BetweenPresenter {
             return body.into_any_element();
         }
 
-        let (checked, result, reference) = self
+        let (checked, result, reference, refreshed) = self
             .session
             .lock()
             .map(|session| {
@@ -452,9 +480,10 @@ impl Render for BetweenPresenter {
                     session.draft.include_times,
                     Some(session.result.clone()),
                     Some(session.reference),
+                    session.reference_refreshed,
                 )
             })
-            .unwrap_or((false, None, None));
+            .unwrap_or((false, None, None, false));
         let owner = cx.weak_entity();
         let include_times = Checkbox::new(INCLUDE_TIMES_ID)
             .checked(checked)
@@ -503,6 +532,8 @@ impl Render for BetweenPresenter {
                     reference.format("%Y-%m-%d %H:%M:%S%.f")
                 )))
             })
+            .child(self.refresh_reference_button(cx))
+            .when(refreshed, |body| body.child(Label::new("Reference refreshed. Existing inputs are unchanged.")))
             .child(
                 Label::new(DESCRIPTION)
                     .id("date-time-studio-between-description")
@@ -867,6 +898,39 @@ mod tests {
     };
     use chrono::{NaiveDate, NaiveTime};
     use std::sync::{Arc, Mutex};
+
+    #[::core::prelude::v1::test]
+    fn refresh_changes_only_the_frozen_reference_across_modes() {
+        use super::offset_zones::Mode;
+        let first = NaiveDate::from_ymd_opt(2024, 1, 10).unwrap().and_hms_opt(8, 30, 0).unwrap();
+        let next = NaiveDate::from_ymd_opt(2025, 3, 2).unwrap().and_hms_opt(14, 15, 0).unwrap();
+        for mode in [Mode::Between, Mode::Offset, Mode::Zones, Mode::Schedule] {
+            let mut session = BetweenSession::from_reference(first);
+            session.draft.start_date = "2023-12-31".into();
+            session.draft.end_time = "unfinished".into();
+            session.extra.mode = mode;
+            session.extra.fields[0] = "2024-02-01 12:00".into();
+            session.extra.fields[3] = "2024-11-03".into();
+            let draft = session.draft.clone();
+            let extra = session.extra.clone();
+            session.refresh_reference(next);
+            assert_eq!(session.reference, next);
+            assert_eq!(session.draft, draft);
+            assert_eq!(session.extra, extra);
+            assert!(session.reference_refreshed);
+            assert_eq!(session.clone().reference, next); // Retained session on reopen.
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn retired_mount_cannot_refresh_reference() {
+        let owner = super::utility_mount::MountOwner::default();
+        let old = owner.attach();
+        assert!(super::refresh_current(&old, &old, true));
+        assert!(!super::refresh_current(&old, &old, false));
+        let new = owner.attach();
+        assert!(!super::refresh_current(&old, &new, true));
+    }
 
     fn draft(start_date: &str, end_date: &str) -> BetweenDraft {
         BetweenDraft {

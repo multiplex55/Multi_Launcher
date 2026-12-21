@@ -5231,6 +5231,7 @@ enum RootCloseBlocker {
     SettingsFileSearchDraft,
     ScreenshotCapture,
     ImageCropOperation,
+    ImageCompare,
     ColorPick,
     CoordinatePick,
     Ocr,
@@ -10559,6 +10560,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, false);
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
+        self.drain_host_geometry::<image_compare::CompareView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
         #[cfg(windows)]
@@ -10805,6 +10807,13 @@ impl RootWindow {
             native_windows.push(host.native);
         }
         if let Some(popup) = &self.clipboard_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard History window has no checked native handle.".to_owned()); } }
+        self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if self.image_compare.blocks_close(cx) { return Err("Image Comparison is busy or changing presentation.".into()); }
+        if let Some(popup) = &self.image_compare.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Image Comparison has no checked native handle.".into()); }
+        }
         if let Some(popup) = &self.clipboard_modify_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard Modify window has no checked native handle.".to_owned()); } }
         if let Some(popup) = &self.snippets_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Snippets window has no checked native handle.".to_owned()); } }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).rehosting()) {
@@ -11499,6 +11508,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
+        self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         #[cfg(windows)]
@@ -18635,6 +18645,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
             Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
             Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
@@ -18770,7 +18781,7 @@ impl RootWindow {
         }
         if self.recording.active()
             || self.screen_recorder.picker_pending()
-            || self.image_compare.picker_pending()
+            || self.image_compare.blocks_close(cx)
             || self.brightness.active()
             || self.volume.active()
             || self.data_health.staging()
@@ -18927,6 +18938,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
+        self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         #[cfg(windows)]
@@ -19026,6 +19038,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.search_replace_retiring));
         if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
+        retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
         if let Some(popup) = self.batch_rename_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.folder_size_retiring));
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -19121,6 +19134,7 @@ impl RootWindow {
     ) -> Option<RootCloseBlocker> {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
+        if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
         if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
         if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
         if self.ocr_session.is_some() { return Some(RootCloseBlocker::Ocr); }
@@ -22432,6 +22446,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.host_mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::ImageCompare => self.image_compare.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::FolderSize => self.folder_size_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -23703,6 +23721,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_child_geometry(cx, true);
                     root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
+                    root.drain_host_geometry::<image_compare::CompareView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     #[cfg(windows)]
@@ -24821,6 +24840,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ImageCompare) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
                     Some(RootCloseBlocker::PinboardCapture) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_pin_for_close(cx)); false }
                     Some(RootCloseBlocker::Ocr) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_ocr_for_close(cx)); false }
@@ -25021,6 +25041,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_child_geometry(cx, false);
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
+                        root.drain_host_geometry::<image_compare::CompareView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
                         #[cfg(windows)]
@@ -25941,6 +25962,7 @@ pub(crate) fn run_foundation_window(
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
+                                let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
                                 let directory_view = directory_receipt.and_then(|receipt| {
                                     root.hotkey_directory.as_ref().filter(|view| receipt.matches(&view.read(cx).receipt())).cloned()
@@ -26228,6 +26250,18 @@ pub(crate) fn run_foundation_window(
                                             && root.floating_workspace.is_mounted(search_replace::KEY, mount)
                                             && root.floating_workspace.focused_window() == Some(search_replace::KEY)
                                             && root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = image_compare_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::ImageCompare, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_image_compare_mount(cx)
+                                        && root.floating_workspace.raise(image_compare::KEY)
+                                    {
+                                        root.focus_image_compare(false, window, cx);
+                                        utility_focus_delivered = root.image_compare.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(image_compare::KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = batch_rename_receipt {

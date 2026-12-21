@@ -13,3 +13,5 @@ Select `imgdiff_actual_file_and_paste_responses_reach_the_shared_domain`, `imgdi
 Paste A/B uses guarded acquisition with independent image leases. Wipe clips original pixels. [Verification](../VALIDATION_LOG.md#image-compare-paste-and-hot-folder-summaries)
 
 Zoom, Fit, pan and viewport wipe share a camera without pixel recomputation. [Verification](../VALIDATION_LOG.md#image-comparison-camera-and-workspace-save)
+
+Pop Out and Dock retain the comparison session and camera through checked utility hosting. [Verification](../VALIDATION_LOG.md#datetime-refresh-and-image-comparison-docking)

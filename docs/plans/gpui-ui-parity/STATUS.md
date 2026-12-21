@@ -624,3 +624,7 @@ Batch Rename supports checked directory tree roots. Retained workspace ownership
 ## G16/G24 Regex oversized drafts and workspace bindings
 
 Regex preserves oversized drafts with bounded previews. Virtual Desktop binds and unbinds through retained workspace ownership. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)
+
+## G17/G18 DateTime Refresh and Image Comparison docking
+
+DateTime supports explicit reference refresh. Image Comparison retains its session across checked Pop Out and Dock. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#datetime-refresh-and-image-comparison-docking)

@@ -223,6 +223,15 @@ impl Frame {
         }
     }
 
+    /// Transfer the retained CPU-backed frame without leaving its old native
+    /// window's texture cache alive. The destination can upload the same images.
+    pub(super) fn evict_cached_images(&self, app: &mut App) {
+        for layer in &self.layers {
+            let image = layer.image.clone();
+            app.defer(move |app| app.drop_image(image, None));
+        }
+    }
+
     fn retire_with(&self, mut evict: impl FnMut(Arc<RenderImage>)) {
         if self.retired.swap(true, Ordering::AcqRel) {
             return;

@@ -14,3 +14,5 @@ Select `date_time_studio_has_one_exact_typed_route`, `date_time_studio_date_pick
 Date modes retain typed anchors and frozen now, with named timezone search and fold/gap handling. Schedule Preview and Calendar handoff remain pending. [Verification](../VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)
 
 Schedule Preview and checked Calendar draft preparation use current loaded owner receipts. Deferred loading remains pending. [Verification](../VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)
+
+Explicit Refresh updates the shared reference once while preserving drafts and dates. [Verification](../VALIDATION_LOG.md#datetime-refresh-and-image-comparison-docking)
