@@ -520,3 +520,7 @@ Calendar checked Run covers plain Open and other intents fill the query. History
 ## G19/G21 macro packages and gesture sources
 
 Macro package and template workflows use checked review and application. Gesture list sources use the shared read-only resolver and checked concrete execution. Process async ownership and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#macro-packages-and-gesture-sources)
+
+## G16/G17 date arithmetic and visual diagram authoring
+
+Date modes retain typed anchors and frozen now across remount. Visual diagram authoring supports basic creation, drag and file operations. Schedule Preview and Calendar handoff, advanced diagram editing and native, visual and formal acceptance remain pending. Stable executable PID 28184 remains present. [Verification](VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)

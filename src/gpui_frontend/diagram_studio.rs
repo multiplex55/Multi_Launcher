@@ -12,6 +12,7 @@ mod floating;
 mod markdown_link;
 mod preview;
 mod viewer;
+mod visual_canvas;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, VIEWER_KEY, VIEWER_SIZE, render_current_frame,
 };
@@ -29,11 +30,18 @@ enum ViewMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileAction {
+    NewVisual,
     Open,
     Save,
     SaveAs,
     Resolve(TransitionDecision),
     ResolveSaveAs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewKind {
+    Mermaid,
+    Visual,
 }
 
 pub(super) struct DiagramStudio {
@@ -50,6 +58,7 @@ pub(super) struct DiagramStudio {
     source: Entity<TextareaState>,
     source_subscription: Subscription,
     preview: Preview,
+    visual: visual_canvas::CanvasState,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     pub(super) open: bool,
@@ -170,6 +179,7 @@ impl DiagramStudio {
             source,
             source_subscription,
             preview: Preview::default(),
+            visual: visual_canvas::CanvasState::default(),
             viewer: None,
             mode: ViewMode::Split,
             open: true,
@@ -297,6 +307,7 @@ impl DiagramStudio {
         self.source_subscription = Self::observe_source(&replacement, cx);
         self.source = replacement;
         self.host = host;
+        self.visual.cancel_drag();
         self.native = native;
         self.mount = self.mount_owner.attach();
     }
@@ -491,6 +502,7 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
+            self.visual = visual_canvas::CanvasState::default();
             self.identity = RenderDocumentIdentity::fresh();
             self.preview.clear(true);
         }
@@ -524,9 +536,7 @@ impl DiagramStudio {
         let Some(document) = &mut self.document else {
             return;
         };
-        if document.authoring_kind() != Some(DiagramAuthoringKind::Mermaid) {
-            return;
-        }
+        self.visual.cancel_drag();
         match if redo {
             document.redo()
         } else {
@@ -541,7 +551,7 @@ impl DiagramStudio {
         }
     }
 
-    fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_document(&mut self, kind: NewKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.input_owner_current(window, cx)
             || self.busy()
             || self.pending()
@@ -552,7 +562,11 @@ impl DiagramStudio {
         let Some(document) = &mut self.document else {
             return;
         };
-        match document.request_new() {
+        let result = match kind {
+            NewKind::Mermaid => document.request_new(),
+            NewKind::Visual => document.request_new_visual(),
+        };
+        match result {
             Ok(TransitionOutcome::Applied) => self.install_document(true, window, cx),
             Ok(_) => {
                 self.publish_viewer(cx);
@@ -589,7 +603,7 @@ impl DiagramStudio {
             }
         } else if primary && !modifiers.alt && !modifiers.function {
             match (key, modifiers.shift) {
-                ("n", false) => self.new_document(window, cx),
+                ("n", false) => self.new_document(NewKind::Mermaid, window, cx),
                 ("o", false) if !self.pending() => self.file_action(FileAction::Open, window, cx),
                 ("s", false) if !self.pending() => self.file_action(FileAction::Save, window, cx),
                 ("s", true) if !self.pending() => self.file_action(FileAction::SaveAs, window, cx),
@@ -607,18 +621,6 @@ impl DiagramStudio {
 
     fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.input_owner_current(window, cx) || !self.sync_source(cx) {
-            return;
-        }
-        if self.document.as_ref().is_some_and(|document| {
-            document.authoring_kind() == Some(DiagramAuthoringKind::Visual)
-                && matches!(
-                    action,
-                    FileAction::Save
-                        | FileAction::SaveAs
-                        | FileAction::ResolveSaveAs
-                        | FileAction::Resolve(TransitionDecision::Save)
-                )
-        }) {
             return;
         }
         let Some(native) = self.native else {
@@ -763,14 +765,11 @@ impl Render for DiagramStudio {
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, action) in [
                     ("New Mermaid", None),
+                    ("New Visual", Some(FileAction::NewVisual)),
                     ("Open…", Some(FileAction::Open)),
                     ("Save", Some(FileAction::Save)),
                     ("Save As…", Some(FileAction::SaveAs)),
                 ] {
-                    if !is_mermaid && matches!(action, Some(FileAction::Save | FileAction::SaveAs))
-                    {
-                        continue;
-                    }
                     let owner = owner.clone();
                     let menu_mount = menu_mount.clone();
                     let menu_identity = menu_identity.clone();
@@ -784,8 +783,9 @@ impl Render for DiagramStudio {
                                     return;
                                 }
                                 match action {
+                                    Some(FileAction::NewVisual) => studio.new_document(NewKind::Visual, window, cx),
                                     Some(action) => studio.file_action(action, window, cx),
-                                    None => studio.new_document(window, cx),
+                                    None => studio.new_document(NewKind::Mermaid, window, cx),
                                 }
                             });
                         });
@@ -831,7 +831,6 @@ impl Render for DiagramStudio {
                     .label("Undo")
                     .disabled(
                         locked
-                            || !is_mermaid
                             || !self
                                 .document
                                 .as_ref()
@@ -846,7 +845,6 @@ impl Render for DiagramStudio {
                     .label("Redo")
                     .disabled(
                         locked
-                            || !is_mermaid
                             || !self
                                 .document
                                 .as_ref()
@@ -880,9 +878,12 @@ impl Render for DiagramStudio {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .gap_1()
                     .child(Label::new(name))
-                    .child(Label::new("Visual document · Read only")),
+                    .child(self.visual_canvas_view(locked, cx)),
             );
         }
         let width = if self.popout {

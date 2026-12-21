@@ -7,6 +7,8 @@ use multi_launcher::date_arithmetic::{
     DateBetweenEndpoint, DateBetweenRequest, DateBetweenResult, DateValue, evaluate_between,
 };
 
+mod offset_zones;
+
 const DESCRIPTION: &str = "Compare two calendar dates or local date-times. The calendar span uses clipped complete months plus an exact remainder.";
 const BETWEEN_BODY: &str = "date-time-studio-between";
 const START_DATE_ROW: &str = "date-time-studio-between-start-date";
@@ -54,6 +56,7 @@ struct BetweenSession {
     reference: NaiveDateTime,
     draft: BetweenDraft,
     result: Result<DateBetweenResult, String>,
+    extra: offset_zones::Draft,
 }
 
 impl BetweenSession {
@@ -72,6 +75,7 @@ impl BetweenSession {
             reference,
             draft,
             result,
+            extra: offset_zones::Draft::new(reference),
         }
     }
 
@@ -251,6 +255,7 @@ impl RootWindow {
             ]
             .iter()
             .any(|input| input.read(cx).has_active_composition())
+            || view.extra.has_composition(cx)
         {
             return false;
         }
@@ -278,6 +283,8 @@ pub(super) struct BetweenPresenter {
     start_time: Entity<InputState>,
     end_time: Entity<InputState>,
     _subscriptions: [Subscription; 4],
+    extra: offset_zones::Inputs,
+    _extra_subscriptions: Vec<Subscription>,
 }
 
 impl BetweenPresenter {
@@ -329,6 +336,8 @@ impl BetweenPresenter {
                 },
             )
         });
+        let extra = offset_zones::Inputs::new(&session, window, cx);
+        let extra_subscriptions = extra.subscribe(window, cx);
         Self {
             root,
             host: window.window_handle().window_id(),
@@ -341,6 +350,8 @@ impl BetweenPresenter {
             start_time,
             end_time,
             _subscriptions: subscriptions,
+            extra,
+            _extra_subscriptions: extra_subscriptions,
         }
     }
 
@@ -366,6 +377,9 @@ impl BetweenPresenter {
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
         {
+            if self.extra.focus_first(&self.session, window, cx) {
+                return;
+            }
             self.start_date.focus_handle(cx).focus(window, cx);
         }
     }
@@ -407,7 +421,10 @@ impl BetweenPresenter {
             .session
             .lock()
             .ok()
-            .and_then(|mut session| session.edit(field, text, authorized));
+            .and_then(|mut session| {
+                let between = self.extra.between(&session);
+                session.edit(field, text, authorized && between)
+            });
         if let Some(accepted) = restore {
             editor.update(cx, |state, cx| state.set_value(accepted, window, cx));
         }
@@ -419,6 +436,10 @@ impl Render for BetweenPresenter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.mount.is_current() {
             return Empty.into_any_element();
+        }
+
+        if let Some(body) = self.render_studio_modes(cx) {
+            return body.into_any_element();
         }
 
         let (checked, result, reference) = self
@@ -472,6 +493,7 @@ impl Render for BetweenPresenter {
             .w_full()
             .min_w(px(0.0))
             .p_2()
+            .child(self.studio_mode_buttons(cx))
             .child(Label::new("Between").text_size(px(16.)))
             .when_some(reference, |body, reference| {
                 body.child(Label::new(format!(

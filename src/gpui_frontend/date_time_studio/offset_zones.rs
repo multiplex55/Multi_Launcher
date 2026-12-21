@@ -1,0 +1,515 @@
+use super::*;
+use multi_launcher::date_arithmetic::{
+    DateOffsetRequest, DateOffsetUnit, FoldChoice, LocalResolution, NamedTimeZone,
+    apply_offset_request, convert_to_time_zones, parse_anchor, resolve_local_datetime, search_time_zones,
+};
+use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
+use chrono::{Datelike as _, Months, Weekday};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Between,
+    Offset,
+    Zones,
+}
+
+fn field_visible(mode: Mode, index: usize, include_time: bool) -> bool {
+    match mode {
+        Mode::Between => false,
+        Mode::Offset => matches!(index, 0 | 1 | 7) || (index == 2 && include_time),
+        Mode::Zones => (3..=6).contains(&index),
+    }
+}
+
+const UNITS: [(DateOffsetUnit, &str); 10] = [
+    (DateOffsetUnit::Day, "Days"),
+    (DateOffsetUnit::Week, "Weeks"),
+    (DateOffsetUnit::Month, "Months"),
+    (DateOffsetUnit::Year, "Years"),
+    (DateOffsetUnit::Hour, "Hours"),
+    (DateOffsetUnit::Minute, "Minutes"),
+    (DateOffsetUnit::Second, "Seconds"),
+    (DateOffsetUnit::Millisecond, "Milliseconds"),
+    (DateOffsetUnit::Microsecond, "Microseconds"),
+    (DateOffsetUnit::Nanosecond, "Nanoseconds"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Draft {
+    mode: Mode,
+    // Anchor, amount, anchor time, zone date, zone time, source, targets, anchor date.
+    fields: [String; 8],
+    include_time: bool,
+    subtract: bool,
+    unit: DateOffsetUnit,
+    fold: Option<FoldChoice>,
+    error: Option<String>,
+    calendar: Option<(usize, NaiveDate)>,
+}
+
+impl Draft {
+    pub(super) fn new(reference: NaiveDateTime) -> Self {
+        Self {
+            mode: Mode::Between,
+            fields: [
+                "now".into(), "1".into(), format_time(reference.time()),
+                reference.date().to_string(), format_time(reference.time()),
+                "UTC".into(), "Europe/London".into(), reference.date().to_string(),
+            ],
+            include_time: true,
+            subtract: false,
+            unit: DateOffsetUnit::Day,
+            fold: None,
+            error: None,
+            calendar: None,
+        }
+    }
+
+    fn edit(&mut self, index: usize, value: String, reference: NaiveDateTime) {
+        if self.fields[index] == value {
+            return;
+        }
+        self.fields[index] = value;
+        if index == 0 {
+            self.sync_anchor(reference);
+        } else if index == 2 || index == 7 {
+            self.write_anchor();
+        }
+        if (3..=5).contains(&index) {
+            self.fold = None;
+        }
+        self.error = None;
+    }
+
+    fn sync_anchor(&mut self, reference: NaiveDateTime) {
+        if let Ok(anchor) = parse_anchor(&self.fields[0], reference) {
+            match anchor {
+                DateValue::Date(date) => {
+                    self.fields[7] = date.to_string();
+                    self.include_time = false;
+                }
+                DateValue::DateTime(value) => {
+                    self.fields[7] = value.date().to_string();
+                    self.fields[2] = format_time(value.time());
+                    self.include_time = true;
+                }
+            }
+        }
+    }
+
+    fn write_anchor(&mut self) {
+        self.fields[0] = if self.include_time {
+            format!("{} {}", self.fields[7], self.fields[2])
+        } else {
+            self.fields[7].clone()
+        };
+        self.error = None;
+    }
+
+    fn offset(&self, reference: NaiveDateTime) -> Result<String, String> {
+        let anchor = parse_anchor(&self.fields[0], reference).map_err(|e| e.to_string())?;
+        let anchor = match (anchor, self.include_time) {
+            (DateValue::Date(date), true) => DateValue::DateTime(
+                date.and_time(parse_time(&self.fields[2]).map_err(|e| format!("Anchor time: {e}"))?),
+            ),
+            (DateValue::DateTime(value), false) => DateValue::Date(value.date()),
+            (value, _) => value,
+        };
+        let magnitude = self.fields[1].trim().parse::<i64>().ok()
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| "Enter a nonnegative whole-number amount.".to_owned())?;
+        let amount = if self.subtract { -magnitude } else { magnitude };
+        let result = apply_offset_request(anchor, DateOffsetRequest { amount, unit: self.unit })
+            .map_err(|e| e.to_string())?;
+        Ok(match result {
+            DateValue::Date(date) => date.format("%Y-%m-%d").to_string(),
+            DateValue::DateTime(value) => format!("{} {}", value.date(), format_time(value.time())),
+        })
+    }
+
+    fn resolution(&self) -> Result<LocalResolution, String> {
+        let date = parse_date(&self.fields[3]).map_err(|e| format!("Local date: {e}"))?;
+        let time = parse_time(&self.fields[4]).map_err(|e| format!("Local time: {e}"))?;
+        let zone = NamedTimeZone::parse(&self.fields[5]).map_err(|e| e.to_string())?;
+        resolve_local_datetime(date.and_time(time), zone).map_err(|e| e.to_string())
+    }
+
+    fn zones(&self) -> Result<String, String> {
+        let resolution = self.resolution()?;
+        if let LocalResolution::Nonexistent { explanation, .. } = &resolution {
+            return Err(explanation.clone());
+        }
+        let source = resolution.select(self.fold).map_err(|e| e.to_string())?;
+        let targets = self.fields[6].split(',').filter(|name| !name.trim().is_empty())
+            .map(NamedTimeZone::parse).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let converted = convert_to_time_zones(&source, &targets).map_err(|e| e.to_string())?;
+        Ok(std::iter::once(source.display_label()).chain(converted.iter().map(|zone| zone.display_label()))
+            .collect::<Vec<_>>().join("\n"))
+    }
+}
+
+pub(super) struct Inputs {
+    fields: Vec<Entity<InputState>>,
+}
+
+impl Inputs {
+    pub(super) fn between(&self, session: &BetweenSession) -> bool {
+        session.extra.mode == Mode::Between
+    }
+
+    pub(super) fn has_composition(&self, cx: &App) -> bool {
+        self.fields.iter().any(|input| input.read(cx).has_active_composition())
+    }
+
+    pub(super) fn focus_first(&self, session: &Arc<Mutex<BetweenSession>>, window: &mut Window, cx: &mut Context<BetweenPresenter>) -> bool {
+        let index = session.lock().ok().and_then(|session| match session.extra.mode {
+            Mode::Between => None,
+            Mode::Offset => Some(0),
+            Mode::Zones => Some(3),
+        });
+        if let Some(input) = index.and_then(|index| self.fields.get(index)) {
+            input.focus_handle(cx).focus(window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn new(session: &Arc<Mutex<BetweenSession>>, window: &mut Window, cx: &mut Context<BetweenPresenter>) -> Self {
+        let fields = session.lock().map(|s| s.extra.fields.clone()).unwrap_or_default();
+        Self { fields: fields.into_iter().map(|value| cx.new(|cx| {
+            InputState::new(window, cx).default_value(value)
+        })).collect() }
+    }
+
+    pub(super) fn subscribe(&self, window: &mut Window, cx: &mut Context<BetweenPresenter>) -> Vec<Subscription> {
+        self.fields.iter().enumerate().map(|(index, input)| {
+            cx.subscribe_in(input, window, move |view, editor, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) || !view.mount.is_current() {
+                    return;
+                }
+                let authorized = view.current(window, cx);
+                let text = editor.read(cx).value().to_string();
+                let restore = view.session.lock().ok().and_then(|mut session| {
+                    let visible = field_visible(session.extra.mode, index, session.extra.include_time);
+                    if authorized && visible {
+                        let reference = session.reference;
+                        session.extra.edit(index, text, reference);
+                        None
+                    } else {
+                        Some(session.extra.fields[index].clone())
+                    }
+                });
+                if let Some(value) = restore {
+                    editor.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+                view.sync_extra_inputs(index, window, cx);
+                cx.notify();
+            })
+        }).collect()
+    }
+}
+
+impl BetweenPresenter {
+    fn sync_extra_inputs(&self, edited: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = self.session.lock().ok().map(|s| s.extra.fields.clone());
+        if let Some(fields) = fields {
+            for (index, value) in fields.into_iter().enumerate() {
+                let input = &self.extra.fields[index];
+                if index != edited && input.read(cx).value().as_str() != value {
+                    input.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+            }
+        }
+    }
+
+    pub(super) fn studio_mode_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.session.lock().map(|s| s.extra.mode).unwrap_or(Mode::Between);
+        let mut row = div().flex().gap_2();
+        for (target, label) in [(Mode::Between, "Between"), (Mode::Offset, "Add / Subtract"), (Mode::Zones, "Time zones")] {
+            let owner = cx.weak_entity();
+            row = row.child(Button::new(format!("date-studio-mode-{label}")).small()
+                .label(label).on_click(move |_, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.current(window, cx) && let Ok(mut session) = view.session.lock()
+                            && session.extra.mode == mode {
+                            session.extra.mode = target;
+                            session.extra.error = None;
+                        }
+                        cx.notify();
+                    });
+                }));
+        }
+        row
+    }
+
+    fn extra_change(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Draft)) {
+        if self.current(window, cx) && let Ok(mut session) = self.session.lock()
+            && session.extra.mode == mode {
+            change(&mut session.extra);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_studio_modes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (draft, reference) = self.session.lock().ok().map(|s| (s.extra.clone(), s.reference))?;
+        let mode = draft.mode;
+        if mode == Mode::Between {
+            return None;
+        }
+        let mut body = div().flex().flex_col().gap_2().p_2().w_full()
+            .child(self.studio_mode_buttons(cx))
+            .child(Label::new(format!("Frozen reference: {}", reference.format("%Y-%m-%d %H:%M:%S%.f"))));
+        let owner = cx.weak_entity();
+        body = body.child(Button::new("date-studio-refresh").small().label("Refresh now")
+            .on_click(move |_, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if view.current(window, cx) && let Ok(mut session) = view.session.lock() {
+                        session.reference = Local::now().naive_local();
+                        let reference = session.reference;
+                        session.extra.sync_anchor(reference);
+                    }
+                    view.sync_extra_inputs(usize::MAX, window, cx);
+                    cx.notify();
+                });
+            }));
+        let indices: &[usize] = if mode == Mode::Offset {
+            if draft.include_time { &[0, 7, 2, 1] } else { &[0, 7, 1] }
+        } else { &[3, 4, 5, 6] };
+        let labels = ["Anchor", "Amount", "Anchor time", "Local date", "Local time", "Source zone", "Target zones (comma separated)", "Anchor date"];
+        for &index in indices {
+            body = body.child(input_row(
+                ["studio-anchor", "studio-amount", "studio-anchor-time", "studio-zone-date", "studio-zone-time", "studio-zone-source", "studio-zone-targets", "studio-anchor-date"][index],
+                labels[index], &self.extra.fields[index],
+            ));
+        }
+        let date_index = if mode == Mode::Offset { 7 } else { 3 };
+        let owner = cx.weak_entity();
+        body = body.child(Button::new("studio-calendar-toggle").small().label("Choose date")
+            .on_click(move |_, window, app| {
+                let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
+                    if draft.calendar.is_some_and(|(index, _)| index == date_index) {
+                        draft.calendar = None;
+                    } else if let Ok(date) = parse_date(&draft.fields[date_index]) {
+                        if let Some(month) = date.with_day(1) { draft.calendar = Some((date_index, month)); }
+                    }
+                }));
+            }));
+        if let Some((index, month)) = draft.calendar && index == date_index {
+            let mut calendar = div().flex().flex_col().gap_1();
+            for (label, next) in [
+                ("Previous month", month.checked_sub_months(Months::new(1))),
+                ("Next month", month.checked_add_months(Months::new(1))),
+            ] {
+                if let Some(next) = next {
+                    let owner = cx.weak_entity();
+                    calendar = calendar.child(Button::new(format!("studio-calendar-{label}")).small().label(label)
+                        .on_click(move |_, window, app| {
+                            let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
+                                if draft.calendar == Some((index, month)) { draft.calendar = Some((index, next)); }
+                            }));
+                        }));
+                }
+            }
+            calendar = calendar.child(Label::new(month.format("%B %Y").to_string()));
+            let mut week = div().flex().gap_1();
+            let leading = month.weekday().num_days_from_monday();
+            for _ in 0..leading { week = week.child(div().w(px(28.))); }
+            for day in 1..=31 {
+                let Some(date) = month.with_day(day) else { break; };
+                let owner = cx.weak_entity();
+                week = week.child(Button::new(format!("studio-calendar-day-{day}")).small()
+                    .w(px(28.)).label(day.to_string()).on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            view.extra_change(mode, window, cx, |draft| {
+                                if draft.calendar == Some((index, month)) {
+                                    draft.edit(index, date.to_string(), NaiveDateTime::MIN);
+                                    draft.calendar = None;
+                                }
+                            });
+                            view.sync_extra_inputs(usize::MAX, window, cx);
+                        });
+                    }));
+                if (leading + day) % 7 == 0 {
+                    calendar = calendar.child(week);
+                    week = div().flex().gap_1();
+                }
+            }
+            calendar = calendar.child(week);
+            body = body.child(calendar);
+        }
+        if mode == Mode::Offset {
+            let owner = cx.weak_entity();
+            body = body.child(Button::new("studio-use-frozen-now").small().label("Use frozen now")
+                .on_click(move |_, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.current(window, cx) && let Ok(mut session) = view.session.lock()
+                            && session.extra.mode == Mode::Offset {
+                            session.extra.fields[0] = "now".into();
+                            let reference = session.reference;
+                            session.extra.sync_anchor(reference);
+                        }
+                        view.sync_extra_inputs(usize::MAX, window, cx);
+                        cx.notify();
+                    });
+                }));
+            for (label, value) in [("Include local time", !draft.include_time), ("Add", false), ("Subtract", true)] {
+                let owner = cx.weak_entity();
+                let toggle_time = label == "Include local time";
+                body = body.child(Button::new(format!("studio-offset-{label}")).small().label(label)
+                    .on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
+                            if toggle_time { draft.include_time = value; draft.write_anchor(); } else { draft.subtract = value; }
+                        }));
+                        if toggle_time {
+                            let _ = owner.update(app, |view, cx| view.sync_extra_inputs(usize::MAX, window, cx));
+                        }
+                    }));
+            }
+            body = body.child(Label::new(format!("{} · {}", if draft.subtract { "Subtract" } else { "Add" },
+                if draft.include_time { "Include local time" } else { "Date only" })));
+            for (unit, label) in UNITS {
+                let owner = cx.weak_entity();
+                body = body.child(Button::new(format!("studio-unit-{label}")).small()
+                    .label(if unit == draft.unit { format!("✓ {label}") } else { label.into() })
+                    .on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| draft.unit = unit));
+                    }));
+            }
+        } else if let Ok(LocalResolution::Ambiguous { earlier, later, .. }) = draft.resolution() {
+            for (choice, label) in [(FoldChoice::Earlier, earlier.display_label()), (FoldChoice::Later, later.display_label())] {
+                let owner = cx.weak_entity();
+                let source = draft.fields[3..=5].to_vec();
+                body = body.child(Button::new(format!("studio-fold-{choice:?}")).small()
+                    .label(format!("{} {choice:?}: {label}", if draft.fold == Some(choice) { "✓" } else { "" }))
+                    .on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
+                            if draft.fields[3..=5] == source { draft.fold = Some(choice); }
+                        }));
+                    }));
+            }
+        }
+        if mode == Mode::Zones {
+            for index in [5, 6] {
+                let query = draft.fields[index].rsplit(',').next().unwrap_or_default().trim();
+                if query.is_empty() { continue; }
+                if let Ok(zones) = search_time_zones(query, 5) {
+                    for zone in zones {
+                        let name = zone.name().to_owned();
+                        let owner = cx.weak_entity();
+                        let expected = draft.fields[index].clone();
+                        body = body.child(Button::new(format!("studio-zone-{index}-{name}")).small()
+                            .label(name.clone()).on_click(move |_, window, app| {
+                                let _ = owner.update(app, |view, cx| {
+                                    view.extra_change(mode, window, cx, |draft| {
+                                        if draft.fields[index] != expected { return; }
+                                        let value = if index == 6 {
+                                            match draft.fields[index].rsplit_once(',') {
+                                                Some((prefix, _)) => format!("{prefix}, {name}"),
+                                                None => name.clone(),
+                                            }
+                                        } else { name.clone() };
+                                        draft.edit(index, value, NaiveDateTime::MIN);
+                                    });
+                                    view.sync_extra_inputs(usize::MAX, window, cx);
+                                });
+                            }));
+                    }
+                }
+            }
+        }
+        let result = if mode == Mode::Offset { draft.offset(reference) } else { draft.zones() };
+        match result {
+            Ok(text) => {
+                body = body.child(Label::new(text.clone()));
+                let owner = cx.weak_entity();
+                body = body.child(Button::new("studio-extra-copy").small().label("Copy result")
+                    .on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if !view.current(window, cx) { return; }
+                            if let Ok(mut session) = view.session.lock() && session.extra.mode == mode {
+                                let current = if mode == Mode::Offset { session.extra.offset(session.reference) } else { session.extra.zones() };
+                                if let Ok(current) = current && current == text {
+                                    session.extra.error = ArboardClipboardBackend.write_text(&current).err().map(|e| e.to_string());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }));
+            }
+            Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
+        }
+        if let Some(error) = draft.error {
+            body = body.child(Label::new(error).text_color(cx.theme().danger));
+        }
+        Some(div().size_full().min_h_0().min_w_0().overflow_y_scrollbar().child(body).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Draft, DateOffsetUnit, FoldChoice, Mode, NaiveDate, NaiveDateTime, field_visible};
+
+    #[test]
+    fn field_visibility_matches_rendered_mode_and_time_controls() {
+        for index in 0..8 {
+            assert!(!field_visible(Mode::Between, index, true));
+            assert_eq!(field_visible(Mode::Offset, index, true), matches!(index, 0 | 1 | 2 | 7));
+            assert_eq!(field_visible(Mode::Offset, index, false), matches!(index, 0 | 1 | 7));
+            assert_eq!(field_visible(Mode::Zones, index, true), (3..=6).contains(&index));
+        }
+    }
+
+    fn reference() -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 1, 31).unwrap().and_hms_opt(9, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn offset_uses_frozen_reference_and_checked_calendar_units() {
+        let mut draft = Draft::new(reference());
+        draft.unit = DateOffsetUnit::Month;
+        assert_eq!(draft.offset(reference()).unwrap(), "2026-02-28 09:00");
+        let refreshed = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        assert_eq!(draft.offset(refreshed).unwrap(), "2026-03-01 10:00");
+        draft.edit(1, "-1".into(), reference());
+        assert!(draft.offset(reference()).is_err());
+        draft.edit(1, "1".into(), reference());
+        draft.include_time = false;
+        draft.unit = DateOffsetUnit::Hour;
+        assert!(draft.offset(reference()).is_err());
+    }
+
+    #[test]
+    fn zone_fold_requires_choice_and_source_edits_clear_it() {
+        let mut draft = Draft::new(reference());
+        draft.edit(3, "2026-11-01".into(), reference());
+        draft.edit(4, "01:30".into(), reference());
+        draft.edit(5, "America/New_York".into(), reference());
+        assert!(draft.zones().is_err());
+        draft.fold = Some(FoldChoice::Later);
+        assert!(draft.zones().is_ok());
+        draft.edit(3, "2026-03-08".into(), reference());
+        draft.edit(4, "02:30".into(), reference());
+        assert_eq!(draft.fold, None);
+        assert!(draft.zones().is_err());
+        draft.edit(4, "03:30".into(), reference());
+        assert!(draft.zones().is_ok());
+        draft.edit(6, "invalid/zone".into(), reference());
+        assert!(draft.zones().is_err());
+    }
+
+    #[test]
+    fn editing_anchor_time_pins_now_and_explicit_datetime() {
+        let mut draft = Draft::new(reference());
+        draft.edit(2, "12:30".into(), reference());
+        assert_eq!(draft.fields[0], "2026-01-31 12:30");
+        let refreshed = reference() + chrono::Duration::days(1);
+        assert_eq!(draft.offset(refreshed).unwrap(), "2026-02-01 12:30");
+        draft.edit(0, "2026-04-02 16:15".into(), reference());
+        assert_eq!(draft.fields[7], "2026-04-02");
+        assert_eq!(draft.fields[2], "16:15");
+        draft.edit(2, "17:45".into(), reference());
+        assert_eq!(draft.offset(reference()).unwrap(), "2026-04-03 17:45");
+        draft.edit(2, "invalid".into(), reference());
+        assert!(draft.offset(reference()).is_err());
+    }
+}

@@ -18,3 +18,5 @@ Select `diagram_studio_has_one_exact_typed_route`, `diagram_document_source_copy
 2. Connect Markdown Studio preview to the retained Diagram document with an exact source-copy origin. Keep pending and accepted origins distinct through Save/Discard/Cancel. The Use source in Markdown action returns the current Mermaid draft only to the accepted Studio document, host, revision and fence. Replace that fence once through the shared Markdown history and reject a stale origin.
 
 The same G17 owner still delivers the Note caller, native Visual editing, viewer and companion surfaces, and the remaining Diagram file, export and windowing criteria. [Markdown Studio handoff](markdown-studio.md) · [G17 goal](../goals/G17-diagram-studio.md) · [Windowing contract](../DAILY_DRIVER_WINDOWING.md)
+
+Visual authoring supports basic creation, guarded drag, file operations, undo/redo and Fit view. Advanced editing, pan/zoom and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#date-arithmetic-and-visual-diagram-authoring)

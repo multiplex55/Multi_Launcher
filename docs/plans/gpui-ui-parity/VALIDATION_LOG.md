@@ -5951,3 +5951,13 @@ Run 23f8c5c1-2b18-4236-b421-4f25bdc914d5 passed 127/127, 11697 skipped. Build 11
 Macro GPUI supports Reuse selected, library export, import review and apply, Save Template, New from Template and Help. Checked picker, native host, visibility, restart and selection tokens guard asynchronous I/O. Pending panels retain ownership through terminal settlement. Shared checked template publication and import asset/document rollback are covered.
 
 Gesture sources project folders, bookmarks, notes, Todo, snippets, clipboard and emoji through the shared read-only resolver. Exact rows are rechecked. Supported folders and URLs convert to Execute with arguments preserved. Unsupported internal rows remain visible and disabled. Processes has no installed async owner. Native, visual and formal acceptance remain pending.
+
+## Date arithmetic and visual diagram authoring
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(date_time_studio) | test(date_arithmetic::studio) | test(date_arithmetic::zones) | test(diagram_studio) | test(visual_canvas) | test(diagram::document)'`
+
+Run 465a6c2e-8765-4c20-bf04-3d8761733180 passed 269/269, 11562 skipped. Build 53.74s, tests 23.274s, exit 0. Log gpui-datetime-diagram-studio-verification-fixture-fix.log. E0283 font string and E0382 label ownership were corrected. A 268/269 run exposed a fixture using mandatory title ID 1 instead of rectangle ID 2. Independent review cleared corrections.
+
+Date modes retain exact typed anchors and explicit frozen now refresh. Named timezone search, fold and gap, copy stale guards and visibility fields are covered. Schedule Preview and Calendar handoff remain pending.
+
+Diagram Visual supports New, Open, Save, Save As, basic creation and hit-test drag with gesture, revision, mount and focus retirement. Shared undo/redo, Fit view and exact save/open are covered. Advanced connectors, properties, grouping, pan/zoom and rapid pointer transitions remain pending, alongside native, visual and formal acceptance.
