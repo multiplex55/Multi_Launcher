@@ -70,3 +70,7 @@ An existing saved Start binding is installed through the checked Windows observe
 ## Jump navigation
 
 Main Jump controls and saved rows check scope, geometry, current IDs, revision and eligibility. Acceptance focuses the target only. Nested, prompt and removal paths suspend reset. Scope retirement is immediate, and root dispatch occurs outside the active root update. Native and visual verification remain pending. [Verification](../VALIDATION_LOG.md#hot-folder-macro-binding-and-paste-sequences-jump)
+
+## Checked membership
+
+Enabled changes reserve the existing playback route owner and check settings and route acknowledgement. Definite failure restores the prior state, while uncertainty fences authority. Re-enable adopts a fresh saved catalog. Stock omitted controls remain omitted. No real hook was exercised. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)

@@ -171,3 +171,7 @@ P0.14 controls the exact installed Notification Inbox provider through the check
 ## Layout Enabled membership
 
 P0.14 controls the exact installed Layout provider through the checked writer. Transitions retire direct Search mounts and queued authority while preserving the shared Dashboard flight. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)
+
+## Paste Sequences membership
+
+P0.14 controls the exact installed Paste Sequences provider through checked membership and playback route settlement. Live work blocks changes, definite failures restore the prior state, and uncertain outcomes remain fenced. Re-enable adopts a fresh catalog. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)

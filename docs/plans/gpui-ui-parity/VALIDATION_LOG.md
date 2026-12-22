@@ -6605,3 +6605,13 @@ Initial run `8ff0c5ad-52fd-474a-be2c-c0bb74df5a1d` built in 13m10s and passed 69
 Final run `f6297f26-5fc3-428d-9a85-be6a55846716` built in 1m08s and passed 695/695, with 11569 skipped. Tests took 43.708s, exit 0. Log `gpui-layout-membership-plugin-home-search-reverification.log`.
 
 Layout membership retires direct mounts and rows while preserving the independent Dashboard Layouts owner and shared flight. Plugin Home retains allowlisted pure Search projections and the exact filtered installed chooser. Query Set delivery remains typed. Cold or stateful providers and other effects remain unsupported. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Paste Sequences membership and Gesture Omni Launch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(settings_save) | test(invocation_reconfigure) | test(paste_sequences) | test(paste_sequence) | test(gesture_query) | test(omni_search) | test(external_launch)'`
+
+Initial compile-only run exited 101 with E0433 for a missing LauncherResultOrigin test import. The import was corrected. Log `gpui-paste-membership-gesture-omni-verification.log`.
+
+Final run `e7dee719-6399-4657-aba1-14b57c56cab7` built in 11m10s and passed 408/408, with 11862 skipped. Tests took 31.278s, exit 0. Log `gpui-paste-membership-gesture-omni-reverification.log`.
+
+Paste Sequences reserves the existing playback route, checks exact settings and route acknowledgement, restores the prior routes and membership on definite failure, and fences uncertain outcomes. Stock intentionally omitted controls remain omitted. Re-enable adopts a fresh saved catalog. No real hook was exercised. Gesture Omni Launch covers guarded rank-zero App, Folder and Bookmark delivery and terminal settlement. Note, Todo, Calendar and other effects remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

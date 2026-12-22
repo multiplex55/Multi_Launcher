@@ -105,3 +105,7 @@ The editor supports checked adjacent moves of complete binding entries. Selectio
 ## Gesture Health Add native destinations
 
 The Gesture Editor receives checked Dashboard Add in the attached host, existing native popup or cold remembered-popup destination. Exact activation epoch, source and destination authority, queued visibility guards, clean drafts and one-shot name submission protect admission. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)
+
+## Paste Sequences membership and Gesture Omni Launch
+
+Paste Sequences membership uses the existing checked route owner and settings rollback. Stock omitted controls are preserved. Gesture Omni Launch guards rank-zero App, Folder and Bookmark delivery through terminal settlement. Note, Todo, Calendar and other effects remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)

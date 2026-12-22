@@ -92,6 +92,7 @@ pub enum PluginMembershipTarget {
     Timestamp,
     NotificationInbox,
     Layout,
+    PasteSequences,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -130,6 +131,7 @@ impl PluginMembershipTarget {
             Self::Timestamp => <crate::plugins::timestamp::TimestampPlugin as BuiltinIdentity>::ID,
             Self::NotificationInbox => <crate::plugins::notification_inbox::NotificationInboxPlugin as BuiltinIdentity>::ID,
             Self::Layout => <crate::plugins::layout::LayoutPlugin as BuiltinIdentity>::ID,
+            Self::PasteSequences => <crate::plugins::paste_sequence::PasteSequencePlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -163,6 +165,7 @@ impl PluginMembershipTarget {
         else if id == Self::Timestamp.id() { Some(Self::Timestamp) }
         else if id == Self::NotificationInbox.id() { Some(Self::NotificationInbox) }
         else if id == Self::Layout.id() { Some(Self::Layout) }
+        else if id == Self::PasteSequences.id() { Some(Self::PasteSequences) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -329,6 +332,51 @@ fn inspect(
 }
 
 impl Settings {
+    /// Restore only the exact membership leaf written by a route transaction.
+    /// Other Settings changes are retained. A conflicting membership is never overwritten.
+    pub fn restore_plugin_membership_checked(
+        path: &Path, written: &PluginMembershipSnapshot, prior: &PluginMembershipSnapshot,
+    ) -> Result<(), PluginMembershipError> {
+        let _guard = transaction_guard();
+        let store = |error: &dyn std::fmt::Display| PluginMembershipError::Store(error.to_string());
+        let bytes = source(path).map_err(|error| store(&error))?;
+        let mut parsed = root(bytes.as_deref()).map_err(|error| store(&error))?;
+        let (actual, position, _) = inspect(path, bytes.as_deref(), &parsed).map_err(|error| store(&error))?;
+        if actual != *written || prior.path != written.path || prior.plugin_dirs != written.plugin_dirs
+            || prior.positional != written.positional {
+            return Err(PluginMembershipError::Conflict);
+        }
+        let raw = prior.raw.as_ref().map(|raw| serde_json::value::RawValue::from_string(raw.clone()))
+            .transpose().map_err(|error| store(&error))?;
+        match &mut parsed {
+            Root::Object(object) => {
+                if let Some(raw) = raw { object.insert("enabled_plugins".into(), raw); }
+                else { object.remove("enabled_plugins"); }
+            }
+            Root::Positional(values) => {
+                if let Some(raw) = raw {
+                    *values.get_mut(position).ok_or(PluginMembershipError::Conflict)? = raw;
+                } else if values.len() == position + 1 {
+                    values.truncate(position);
+                } else {
+                    return Err(PluginMembershipError::Conflict);
+                }
+            }
+        }
+        let candidate = match &parsed {
+            Root::Object(object) => serde_json::to_vec(object),
+            Root::Positional(values) => serde_json::to_vec(values),
+        }.map_err(|error| store(&error))?;
+        let (restored, _, _) = inspect(path, Some(&candidate), &parsed).map_err(|error| store(&error))?;
+        if restored != *prior { return Err(PluginMembershipError::Conflict); }
+        crate::common::atomic_file::save_atomic_if(path, &candidate, || source(path).ok().as_ref() == Some(&bytes))
+            .map_err(|error| store(&error))?;
+        if source(path).map_err(|error| store(&error))?.as_ref() != Some(&candidate) {
+            return Err(PluginMembershipError::CommittedUnverified("Membership rollback readback differs".into()));
+        }
+        Ok(())
+    }
+
     pub fn plugin_membership_snapshot(
         path: impl AsRef<Path>,
     ) -> Result<PluginMembershipSnapshot, PluginMembershipError> {
@@ -352,7 +400,7 @@ impl Settings {
         save_inner(path.as_ref(), baseline, request, None, current, source)
     }
 
-    pub(crate) fn save_plugin_membership_cancellable(
+    pub fn save_plugin_membership_cancellable(
         path: &Path,
         baseline: &PluginMembershipSnapshot,
         request: PluginMembershipRequest,
@@ -526,6 +574,7 @@ mod tests {
             (PluginMembershipTarget::Timestamp, "timestamp"),
             (PluginMembershipTarget::NotificationInbox, "notification_inbox"),
             (PluginMembershipTarget::Layout, "layout"),
+            (PluginMembershipTarget::PasteSequences, "paste_sequence"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -543,6 +592,26 @@ mod tests {
             assert!(enabled.snapshot.enabled.unwrap().contains(id));
             assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
         }
+    }
+
+    #[test]
+    fn paste_membership_rollback_restores_implicit_leaf_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"opaque":123456789012345678901}"#).unwrap();
+        let prior = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest {
+            plugin: PluginMembershipTarget::PasteSequences, enabled: false, reviewed_all_to_explicit: true,
+        };
+        let written = Settings::save_plugin_membership_checked(&path, &prior, request, || true).unwrap().snapshot;
+        let raw = std::fs::read_to_string(&path).unwrap().replace("123456789012345678901", "123456789012345678902");
+        std::fs::write(&path, raw).unwrap();
+        Settings::restore_plugin_membership_checked(&path, &written, &prior).unwrap();
+        assert_eq!(Settings::plugin_membership_snapshot(&path).unwrap(), prior);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678902"));
+        assert_eq!(Settings::restore_plugin_membership_checked(&path, &written, &prior), Err(PluginMembershipError::Conflict));
+        assert!(PluginMembershipTarget::from_id("Paste_Sequence").is_none());
+        assert!(PluginMembershipTarget::from_id("paste_sequences").is_none());
     }
 
     #[test]

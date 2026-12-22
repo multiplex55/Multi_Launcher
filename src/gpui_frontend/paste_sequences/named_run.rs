@@ -166,6 +166,10 @@ impl Drop for NamedRun {
 }
 
 impl NamedRun {
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.running || self.status.is_none()
+    }
+
     pub(super) fn preparing_in_editor(&self) -> bool {
         self.keep && self.presentation.is_some() && !self.running && self.status.is_none()
     }
@@ -412,7 +416,7 @@ impl RootWindow {
         &mut self, id: SequenceId, action: Action, source: ActivationSource, query: String,
         generation: u64, epoch: u64, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if !self.can_start_named_paste() || self.named_preparation_active() {
+        if !self.playback_shortcut_owner_current() || !self.can_start_named_paste() || self.named_preparation_active() {
             self.launcher_search_error = Some("Finish the current Paste Sequences run first.".into());
             cx.notify();
             return;
@@ -439,6 +443,7 @@ impl RootWindow {
             let _permit = permit;
             let current = |root: &RootWindow, window: &mut Window, cx: &mut App| {
                 !window.has_active_dialog(cx)
+                    && root.playback_shortcut_owner_current()
                     && root.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, &token) && run.status.is_none())
                     && !root.restart_admission.is_fenced()
                     && root.search_command_epoch == epoch && root.launcher_results.generation == generation
@@ -557,6 +562,7 @@ impl RootWindow {
             && self.root_visibility.request_revision.load(Ordering::Acquire) == host.revision
             && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains(PROVIDER))
             && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), PROVIDER)
+            && !self.plugin_membership_uncertain
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == PROVIDER)
     }
 

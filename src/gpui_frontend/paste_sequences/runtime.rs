@@ -84,6 +84,13 @@ impl Playback {
         self.busy
     }
 
+    fn blocks_membership_change(&self) -> bool {
+        self.retired || self.busy || self.snapshot.pending || self.queued.0.is_some()
+            || self.shortcut_next_queued || self.preparation.is_some()
+            || self.starting_preparation.is_some() || self.pending_cancel.is_some()
+            || self.route_edit_run.is_some()
+    }
+
     fn can_start(&self) -> bool {
         !self.retired && !self.busy && !self.snapshot.pending
     }
@@ -148,6 +155,61 @@ impl Playback {
 pub(in crate::gpui_frontend) struct SettingsPlaybackEdit {
     pub(in crate::gpui_frontend) lease: invocation::PlaybackRouteEdit,
     pub(in crate::gpui_frontend) paused_run: Option<(ExplicitRunReceipt, PlaybackShortcutInstallation)>,
+}
+
+pub(in crate::gpui_frontend) struct PasteMembershipEdit {
+    #[cfg(windows)]
+    edit: SettingsPlaybackEdit,
+    #[cfg(windows)]
+    work: PasteMembershipWork,
+}
+
+pub(in crate::gpui_frontend) type PasteMembershipPublication = (
+    Option<multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutInstallation>,
+    Option<multi_launcher::paste_sequence::SavedSequenceCatalog>,
+);
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct PasteMembershipWork {
+    owner: Arc<invocation::Owner>,
+    profile: multi_launcher::platform::app_data::AppDataRoot,
+    admission: Arc<RestartAdmission>,
+    previous: PlaybackShortcutInstallation,
+}
+
+#[cfg(windows)]
+impl PasteMembershipEdit {
+    pub(in crate::gpui_frontend) fn work(&self) -> PasteMembershipWork { self.work.clone() }
+}
+
+#[cfg(windows)]
+impl PasteMembershipWork {
+    pub(in crate::gpui_frontend) fn save(
+        &self, path: &str, baseline: &multi_launcher::settings::PluginMembershipSnapshot,
+        request: multi_launcher::settings::PluginMembershipRequest,
+        token: &multi_launcher::settings::SettingsBooleanSaveToken, current: &dyn Fn() -> bool,
+    ) -> (Result<multi_launcher::settings::PluginMembershipAcknowledgement, multi_launcher::settings::PluginMembershipError>,
+        PasteMembershipPublication) {
+        let load = || SequenceStore::new(self.profile.path().join(PASTE_SEQUENCES_FILE))
+            .load().map(|snapshot| snapshot.saved_sequence_catalog());
+        let catalog = if request.enabled {
+            match load() {
+                Ok(catalog) => Some(catalog),
+                Err(error) => return (Err(multi_launcher::settings::PluginMembershipError::Store(error.to_string())),
+                    (Some(self.previous.clone()), None)),
+            }
+        } else { None };
+        let (result, installation) = invocation_reconfigure::save_paste_membership(
+            &self.owner, &self.profile, path, baseline, request, &self.previous, token, &self.admission, current);
+        if result.is_ok() && let Some(expected) = &catalog
+            && !load().is_ok_and(|observed| observed == *expected)
+        {
+            return (Err(multi_launcher::settings::PluginMembershipError::CommittedUnverified(
+                "The saved sequence catalog changed during membership installation.".into())), (None, None));
+        }
+        (result, (installation, catalog))
+    }
 }
 
 #[derive(Clone)]
@@ -513,6 +575,57 @@ impl PasteSequencesView {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn reserve_paste_membership_edit(
+        &mut self, cx: &mut Context<Self>,
+    ) -> Result<PasteMembershipEdit, String> {
+        let editor_blocked = self.paste_sequences.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            let saved = view.draft.source.id.and_then(|id| view.snapshot.as_ref()
+                .and_then(|snapshot| snapshot.sequence(id))).map(SequenceDraft::from_sequence)
+                .unwrap_or_else(|| SequenceDraft::new("New sequence", vec![]));
+            view.open || view.suspended || view.rehosting || view.busy() || view.transfer.is_some()
+                || view.preparation.is_some() || view.picker.is_some() || view.prompt.is_some()
+                || view.remove_confirmation.is_some() || view.preview.preparing()
+                || view.draft.compose(cx).map_or(true, |draft| draft != saved)
+        });
+        if editor_blocked || self.paste_sequences_popup.is_some() || !self.paste_sequences_retiring.is_empty()
+            || self.named_paste.as_ref().is_some_and(named_run::NamedRun::blocks_membership_change)
+            || self.paste_playback.blocks_membership_change()
+            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+            || !self.can_start_named_paste()
+        {
+            return Err("Close Paste Sequences and wait for its operations before changing membership.".into());
+        }
+        let (_, previous) = self.invocation.playback_installation()
+            .ok_or_else(|| "The playback shortcut observer is unavailable.".to_owned())?;
+        let lease = self.invocation.reserve_playback_edit()
+            .ok_or_else(|| "The playback shortcut owner is busy.".to_owned())?;
+        let work = PasteMembershipWork {
+            owner: self.invocation.clone(), profile: self.app_data_root.clone(),
+            admission: self.restart_admission.clone(), previous,
+        };
+        Ok(PasteMembershipEdit { edit: SettingsPlaybackEdit { lease, paused_run: None }, work })
+    }
+
+    #[cfg(not(windows))]
+    pub(in crate::gpui_frontend) fn reserve_paste_membership_edit(
+        &mut self, _cx: &mut Context<Self>,
+    ) -> Result<PasteMembershipEdit, String> {
+        Err("The playback shortcut observer is unavailable.".into())
+    }
+
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn finish_paste_membership_edit(
+        &mut self, mut edit: PasteMembershipEdit, installation: Option<&PlaybackShortcutInstallation>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if installation.is_none() { edit.edit.lease.mark_uncertain(); }
+        let adopted = self.finish_paste_settings_edit(edit.edit, installation, cx) && installation.is_some();
+        if !adopted { physical_paste_bridge().begin_source_publication(); }
+        adopted
+    }
+
     fn register_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow, owner: PreparationOwner, origin: Option<PasteFocus>) -> bool {
         if self.paste_playback.preparation.is_some() {
             return false;

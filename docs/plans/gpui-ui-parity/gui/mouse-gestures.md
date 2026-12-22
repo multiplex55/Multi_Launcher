@@ -30,3 +30,7 @@ Token Import and Export check host and selection ownership, with draft preservat
 ## Dashboard Add destination checkpoint
 
 The retained Gesture Editor accepts Dashboard Add in its attached host, existing native popup or cold remembered-popup host after exact native acknowledgement. Source and destination receipts guard clean drafts and the one-shot name confirmation, and cancellation retires its authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)
+
+## Omni Launch
+
+Rank-zero App, Folder and Bookmark delivery uses guarded launch and terminal settlement. Note, Todo, Calendar and other effects remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)

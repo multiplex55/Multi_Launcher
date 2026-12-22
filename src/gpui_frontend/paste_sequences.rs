@@ -1098,6 +1098,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.playback_shortcut_owner_current() { return; }
         if let Some(view) = self.paste_sequences.clone().filter(|view| view.read(cx).suspended) {
             view.update(cx, |view, cx| {
                 view.suspended = false;
@@ -1155,6 +1156,7 @@ impl RootWindow {
                     )
                     && native
                         .is_none_or(|native| current_foreground_identity() == Some(native.identity))
+                    && !root.plugin_membership_uncertain
                     && !root
                         .plugin_membership_pending
                         .is_some_and(|plugin| plugin.id() == PROVIDER)

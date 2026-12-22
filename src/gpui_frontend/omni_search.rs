@@ -259,6 +259,16 @@ pub(super) struct Provider {
 }
 
 impl Provider {
+    pub(super) fn launch_projection_current(&self, query: &str, action: &Action, source: &OmniSource, issued: &Arc<Projection>) -> bool {
+        if !self.terminal_projection(query).is_some_and(|current| Arc::ptr_eq(&current, issued))
+            || issued.source_for(action).as_ref() != Some(source) { return false; }
+        match source {
+            OmniSource::App { .. } => self.settings().include_apps
+                && self.catalog_revision.load(Ordering::Acquire) == issued.catalog_revision && self.catalog_ready(),
+            OmniSource::Folder | OmniSource::Bookmark => self.child_is_current(query, action, source.clone(), issued, None, None),
+            _ => false,
+        }
+    }
     pub fn new(
         folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
         bookmarks: Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>>,
@@ -447,6 +457,110 @@ impl Owner {
 }
 
 impl RootWindow {
+    pub(super) fn resolve_omni_launch(&self, child: &OmniSource, action: &Action) -> Option<(Arc<AtomicBool>, external_launch::OmniTarget, multi_launcher::commands::ExternalCommand)> {
+        let settings = self.search_catalog.providers.omni.settings();
+        let resolved = match child {
+            OmniSource::Folder if settings.include_folders => {
+                let Some(catalog) = self.omni_search.current_authority() else {
+                    return None;
+                };
+                let Some((_, command)) =
+                    external_launch::provider_association_by_name("folders", action)
+                else {
+                    return None;
+                };
+                (catalog, external_launch::OmniTarget::Folder, command)
+            }
+            OmniSource::Bookmark if settings.include_bookmarks => {
+                let Some(catalog) = self.omni_search.current_authority() else {
+                    return None;
+                };
+                let Some((_, command)) =
+                    external_launch::provider_association_by_name("bookmarks", action)
+                else {
+                    return None;
+                };
+                (catalog, external_launch::OmniTarget::Bookmark, command)
+            }
+            OmniSource::App {
+                generation,
+                ordinal,
+            } if settings.include_apps => {
+                let Some(catalog) = self.omni_search.authority(*generation) else {
+                    return None;
+                };
+                if self.search_catalog.actions.get(*ordinal) != Some(action) {
+                    return None;
+                }
+                let Ok(Command::External(command)) = parse_action(action) else {
+                    return None;
+                };
+                if *ordinal < self.search_catalog.saved_count {
+                    let association = if external_launch::saved_url(action).is_some() {
+                        Some(external_launch::AssociationKind::SavedUrl)
+                    } else if external_launch::saved_document(action).is_some() {
+                        Some(external_launch::AssociationKind::SavedDocument)
+                    } else if self
+                        .search_catalog
+                        .verified_folders
+                        .contains(action)
+                    {
+                        Some(external_launch::AssociationKind::SavedFolder)
+                    } else {
+                        #[cfg(windows)]
+                        if external_launch::saved_shortcut(action).is_some() {
+                            Some(external_launch::AssociationKind::SavedShortcut)
+                        } else {
+                            None
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            None
+                        }
+                    };
+                    if association.is_none()
+                        && external_launch::saved_external(action).as_ref()
+                            != Some(&command)
+                    {
+                        return None;
+                    }
+                    (
+                        catalog,
+                        external_launch::OmniTarget::Saved(association),
+                        command,
+                    )
+                } else {
+                    let index = *ordinal - self.search_catalog.saved_count;
+                    let Some(index_generation) = self.search_catalog.index_generation else {
+                        return None;
+                    };
+                    let indexed = LauncherSearchResult {
+                        action: action.clone(),
+                        origin: LauncherResultOrigin::Indexed {
+                            generation: index_generation,
+                            index,
+                        },
+                        display_label: None,
+                        hide_description: false,
+                    };
+                    let Some(authority) = indexed_applications::admitted_result(
+                        &indexed,
+                        self.indexed_applications.snapshot.as_ref(),
+                        &self.search_catalog.actions[self.search_catalog.saved_count..],
+                    ) else {
+                        return None;
+                    };
+                    (
+                        catalog,
+                        external_launch::OmniTarget::Indexed(authority),
+                        command,
+                    )
+                }
+            }
+            _ => return None,
+        };
+        Some(resolved)
+    }
     pub(super) fn omni_membership_enabled(&self) -> bool {
         self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("omni_search"))
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "omni_search")
@@ -582,106 +696,7 @@ impl RootWindow {
             self.start_omni_todo(result.action.clone(), owner, receipt, scope, revision, guard, query, source, window, cx);
             return;
         }
-        let (catalog, target, command) = match child {
-            OmniSource::Folder if settings.include_folders => {
-                let Some(catalog) = self.omni_search.current_authority() else {
-                    return;
-                };
-                let Some((_, command)) =
-                    external_launch::provider_association_by_name("folders", &result.action)
-                else {
-                    return;
-                };
-                (catalog, external_launch::OmniTarget::Folder, command)
-            }
-            OmniSource::Bookmark if settings.include_bookmarks => {
-                let Some(catalog) = self.omni_search.current_authority() else {
-                    return;
-                };
-                let Some((_, command)) =
-                    external_launch::provider_association_by_name("bookmarks", &result.action)
-                else {
-                    return;
-                };
-                (catalog, external_launch::OmniTarget::Bookmark, command)
-            }
-            OmniSource::App {
-                generation,
-                ordinal,
-            } if settings.include_apps => {
-                let Some(catalog) = self.omni_search.authority(*generation) else {
-                    return;
-                };
-                if self.search_catalog.actions.get(*ordinal) != Some(&result.action) {
-                    return;
-                }
-                let Ok(Command::External(command)) = parse_action(&result.action) else {
-                    return;
-                };
-                if *ordinal < self.search_catalog.saved_count {
-                    let association = if external_launch::saved_url(&result.action).is_some() {
-                        Some(external_launch::AssociationKind::SavedUrl)
-                    } else if external_launch::saved_document(&result.action).is_some() {
-                        Some(external_launch::AssociationKind::SavedDocument)
-                    } else if self
-                        .search_catalog
-                        .verified_folders
-                        .contains(&result.action)
-                    {
-                        Some(external_launch::AssociationKind::SavedFolder)
-                    } else {
-                        #[cfg(windows)]
-                        if external_launch::saved_shortcut(&result.action).is_some() {
-                            Some(external_launch::AssociationKind::SavedShortcut)
-                        } else {
-                            None
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            None
-                        }
-                    };
-                    if association.is_none()
-                        && external_launch::saved_external(&result.action).as_ref()
-                            != Some(&command)
-                    {
-                        return;
-                    }
-                    (
-                        catalog,
-                        external_launch::OmniTarget::Saved(association),
-                        command,
-                    )
-                } else {
-                    let index = *ordinal - self.search_catalog.saved_count;
-                    let Some(index_generation) = self.search_catalog.index_generation else {
-                        return;
-                    };
-                    let indexed = LauncherSearchResult {
-                        action: result.action.clone(),
-                        origin: LauncherResultOrigin::Indexed {
-                            generation: index_generation,
-                            index,
-                        },
-                        display_label: None,
-                        hide_description: false,
-                    };
-                    let Some(authority) = indexed_applications::admitted_result(
-                        &indexed,
-                        self.indexed_applications.snapshot.as_ref(),
-                        &self.search_catalog.actions[self.search_catalog.saved_count..],
-                    ) else {
-                        return;
-                    };
-                    (
-                        catalog,
-                        external_launch::OmniTarget::Indexed(authority),
-                        command,
-                    )
-                }
-            }
-            _ => return,
-        };
+        let Some((catalog, target, command)) = self.resolve_omni_launch(child, &result.action) else { return; };
         let guard = external_launch::OmniGuard {
             catalog,
             lease: Arc::new(AtomicBool::new(true)),
@@ -1325,6 +1340,70 @@ mod tests {
         assert!(!old.load(std::sync::atomic::Ordering::Acquire));
         assert!(owner.authority(first).is_none());
         assert!(owner.authority(second).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_launch_projection_requires_exact_complete_current_source() {
+        let provider = Provider::new(None, None, Arc::new(Default::default()), Arc::new(Default::default()));
+        let mut settings = multi_launcher::plugins::omni_search::OmniSearchSettings::default();
+        settings.include_notes = false;
+        settings.include_todos = false;
+        settings.include_calendar = false;
+        settings.include_folders = false;
+        settings.include_bookmarks = false;
+        provider.apply_categories(settings.clone());
+        let action = Action { label: "Editor".into(), desc: "App".into(), action: "editor.exe".into(), args: Some("--one".into()) };
+        provider.install(Some(Arc::new(OmniAppCatalog::build(Arc::new(vec![action.clone()]), 12, || true).unwrap())));
+        provider.search("o");
+        let issued = provider.terminal_projection("o").unwrap();
+        let source = OmniSource::App { generation: 12, ordinal: 0 };
+        assert!(provider.launch_projection_current("o", &action, &source, &issued));
+        let mut forged = action.clone();
+        forged.args = Some("--two".into());
+        assert!(!provider.launch_projection_current("o", &forged, &source, &issued));
+        assert!(!provider.launch_projection_current("o", &action, &OmniSource::Folder, &issued));
+        assert!(!provider.launch_projection_current("other", &action, &source, &issued));
+        settings.include_apps = false;
+        provider.apply_categories(settings);
+        assert!(!provider.launch_projection_current("o", &action, &source, &issued));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_launch_folder_and_bookmark_keep_child_and_projection_identity() {
+        use multi_launcher::plugins::{bookmarks, folders};
+        let dir = tempfile::tempdir().unwrap();
+        let fp = dir.path().join("folders.json");
+        let bp = dir.path().join("bookmarks.json");
+        folders::save_folders(fp.to_str().unwrap(), &[folders::FolderEntry {
+            label: "shared".into(), path: dir.path().join("shared").to_string_lossy().into_owned(), alias: None,
+        }]).unwrap();
+        bookmarks::save_bookmarks(bp.to_str().unwrap(), &[bookmarks::BookmarkEntry {
+            url: "https://example.com/shared".into(), alias: Some("shared".into()),
+        }]).unwrap();
+        let provider = Provider::new(
+            Some(Arc::new(folders::FoldersPlugin::new_for_path_with_wake(fp.to_str().unwrap(), Some(Arc::new(|| {}))))),
+            Some(Arc::new(bookmarks::BookmarksPlugin::new_for_path_with_wake(bp.to_str().unwrap(), Some(Arc::new(|| {}))))),
+            Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        let mut settings = multi_launcher::plugins::omni_search::OmniSearchSettings::default();
+        settings.include_apps = false;
+        settings.include_notes = false;
+        settings.include_todos = false;
+        settings.include_calendar = false;
+        provider.apply_categories(settings);
+        let rows = provider.search("o shared");
+        let projection = provider.terminal_projection("o shared").unwrap();
+        for source in [OmniSource::Folder, OmniSource::Bookmark] {
+            let row = rows.iter().find(|row| projection.source_for(row) == Some(source.clone())).unwrap();
+            assert!(provider.launch_projection_current("o shared", row, &source, &projection));
+            let mut forged = row.clone();
+            forged.args = Some("changed".into());
+            assert!(!provider.launch_projection_current("o shared", &forged, &source, &projection));
+        }
+        provider.search("o other");
+        let source = OmniSource::Folder;
+        let row = rows.iter().find(|row| projection.source_for(row) == Some(source.clone())).unwrap();
+        assert!(!provider.launch_projection_current("o shared", row, &source, &projection));
     }
 
     #[test]

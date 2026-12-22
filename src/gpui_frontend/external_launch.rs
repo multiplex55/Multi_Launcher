@@ -1086,6 +1086,8 @@ pub(super) enum OmniTarget {
     Folder,
     Bookmark,
     Tempfile(multi_launcher::actions::tempfiles::ListedTempFile),
+    #[cfg(windows)]
+    Gesture(Box<OmniTarget>, Box<super::gesture_query::GestureOmniReceipt>),
 }
 
 #[derive(Clone)]
@@ -1636,17 +1638,48 @@ fn open_listed_tempfile(row: &multi_launcher::actions::tempfiles::ListedTempFile
     }
 }
 
-struct OmniHost<'a> { host: &'a Host, target: &'a OmniTarget, guard: &'a OmniGuard }
+struct OmniHost<'a> {
+    host: &'a Host, target: &'a OmniTarget, guard: &'a OmniGuard,
+    #[cfg(windows)]
+    gesture: Option<&'a super::gesture_query::GestureOmniReceipt>,
+}
+impl OmniHost<'_> {
+    fn current(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(receipt) = self.gesture { return receipt.current(self.guard); }
+        self.guard.current()
+    }
+    fn effect_current(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(receipt) = self.gesture && let Some(saved) = &receipt.saved
+            && !saved_gesture_catalog_matches(std::path::Path::new(super::add_action::ACTIONS_FILE), saved, &receipt.action) {
+            return false;
+        }
+        self.guard.effect_gate.claim(|| self.current()) && self.current()
+    }
+}
 impl ExternalCommandHost for OmniHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
-        anyhow::ensure!(self.guard.current(), "Omni result is no longer current");
+        anyhow::ensure!(self.current(), "Omni result is no longer current");
         anyhow::ensure!(command.namespace.is_none() && command.target == action.action && command.args == action.args, "Invalid Omni target");
-        let current = || self.guard.current();
+        #[cfg(windows)]
+        if let Some(receipt) = self.gesture {
+            anyhow::ensure!(&receipt.action == action, "Gesture Omni action changed.");
+        }
+        let current = || self.current();
         match self.target {
+            #[cfg(windows)]
+            OmniTarget::Gesture(target, receipt) => {
+                anyhow::ensure!(self.gesture.is_none() && receipt.current(self.guard)
+                    && !matches!(target.as_ref(), OmniTarget::Gesture(..) | OmniTarget::Tempfile(_)),
+                    "Invalid Gesture Omni target.");
+                OmniHost { host: self.host, target, guard: self.guard, gesture: Some(receipt) }
+                    .execute_external_command(command, action)
+            }
             OmniTarget::Tempfile(row) => open_listed_tempfile(row, action, self.guard),
             OmniTarget::Folder => checked_folder_effect_with(
                 action, command, multi_launcher::plugins::folders::FOLDERS_FILE,
-                current, || true, || self.guard.effect_current(),
+                current, || true, || self.effect_current(),
                 |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
             ),
             OmniTarget::Bookmark => {
@@ -1655,24 +1688,24 @@ impl ExternalCommandHost for OmniHost<'_> {
                     |target| multi_launcher::actions::exec::launch_association_if_current(target, || {
                         current()
                             && multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(path, action).unwrap_or(false)
-                            && self.guard.effect_current()
+                            && self.effect_current()
                     }))
             }
-            OmniTarget::Indexed(authority) => checked_indexed_effect(action, authority, current, || self.guard.effect_current()),
+            OmniTarget::Indexed(authority) => checked_indexed_effect(action, authority, current, || self.effect_current()),
             OmniTarget::Saved(Some(kind)) => checked_saved_association_with(*kind, action, command,
                 |target| {
                     if *kind == AssociationKind::SavedDocument {
-                        launch_saved_document_if_current(target, command.args.as_deref(), || self.guard.effect_current())
+                        launch_saved_document_if_current(target, command.args.as_deref(), || self.effect_current())
                     } else {
-                        multi_launcher::actions::exec::launch_association_if_current(target, || self.guard.effect_current())
+                        multi_launcher::actions::exec::launch_association_if_current(target, || self.effect_current())
                     }
                 },
                 |target| {
-                    #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current(target, || self.guard.effect_current()) }
+                    #[cfg(windows)] { multi_launcher::actions::exec::launch_shortcut_if_current(target, || self.effect_current()) }
                     #[cfg(not(windows))] { let _ = target; anyhow::bail!("Shortcuts require Windows") }
                 }),
             OmniTarget::Saved(None) => multi_launcher::actions::exec::launch_with_identity_if_current(
-                &command.target, command.args.as_deref(), || self.guard.effect_current()).map(|_| ()),
+                &command.target, command.args.as_deref(), || self.effect_current()).map(|_| ()),
         }
     }
     fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
@@ -2526,7 +2559,7 @@ fn execute_request(
             &mut DashboardDocumentHost { host, guard, origin },
         ),
         RunCommand::Omni { command, target, guard } => CommandBus.dispatch_external(
-            command, &request.action, request.source, None, &mut OmniHost { host, target, guard },
+            command, &request.action, request.source, None, &mut OmniHost { host, target, guard, #[cfg(windows)] gesture: None },
         ),
         RunCommand::Indexed { command, authority, .. } => {
             CommandBus.dispatch_external(command, &request.action, request.source, None,
@@ -5425,6 +5458,13 @@ impl RootWindow {
                 guard.receipt_current() && origin.current()
                     && self.dashboard_tempfile_origin_current(&origin.card, window, cx)
             }
+            #[cfg(windows)]
+            RunCommand::Omni { target: OmniTarget::Gesture(_, gesture), guard, .. } =>
+                receipt.request.source == ActivationSource::Gesture
+                    && receipt.request.action == gesture.action
+                    && receipt.request.query == gesture.query
+                    && self.native_window == Some(guard.native)
+                    && gesture.settlement_current(guard),
             RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
             RunCommand::Todo { guard, scope, revision, membership, .. } => membership() && guard.current() && scope.load(Ordering::Acquire) == *revision,
             RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,

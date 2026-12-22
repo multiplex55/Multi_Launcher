@@ -1413,6 +1413,13 @@ impl InstalledLauncherProviders {
         true
     }
 
+    pub(super) fn adopt_paste_sequence_catalog(&self, catalog: multi_launcher::paste_sequence::SavedSequenceCatalog) -> bool {
+        let Ok(mut current) = self.paste_sequences.catalog.lock() else { return false; };
+        if current.revision > catalog.revision || (current.revision == catalog.revision && *current != catalog) { return false; }
+        *current = catalog;
+        true
+    }
+
     pub(super) fn paste_sequence_row_current(&self, query: &str, action: &Action,
         enabled: Option<&HashSet<String>>, capabilities: Option<&HashMap<String, Vec<String>>>,
     ) -> bool {

@@ -911,7 +911,28 @@ impl SettingsSaveWorkerRegistry {
         Ok(receiver)
     }
 
-    /// Save one reviewed stateless membership change on the registered worker.
+    /// Register a membership transaction that also settles an owned runtime route.
+    pub fn begin_plugin_membership_route_save<T: Send + 'static>(
+        &self,
+        save: impl FnOnce(&SettingsBooleanSaveToken) -> (Result<crate::settings::PluginMembershipAcknowledgement, crate::settings::PluginMembershipError>, T) + Send + 'static,
+    ) -> Result<(Receiver<(Result<crate::settings::PluginMembershipAcknowledgement, crate::settings::PluginMembershipError>, T)>, SettingsBooleanSaveToken), String> {
+        let token = self.reserve_preference_token()?;
+        let worker_token = token.clone();
+        let registry = self.clone();
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = self.spawn(move || {
+            let result = save(&worker_token);
+            let failure = result.0.as_ref().err().filter(|error| !matches!(error, crate::settings::PluginMembershipError::Canceled)).map(ToString::to_string);
+            registry.complete_preference_token(worker_token.id(), failure);
+            let _ = sender.send(result);
+        }) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).boolean_preference_pending.remove(&token.id());
+            return Err(format!("could not start plugin membership route writer: {error}"));
+        }
+        Ok((receiver, token))
+    }
+
+    /// Save one reviewed plugin membership change on the registered worker.
     pub fn begin_plugin_membership_save(&self, settings_path: String, baseline: crate::settings::PluginMembershipSnapshot, request: crate::settings::PluginMembershipRequest, current: Arc<dyn Fn() -> bool + Send + Sync>)
         -> Result<(Receiver<Result<crate::settings::PluginMembershipAcknowledgement, crate::settings::PluginMembershipError>>, SettingsBooleanSaveToken), String> {
         let token = self.reserve_preference_token()?;

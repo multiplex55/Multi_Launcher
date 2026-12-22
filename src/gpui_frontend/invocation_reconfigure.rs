@@ -526,6 +526,114 @@ pub(super) fn edit_saved_start_binding(
     result
 }
 
+type MembershipResult = Result<multi_launcher::settings::PluginMembershipAcknowledgement, multi_launcher::settings::PluginMembershipError>;
+pub(super) type PasteMembershipOutcome = (MembershipResult, Option<PlaybackShortcutInstallation>);
+
+fn membership_playback_routes(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    active: (u64, Hotkey, Option<Hotkey>),
+) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+    let (base, routes, _) = read_route_reservations(root, settings).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
+        settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
+    anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
+    let supported = supported_playback_routes(&routes, settings).into_iter()
+        .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey }).collect::<Vec<_>>();
+    // The stock resolver may omit conflicting default controls, and the
+    // observer filters unsupported chords. Compare this exact supported set
+    // with the installation when admitting a membership transition.
+    PlaybackShortcutReducer::new(supported.clone(), |_| false).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(supported)
+}
+
+fn same_playback_routes(left: &[PlaybackShortcutRoute], right: &[PlaybackShortcutRoute]) -> bool {
+    left.len() == right.len() && left.iter().all(|route| right.contains(route))
+        && right.iter().all(|route| left.contains(route))
+}
+
+fn settle_paste_membership_routes(
+    ack: multi_launcher::settings::PluginMembershipAcknowledgement,
+    previous: &PlaybackShortcutInstallation, routes: &[PlaybackShortcutRoute],
+    canonical: impl Fn() -> bool,
+    restore: impl FnOnce(&multi_launcher::settings::PluginMembershipSnapshot) -> Result<(), multi_launcher::settings::PluginMembershipError>,
+    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> PasteMembershipOutcome {
+    use multi_launcher::settings::PluginMembershipError as E;
+    let rollback = |reason: String, installed: PlaybackShortcutInstallation| match restore(&ack.snapshot) {
+        Ok(()) => (Err(E::Store(reason)), Some(installed)),
+        Err(error) => (Err(E::CommittedUnverified(format!("{reason} Membership rollback failed: {error}"))), None),
+    };
+    if !canonical() {
+        return rollback("Shortcut reservations changed before installation.".into(), previous.clone());
+    }
+    match replace(previous, routes) {
+        PlaybackReplacement::NotApplied(reason) => rollback(reason, previous.clone()),
+        PlaybackReplacement::Unknown(reason) => (Err(E::CommittedUnverified(reason)), None),
+        PlaybackReplacement::Applied(installed) if canonical() => (Ok(ack), Some(installed)),
+        PlaybackReplacement::Applied(installed) => match replace(&installed, &previous.routes) {
+            PlaybackReplacement::Applied(restored) if same_playback_routes(&restored.routes, &previous.routes) =>
+                rollback("Shortcut reservations changed during installation. Prior shortcuts restored.".into(), restored),
+            _ => (Err(E::CommittedUnverified("Prior playback shortcuts could not be restored.".into())), None),
+        },
+    }
+}
+
+pub(super) fn save_paste_membership(
+    owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
+    baseline: &multi_launcher::settings::PluginMembershipSnapshot,
+    request: multi_launcher::settings::PluginMembershipRequest,
+    previous: &PlaybackShortcutInstallation, token: &multi_launcher::settings::SettingsBooleanSaveToken,
+    admission: &RestartAdmission, current: &dyn Fn() -> bool,
+) -> PasteMembershipOutcome {
+    use multi_launcher::settings::PluginMembershipError as E;
+    let refused = |reason: String| (Err(E::Store(reason)), Some(previous.clone()));
+    let Some(active) = owner.active_routes() else { return refused("Launcher shortcut owner unavailable.".into()); };
+    if !owner.playback_installation().is_some_and(|(_, installed)| installed == *previous) || !current() {
+        return refused("Playback shortcut owner changed.".into());
+    }
+    let desired = match baseline.propose(request) { Ok(desired) => desired, Err(error) => return (Err(error), Some(previous.clone())) };
+    let validate = |settings: &Settings| -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+        anyhow::ensure!(settings.enabled_plugins == baseline.enabled && settings.plugin_dirs == baseline.plugin_dirs,
+            "Plugin membership changed.");
+        let prior = membership_playback_routes(root, settings, active)?;
+        anyhow::ensure!(same_playback_routes(&prior, &previous.routes), "Installed playback shortcuts changed.");
+        let mut candidate = settings.clone();
+        candidate.enabled_plugins = Some(desired.clone());
+        membership_playback_routes(root, &candidate, active)
+    };
+    let routes = match Settings::with_current(path, |settings, _| validate(settings).map_err(|error| error.to_string())) {
+        Ok(routes) => routes, Err(error) => return refused(error),
+    };
+    let current_owner = || current() && owner.active_routes() == Some(active)
+        && owner.playback_installation().is_some_and(|(_, installed)| installed == *previous);
+    if !current_owner() { return refused("Playback shortcut owner changed.".into()); }
+    physical_paste_bridge().begin_source_publication();
+    let saved = Settings::save_plugin_membership_cancellable(std::path::Path::new(path), baseline, request, token, &current_owner);
+    let result = match saved {
+        Err(error @ E::CommittedUnverified(_)) => (Err(error), None),
+        Err(error) => (Err(error), Some(previous.clone())),
+        Ok(ack) => {
+            let canonical = || Settings::plugin_membership_snapshot(path).is_ok_and(|snapshot| snapshot == ack.snapshot)
+                && current() && owner.active_routes() == Some(active)
+                && Settings::with_current(path, |settings, _| {
+                    let mut prior = settings.clone();
+                    prior.enabled_plugins = baseline.enabled.clone();
+                    Ok(settings.enabled_plugins.as_ref() == Some(&desired)
+                        && membership_playback_routes(root, &prior, active).is_ok_and(|r| same_playback_routes(&r, &previous.routes))
+                        && membership_playback_routes(root, settings, active).is_ok_and(|r| same_playback_routes(&r, &routes)))
+                }).unwrap_or(false);
+            settle_paste_membership_routes(ack.clone(), previous, &routes, canonical,
+                |written| Settings::restore_plugin_membership_checked(std::path::Path::new(path), written, baseline),
+                |expected, routes| replace_playback_installation(owner, expected, routes))
+        }
+    };
+    if result.1.is_some() {
+        physical_paste_bridge().finish_source_publication();
+        let _ = settle_passive_policy(owner, root, path, admission);
+    }
+    result
+}
+
 pub(super) type PlaybackChordOutcome = (
     Result<PlaybackChordSnapshot, PlaybackChordEditError>,
     Option<PlaybackShortcutInstallation>,
@@ -1294,6 +1402,115 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn paste_membership_can_disable_with_stock_omitted_default_control() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::settings::{PluginMembershipRequest, PluginMembershipTarget};
+        use super::invocation::PlaybackShortcut::Cancel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned(), "notes".to_owned()].into_iter().collect());
+        // Stock omits a default playback control when another owner reserves it.
+        settings.quit_hotkey = settings.paste_sequence.cancel_hotkey.clone();
+        let (base, _, omissions) = super::read_route_reservations(&root, &settings).unwrap();
+        assert!(omissions.iter().any(|omission| omission.action == crate::PasteSequenceHotkeyAction::Cancel));
+        let help = super::admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
+            settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
+        let active = (1, base.launcher, help);
+        let prior = super::membership_playback_routes(&root, &settings, active).unwrap();
+        assert!(prior.iter().all(|route| route.shortcut != Cancel));
+        let mut disabled = settings.clone();
+        disabled.enabled_plugins.as_mut().unwrap().remove("paste_sequence");
+        let next = super::membership_playback_routes(&root, &disabled, active).unwrap();
+        assert!(next.is_empty());
+        assert!(disabled.enabled_plugins.as_ref().unwrap().contains("notes"));
+        assert_eq!(disabled.quit_hotkey, settings.quit_hotkey);
+        assert_eq!(disabled.paste_sequence.cancel_hotkey, settings.paste_sequence.cancel_hotkey);
+
+        let (_fixture, path, mut installed) = shortcut_transaction_fixture();
+        installed.routes = prior;
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let ack = Settings::save_plugin_membership_checked(&path, &baseline, PluginMembershipRequest {
+            plugin: PluginMembershipTarget::PasteSequences, enabled: false, reviewed_all_to_explicit: true,
+        }, || true).unwrap();
+        let outcome = super::settle_paste_membership_routes(ack, &installed, &next, || true,
+            |_| panic!("Successful disable must not roll back"), |expected, routes| {
+                assert_eq!(expected, &installed);
+                let mut effective = expected.clone();
+                effective.generation.routes += 1;
+                effective.routes = routes.to_vec();
+                super::PlaybackReplacement::Applied(effective)
+            });
+        assert!(outcome.0.is_ok());
+        assert!(outcome.1.unwrap().routes.is_empty());
+    }
+
+    #[test]
+    fn paste_membership_route_settlement_compensates_and_fences_unknown_receipts() {
+        use multi_launcher::settings::{PluginMembershipRequest, PluginMembershipTarget};
+        let (_dir, path, previous) = shortcut_transaction_fixture();
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let ack = Settings::save_plugin_membership_checked(&path, &baseline, PluginMembershipRequest {
+            plugin: PluginMembershipTarget::PasteSequences, enabled: false, reviewed_all_to_explicit: true,
+        }, || true).unwrap();
+        let route = super::PlaybackShortcutRoute {
+            shortcut: super::invocation::PlaybackShortcut::Next, hotkey: super::parse_hotkey("F13").unwrap(),
+        };
+        let mut installed = previous.clone();
+        installed.routes = vec![route];
+        let restored = std::cell::Cell::new(false);
+        let outcome = super::settle_paste_membership_routes(ack.clone(), &previous, &[route], || true,
+            |_| { restored.set(true); Ok(()) },
+            |expected, routes| {
+                assert_eq!(expected, &previous);
+                assert_eq!(routes, &[route]);
+                super::PlaybackReplacement::NotApplied("Rejected".into())
+            });
+        assert!(outcome.0.is_err());
+        assert_eq!(outcome.1, Some(previous.clone()));
+        assert!(restored.get());
+
+        let current = std::cell::Cell::new(true);
+        let restored = std::cell::Cell::new(false);
+        let outcome = super::settle_paste_membership_routes(ack.clone(), &previous, &[route], || current.get(),
+            |_| { restored.set(true); Ok(()) },
+            |expected, routes| {
+                if expected == &previous {
+                    assert_eq!(routes, &[route]);
+                    current.set(false);
+                    super::PlaybackReplacement::Applied(installed.clone())
+                } else {
+                    assert_eq!(expected, &installed);
+                    assert_eq!(routes, &previous.routes);
+                    super::PlaybackReplacement::Applied(previous.clone())
+                }
+            });
+        assert!(outcome.0.is_err());
+        assert_eq!(outcome.1, Some(previous.clone()));
+        assert!(restored.get());
+
+        let outcome = super::settle_paste_membership_routes(ack.clone(), &previous, &[route], || true,
+            |_| panic!("Unknown installation must remain fenced"),
+            |_, _| super::PlaybackReplacement::Unknown("Lost receipt".into()));
+        assert!(matches!(outcome.0, Err(multi_launcher::settings::PluginMembershipError::CommittedUnverified(_))));
+        assert!(outcome.1.is_none());
+
+        let outcome = super::settle_paste_membership_routes(ack.clone(), &previous, &[route], || false,
+            |_| Err(multi_launcher::settings::PluginMembershipError::Conflict),
+            |_, _| panic!("Stale reservations must not install"));
+        assert!(matches!(outcome.0, Err(multi_launcher::settings::PluginMembershipError::CommittedUnverified(_))));
+        assert!(outcome.1.is_none());
+
+        let outcome = super::settle_paste_membership_routes(ack, &previous, &[route], || true,
+            |_| panic!("Successful installation must not roll back"),
+            |_, _| super::PlaybackReplacement::Applied(installed.clone()));
+        assert!(outcome.0.is_ok());
+        assert_eq!(outcome.1, Some(installed));
+    }
+
     #[test]
     fn stock_shortcut_scope_allows_one_leaf_only() {
         use multi_launcher::settings::{Settings, StockShortcut};

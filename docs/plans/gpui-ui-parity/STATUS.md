@@ -814,3 +814,9 @@ P0.14 Notification Inbox Enabled retires direct open authority and blocks change
 ## Layout membership and Plugin Home Search
 
 P0.14 Layout Enabled retires direct Search mounts and queued authority while preserving the independent Dashboard Layouts owner. G23 Plugin Home adds retained pure Search and an exact filtered installed chooser. Typed Query Set is the supported delivery. Cold or stateful providers and other effects remain unsupported. Focused verification passed 695/695 after a fixture correction. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#layout-membership-and-plugin-home-search)
+
+## Paste Sequences membership and Gesture Omni Launch
+
+P0.14 checked Paste Sequences Enabled reserves the existing playback route owner and settles the settings change with exact route acknowledgement and guarded rollback. Uncertain outcomes remain fenced. Stock omitted controls remain omitted, and re-enable adopts a fresh saved catalog.
+
+Gesture Omni Launch supports guarded rank-zero App, Folder and Bookmark delivery with terminal settlement. Note, Todo, Calendar and other effects remain pending. Focused verification passed 408/408 after a test import correction. No real hook was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)

@@ -136,6 +136,58 @@ enum FirstRoute {
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
     Process(super::process_search::Authority),
+    Omni {
+        source: multi_launcher::plugins::omni_search::OmniSource,
+        projection: Arc<super::omni_search::Projection>,
+        catalog: Arc<AtomicBool>,
+        target: external_launch::OmniTarget,
+        command: multi_launcher::commands::ExternalCommand,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct GestureOmniReceipt {
+    pub request: Request,
+    pub turn: invocation::Turn,
+    pub generation: u64,
+    pub activation_epoch: u64,
+    pub generation_signal: Arc<AtomicU64>,
+    pub activation_signal: Arc<AtomicU64>,
+    pub provider: Arc<super::omni_search::Provider>,
+    pub projection: Arc<super::omni_search::Projection>,
+    pub source: multi_launcher::plugins::omni_search::OmniSource,
+    pub query: String,
+    pub action: Action,
+    pub saved: Option<Arc<[Action]>>,
+}
+
+#[cfg(windows)]
+impl GestureOmniReceipt {
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(
+            self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release),
+            self.turn.pending(), self.turn.help_pending(),
+        ) && self.provider.launch_projection_current(&self.query, &self.action, &self.source, &self.projection)
+    }
+
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool {
+        guard.current() && self.identity_current()
+            && !guard.visibility.has_current_visibility_request()
+    }
+
+    pub(super) fn settlement_current(&self, guard: &external_launch::OmniGuard) -> bool {
+        // A successful launch may transfer foreground to the launched application.
+        // The presentation still belongs to the original release and query turn.
+        guard.receipt_current() && !guard.visibility.has_current_visibility_request() && self.identity_current()
+    }
+}
+
+#[cfg(any(test, windows))]
+fn gesture_omni_identity_current(generation: bool, activation: bool, release: bool, pending: bool, help_pending: bool) -> bool {
+    generation && activation && release && !pending && !help_pending
 }
 
 #[cfg(windows)]
@@ -162,6 +214,7 @@ fn first_live_result(results: &LauncherSearchResults, terminal: bool, query: &st
         return None;
     }
     let row = results.resolve_result(results.generation, 0, query)?;
+    if matches!(&row.origin, LauncherResultOrigin::Omni(_)) { return None; }
     if parse_installed_search_invocation(row.action.clone(), ActivationSource::Gesture)
         .is_ok_and(|invocation| matches!(invocation.route, InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help))
     {
@@ -259,8 +312,21 @@ impl Request {
 
 #[cfg(test)]
 mod tests {
+    use crate::gpui_frontend::LauncherResultOrigin;
     use super::super::ForegroundIdentity;
     use super::super::query_set_outcome_text;
+
+    #[::core::prelude::v1::test]
+    fn same_query_gesture_omni_settlement_rejects_superseded_release_or_turn() {
+        let current = super::gesture_omni_identity_current;
+        assert!(current(true, true, true, false, false));
+        // Query text and result generation can remain unchanged across releases.
+        assert!(!current(true, true, false, false, false));
+        assert!(!current(false, true, true, false, false));
+        assert!(!current(true, false, true, false, false));
+        assert!(!current(true, true, true, true, false));
+        assert!(!current(true, true, true, false, true));
+    }
     use super::{
         LauncherSearchResults, admitted_query_outcome, committed_return_target, first_live_result, first_result_still_current,
         is_launcher_toggle, owns_native_show, query_outcome,
@@ -345,6 +411,9 @@ mod tests {
         assert!(!first_result_still_current(&results, generation, "hash", &row));
         assert!(first_live_result(&results, false, "hash").is_none());
         assert!(first_live_result(&results, true, "other").is_none());
+        results.actions[0].origin = LauncherResultOrigin::Omni(
+            multi_launcher::plugins::omni_search::OmniSource::Note);
+        assert!(first_live_result(&results, true, "hash").is_none());
         for first in [action("queryexec:hash", None), action("query:hash", None), action("launcher:toggle", None),
             action("process:kill:42", None), action("process:switch:42", None)] {
             results.replace_test_actions("hash".into(), vec![first, hash.clone()], Default::default(), 10);
@@ -536,6 +605,17 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if let LauncherResultOrigin::Omni(source) = &row.origin {
+                if self.plugin_membership_pending.is_some() || !self.omni_search_enabled() || !super::omni_search::supported_child(source, &row.action)
+                    || !matches!(source, multi_launcher::plugins::omni_search::OmniSource::App { .. }
+                        | multi_launcher::plugins::omni_search::OmniSource::Folder
+                        | multi_launcher::plugins::omni_search::OmniSource::Bookmark) { return None; }
+                let projection = self.search_catalog.providers.omni.terminal_projection(&execution.query)?;
+                if !self.search_catalog.providers.omni.launch_projection_current(&execution.query, &row.action, source, &projection) { return None; }
+                let (catalog, target, command) = self.resolve_omni_launch(source, &row.action)?;
+                let route = FirstRoute::Omni { source: source.clone(), projection, catalog, target, command };
+                return Some((row, route));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "processes") {
                 let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
                 let authority = self.search_catalog.providers.processes.identity(
@@ -593,12 +673,36 @@ impl RootWindow {
                     self.start_gesture_process_switch(row.action, authority, query, request, turn, window, cx);
                 }
             }
+            FirstRoute::Omni { source: child, projection, catalog, target, command } => {
+                if self.plugin_membership_pending.is_some() || !self.omni_search_enabled()
+                    || !self.search_catalog.providers.omni.launch_projection_current(&query, &row.action, &child, &projection)
+                    || !self.resolve_omni_launch(&child, &row.action).is_some_and(|(current, _, current_command)|
+                        Arc::ptr_eq(&current, &catalog) && current_command == command) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let saved = matches!(&child, multi_launcher::plugins::omni_search::OmniSource::App { ordinal, .. }
+                    if *ordinal < self.search_catalog.saved_count).then(|| self.search_catalog.canonical_saved.clone());
+                let receipt = GestureOmniReceipt {
+                    request, turn, generation, activation_epoch,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(),
+                    provider: self.search_catalog.providers.omni.clone(), projection, source: child,
+                    query: query.clone(), action: row.action.clone(), saved,
+                };
+                let guard = external_launch::OmniGuard {
+                    catalog, lease: Arc::new(AtomicBool::new(true)), effect_gate: Arc::new(external_launch::EffectGate::default()),
+                    visibility: self.root_visibility.clone(), revision: accepted_revision,
+                    native: receipt.request.root, admission: self.restart_admission.clone(),
+                };
+                self.start_omni_launch(row.action, command,
+                    external_launch::OmniTarget::Gesture(Box::new(target), Box::new(receipt)),
+                    guard, query, source, window, cx);
+            }
             route => {
                 let (command, indexed, association) = match route {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Process(_) => return,
+                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::Omni { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {
