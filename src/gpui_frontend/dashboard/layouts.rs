@@ -2,7 +2,8 @@
 use super::*;
 use multi_launcher::common::persistence::LoadState;
 use multi_launcher::dashboard::widgets::{layout_health_counts, LayoutsConfig, RefreshMode};
-use multi_launcher::plugins::layout::{dashboard_restore_receipt, LayoutCommandReceipt};
+use multi_launcher::plugins::layout::{dashboard_restore_receipt, dashboard_dry_run_receipt, dashboard_remove_receipt,
+    dashboard_edit_receipt, LayoutCommandReceipt, LayoutOperation};
 use multi_launcher::plugins::layouts_storage::{self, CheckedLayoutEdit, Layout, LayoutMatch, LayoutStore};
 use multi_launcher::windows_layout::{collect_layout_windows, LayoutWindowOptions};
 use std::{path::PathBuf, time::{Duration, Instant}};
@@ -10,18 +11,27 @@ use std::{path::PathBuf, time::{Duration, Instant}};
 struct Row {
     name: String, created: Option<String>, notes: Option<String>,
     health: Option<(usize, usize)>, restore: Option<(Action, LayoutCommandReceipt)>,
+    dry_run: Option<(Action, LayoutCommandReceipt)>, remove: Option<(Action, LayoutCommandReceipt)>,
 }
 struct Projection {
     path: PathBuf, resolved: Option<PathBuf>, store: LayoutStore, rows: Vec<Row>, exists: bool, source_version: u64,
+    edit: (Action, LayoutCommandReceipt), load_error: Option<String>, bytes: Option<Vec<u8>>,
 }
 impl Projection {
     fn version_current(&self, version: u64) -> bool { self.source_version == version }
     fn same_basis(&self, other: &Self) -> bool {
         self.source_version == other.source_version && self.path == other.path
-            && self.resolved == other.resolved && self.store == other.store
+            && self.resolved == other.resolved && self.store == other.store && self.bytes == other.bytes
     }
 }
 struct Publication { projection: Arc<Projection>, lease: Arc<AtomicBool>, claims: Vec<Arc<AtomicBool>> }
+impl Publication {
+    fn matches_receipt(&self, generation: Option<u64>, expected: u64, projection: &Arc<Projection>,
+        lease: &Arc<AtomicBool>, claim_index: usize, claimed: &Arc<AtomicBool>) -> bool {
+        generation == Some(expected) && Arc::ptr_eq(&self.projection, projection) && Arc::ptr_eq(&self.lease, lease)
+            && self.claims.get(claim_index).is_some_and(|claim| Arc::ptr_eq(claim, claimed))
+    }
+}
 struct Clock { last: Instant, requested: bool }
 struct DraftFields {
     notes: Entity<InputState>, rename: Entity<InputState>, _events: Vec<Subscription>,
@@ -132,11 +142,12 @@ fn project(path: PathBuf, health: bool, source_version: u64) -> Result<Projectio
         .into_iter().map(|window| window.matcher).collect())
 }
 fn project_with(path: PathBuf, health: bool, source_version: u64, collect: impl FnOnce() -> Vec<LayoutMatch>) -> Result<Projection, String> {
-    let (loaded, _) = layouts_storage::load_layouts_normalized_typed(&path).map_err(|e| format!("Failed to load layouts: {e}"))?;
-    let (store, exists) = match loaded {
-        LoadState::Missing => (LayoutStore::default(), false),
-        LoadState::Empty => (LayoutStore::default(), true),
-        LoadState::Loaded(store) => (store, true),
+    let bytes = layouts_storage::read_layouts_bytes(&path).map_err(|e| format!("Failed to load layouts: {e}"))?;
+    let exists = bytes.is_some();
+    let (store, load_error) = match bytes.as_deref().map(|b| layouts_storage::decode_layouts_bytes(&path, b)) {
+        None | Some(Ok(LoadState::Missing | LoadState::Empty)) => (LayoutStore::default(), None),
+        Some(Ok(LoadState::Loaded(store))) => (store, None),
+        Some(Err(e)) => (LayoutStore::default(), Some(e.to_string())),
     };
     let resolved = if exists { Some(std::fs::canonicalize(&path).map_err(|e| e.to_string())?) } else { None };
     let candidates = if health && !store.layouts.is_empty() {
@@ -147,19 +158,47 @@ fn project_with(path: PathBuf, health: bool, source_version: u64, collect: impl 
         notes: (!layout.notes.trim().is_empty()).then(|| layout.notes.trim().to_owned()),
         health: if health { layout_health_counts(layout, &candidates) } else { None },
         restore: resolved.as_ref().and_then(|resolved| dashboard_restore_receipt(&path, resolved, &store, index)),
+        dry_run: resolved.as_ref().and_then(|resolved| dashboard_dry_run_receipt(&path, resolved, &store, index)),
+        remove: resolved.as_ref().and_then(|resolved| dashboard_remove_receipt(&path, resolved, &store, index)),
     }).collect();
-    Ok(Projection { path, resolved, store, rows, exists, source_version })
+    let edit = dashboard_edit_receipt(&path, resolved.as_deref(), bytes.as_deref(), store.version);
+    Ok(Projection { path, resolved, store, rows, exists, source_version, edit, load_error, bytes })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation { Restore, DryRun, Remove, Edit }
 #[derive(Clone)]
 pub(in crate::gpui_frontend) struct Origin {
     source: Arc<Source>, slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
-    projection: Arc<Projection>, index: usize, lease: Arc<AtomicBool>, claimed: Arc<AtomicBool>,
+    projection: Arc<Projection>, index: usize, operation: Operation, claim_index: usize,
+    lease: Arc<AtomicBool>, claimed: Arc<AtomicBool>, confirmed: Arc<AtomicBool>,
 }
 impl Origin {
-    pub(in crate::gpui_frontend) fn action(&self) -> Action { self.projection.rows[self.index].restore.as_ref().unwrap().0.clone() }
+    fn new(source: Arc<Source>, slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
+        publication: &Publication, index: usize, operation: Operation) -> Self {
+        let claim_index = match operation {
+            Operation::Restore => index * 3, Operation::DryRun => index * 3 + 1,
+            Operation::Remove => index * 3 + 2, Operation::Edit => publication.projection.rows.len() * 3,
+        };
+        Self { source, slot, generation, epoch, revision, projection: publication.projection.clone(), index,
+            operation, claim_index, lease: publication.lease.clone(), claimed: publication.claims[claim_index].clone(),
+            confirmed: Arc::new(AtomicBool::new(false)) }
+    }
+    fn pair(&self) -> Option<&(Action, LayoutCommandReceipt)> {
+        match self.operation {
+            Operation::Restore => self.projection.rows.get(self.index)?.restore.as_ref(),
+            Operation::DryRun => self.projection.rows.get(self.index)?.dry_run.as_ref(),
+            Operation::Remove => self.projection.rows.get(self.index)?.remove.as_ref(),
+            Operation::Edit => Some(&self.projection.edit),
+        }
+    }
+    pub(in crate::gpui_frontend) fn action(&self) -> Action { self.pair().unwrap().0.clone() }
     pub(in crate::gpui_frontend) fn receipt(&self) -> Option<&LayoutCommandReceipt> {
-        self.projection.rows.get(self.index)?.restore.as_ref().map(|(_, receipt)| receipt)
+        self.pair().map(|(_, receipt)| receipt)
+    }
+    pub(in crate::gpui_frontend) fn settlement_source_current(&self) -> bool {
+        self.source.claim(|snapshot| snapshot.generation == self.generation
+            && snapshot.slots.iter().any(|slot| slot.identity == self.slot && matches!(slot.widget, Widget::Layouts { valid: true, .. })))
     }
     pub(in crate::gpui_frontend) fn source_current(&self) -> bool {
         self.projection.version_current(layouts_storage::layouts_version())
@@ -176,18 +215,63 @@ impl Origin {
             && !window.has_active_dialog(cx) && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
             && root.dashboard_ui.layouts.displayed.get(&self.slot).is_some_and(|p|
                 Arc::ptr_eq(&p.projection, &self.projection) && Arc::ptr_eq(&p.lease, &self.lease)
-                    && p.claims.get(self.index).is_some_and(|claim| Arc::ptr_eq(claim, &self.claimed)))
+                    && p.claims.get(self.claim_index).is_some_and(|claim| Arc::ptr_eq(claim, &self.claimed)))
+            && (self.operation != Operation::Remove || !root.dashboard_ui.layouts.drafts.values().any(|d|
+                d.path == self.projection.path && self.receipt().is_some_and(|r| r.name_for_dashboard() == d.baseline.name)
+                    && (d.dirty() || d.fields.is_some())))
     }
-    pub(in crate::gpui_frontend) fn settle(&self, root: &mut RootWindow) {
+    pub(in crate::gpui_frontend) fn confirmed(&self) -> bool { self.operation != Operation::Remove || self.confirmed.load(Ordering::Acquire) }
+    pub(in crate::gpui_frontend) fn settle(&self, root: &mut RootWindow, success: bool) {
         self.claimed.store(true, Ordering::Release);
-        if let Some(p) = root.dashboard_ui.layouts.displayed.get_mut(&self.slot)
-            && Arc::ptr_eq(&p.lease, &self.lease)
-            && p.claims.get(self.index).is_some_and(|claim| Arc::ptr_eq(claim, &self.claimed)) {
-            p.claims[self.index] = Arc::new(AtomicBool::new(false));
+        let state = &mut root.dashboard_ui.layouts;
+        if !Arc::ptr_eq(&self.source, &root.dashboard_source) { return; }
+        let Some(p) = state.displayed.get_mut(&self.slot) else { return; };
+        if p.matches_receipt(state.generation, self.generation, &self.projection, &self.lease, self.claim_index, &self.claimed) {
+            if success && matches!(self.operation, Operation::Remove | Operation::Edit) {
+                p.lease.store(false, Ordering::Release);
+                if let Some(clock) = state.clocks.get_mut(&self.slot) { clock.requested = true; }
+            }
+            p.claims[self.claim_index] = Arc::new(AtomicBool::new(false));
         }
     }
 }
 impl RootWindow {
+    fn request_dashboard_layout(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
+        if !origin.current_ui(self, window, cx) { return; }
+        if origin.operation != Operation::Remove || !self.require_confirm_destructive {
+            self.start_dashboard_layout(origin, window, cx); return;
+        }
+        let root = cx.entity().downgrade();
+        let cancel_focus = cx.focus_handle(); let owner = cx.focus_handle();
+        let first = std::cell::Cell::new(true); let live = Arc::new(AtomicBool::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) { cancel_focus.focus(window, cx); }
+            let valid = root.upgrade().is_some_and(|r| origin.current() && !r.read(cx).restart_admission.is_fenced());
+            let cancel = live.clone(); let confirm = live.clone(); let escape = live.clone();
+            let accept = root.clone(); let chosen = origin.clone(); let key_owner = owner.clone();
+            dialog.title("Remove layout?").keyboard(false).close_button(false).overlay_closable(false)
+                .child(div().flex().flex_col().gap_2().track_focus(&owner)
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if !key_owner.contains_focused(window, cx) || event.keystroke.modifiers != Modifiers::default() { return; }
+                        if event.keystroke.key == "escape" || event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            window.prevent_default(); cx.stop_propagation();
+                            if event.keystroke.key == "escape" && !event.is_held && escape.swap(false, Ordering::AcqRel) { window.close_dialog(cx); }
+                        }
+                    })
+                    .child(Label::new(format!("{}?", origin.action().label)))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("dashboard-layout-remove-cancel").label("Cancel").track_focus(&cancel_focus)
+                            .on_click(move |_, window, cx| { if cancel.swap(false, Ordering::AcqRel) { window.close_dialog(cx); } }))
+                        .child(Button::new("dashboard-layout-remove-confirm").label("Remove").danger().disabled(!valid)
+                            .on_click(move |_, window, cx| {
+                                if !chosen.current() || !confirm.swap(false, Ordering::AcqRel) { return; }
+                                chosen.confirmed.store(true, Ordering::Release);
+                                window.close_dialog(cx);
+                                let weak = accept.clone(); let origin = chosen.clone();
+                                window.defer(cx, move |window, cx| { let _ = weak.update(cx, |root, cx| root.start_dashboard_layout(origin, window, cx)); });
+                            }))))
+        });
+    }
     pub(in crate::gpui_frontend) fn dashboard_layouts_blocks_close(&self, cx: &App) -> bool {
         self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.drafts.values().any(|d| d.dirty() || d.composing(cx))
     }
@@ -432,7 +516,7 @@ impl RootWindow {
                                         state.selected.insert(id.clone(), name);
                                     } else { state.drafts.remove(&id); state.selected.remove(&id); }
                                 }
-                                if let Some(old) = state.displayed.insert(id, Publication { claims: projection.rows.iter().map(|_| Arc::new(AtomicBool::new(false))).collect(),
+                                if let Some(old) = state.displayed.insert(id, Publication { claims: (0..projection.rows.len() * 3 + 1).map(|_| Arc::new(AtomicBool::new(false))).collect(),
                                     projection: projection.clone(), lease: Arc::new(AtomicBool::new(true)) }) { old.lease.store(false, Ordering::Release); }
                             }
                         }
@@ -477,6 +561,16 @@ impl RootWindow {
             if let Some(fields) = &draft.fields {
                 tile = tile.child(Label::new("Notes")).child(Input::new(&fields.notes))
                     .child(Label::new("Rename to")).child(Input::new(&fields.rename));
+                let finish_slot = id.clone(); let finish_id = draft.id.clone(); let finish_revision = draft.revision;
+                tile = tile.child(Button::new(SharedString::from(format!("layouts-finish-edit-{id:?}"))).small().label("Finish editing")
+                    .disabled(draft.dirty() || draft.composing(cx)).on_click(cx.listener(move |root, _, window, cx| {
+                        if window.has_active_dialog(cx) || window.has_active_prompt()
+                            || !root.dashboard_action_current(generation, &finish_slot, epoch, revision, window, cx) { return; }
+                        if let Some(d) = root.dashboard_ui.layouts.drafts.get_mut(&finish_slot)
+                            && Arc::ptr_eq(&d.id, &finish_id) && d.revision == finish_revision && !d.dirty() && !d.composing(cx) {
+                            d.fields = None; cx.notify();
+                        }
+                    })));
             } else {
                 tile = tile.child(Button::new(SharedString::from(format!("layouts-edit-{id:?}"))).small().label("Edit draft")
                     .on_click(cx.listener(move |root, _, window, cx| {
@@ -519,6 +613,12 @@ impl RootWindow {
         };
         if let Some(error) = &self.dashboard_ui.layouts.error { tile = tile.child(Label::new(error.clone())); }
         let current_version = p.projection.version_current(layouts_storage::layouts_version());
+        let edit_origin = Origin::new(self.dashboard_source.clone(), id.clone(), generation, epoch, revision, p, 0, Operation::Edit);
+        tile = tile.child(Button::new(SharedString::from(format!("layouts-config-{id:?}"))).small()
+            .label(if p.projection.exists { "Edit layouts.json" } else { "Create layouts.json" })
+            .disabled(!current_version || !p.lease.load(Ordering::Acquire) || edit_origin.claimed.load(Ordering::Acquire))
+            .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(edit_origin.clone(), window, cx))));
+        if let Some(error) = &p.projection.load_error { return tile.child(Label::new(error.clone())).into_any_element(); }
         if !current_version || !p.lease.load(Ordering::Acquire) {
             tile = tile.child(Label::new("Layouts changed. Refresh required."));
         }
@@ -558,11 +658,20 @@ impl RootWindow {
                     })));
             }
             if row.restore.is_some() {
-                let origin = Origin { source: self.dashboard_source.clone(), slot: id.clone(), generation, epoch, revision, index,
-                    projection: p.projection.clone(), lease: p.lease.clone(), claimed: p.claims[index].clone() };
+                let origin = Origin::new(self.dashboard_source.clone(), id.clone(), generation, epoch, revision, p, index, Operation::Restore);
                 tile = tile.child(Button::new(SharedString::from(format!("layouts-restore-{id:?}-{index}"))).small().label("Restore")
                     .disabled(!current_version || !p.lease.load(Ordering::Acquire) || origin.claimed.load(Ordering::Acquire))
-                    .on_click(cx.listener(move |root, _, window, cx| root.start_dashboard_layout(origin.clone(), window, cx))));
+                    .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(origin.clone(), window, cx))));
+            }
+            for (operation, label, exists) in [(Operation::DryRun, "Dry run", row.dry_run.is_some()),
+                (Operation::Remove, "Delete", row.remove.is_some())] {
+                if !exists { continue; }
+                let origin = Origin::new(self.dashboard_source.clone(), id.clone(), generation, epoch, revision, p, index, operation);
+                let editing = operation == Operation::Remove && self.dashboard_ui.layouts.drafts.values().any(|d|
+                    d.path == p.projection.path && d.baseline.name == row.name && (d.dirty() || d.fields.is_some()));
+                tile = tile.child(Button::new(SharedString::from(format!("layouts-{label}-{id:?}-{index}"))).small().label(label)
+                    .disabled(!current_version || !p.lease.load(Ordering::Acquire) || origin.claimed.load(Ordering::Acquire) || editing)
+                    .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(origin.clone(), window, cx))));
             }
         }
         tile.into_any_element()
@@ -573,6 +682,21 @@ impl RootWindow {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[::core::prelude::v1::test]
+    fn old_settlement_cannot_retire_replacement_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let projection = Arc::new(project_with(dir.path().join("layouts.json"), false, 0, || vec![]).unwrap());
+        let lease = Arc::new(AtomicBool::new(true));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let publication = Publication { projection: projection.clone(), lease: lease.clone(), claims: vec![claimed.clone()] };
+        assert!(publication.matches_receipt(Some(7), 7, &projection, &lease, 0, &claimed));
+        assert!(!publication.matches_receipt(Some(8), 7, &projection, &lease, 0, &claimed));
+        let replacement = Publication { projection: projection.clone(), lease: Arc::new(AtomicBool::new(true)),
+            claims: vec![Arc::new(AtomicBool::new(false))] };
+        assert!(!replacement.matches_receipt(Some(7), 7, &projection, &lease, 0, &claimed));
+        assert!(replacement.lease.load(Ordering::Acquire));
+    }
 
     #[::core::prelude::v1::test]
     fn checked_edits_preserve_siblings_and_normalize_legacy_only_on_write() {
@@ -665,6 +789,7 @@ mod tests {
         assert_eq!(projected.rows[0].notes.as_deref(), Some("useful"));
         assert_eq!(projected.rows[0].created.as_deref(), Some("today"));
         assert!(projected.rows[0].restore.is_some());
+        assert!(projected.rows[0].dry_run.is_some() && projected.rows[0].remove.is_some());
         assert!(projected.rows[1..].iter().all(|row| row.restore.is_none()));
         let same = project_with(path.clone(), false, 7, || panic!("no health requested")).unwrap();
         assert!(projected.same_basis(&same));
@@ -672,7 +797,9 @@ mod tests {
         let changed = project_with(path.clone(), false, 7, || vec![]).unwrap();
         assert!(!projected.same_basis(&changed));
         std::fs::write(&path, b"{malformed").unwrap();
-        assert!(project_with(path, false, 7, || vec![]).is_err());
+        let malformed = project_with(path, false, 7, || vec![]).unwrap();
+        assert!(malformed.load_error.is_some() && malformed.rows.is_empty());
+        assert!(malformed.edit.1.is_dashboard_action(&malformed.edit.0));
     }
 
     #[::core::prelude::v1::test]

@@ -81,3 +81,7 @@ The checked writer controls the exact installed Task Manager provider. Transitio
 ## IP Enabled membership
 
 The checked writer controls the exact installed IP provider. Transitions retire stale request and copy authority while retaining the shared cache. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)
+
+## Timestamp Enabled membership
+
+The checked writer controls the exact installed Timestamp provider and retires prior direct copy authority across transitions. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)

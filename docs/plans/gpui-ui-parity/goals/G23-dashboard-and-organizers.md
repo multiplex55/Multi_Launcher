@@ -249,3 +249,7 @@ The Layouts card shares the read and health owners and checks the exact snapshot
 ## Layouts CRUD
 
 The Layouts card uses exact captured bytes and checked shared-flight writes for rename, duplicate, update and revert. Retained drafts preserve IME ownership. Focused verification passed. Delete, import/export, autosave, Dry Run and Edit remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)
+
+## Layouts auxiliary actions
+
+Layouts adds checked Delete, Dry Run and Edit using retained drafts, confirmation and captured source bytes. File publication preserves no-clobber and partial outcomes. Dry Run reports without restoring windows. Focused verification passed. Import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)

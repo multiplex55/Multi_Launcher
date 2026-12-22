@@ -802,3 +802,7 @@ P0.14 Task Manager Enabled fences direct Search and retires old launch authority
 ## IP membership and Layouts CRUD
 
 P0.14 IP Enabled fences direct sampling and copy authority across transitions while retaining the shared cache. G23 Layouts adds checked rename, duplicate, update and revert with retained drafts. Focused verification passed 696/696. Delete, import/export, autosave, Dry Run, Edit and native checks remain pending. Native PID28184 remains active. Visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#ip-membership-and-layouts-crud)
+
+## Timestamp membership and Layouts auxiliary actions
+
+P0.14 Timestamp Enabled retires direct provider copy authority across transitions. G23 Layouts adds checked Delete, Dry Run and Edit. Dry Run produces a report without restoring windows. Focused verification passed 916/916. Import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)

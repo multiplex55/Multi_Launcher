@@ -583,7 +583,14 @@ pub fn layout_command_checked(
     match receipt.operation() {
         LayoutOperation::Remove => {
             let path = layouts_config_path();
-            remove_layout_checked_with(receipt, &path, || current() && layouts_config_path() == path, claim)
+            let live = || current() && layouts_config_path() == path;
+            if receipt.is_dashboard_remove() {
+                receipt.check_path(&path)?;
+                let resolved = receipt.resolved_path().ok_or_else(|| anyhow::anyhow!("Layouts file missing."))?;
+                let original = receipt.snapshot().ok_or_else(|| anyhow::anyhow!("Layout not found."))?;
+                let version = receipt.dashboard_version().ok_or_else(|| anyhow::anyhow!("Invalid layout receipt."))?;
+                layouts_storage::remove_layout_snapshot_checked(&path, resolved, original, version, live, claim)
+            } else { remove_layout_checked_with(receipt, &path, live, claim) }
         }
         LayoutOperation::Edit => edit_layout_checked_with(receipt, layouts_config_path, current, claim,
             |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard)),
@@ -598,7 +605,7 @@ pub fn layout_command_checked(
             let layout = receipt.snapshot().ok_or_else(|| anyhow::anyhow!("Layout not found"))?;
             let flags = parse_flags(receipt.flags());
             anyhow::ensure!(current(), "Layout request was superseded");
-            restore_layout(receipt.name(), &flags, layout, || {
+            restore_layout(receipt.name(), &flags, layout, Some(&current), || {
                 let path = layouts_config_path();
                 receipt.check_path(&path)?;
                 receipt.check_store(&layouts_storage::load_layouts(path)?)?;
@@ -629,6 +636,23 @@ fn remove_layout_checked_with(
     Ok(())
 }
 
+// Keep the version publication after the guarded open, including every error
+// path following successful create_new.
+struct LayoutCreationPublication;
+impl Drop for LayoutCreationPublication {
+    fn drop(&mut self) { layouts_storage::bump_layouts_version(); }
+}
+
+fn initialize_created_layout(
+    path: &Path, mut file: std::fs::File,
+    initialize: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> anyhow::Result<LayoutCreationPublication> {
+    let publication = LayoutCreationPublication;
+    initialize(&mut file).and_then(|()| file.sync_all())
+        .map_err(|error| anyhow::anyhow!("Created {} but could not initialize it: {error}", path.display()))?;
+    Ok(publication)
+}
+
 fn edit_layout_checked_with(
     receipt: &LayoutCommandReceipt, config_path: impl Fn() -> PathBuf,
     current: impl Fn() -> bool, claim: impl Fn() -> bool,
@@ -638,21 +662,22 @@ fn edit_layout_checked_with(
     let path = config_path();
     let exists = receipt.check_edit(&path)?;
     anyhow::ensure!(current() && claim() && current(), "Layout request was superseded");
-    if !exists {
+    let _created = if !exists {
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
         anyhow::ensure!(current() && config_path() == path, "Layout request was superseded");
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-        file.write_all(layouts_storage::DEFAULT_LAYOUTS_TEMPLATE.as_bytes())?;
-        drop(file);
-    }
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        Some(initialize_created_layout(&path, file, |file|
+            file.write_all(layouts_storage::DEFAULT_LAYOUTS_TEMPLATE.as_bytes()))?)
+    } else { None };
     let valid = || current() && config_path() == path && if exists {
         receipt.check_edit(&path).is_ok()
     } else {
         std::fs::read(&path).is_ok_and(|bytes| bytes == layouts_storage::DEFAULT_LAYOUTS_TEMPLATE.as_bytes())
     };
-    open(&path, &valid).map_err(|error| if exists { error } else {
+    let result = open(&path, &valid).map_err(|error| if exists { error } else {
         anyhow::anyhow!("Created {} but could not open it: {error}", path.display())
-    })
+    });
+    result
 }
 
 fn save_layout_checked_with(
@@ -695,6 +720,23 @@ mod checked_command_tests {
     fn layout(name: &str) -> Layout {
         Layout { name: name.into(), windows: vec![], launches: vec![], created_at: None,
             notes: String::new(), options: LayoutOptions::default(), ignore: vec![] }
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_initialization_publishes_partial_creation_without_clobber() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let before = layouts_storage::layouts_version();
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let error = initialize_created_layout(&path, file, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected write failure"))
+        }).err().unwrap();
+        assert!(error.to_string().contains("Created"));
+        assert_ne!(layouts_storage::layouts_version(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        assert!(std::fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err());
     }
 
     #[test]
@@ -830,13 +872,14 @@ pub fn load_layout(name: &str, flags: Option<&str>) -> anyhow::Result<()> {
     let store = layouts_storage::load_layouts(layouts_config_path())?;
     let layout = layouts_storage::get_layout(&store, name)
         .ok_or_else(|| anyhow::anyhow!("layout '{name}' not found"))?;
-    restore_layout(name, &flags, layout, || Ok(()))
+    restore_layout(name, &flags, layout, None, || Ok(()))
 }
 
 fn restore_layout(
     name: &str,
     flags: &LayoutFlags,
     layout: &Layout,
+    current: Option<&dyn Fn() -> bool>,
     before_effect: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let layout = filter_layout_by_groups(layout, &flags.only_groups);
@@ -868,8 +911,16 @@ fn restore_layout(
             will_launch,
         );
         let alias = sanitize_alias(&format!("layout_restore_{name}"));
-        let path = crate::plugins::tempfile::create_named_file(&alias, &contents)?;
-        open::that(&path)?;
+        if let Some(current) = current {
+            match crate::actions::tempfiles::create_and_open_checked(&alias, &contents, current)? {
+                crate::actions::tempfiles::CreateAndOpenOutcome::Opened(_) => {}
+                crate::actions::tempfiles::CreateAndOpenOutcome::Published { path, reason } =>
+                    anyhow::bail!("Created layout report {} but could not open it: {reason:?}", path.display()),
+            }
+        } else {
+            let path = crate::plugins::tempfile::create_named_file(&alias, &contents)?;
+            open::that(&path)?;
+        }
         return Ok(());
     }
     apply_layout_restore_plan(&plan)?;

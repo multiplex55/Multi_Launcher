@@ -6579,3 +6579,11 @@ Task Manager membership gates direct Search and retires old launch authority whi
 Run `7ebdd029-e8a6-4fc1-920e-8a35c757a34f` built in 21m45s and passed 696/696, with 11546 skipped. Tests took 43.402s, exit 0. Log `gpui-ip-membership-layouts-crud-verification.log`.
 
 Direct IP membership retires exact request and row epochs while retaining the shared cache and admitted sample drain. No actual network or clipboard action was performed. Layouts uses exact captured bytes, checked compare-and-swap and shared flight ownership for rename, duplicate, update and revert. Drafts and IME ownership are retained. Delete, import/export, autosave, Dry Run and Edit remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Timestamp membership and Layouts auxiliary actions
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(timestamp_search) | test(external_launch) | test(layout) | test(dashboard) | test(commands::bus)'`
+
+Run `37983e93-9ce9-4799-beb7-602bbfe51683` built in 16m22s and passed 916/916, with 11333 skipped. Tests took 59.645s, exit 0. Log `gpui-timestamp-membership-layouts-aux-verification.log`.
+
+Timestamp transitions retire the exact direct provider copy and require fresh stock row authority. Layouts uses shared checked auxiliary source, retained drafts, confirmation and captured bytes, with no-clobber and partial file publication handling. Dry Run reports without restoring windows. No real clipboard, window, shell or native effects were performed. Import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

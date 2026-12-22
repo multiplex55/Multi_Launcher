@@ -159,3 +159,7 @@ P0.14 adds checked membership for the exact installed Task Manager provider. Tra
 ## IP Enabled membership
 
 P0.14 controls the exact installed IP provider through the checked writer. Transitions retire direct request and row epochs while retaining the shared cache. Re-enable requires fresh authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)
+
+## Timestamp Enabled membership
+
+P0.14 controls the exact installed Timestamp provider through the checked writer. Transitions retire prior direct copy authority. Stock conversion and capability checks remain in place. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)

@@ -4,6 +4,19 @@ use multi_launcher::commands::{ClipboardCommand, Command, parse_action};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timestamp::TimestampPlugin;
 use std::collections::{HashMap, HashSet};
+use multi_launcher::settings::PluginMembershipTarget;
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::Timestamp)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::Timestamp.id()))
+}
+
+impl super::RootWindow {
+    pub(super) fn timestamp_direct_current(&self, query: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && is_current(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 
 pub(super) fn classify(name: &str, action: &Action) -> Option<String> {
     if name != "timestamp" || action.args.is_some()
@@ -35,11 +48,24 @@ pub(super) fn is_current(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, is_current};
+    use super::{classify, is_current, membership_enabled, PluginMembershipTarget};
     use chrono::{Local, TimeZone};
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::timestamp::TimestampPlugin;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn pending_timestamp_membership_fences_only_its_stock_rows() {
+        let enabled = HashSet::from(["timestamp".to_owned(), "ip".to_owned()]);
+        let row = TimestampPlugin.search("tsm 01:02:03.456").remove(0);
+        assert!(membership_enabled(Some(&enabled), None) && is_current("tsm 01:02:03.456", &row, Some(&enabled), None));
+        assert!(!membership_enabled(Some(&enabled), Some(PluginMembershipTarget::Timestamp)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::Timestamp)));
+        assert!(membership_enabled(Some(&enabled), Some(PluginMembershipTarget::Ip)));
+        assert!(!membership_enabled(Some(&HashSet::new()), None));
+        assert!(membership_enabled(Some(&enabled), None));
+        assert!(!is_current("tsm 01:02:04", &row, Some(&enabled), None));
+    }
 
     #[test]
     fn stock_timestamp_and_midnight_conversions_are_preserved() {

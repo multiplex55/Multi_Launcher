@@ -1272,6 +1272,7 @@ struct Pending {
     dashboard_media_effect: bool,
     task_manager_effect: bool,
     provider_copy: bool,
+    timestamp_copy: bool,
     clipboard_effect: bool,
     clipboard_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
     focus_guard: Option<gpui_kit::Subscription>,
@@ -1471,6 +1472,13 @@ impl ExternalLaunch {
         }
     }
 
+    pub(super) fn retire_timestamp_copy(&self) {
+        if let Some(pending) = &self.pending && pending.timestamp_copy {
+            if let Some(gate) = &pending.omni_gate { gate.revoke_pending(); }
+            if let Some(lease) = &pending.omni_lease { lease.store(false, Ordering::Release); }
+        }
+    }
+
     pub(super) fn set_snippet_preview_lease(&mut self, lease: Arc<std::sync::atomic::AtomicBool>) {
         if let Some(previous) = self.preview_lease.replace(lease) { previous.store(false, Ordering::Release); }
     }
@@ -1531,7 +1539,7 @@ impl ExternalLaunch {
             system_search_effect: matches!(&request.command, RunCommand::SystemSearch { .. } | RunCommand::DashboardSystem { .. }),
             virtual_desktop_effect: matches!(&request.command, RunCommand::VirtualDesktop { .. }),
             keys_effect: matches!(&request.command, RunCommand::KeysSearch { .. }),
-            media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), dashboard_media_effect: matches!(&request.command, RunCommand::DashboardMedia { .. }), task_manager_effect: matches!(&request.command, RunCommand::TaskManagerSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }),
+            media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), dashboard_media_effect: matches!(&request.command, RunCommand::DashboardMedia { .. }), task_manager_effect: matches!(&request.command, RunCommand::TaskManagerSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }), timestamp_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { provider: "timestamp", .. }),
             clipboard_effect: matches!(&request.command, RunCommand::CheckedProviderCopy { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
             clipboard_lease: match &request.command { RunCommand::CheckedProviderCopy { guard, .. } => Some(guard.lease.clone()), RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
             focus_guard: None,
@@ -2072,7 +2080,7 @@ fn execute_request(
     match &request.command {
         RunCommand::DashboardLayout { origin, guard, .. } => {
             let result = match origin.receipt() {
-                Some(receipt) if request.source == ActivationSource::Dashboard && receipt.is_dashboard_restore(&request.action) => {
+                Some(receipt) if request.source == ActivationSource::Dashboard && receipt.is_dashboard_action(&request.action) => {
                     let current = || guard.current() && origin.current();
                     multi_launcher::actions::layout::layout_command_checked(receipt, &current, || {
                         current() && origin.claim() && guard.effect_current() && current()
@@ -3246,6 +3254,7 @@ impl RootWindow {
             && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(provider))
             && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), provider)
             && (provider != "ip" || self.ip_direct_current(query, action))
+            && (provider != "timestamp" || self.timestamp_direct_current(query, action))
             && self.query.read(cx).value().as_str() == query
             && self.launcher_results.query == query
             && self.launcher_results.generation == generation
@@ -3351,6 +3360,7 @@ impl RootWindow {
         &mut self, origin: super::dashboard::DashboardLayoutOrigin, window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || self.require_confirm_destructive && !origin.confirmed()
             || !origin.current_ui(self, window, cx) { return; }
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         let Some(flight) = self.search_catalog.providers.layout.lifetime.try_effect_flight() else { return; };
@@ -4805,7 +4815,7 @@ impl RootWindow {
                                 RunCommand::DashboardLayout { origin, guard, .. } => guard.current()
                                     && root.native_window == Some(guard.native)
                                     && origin.current_ui(root, window, cx)
-                                    && origin.receipt().is_some_and(|receipt| receipt.is_dashboard_restore(&request.action)),
+                                    && origin.receipt().is_some_and(|receipt| receipt.is_dashboard_action(&request.action)),
                                 RunCommand::DashboardSystem { origin, guard } => guard.current()
                                     && root.native_window == Some(guard.native)
                                     && origin.current_ui(root, window, cx) && request.action == origin.action()
@@ -5222,8 +5232,9 @@ impl RootWindow {
                 guard.effect_gate.is_entered() && receipt.result.outcome.is_ok(),
                 self.native_window == Some(guard.native) && super::native_window_is_valid(guard.native)
                     && window.window_handle().window_id() == root.window_id(),
-                receipt.request.source == ActivationSource::Dashboard && origin.source_current()
-                    && origin.receipt().is_some_and(|r| r.is_dashboard_restore(&receipt.request.action)),
+                receipt.request.source == ActivationSource::Dashboard
+                    && origin.receipt().is_some_and(|r| r.is_dashboard_action(&receipt.request.action))
+                    && origin.settlement_source_current(),
                 receipt.stamp.presentation_is_current(root.window_id(), self.launcher_results.generation,
                     revision, self.query.read(cx).value().as_str(), self.root_visibility.is_current(revision, true))
                     && !super::system_search::visibility_pending(&guard.visibility)
@@ -5249,7 +5260,7 @@ impl RootWindow {
         };
         let switch_current = match &receipt.request.command {
             RunCommand::DashboardLayout { origin, guard, .. } => self.native_window == Some(guard.native)
-                && origin.receipt().is_some_and(|r| r.is_dashboard_restore(&receipt.request.action))
+                && origin.receipt().is_some_and(|r| r.is_dashboard_action(&receipt.request.action))
                 && ((guard.current() && origin.current_ui(self, window, cx)) || system_settlement),
             RunCommand::DashboardSystem { origin, guard } =>
                 receipt.request.action == origin.action() && self.native_window == Some(guard.native)
@@ -5447,7 +5458,7 @@ impl RootWindow {
             origin.settle(self);
         }
         if let RunCommand::DashboardLayout { origin, .. } = &receipt.request.command {
-            origin.settle(self);
+            origin.settle(self, receipt.result.outcome.is_ok());
         }
         if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
             self.tempfile_clear.cancel(*serial, &guard.lease);
@@ -6084,7 +6095,7 @@ mod tests {
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false,
             process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false,
-            provider_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
+            provider_copy: false, timestamp_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
             query_guard: None, snippet_effect: false, omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()),
             omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
@@ -6108,7 +6119,7 @@ mod tests {
             virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None,
             dashboard_window_handoff: None, process_kill: true, dashboard_layout_effect: false, system_search_effect: true,
             keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false,
-            provider_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
+            provider_copy: false, timestamp_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
             query_guard: None, snippet_effect: false, omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()),
             omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
@@ -6141,7 +6152,7 @@ mod tests {
             guard_catalog: None,
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "media".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: true, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: true, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false,
             clipboard_effect: false, clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -6192,7 +6203,7 @@ mod tests {
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "vd next".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: true,
             process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false,
-            provider_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
+            provider_copy: false, timestamp_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
             query_guard: None, snippet_effect: false, omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()),
             omni_category_effect: false, query_retire_lease: true, shell_handoff: true, history_effect: false,
         });
@@ -6213,7 +6224,7 @@ mod tests {
             guard_catalog: None,
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "ps".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: true, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: true, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -6449,7 +6460,7 @@ mod tests {
             guard_catalog: None,
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
@@ -6474,7 +6485,7 @@ mod tests {
             guard_catalog: None,
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
@@ -6514,7 +6525,7 @@ mod tests {
         owner.pending = Some(Pending {
             guard_catalog: None,
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -6547,7 +6558,7 @@ mod tests {
         owner.pending = Some(Pending {
             guard_catalog: None,
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
             query_retire_lease: false, shell_handoff: true, history_effect: true,
@@ -6589,7 +6600,7 @@ mod tests {
             guard_catalog: None,
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, dashboard_window_effect: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, dashboard_window_handoff: None, process_kill: false, dashboard_layout_effect: false, system_search_effect: false, keys_effect: false, media_effect: false, dashboard_media_effect: false, task_manager_effect: false, provider_copy: false, timestamp_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });

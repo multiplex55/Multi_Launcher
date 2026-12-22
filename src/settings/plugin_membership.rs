@@ -89,6 +89,7 @@ pub enum PluginMembershipTarget {
     Shell,
     TaskManager,
     Ip,
+    Timestamp,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -124,6 +125,7 @@ impl PluginMembershipTarget {
             Self::Shell => <crate::plugins::shell::ShellPlugin as BuiltinIdentity>::ID,
             Self::TaskManager => <crate::plugins::task_manager::TaskManagerPlugin as BuiltinIdentity>::ID,
             Self::Ip => <crate::plugins::ip::IpPlugin as BuiltinIdentity>::ID,
+            Self::Timestamp => <crate::plugins::timestamp::TimestampPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -154,6 +156,7 @@ impl PluginMembershipTarget {
         else if id == Self::Shell.id() { Some(Self::Shell) }
         else if id == Self::TaskManager.id() { Some(Self::TaskManager) }
         else if id == Self::Ip.id() { Some(Self::Ip) }
+        else if id == Self::Timestamp.id() { Some(Self::Timestamp) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -514,6 +517,7 @@ mod tests {
             (PluginMembershipTarget::Shell, "shell"),
             (PluginMembershipTarget::TaskManager, "task_manager"),
             (PluginMembershipTarget::Ip, "ip"),
+            (PluginMembershipTarget::Timestamp, "timestamp"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

@@ -12,6 +12,24 @@ pub enum CheckedLayoutEdit {
     Update(Layout),
     Duplicate(Layout),
     Rename(String),
+    Remove { version: u32 },
+}
+
+/// Capture the bytes and normalized store from the same read.
+pub fn read_layouts_bytes(path: &Path) -> Result<Option<Vec<u8>>, PersistenceError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(PersistenceError::Read { path: path.into(), source }),
+    }
+}
+
+pub fn decode_layouts_bytes(path: &Path, bytes: &[u8]) -> Result<LoadState<LayoutStore>, PersistenceError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) { return Ok(LoadState::Empty); }
+    let mut store: LayoutStore = serde_json::from_slice(bytes).map_err(|source|
+        PersistenceError::MalformedJson { path: path.into(), source })?;
+    normalize_store(&mut store);
+    Ok(LoadState::Loaded(store))
 }
 
 /// Edit the latest store without replacing unrelated layouts.
@@ -19,12 +37,17 @@ pub fn edit_layout_checked(
     path: &Path, resolved: &Path, original: &Layout, edit: CheckedLayoutEdit,
     current: impl Fn() -> bool,
 ) -> anyhow::Result<(LayoutStore, Layout)> {
-    edit_layout_checked_with(path, resolved, original, edit, current, || {})
+    edit_layout_checked_with(path, resolved, original, edit, current, || true, || {})
+}
+
+pub fn remove_layout_snapshot_checked(path: &Path, resolved: &Path, original: &Layout, version: u32,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool) -> anyhow::Result<()> {
+    edit_layout_checked_with(path, resolved, original, CheckedLayoutEdit::Remove { version }, current, claim, || {}).map(|_| ())
 }
 
 fn edit_layout_checked_with(
     path: &Path, resolved: &Path, original: &Layout, edit: CheckedLayoutEdit,
-    current: impl Fn() -> bool, after_capture: impl FnOnce(),
+    current: impl Fn() -> bool, claim: impl Fn() -> bool, after_capture: impl FnOnce(),
 ) -> anyhow::Result<(LayoutStore, Layout)> {
     let _transaction = layouts_transaction_guard();
     anyhow::ensure!(current(), "Layout edit was superseded.");
@@ -66,11 +89,17 @@ fn edit_layout_checked_with(
             store.layouts[index].name = name.to_owned();
             store.layouts[index].clone()
         }
+        CheckedLayoutEdit::Remove { version } => {
+            anyhow::ensure!(store.version == version, "Layouts version changed.");
+            store.layouts.remove(index)
+        }
     };
     let output = serde_json::to_vec_pretty(&store)?;
+    let entered = std::cell::Cell::new(false);
     crate::common::atomic_file::save_atomic_if(path, &output, || {
         current() && std::fs::canonicalize(path).is_ok_and(|p| p == resolved)
             && std::fs::read(path).is_ok_and(|raw| raw == bytes)
+            && (entered.get() || (claim() && { entered.set(true); true })) && current()
     })?;
     bump_layouts_version();
     Ok((store, selected))
@@ -379,7 +408,7 @@ mod tests {
                 let n = calls.get(); calls.set(n + 1);
                 if n == 1 { std::fs::write(&path, original_bytes).unwrap(); }
                 true
-            }, || { std::fs::write(&path, replacement).unwrap(); }).unwrap();
+            }, || true, || { std::fs::write(&path, replacement).unwrap(); }).unwrap();
         assert_eq!(store.version, 1);
         assert_eq!(store.layouts[0].name, "Renamed");
         assert_eq!(store.layouts[1].name, "Original sibling");
@@ -400,8 +429,29 @@ mod tests {
         std::fs::write(&path, br#"{"version":1,"layouts":[{"name":"Work"}]}"#).unwrap();
         let changed = b"external replacement";
         assert!(edit_layout_checked_with(&path, &resolved, &layout("Work"), CheckedLayoutEdit::Rename("New".into()),
-            || true, || { std::fs::write(&path, changed).unwrap(); }).is_err());
+            || true, || true, || { std::fs::write(&path, changed).unwrap(); }).is_err());
         assert_eq!(std::fs::read(path).unwrap(), changed);
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_remove_claims_only_exact_target_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let raw = br#"{"version":0,"layouts":[{"name":"Work"},{"name":"Other","notes":"new"}]}"#;
+        std::fs::write(&path, raw).unwrap();
+        let resolved = std::fs::canonicalize(&path).unwrap();
+        let original = layout("Work");
+        assert!(remove_layout_snapshot_checked(&path, &resolved, &original, 2, || true, || panic!("stale version")).is_err());
+        assert!(remove_layout_snapshot_checked(&path, &resolved, &original, 1, || true, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let claims = std::cell::Cell::new(0);
+        remove_layout_snapshot_checked(&path, &resolved, &original, 1, || true, || { claims.set(claims.get() + 1); true }).unwrap();
+        assert_eq!(claims.get(), 1);
+        let store = load_layouts(&path).unwrap();
+        assert_eq!(store.layouts.len(), 1);
+        assert_eq!(store.layouts[0].name, "Other");
+        assert_eq!(store.layouts[0].notes, "new");
+        assert!(remove_layout_snapshot_checked(&path, &resolved, &original, 1, || true, || panic!("replay")).is_err());
     }
 
     #[test]

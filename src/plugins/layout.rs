@@ -277,6 +277,20 @@ impl LayoutCommandReceipt {
     }
 
     pub fn operation(&self) -> LayoutOperation { self.operation }
+    pub fn is_dashboard_action(&self, action: &Action) -> bool {
+        self.query.is_empty() && self.dashboard_store_version.is_some() && self.row == *action
+            && match self.operation {
+                LayoutOperation::Load => self.snapshot.as_ref().is_some_and(|l| l.name == self.name)
+                    && (self.flags.is_none() || self.flags.as_deref() == Some("dry_run")),
+                LayoutOperation::Remove => self.flags.is_none() && self.snapshot.as_ref().is_some_and(|l| l.name == self.name),
+                LayoutOperation::Edit => self.flags.is_none() && self.snapshot.is_none(),
+                LayoutOperation::Save => false,
+            }
+    }
+    pub fn is_dashboard_remove(&self) -> bool { self.dashboard_store_version.is_some() && self.operation == LayoutOperation::Remove }
+    pub fn name_for_dashboard(&self) -> &str { &self.name }
+    pub(crate) fn dashboard_version(&self) -> Option<u32> { self.dashboard_store_version }
+    pub(crate) fn resolved_path(&self) -> Option<&Path> { self.resolved.as_deref() }
     pub fn is_dashboard_restore(&self, action: &Action) -> bool {
         self.query.is_empty() && self.operation == LayoutOperation::Load
             && self.dashboard_store_version.is_some() && self.flags.is_none()
@@ -296,7 +310,7 @@ impl LayoutCommandReceipt {
     }
 
     pub(crate) fn check_store(&self, store: &LayoutStore) -> anyhow::Result<()> {
-        if self.query.is_empty() && self.operation == LayoutOperation::Load {
+        if self.dashboard_store_version.is_some() && matches!(self.operation, LayoutOperation::Load | LayoutOperation::Remove) {
             anyhow::ensure!(self.dashboard_store_version == Some(store.version), "The layouts version changed. Refresh Dashboard.");
             anyhow::ensure!(store.layouts.iter().filter(|layout| layout.name == self.name).count() == 1,
                 "The saved layout is missing or ambiguous. Refresh Dashboard.");
@@ -315,6 +329,36 @@ impl LayoutCommandReceipt {
         anyhow::ensure!(bytes == self.edit_bytes, "The layouts configuration changed. Search again.");
         Ok(bytes.is_some())
     }
+}
+
+/// Construct Dashboard commands only from the same reviewed store projection.
+pub fn dashboard_dry_run_receipt(path: &Path, resolved: &Path, store: &LayoutStore, index: usize)
+    -> Option<(Action, LayoutCommandReceipt)> {
+    let (_, mut receipt) = dashboard_restore_receipt(path, resolved, store, index)?;
+    let action = Action { label: format!("Dry run layout {}", receipt.name), desc: "Layout".into(),
+        action: format!("layout:load:{}|dry_run", receipt.name), args: None };
+    receipt.row = action.clone(); receipt.flags = Some("dry_run".into());
+    Some((action, receipt))
+}
+
+pub fn dashboard_remove_receipt(path: &Path, resolved: &Path, store: &LayoutStore, index: usize)
+    -> Option<(Action, LayoutCommandReceipt)> {
+    let (_, mut receipt) = dashboard_restore_receipt(path, resolved, store, index)?;
+    let action = Action { label: format!("Remove layout {}", receipt.name), desc: "Layout".into(),
+        action: format!("layout:rm:{}", receipt.name), args: None };
+    receipt.row = action.clone(); receipt.operation = LayoutOperation::Remove;
+    Some((action, receipt))
+}
+
+pub fn dashboard_edit_receipt(path: &Path, resolved: Option<&Path>, bytes: Option<&[u8]>, version: u32)
+    -> (Action, LayoutCommandReceipt) {
+    let label = if bytes.is_some() { "Edit" } else { "Create" };
+    let action = Action { label: format!("{label} layouts.json ({})", path.display()), desc: "Layout config".into(),
+        action: "layout:edit".into(), args: None };
+    let receipt = LayoutCommandReceipt { query: String::new(), row: action.clone(), path: path.into(),
+        resolved: resolved.map(Path::to_path_buf), name: String::new(), flags: None, operation: LayoutOperation::Edit,
+        snapshot: None, dashboard_store_version: Some(version), edit_bytes: bytes.map(<[u8]>::to_vec) };
+    (action, receipt)
 }
 
 /// Build a restore receipt from the exact store already read by Dashboard.
@@ -690,6 +734,25 @@ impl Plugin for LayoutPlugin {
 #[cfg(test)]
 mod dashboard_restore_tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_auxiliary_receipts_bind_exact_action_and_snapshot() {
+        let store: LayoutStore = serde_json::from_str(r#"{"version":1,"layouts":[{"name":"Work"},{"name":"Duplicate"},{"name":"Duplicate"}]}"#).unwrap();
+        let path = Path::new("layouts.json"); let resolved = Path::new("resolved.json");
+        for (action, receipt) in [dashboard_dry_run_receipt(path, resolved, &store, 0).unwrap(),
+            dashboard_remove_receipt(path, resolved, &store, 0).unwrap(), dashboard_edit_receipt(path, None, None, 1)] {
+            assert!(receipt.is_dashboard_action(&action));
+            let mut forged = action.clone(); forged.label.push('!');
+            assert!(!receipt.is_dashboard_action(&forged));
+        }
+        assert!(dashboard_dry_run_receipt(path, resolved, &store, 1).is_none());
+        assert!(dashboard_remove_receipt(path, resolved, &store, 1).is_none());
+        let (action, dry) = dashboard_dry_run_receipt(path, resolved, &store, 0).unwrap();
+        assert_eq!(action.action, "layout:load:Work|dry_run");
+        assert_eq!(dry.flags(), Some("dry_run"));
+        let mut changed = store.clone(); changed.layouts[0].notes.push('!');
+        assert!(dry.check_store(&changed).is_err());
+    }
 
     #[::core::prelude::v1::test]
     fn checked_restore_rejects_changed_version_layout_and_duplicates() {

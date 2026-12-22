@@ -13344,6 +13344,8 @@ impl RootWindow {
                     self.task_manager_direct_current(&query, action)
                 } else if provider == "ip" {
                     self.ip_direct_current(&query, action)
+                } else if provider == "timestamp" {
+                    self.timestamp_direct_current(&query, action)
                 } else if provider == "shell" {
                     self.shell_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
@@ -15297,7 +15299,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "timestamp") {
-            if timestamp_search::is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            if self.timestamp_direct_current(&query, &result.action)
                 && let Some(text) = timestamp_search::classify("timestamp", &result.action)
             {
                 let source_query = query.clone();
