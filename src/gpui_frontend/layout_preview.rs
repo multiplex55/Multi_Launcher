@@ -34,12 +34,47 @@ pub(super) struct Lifetime {
     owner: MountOwner,
     wake: Arc<HashWakeSignal>,
     closed: Arc<AtomicBool>,
+    effect_busy: Arc<AtomicBool>,
+}
+#[derive(Clone)]
+pub(super) struct EffectFlight(Arc<FlightLease>);
+struct FlightLease(Arc<AtomicBool>);
+impl Drop for FlightLease {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 impl Lifetime {
+    pub(super) fn try_effect_flight(&self) -> Option<EffectFlight> {
+        if self.closed.load(Ordering::Acquire)
+            || self.effect_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        Some(EffectFlight(Arc::new(FlightLease(self.effect_busy.clone()))))
+    }
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.owner.retire();
         self.wake.close();
+    }
+}
+
+#[cfg(test)]
+mod layout_effect_flight_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn shared_flight_is_held_until_the_last_terminal_owner_drops() {
+        let lifetime = Lifetime::default();
+        let search = lifetime.try_effect_flight().unwrap();
+        let worker = search.clone();
+        assert!(lifetime.try_effect_flight().is_none());
+        drop(search);
+        assert!(lifetime.try_effect_flight().is_none());
+        drop(worker);
+        let dashboard = lifetime.try_effect_flight().unwrap();
+        assert!(lifetime.try_effect_flight().is_none());
+        lifetime.close();
+        drop(dashboard);
+        assert!(lifetime.try_effect_flight().is_none());
     }
 }
 
@@ -363,6 +398,7 @@ impl RootWindow {
         let Some(native) = scope.native else {
             return;
         };
+        let Some(flight) = self.search_catalog.providers.layout.lifetime.try_effect_flight() else { return; };
         let lease = Arc::new(AtomicBool::new(true));
         if !self
             .external_launch
@@ -408,6 +444,7 @@ impl RootWindow {
             index,
             authority,
             _permit: permit,
+            _flight: flight,
             _focus_guard: Subscription::join(blur, activation),
         });
         self.search_catalog.providers.layout.lifetime.wake.notify();
@@ -511,6 +548,7 @@ pub(super) struct Pending {
     index: usize,
     authority: Authority,
     _permit: EffectPermit,
+    _flight: EffectFlight,
     _focus_guard: Subscription,
 }
 

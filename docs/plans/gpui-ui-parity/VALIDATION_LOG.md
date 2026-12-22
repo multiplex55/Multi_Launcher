@@ -6561,3 +6561,13 @@ Initial compile-only run exited 101 with 17 duplicate test/import errors (E0428/
 Final run `596fe2b3-1816-4466-a379-330a59d36b91` built in 14m33s and passed 707/707, with 11519 skipped. Tests took 45.368s, exit 0. Log `gpui-shell-membership-system-actions-reverification.log`.
 
 Shell membership blocks changes while the exact modal or its workers remain live and revokes old authority across transitions. System Actions retains stock per-slot settings and typed immediate one-shot admission. Successful settlement preserves the launcher query and records history, including when inactive. Effects used fakes only. No native lock, logoff, shutdown or reboot was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Task Manager membership and Layouts Restore
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(task_manager_search) | test(layout) | test(external_launch) | test(commands::bus) | test(checked_editor) | test(dashboard)'`
+
+Initial compile-only run exited 101 with E0716 in the Task Manager test. The empty HashSet was bound locally to retain its lifetime. Production code was unchanged by this correction. Log `gpui-task-manager-membership-layouts-verification.log`.
+
+Final run `ccf8f4c3-027e-4673-91ff-e5fe475ef0f2` built in 17m53s and passed 905/905, with 11330 skipped. Tests took 57.814s, exit 0. Log `gpui-task-manager-membership-layouts-reverification.log`.
+
+Task Manager membership gates direct Search and retires old launch authority while retaining exact foreground handoff. Layouts shares the read and health owners and checks the exact snapshot version, path and Restore admission. No native restore was performed. Configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

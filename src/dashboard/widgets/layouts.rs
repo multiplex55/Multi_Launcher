@@ -1409,3 +1409,8 @@ fn layout_health(layout: &Layout, candidates: &[LayoutMatch]) -> Option<LayoutHe
 fn layout_health(_layout: &Layout, _candidates: &[LayoutMatch]) -> Option<LayoutHealth> {
     None
 }
+
+/// Stock health matching for an already collected window inventory.
+pub fn layout_health_counts(layout: &Layout, candidates: &[LayoutMatch]) -> Option<(usize, usize)> {
+    layout_health(layout, candidates).map(|health| (health.matched, health.expected))
+}

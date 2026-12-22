@@ -241,3 +241,7 @@ System Controls Brightness uses the shared all-target helper with cancellation, 
 ## System Actions
 
 The stock System Actions card retains per-slot settings and uses checked typed immediate one-shot effects. Successful settlement preserves the launcher query and records history even when inactive. Focused verification passed with fake effects. Native system actions, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)
+
+## Layouts Restore
+
+The Layouts card shares the read and health owners and checks the exact snapshot version and path before Restore admission. Focused verification passed without native restore. Configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)

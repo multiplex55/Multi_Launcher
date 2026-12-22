@@ -34,6 +34,22 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Complete a restore admitted by the Dashboard's exact saved layout receipt.
+    pub fn complete_checked_dashboard_layout(
+        &self, receipt: &crate::plugins::layout::LayoutCommandReceipt, action: &Action,
+        source: ActivationSource, preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::commands::LayoutCommand;
+        let Ok(command) = super::parse_action(action) else {
+            return Err(CommandError::new("layout", "Invalid checked Dashboard layout"));
+        };
+        if source != ActivationSource::Dashboard || !receipt.is_dashboard_restore(action)
+            || !matches!(&command, Command::Layout(LayoutCommand::Load { name, flags: None }) if name == receipt.name()) {
+            return Err(CommandError::new("layout", "Invalid checked Dashboard layout"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(LauncherRunPreferences { clear_query_after_run: false, ..preferences }, &invocation, result)
+    }
     /// Complete one admitted stock System search action.
     pub fn complete_checked_system_action(&self, action: &Action, source: ActivationSource,
         preferences: LauncherRunPreferences, result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
@@ -880,6 +896,24 @@ mod tests {
             forged.desc.push('!');
             assert!(CommandBus.complete_checked_system_action(&forged, ActivationSource::Dashboard, preferences, Ok(())).is_err());
         }
+    }
+    #[::core::prelude::v1::test]
+    fn dashboard_layout_records_only_exact_success() {
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy};
+        use crate::plugins::layout::dashboard_restore_receipt;
+        use crate::plugins::layouts_storage::LayoutStore;
+        let store: LayoutStore = serde_json::from_str(r#"{"version":1,"layouts":[{"name":"Work"}]}"#).unwrap();
+        let (action, receipt) = dashboard_restore_receipt(std::path::Path::new("layouts.json"),
+            std::path::Path::new("resolved.json"), &store, 0).unwrap();
+        let prefs = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: false, refocus: true };
+        let outcome = CommandBus.complete_checked_dashboard_layout(&receipt, &action, ActivationSource::Dashboard, prefs, Ok(())).unwrap();
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert!(CommandBus.complete_checked_dashboard_layout(&receipt, &action, ActivationSource::Click, prefs, Ok(())).is_err());
+        assert!(CommandBus.complete_checked_dashboard_layout(&receipt, &action, ActivationSource::Dashboard, prefs, Err(anyhow::anyhow!("failed"))).is_err());
+        let mut forged = action;
+        forged.action.push('!');
+        assert!(CommandBus.complete_checked_dashboard_layout(&receipt, &forged, ActivationSource::Dashboard, prefs, Ok(())).is_err());
     }
     #[test]
     fn data_folder_checked_completion_preserves_stock_policies() {

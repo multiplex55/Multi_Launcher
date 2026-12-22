@@ -7,7 +7,24 @@ use multi_launcher::{
     commands::{ActivationSource, Command, CommandBus, CommandError, CommandInvocation, CommandOutcome,
         LauncherRunPreferences, ShellCommand, parse_action},
     plugins::task_manager::TaskManagerPlugin,
+    settings::PluginMembershipTarget,
 };
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::TaskManager)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::TaskManager.id()))
+}
+
+impl super::RootWindow {
+    pub(super) fn task_manager_membership_enabled(&self) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+    }
+
+    pub(super) fn task_manager_direct_current(&self, query: &str, action: &Action) -> bool {
+        self.task_manager_membership_enabled()
+            && provider_is_current(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 
 pub(super) fn provider_is_current(
     query: &str,
@@ -60,6 +77,22 @@ mod tests {
 
     fn preferences() -> LauncherRunPreferences {
         LauncherRunPreferences { clear_query_after_run: true, hide_after_run: false, refocus: true }
+    }
+
+    #[test]
+    fn task_manager_membership_fences_only_its_direct_row() {
+        let enabled = HashSet::from(["task_manager".to_owned(), "system".to_owned()]);
+        let empty = HashSet::new();
+        let row = TaskManagerPlugin.search("tm").remove(0);
+        let current = |members, pending| {
+            membership_enabled(members, pending) && provider_is_current("tm", &row, members, None)
+        };
+        assert!(current(Some(&enabled), None));
+        assert!(!current(Some(&enabled), Some(PluginMembershipTarget::TaskManager)));
+        assert!(current(Some(&enabled), Some(PluginMembershipTarget::System)));
+        assert!(!current(None, Some(PluginMembershipTarget::TaskManager)));
+        assert!(!current(Some(&empty), None));
+        assert!(current(Some(&enabled), None));
     }
 
     #[test]

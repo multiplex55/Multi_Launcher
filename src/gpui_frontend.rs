@@ -13335,6 +13335,8 @@ impl RootWindow {
                     self.recycle_direct_current(&query, action)
                 } else if provider == "system" {
                     self.system_direct_current(&query, action).is_some()
+                } else if provider == "task_manager" {
+                    self.task_manager_direct_current(&query, action)
                 } else if provider == "shell" {
                     self.shell_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
@@ -15299,7 +15301,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "task_manager") {
-            if task_manager_search::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            if self.task_manager_direct_current(&query, &result.action) {
                 self.start_task_manager_search(result.action, query, source, window, cx);
             }
             return;

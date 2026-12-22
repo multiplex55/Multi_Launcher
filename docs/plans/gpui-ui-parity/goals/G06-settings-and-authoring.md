@@ -151,3 +151,7 @@ P0.14 adds checked System membership for direct Search. Transitions retire pendi
 ## Shell Enabled membership
 
 P0.14 controls the exact installed Shell provider through the checked writer. The editor modal and worker drain block transitions while live. Admission and settlement retire old authority and re-enable requires a fresh editor. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)
+
+## Task Manager Enabled membership
+
+P0.14 adds checked membership for the exact installed Task Manager provider. Transitions retire direct launch authority and preserve the shared external pending guard. Re-enable requires a fresh Search result. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)

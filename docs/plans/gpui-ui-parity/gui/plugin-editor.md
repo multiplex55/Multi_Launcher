@@ -73,3 +73,7 @@ The checked writer controls direct System Search membership and retires pending 
 ## Shell Enabled membership
 
 The checked writer controls the exact installed Shell provider. A live editor or draining worker blocks membership changes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)
+
+## Task Manager Enabled membership
+
+The checked writer controls the exact installed Task Manager provider. Transitions retire stale direct Search authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)

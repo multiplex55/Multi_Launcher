@@ -267,6 +267,7 @@ pub struct LayoutCommandReceipt {
     flags: Option<String>,
     operation: LayoutOperation,
     snapshot: Option<Layout>,
+    dashboard_store_version: Option<u32>,
     edit_bytes: Option<Vec<u8>>,
 }
 
@@ -276,6 +277,12 @@ impl LayoutCommandReceipt {
     }
 
     pub fn operation(&self) -> LayoutOperation { self.operation }
+    pub fn is_dashboard_restore(&self, action: &Action) -> bool {
+        self.query.is_empty() && self.operation == LayoutOperation::Load
+            && self.dashboard_store_version.is_some() && self.flags.is_none()
+            && self.snapshot.as_ref().is_some_and(|layout| layout.name == self.name)
+            && self.row == *action
+    }
     pub(crate) fn name(&self) -> &str { &self.name }
     pub(crate) fn flags(&self) -> Option<&str> { self.flags.as_deref() }
     pub(crate) fn snapshot(&self) -> Option<&Layout> { self.snapshot.as_ref() }
@@ -289,6 +296,11 @@ impl LayoutCommandReceipt {
     }
 
     pub(crate) fn check_store(&self, store: &LayoutStore) -> anyhow::Result<()> {
+        if self.query.is_empty() && self.operation == LayoutOperation::Load {
+            anyhow::ensure!(self.dashboard_store_version == Some(store.version), "The layouts version changed. Refresh Dashboard.");
+            anyhow::ensure!(store.layouts.iter().filter(|layout| layout.name == self.name).count() == 1,
+                "The saved layout is missing or ambiguous. Refresh Dashboard.");
+        }
         anyhow::ensure!(get_layout(store, &self.name) == self.snapshot.as_ref(), "The saved layout changed. Search again.");
         Ok(())
     }
@@ -303,6 +315,26 @@ impl LayoutCommandReceipt {
         anyhow::ensure!(bytes == self.edit_bytes, "The layouts configuration changed. Search again.");
         Ok(bytes.is_some())
     }
+}
+
+/// Build a restore receipt from the exact store already read by Dashboard.
+pub fn dashboard_restore_receipt(
+    path: &Path, resolved: &Path, store: &LayoutStore, index: usize,
+) -> Option<(Action, LayoutCommandReceipt)> {
+    let layout = store.layouts.get(index)?;
+    let name = &layout.name;
+    if name.is_empty() || name.contains(['|', '\r', '\n', '\0'])
+        || store.layouts.iter().filter(|other| other.name == *name).count() != 1 {
+        return None;
+    }
+    let (parsed_name, flags) = parse_name_and_flags(name);
+    if parsed_name != *name || !flags.is_empty() { return None; }
+    let action = Action { label: format!("Load layout {name}"), desc: "Layout".into(),
+        action: format!("layout:load:{name}"), args: None };
+    let receipt = LayoutCommandReceipt { query: String::new(), row: action.clone(),
+        path: path.into(), resolved: Some(resolved.into()), name: name.clone(), flags: None,
+        operation: LayoutOperation::Load, snapshot: Some(layout.clone()), dashboard_store_version: Some(store.version), edit_bytes: None };
+    Some((action, receipt))
 }
 
 fn layout_subquery(query: &str, verb: &str) -> Option<String> {
@@ -349,7 +381,7 @@ pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
                 action: format!("layout:load:{}", layout.name), args: None };
             let receipt = LayoutCommandReceipt { query: query.into(), row: action.clone(), path: path.into(),
                 resolved: Some(std::fs::canonicalize(path)?), name: layout.name.clone(), flags: None,
-                operation: LayoutOperation::Load, snapshot: Some(layout.clone()), edit_bytes: None };
+                operation: LayoutOperation::Load, snapshot: Some(layout.clone()), dashboard_store_version: None, edit_bytes: None };
             rows.push(LayoutPreviewRow { action, receipt: None, command: Some(receipt) });
         }
         return Ok(rows);
@@ -365,7 +397,7 @@ pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
             desc: "Layout config".into(), action: "layout:edit".into(), args: None };
         let receipt = LayoutCommandReceipt { query: query.into(), row: action.clone(), path: path.into(),
             resolved: if bytes.is_some() { Some(std::fs::canonicalize(path)?) } else { None },
-            name: String::new(), flags: None, operation: LayoutOperation::Edit, snapshot: None, edit_bytes: bytes };
+            name: String::new(), flags: None, operation: LayoutOperation::Edit, snapshot: None, dashboard_store_version: None, edit_bytes: bytes };
         return Ok(vec![LayoutPreviewRow { action, receipt: None, command: Some(receipt) }]);
     }
     let Some((operation, name, flags)) = command_query(query) else { return Ok(Vec::new()); };
@@ -385,7 +417,7 @@ pub fn load_layout_command_in(query: &str, path: &Path) -> anyhow::Result<Vec<La
     let receipt = LayoutCommandReceipt {
         query: query.to_owned(), row: action.clone(), path: path.to_owned(),
         resolved: if path.exists() { Some(std::fs::canonicalize(path)?) } else { None },
-        name, flags: (!flags.is_empty()).then(|| flags.serialize()), operation, snapshot, edit_bytes: None,
+        name, flags: (!flags.is_empty()).then(|| flags.serialize()), operation, snapshot, dashboard_store_version: None, edit_bytes: None,
     };
     Ok(vec![LayoutPreviewRow { action, receipt: None, command: Some(receipt) }])
 }
@@ -652,5 +684,31 @@ impl Plugin for LayoutPlugin {
             action: "query:layout ".into(),
             args: None,
         }]
+    }
+}
+
+#[cfg(test)]
+mod dashboard_restore_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn checked_restore_rejects_changed_version_layout_and_duplicates() {
+        let store: LayoutStore = serde_json::from_str(r#"{"version":1,"layouts":[{"name":"Work","notes":"original"}]}"#).unwrap();
+        let (action, receipt) = dashboard_restore_receipt(Path::new("layouts.json"), Path::new("resolved.json"), &store, 0).unwrap();
+        assert!(receipt.is_dashboard_restore(&action));
+        assert!(receipt.check_store(&store).is_ok());
+        let mut changed = store.clone();
+        changed.version += 1;
+        assert!(receipt.check_store(&changed).is_err());
+        changed = store.clone();
+        changed.layouts[0].notes.push('!');
+        assert!(receipt.check_store(&changed).is_err());
+        changed = store.clone();
+        changed.layouts.push(changed.layouts[0].clone());
+        assert!(receipt.check_store(&changed).is_err());
+        assert!(dashboard_restore_receipt(Path::new("layouts.json"), Path::new("resolved.json"), &changed, 0).is_none());
+        let mut forged = action;
+        forged.label.push('!');
+        assert!(!receipt.is_dashboard_restore(&forged));
     }
 }

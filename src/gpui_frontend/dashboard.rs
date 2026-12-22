@@ -60,6 +60,8 @@ pub(super) use gesture_cards::FocusTarget as DashboardGestureFocusTarget;
 mod volume;
 mod system_controls;
 mod system_actions;
+mod layouts;
+pub(super) use layouts::Origin as DashboardLayoutOrigin;
 pub(super) use system_actions::Origin as DashboardSystemOrigin;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
@@ -126,6 +128,7 @@ pub(super) enum Widget {
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
     SystemControls { config: multi_launcher::dashboard::widgets::SystemControlsConfig, valid: bool },
     SystemActions { config: multi_launcher::dashboard::widgets::SystemConfig, valid: bool },
+    Layouts { config: multi_launcher::dashboard::widgets::LayoutsConfig, valid: bool },
     RecentNotes(RecentNotesConfig),
     NotesRecent { config: NotesRecentConfig, valid: bool },
     NotesGraph { config: multi_launcher::dashboard::widgets::NotesGraphConfig, valid: bool },
@@ -204,6 +207,7 @@ pub(super) struct UiState {
     pinned_results: pinned_query_results::UiState,
     system_status: system_snapshot::Schedule,
     system_actions: system_actions::Schedule,
+    layouts: layouts::State,
     recycle_bin: recycle_bin::Schedule,
     now_playing: now_playing::State,
     gesture_health: gesture_health::Schedule,
@@ -407,6 +411,9 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::SystemActions { config, valid }, Widget::SystemActions { config: old, valid: old_valid }) if !*valid => {
                 *config = old.clone(); *valid = *old_valid;
             }
+            (Widget::Layouts { config, valid }, Widget::Layouts { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
             (Widget::Windows { config, valid }, Widget::Windows { config: old, valid: old_valid }) if !*valid => {
                 *config = old.clone(); *valid = *old_valid;
             }
@@ -492,6 +499,12 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     } else { serde_json::from_value(slot.settings.clone()) };
                     let valid = config.is_ok();
                     Widget::SystemActions { config: config.unwrap_or_default(), valid }
+                }
+                "layouts" => {
+                    let config = if slot.settings.is_null() { Ok(multi_launcher::dashboard::widgets::LayoutsConfig::default()) }
+                        else { serde_json::from_value(slot.settings.clone()) };
+                    let valid = config.is_ok();
+                    Widget::Layouts { config: config.unwrap_or_default(), valid }
                 }
                 "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
                 "notes_tags" => Widget::NotesTags(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
@@ -1211,6 +1224,7 @@ impl RootWindow {
         self.dashboard_ui.pinned_results.cancel_pending();
         self.dashboard_ui.system_status.clear();
         self.dashboard_ui.system_actions.clear();
+        self.dashboard_ui.layouts.retire();
         self.dashboard_ui.recycle_bin.clear();
         self.dashboard_ui.gesture_health.clear();
         self.retire_dashboard_brightness();
@@ -1288,6 +1302,9 @@ impl RootWindow {
             .min(self.dashboard_source.snapshot().and_then(|snapshot|
                 self.dashboard_ui.system_actions.heartbeat(&snapshot.slots, snapshot.generation, eligible && self.system_membership_enabled(), now)
             ).unwrap_or(ordinary))
+            .min(self.dashboard_source.snapshot().and_then(|snapshot|
+                self.dashboard_ui.layouts.heartbeat(&snapshot.slots, snapshot.generation, eligible, now)
+            ).unwrap_or(ordinary))
             .min(self.dashboard_ui.gesture_health.heartbeat(eligible, now))
             .min(self.dashboard_ui.volume.heartbeat(eligible, now));
         let heartbeat = if eligible && self.dashboard_source.snapshot().is_some_and(|snapshot| diagnostics::configured(&snapshot.slots)) {
@@ -1330,6 +1347,7 @@ impl RootWindow {
                                 && (!root.dashboard_source.reduce_work_when_unfocused
                                     || root.root_visibility.active.load(Ordering::Acquire));
                             root.drive_dashboard_system(&snapshot, visible);
+                            root.drive_dashboard_layouts(&snapshot, visible, cx);
                             root.drive_dashboard_volume(&snapshot, visible, cx);
                             root.drive_dashboard_processes(false, cx);
                             root.drive_dashboard_windows(false, cx);
@@ -1353,6 +1371,8 @@ impl RootWindow {
                                                  &snapshot.slots, snapshot.generation, true, std::time::Instant::now()).is_some()
                                              || (root.system_membership_enabled() && root.dashboard_ui.system_actions.heartbeat(
                                                  &snapshot.slots, snapshot.generation, true, std::time::Instant::now()).is_some())
+                                             || root.dashboard_ui.layouts.heartbeat(
+                                                 &snapshot.slots, snapshot.generation, true, std::time::Instant::now()).is_some()
                                              || root.dashboard_ui.recycle_bin.heartbeat(
                                                  &snapshot.slots, snapshot.generation, true, std::time::Instant::now()).is_some()
                                              || root.dashboard_ui.volume.needs_tick() || root.dashboard_ui.pinned_results.needs_tick()))
@@ -1400,6 +1420,7 @@ impl RootWindow {
             self.dashboard_ui.volume.clear();
             self.dashboard_ui.system_status.clear();
             self.dashboard_ui.system_actions.clear();
+            self.dashboard_ui.layouts.retire();
             self.dashboard_ui.recycle_bin.clear();
             self.dashboard_source.system_snapshot.visibility(false, &self.dashboard_source.sender);
         }
@@ -1492,6 +1513,7 @@ impl RootWindow {
         self.sample_dashboard_diagnostics(&snapshot, system_visible);
         if system_visible && diagnostics::configured(&snapshot.slots) { self.dashboard_tick(cx); }
         self.drive_dashboard_system(&snapshot, system_visible);
+        self.drive_dashboard_layouts(&snapshot, system_visible, cx);
         self.drive_dashboard_volume(&snapshot, system_visible, cx);
         self.refresh_dashboard_calendar(&snapshot, cx);
         let jump = jump.filter(|draft| self.dashboard_jump_draft_matches(draft, generation));
@@ -1666,6 +1688,12 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_system_actions_tile(slot, generation, epoch, revision, cx)));
+                }
+                Widget::Layouts { .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_layouts_tile(slot, generation, epoch, revision, cx)));
                 }
                 Widget::Volume(_) => {
                     live_slots.insert(slot.identity.clone());
@@ -2078,6 +2106,7 @@ impl RootWindow {
         if (has_history_card || browser_tabs::needs_tick(&snapshot, self.browser_tabs_membership_enabled()) || stopwatch::needs_tick(&snapshot) || self.dashboard_ui.tempfiles.needs_tick(&snapshot) || self.dashboard_ui.pinned_results.needs_tick()
             || self.dashboard_ui.volume.needs_tick() || self.dashboard_ui.system_status.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some()
             || (self.system_membership_enabled() && self.dashboard_ui.system_actions.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some())
+            || self.dashboard_ui.layouts.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some()
             || self.dashboard_ui.recycle_bin.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some())
             && self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())

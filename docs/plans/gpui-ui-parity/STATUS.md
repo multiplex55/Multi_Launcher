@@ -794,3 +794,7 @@ Window List Close now uses the shared checked WM_CLOSE post for the exact curren
 ## Shell membership and System Actions
 
 P0.14 Shell Enabled uses the checked writer and retains the exact editor modal and worker drain lease. G23 System Actions uses per-slot stock settings and checked one-shot typed effects. Successful settlement retains the launcher query and records history. Verification passed 707/707 with fake effects. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#shell-membership-and-system-actions)
+
+## Task Manager membership and Layouts Restore
+
+P0.14 Task Manager Enabled fences direct Search and retires old launch authority across transitions. G23 Layouts uses shared read, health and checked Restore admission. Focused verification passed 905/905. Layout configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)

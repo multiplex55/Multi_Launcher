@@ -124,3 +124,7 @@ SysInfo transitions retire direct Search projections and exact CPU List mounts a
 ## Dashboard Brightness integration
 
 System Controls shares the all-target Brightness helper and exact inventory and readback checks. Cancellation and partial or unknown outcomes retain their distinct states. Stale Manual state requires refresh. Focused verification used fake hardware. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)
+
+## Task Manager Enabled membership
+
+Direct Task Manager Search uses checked membership and retires stale launch authority across transitions. The exact foreground handoff remains guarded. Focused verification passed. Native launch and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)

@@ -181,15 +181,25 @@ fn load_layouts_unlocked(path: &Path) -> Result<LayoutStore, PersistenceError> {
 }
 
 fn load_layouts_plan(path: &Path) -> Result<(LayoutStore, bool), PersistenceError> {
-    let mut store = match load_layouts_typed(path)? {
+    let (loaded, migrated) = load_layouts_normalized_typed(path)?;
+    let store = match loaded {
         LoadState::Missing | LoadState::Empty => LayoutStore::default(),
         LoadState::Loaded(store) => store,
     };
-    let migrated = store.version == 0;
-    if migrated {
+    Ok((store, migrated))
+}
+
+/// Read the same in-memory version normalization as the transactional loader,
+/// retaining the file state without writing a migration.
+pub fn load_layouts_normalized_typed(
+    path: impl AsRef<Path>,
+) -> Result<(LoadState<LayoutStore>, bool), PersistenceError> {
+    let mut loaded = load_layouts_typed(path)?;
+    let migrated = matches!(&loaded, LoadState::Loaded(store) if store.version == 0);
+    if let LoadState::Loaded(store) = &mut loaded && migrated {
         store.version = 1;
     }
-    Ok((store, migrated))
+    Ok((loaded, migrated))
 }
 
 pub fn save_layouts(path: impl AsRef<Path>, store: &LayoutStore) -> anyhow::Result<()> {

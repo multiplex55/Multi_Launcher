@@ -508,6 +508,16 @@ pub enum SystemActionsProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum LayoutsProperty {
+    Interval(f32),
+    Mode(super::widgets::RefreshMode),
+    Throttle(f32),
+    Health(bool),
+    Autosave(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum NowPlayingProperty {
     Play(bool),
     Pause(bool),
@@ -1627,6 +1637,47 @@ impl DashboardDraft {
             }
             SystemControlsProperty::Reset => {
                 for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only"] {
+                    raw.remove(key);
+                }
+            }
+        }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_layouts_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: LayoutsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "layouts", "Layouts slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        if !matches!(property, LayoutsProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: super::widgets::LayoutsConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        match property {
+            LayoutsProperty::Interval(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh every 1 to 300 seconds.");
+                raw.insert("refresh_interval_secs".into(), to_raw_value(&value)?);
+            }
+            LayoutsProperty::Mode(value) => { raw.insert("refresh_mode".into(), to_raw_value(&value)?); }
+            LayoutsProperty::Throttle(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Minimum interval must be 1 to 300 seconds.");
+                raw.insert("refresh_throttle_secs".into(), to_raw_value(&value)?);
+            }
+            LayoutsProperty::Health(value) => { raw.insert("show_health_indicator".into(), to_raw_value(&value)?); }
+            LayoutsProperty::Autosave(value) => { raw.insert("autosave_on_change".into(), to_raw_value(&value)?); }
+            LayoutsProperty::Reset => {
+                for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "show_health_indicator", "autosave_on_change"] {
                     raw.remove(key);
                 }
             }
@@ -3703,6 +3754,34 @@ mod tests {
         assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"keep": 7}));
         assert!(draft.slots()[0].slot.id.is_none());
         draft.save(|| true).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn layouts_settings_preserve_unknown_and_reject_stale_slot() {
+        use super::LayoutsProperty as Prop;
+        use crate::dashboard::widgets::{LayoutsConfig, RefreshMode};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"layouts","row":0,"col":0,"settings":{"custom":[1,2]}},
+            {"widget":"layouts","row":1,"col":0,"settings":{"other":true}}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let expected = draft.slots()[0].slot.clone();
+        let defaults: LayoutsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(defaults.refresh_interval_secs, 30.0);
+        assert!(defaults.show_health_indicator && !defaults.autosave_on_change);
+        assert!(draft.set_layouts_property(token, &expected, Prop::Interval(f32::NAN)).is_err());
+        assert!(draft.set_layouts_property(token, &expected, Prop::Mode(RefreshMode::Throttled)).unwrap());
+        assert!(draft.set_layouts_property(token, &expected, Prop::Reset).is_err());
+        for prop in [Prop::Interval(2.0), Prop::Throttle(8.0), Prop::Health(false), Prop::Autosave(true), Prop::Reset] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_layouts_property(token, &expected, prop).unwrap());
+        }
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"custom":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
     }
 
     #[::core::prelude::v1::test]
