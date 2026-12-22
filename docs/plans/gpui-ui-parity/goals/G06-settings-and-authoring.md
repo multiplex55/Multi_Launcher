@@ -127,3 +127,7 @@ P0.14 adds exact Notes membership through the checked writer. Live or busy note 
 ## Omni Search Enabled membership checkpoint
 
 P0.06/P0.14 adds checked Omni Search membership. Dirty or busy Omni settings block changes. Admission and settlement retire catalog, projection, Quick Tools and exact effect authority. Re-enable builds fresh authority while direct child providers and shared watchers remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#omni-membership-and-windows-overview)
+
+## Calendar Enabled membership checkpoint
+
+P0.14 adds checked Calendar membership. Active presentations, native retirement, editors and pending work block changes. The direct membership epoch fences stale Search, pinned and radial receipts. Independent Omni, Dashboard and Date Studio ownership remains intact. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)

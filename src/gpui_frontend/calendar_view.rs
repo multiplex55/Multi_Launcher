@@ -49,6 +49,11 @@ fn calendar_transfer_allowed(open: bool, mounted: bool, rehosting: bool, busy: b
     open && mounted && !rehosting && !busy && !editor && !details && !prefill && !mutation
 }
 
+fn calendar_membership_view_busy(open: bool, rehosting: bool, busy: bool,
+    editor: bool, details: bool, pending_open: bool, mutation: bool) -> bool {
+    open || rehosting || busy || editor || details || pending_open || mutation
+}
+
 fn editor_action_allowed(composing: bool, confirming: bool, action: EditorAction) -> bool {
     !composing && if confirming { matches!(action, EditorAction::Keep | EditorAction::Discard) }
         else { !matches!(action, EditorAction::Keep | EditorAction::Discard) }
@@ -250,7 +255,7 @@ impl OpenRoute {
                 && root.launcher_results.actions.iter().any(|r| &r.action == action && &r.origin == origin)
                 && match origin {
                     LauncherResultOrigin::Provider(name) if name == "calendar" =>
-                        current_provider(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                        root.calendar_direct_current(query, action),
                     LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Calendar) =>
                         root.omni_search_enabled()
                         && root.search_catalog.providers.omni.settings().include_calendar
@@ -878,12 +883,8 @@ impl CalendarView {
                 .iter()
                 .any(|result| &result.action == action && &result.origin == origin)
             || match origin {
-                LauncherResultOrigin::Provider(name) if name == "calendar" => !current_provider(
-                    &receipt.query,
-                    action,
-                    root.enabled_plugins.as_ref(),
-                    root.enabled_capabilities.as_ref(),
-                ),
+                LauncherResultOrigin::Provider(name) if name == "calendar" =>
+                    !root.calendar_direct_current(&receipt.query, action),
                 LauncherResultOrigin::Omni(
                     multi_launcher::plugins::omni_search::OmniSource::Calendar,
                 ) => {
@@ -1362,6 +1363,26 @@ impl HostedUtility for CalendarView {
 }
 
 impl RootWindow {
+    pub(super) fn calendar_membership_enabled(&self) -> bool {
+        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "calendar")
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("calendar"))
+    }
+
+    pub(super) fn calendar_membership_blocked(&self, cx: &App) -> bool {
+        self.calendar_host.popup.is_some() || self.calendar_host.blocks_close()
+            || self.calendar_child_host.blocks_membership(cx)
+            || self.calendar_results.is_pending() || self.calendar_results.has_replacement()
+            || self.calendar_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                calendar_membership_view_busy(view.open, view.rehosting, view.busy, view.editor.is_some(),
+                    view.details.is_some(), view.pending_open.is_some(), view.mutation_lease.is_some())
+            })
+    }
+
+    pub(super) fn calendar_direct_current(&self, query: &str, action: &Action) -> bool {
+        self.calendar_membership_enabled()
+            && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
     pub(super) fn sync_calendar_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
         let view = self.calendar_view.as_ref()?.read(cx);
         if !view.open || view.popout || !view.mount.is_current() { return None; }
@@ -2063,6 +2084,7 @@ impl RootWindow {
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || !window.is_window_active()
+            || !route.current_without_host(&query, self, cx)
         {
             return;
         }
@@ -2184,6 +2206,18 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calendar_membership_blocks_live_parent_and_each_pending_activity() {
+        use super::calendar_membership_view_busy as busy;
+        assert!(!busy(false, false, false, false, false, false, false));
+        assert!(busy(true, false, false, false, false, false, false));
+        assert!(busy(false, true, false, false, false, false, false));
+        assert!(busy(false, false, true, false, false, false, false));
+        assert!(busy(false, false, false, true, false, false, false));
+        assert!(busy(false, false, false, false, true, false, false));
+        assert!(busy(false, false, false, false, false, true, false));
+        assert!(busy(false, false, false, false, false, false, true));
+    }
     use super::{
         AgendaMode, AgendaReceipt, agenda_instances, agenda_range, agenda_receipt_is_current,
         current_provider, details_receipt_is_current, open_stamp_current, same_occurrence,

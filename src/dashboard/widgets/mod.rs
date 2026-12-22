@@ -83,7 +83,7 @@ pub use recent_notes::{
     NoteOpenMode, RecentNoteRow, RecentNotesConfig, RecentNotesWidget, project_recent_notes,
     recent_note_modified_ts,
 };
-pub use recycle_bin::RecycleBinWidget;
+pub use recycle_bin::{RecycleBinConfig, RecycleBinWidget};
 pub use registry::{WidgetDescriptor, WidgetFactory, WidgetMetadata, WidgetRegistry};
 pub use render::{RefreshMode, TimedCache};
 pub use scratchpad::{ScratchpadWidget, ScratchpadConfig, ScratchpadBaseline, scratchpad_storage_path,

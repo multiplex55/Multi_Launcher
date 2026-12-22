@@ -389,22 +389,35 @@ impl DashboardDataCache {
     }
 
     pub fn request_refresh(&self, request: DashboardRefreshRequest) {
+        let _ = self.request_refresh_ticket(request);
+    }
+
+    /// Returns a completion fence for this request without waiting for the worker.
+    pub fn request_refresh_ticket(&self, request: DashboardRefreshRequest) -> Option<u64> {
         if self.shared.shutting_down.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        let generation = self.shared.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut pending) = self.shared.pending.lock() {
+        let generation = if let Ok(mut pending) = self.shared.pending.lock() {
+            let generation = self.shared.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
             pending.batch.insert(request);
             pending.generation = pending.generation.max(generation);
+            generation
         } else {
-            return;
-        }
+            return None;
+        };
         match self.shared.wake_tx.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => {}
             Err(TrySendError::Disconnected(())) => {
                 self.shared.shutting_down.store(true, Ordering::Release);
+                return None;
             }
         }
+        Some(generation)
+    }
+
+    pub fn completed_snapshot(&self, ticket: u64) -> Option<Arc<DashboardDataSnapshot>> {
+        let completed = self.shared.completed_generation.lock().ok()?;
+        (*completed >= ticket).then(|| self.snapshot())
     }
 
     #[cfg(test)]
@@ -886,6 +899,29 @@ mod tests {
         assert!(matches!(repaint_rx.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(cache.snapshot().clipboard_history.as_ref(), &["2"]);
         drop(runtime);
+    }
+
+    #[::core::prelude::v1::test]
+    fn refresh_ticket_waits_for_its_own_batch_publication() {
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (repaint_tx, repaint_rx) = channel();
+        let runtime = DashboardRuntime::start_with_backend(ControlledBackend {
+            started: started_tx, release: release_rx, generation: 0,
+        }, move || { repaint_tx.send(()).unwrap(); });
+        let cache = runtime.cache();
+        let first = cache.request_refresh_ticket(DashboardRefreshRequest::Notes).unwrap();
+        started_rx.recv().unwrap();
+        let recycle = cache.request_refresh_ticket(DashboardRefreshRequest::RecycleBin).unwrap();
+        assert!(cache.completed_snapshot(first).is_none());
+        release_tx.send(()).unwrap();
+        repaint_rx.recv().unwrap();
+        assert!(cache.completed_snapshot(first).is_some());
+        assert!(cache.completed_snapshot(recycle).is_none());
+        assert!(started_rx.recv().unwrap().contains(DashboardRefreshRequest::RecycleBin));
+        release_tx.send(()).unwrap();
+        repaint_rx.recv().unwrap();
+        assert_eq!(cache.completed_snapshot(recycle).unwrap().clipboard_history.as_ref(), &["2"]);
     }
 
     #[test]

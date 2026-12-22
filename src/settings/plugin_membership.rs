@@ -81,6 +81,7 @@ pub enum PluginMembershipTarget {
     Diff,
     Notes,
     OmniSearch,
+    Calendar,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -108,6 +109,7 @@ impl PluginMembershipTarget {
             Self::Diff => <crate::plugins::diff::DiffPlugin as BuiltinIdentity>::ID,
             Self::Notes => <crate::plugins::note::NotePlugin as BuiltinIdentity>::ID,
             Self::OmniSearch => <crate::plugins::omni_search::OmniSearchPlugin as BuiltinIdentity>::ID,
+            Self::Calendar => <crate::plugins::calendar::CalendarPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -130,6 +132,7 @@ impl PluginMembershipTarget {
         else if id == Self::Diff.id() { Some(Self::Diff) }
         else if id == Self::Notes.id() { Some(Self::Notes) }
         else if id == Self::OmniSearch.id() { Some(Self::OmniSearch) }
+        else if id == Self::Calendar.id() { Some(Self::Calendar) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -482,6 +485,7 @@ mod tests {
             (PluginMembershipTarget::Diff, "diff"),
             (PluginMembershipTarget::Notes, "notes"),
             (PluginMembershipTarget::OmniSearch, "omni_search"),
+            (PluginMembershipTarget::Calendar, "calendar"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

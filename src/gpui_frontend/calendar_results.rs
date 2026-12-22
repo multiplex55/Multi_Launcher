@@ -201,7 +201,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced()
+        if !self.omni_search_enabled()
+            || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
@@ -439,7 +440,8 @@ impl RootWindow {
         let LauncherResultOrigin::CalendarJump { serial, index } = &result.origin else {
             return;
         };
-        if self.restart_admission.is_fenced()
+        if !self.omni_search_enabled()
+            || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {

@@ -785,6 +785,7 @@ impl PluginEditorView {
                 PluginMembershipTarget::Notes => root.notes_membership_blocked(cx),
                 PluginMembershipTarget::OmniSearch => root.omni_reconciliation
                     || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
+                PluginMembershipTarget::Calendar => root.calendar_membership_blocked(cx),
                 PluginMembershipTarget::Network => root.settings_network.as_ref()
                     .is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::BrowserTabs => root.dashboard_browser_tabs_busy()
@@ -858,6 +859,9 @@ impl PluginEditorView {
             } else { None };
             if plugin == PluginMembershipTarget::Todo {
                 root.todo_membership_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            if plugin == PluginMembershipTarget::Calendar {
+                root.calendar_membership_epoch.fetch_add(1, Ordering::AcqRel);
             }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
@@ -2132,6 +2136,23 @@ mod tests {
         assert_eq!(pending.as_ref(), &HashSet::from(["sysinfo".to_owned(), "virtual_desktop".to_owned(), "custom".to_owned()]));
         let implicit = effective_membership(None, Some(PluginMembershipTarget::Network)).unwrap();
         assert!(!implicit.contains("network") && implicit.contains("sysinfo") && implicit.contains("virtual_desktop"));
+    }
+
+    #[test]
+    fn calendar_membership_fences_direct_search_and_preserves_omni() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        assert_eq!(editable_membership("calendar"), Some(PluginMembershipTarget::Calendar));
+        assert!(editable_membership("Calendar").is_none());
+        let canonical = HashSet::from(["calendar", "omni_search", "notes", "todo", "custom"].map(str::to_owned));
+        let pending = effective_membership(Some(&canonical), Some(PluginMembershipTarget::Calendar)).unwrap();
+        assert!(!pending.contains("calendar"));
+        assert!(pending.contains("omni_search") && pending.contains("notes") && pending.contains("custom"));
+        assert!(super::super::omni_search::notes_enabled(Some(&pending), None, true));
+        let implicit = effective_membership(None, Some(PluginMembershipTarget::Calendar)).unwrap();
+        assert!(!implicit.contains("calendar") && implicit.contains("omni_search"));
+        assert!(effective_membership(Some(&canonical), None).unwrap().contains("calendar"));
+        let sibling = effective_membership(Some(&canonical), Some(PluginMembershipTarget::OmniSearch)).unwrap();
+        assert!(sibling.contains("calendar") && !sibling.contains("omni_search"));
     }
 
     #[test]

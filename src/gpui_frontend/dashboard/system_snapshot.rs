@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(super) fn enabled(slot: &Slot) -> bool {
     matches!(&slot.widget, Widget::ClipboardSnippets(config) if config.show_system)
-        || matches!(&slot.widget, Widget::SystemStatus(_) | Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. })
+        || matches!(&slot.widget, Widget::SystemStatus(_) | Widget::RecycleBin { .. } | Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. })
 }
 
 #[derive(Default)]
@@ -14,13 +14,35 @@ pub(super) struct Bridge {
     generation: AtomicU64,
     requests: AtomicU64,
     gesture_requests: AtomicU64,
+    recycle_requests: Mutex<(u64, u64)>,
+    recycle_ticket: Mutex<Option<(u64, Option<u64>)>>,
     visible: AtomicBool,
     cache: Mutex<Option<DashboardDataCache>>,
 }
 
 impl Bridge {
+    pub(super) fn refresh_recycle(&self, generation: u64, sender: &SyncSender<()>) -> u64 {
+        self.request(generation, sender);
+        let mut requests = self.recycle_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let request = requests.0.wrapping_add(1).max(1);
+        *requests = (request, generation);
+        drop(requests);
+        let _ = sender.try_send(());
+        request
+    }
+
+    pub(super) fn recycle_snapshot(&self, request: u64) -> Option<Result<Arc<DashboardDataSnapshot>, ()>> {
+        let (issued, ticket) = (*self.recycle_ticket.lock().ok()?)?;
+        if issued < request { return None; }
+        let Some(ticket) = ticket else { return Some(Err(())); };
+        self.cache.lock().ok()?.as_ref()?.completed_snapshot(ticket).map(Ok)
+    }
+
     pub(super) fn visibility(&self, visible: bool, sender: &SyncSender<()>) {
         if self.visible.swap(visible, Ordering::AcqRel) != visible {
+            if !visible {
+                self.recycle_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = 0;
+            }
             let _ = sender.try_send(());
         }
     }
@@ -52,10 +74,23 @@ pub(super) struct Worker {
     slots: SystemSlots,
     requests: u64,
     gesture_requests: u64,
+    recycle_requests: u64,
     gesture_sampled: HashSet<SlotIdentity>,
 }
 
 impl Worker {
+    fn take_recycle_request(&mut self, slots: &[Slot], generation: u64, dashboard_enabled: bool, bridge: &Bridge) -> bool {
+        let requests = bridge.recycle_requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (request, requested_generation) = *requests;
+        if request == self.recycle_requests || requested_generation != generation || !dashboard_enabled
+            || !bridge.visible.load(Ordering::Acquire) || bridge.generation.load(Ordering::Acquire) != generation
+            || !slots.iter().any(|slot| matches!(slot.widget, Widget::RecycleBin { valid: true, .. })) {
+            return false;
+        }
+        self.recycle_requests = request;
+        true
+    }
+
     pub(super) fn remap_slots(&mut self, retained: Vec<(SlotIdentity, SlotIdentity)>) {
         let previous = std::mem::take(&mut self.gesture_sampled);
         self.gesture_sampled.extend(retained.iter().filter_map(|(before, after)|
@@ -80,13 +115,15 @@ impl Worker {
         let gesture_requests = bridge.gesture_requests.load(Ordering::Acquire);
         let gesture_forced = self.gesture_requests != gesture_requests && dashboard_enabled && rendered;
         self.gesture_requests = gesture_requests;
+        let recycle = self.take_recycle_request(slots, generation, dashboard_enabled, bridge);
+        let recycle_requests = self.recycle_requests;
         let gestures: HashSet<_> = slots.iter().filter(|slot| matches!(slot.widget, Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }))
             .map(|slot| slot.identity.clone()).collect();
         self.gesture_sampled.retain(|id| gestures.contains(id));
         let new_gestures = dashboard_enabled && rendered && !gestures.is_subset(&self.gesture_sampled);
         if dashboard_enabled && rendered { self.gesture_sampled.extend(gestures.iter().cloned()); }
         let system = self.slots.observe(slots, dashboard_enabled && rendered) || forced;
-        if !system && !new_gestures && !(gesture_forced && !gestures.is_empty()) {
+        if !system && !recycle && !new_gestures && !(gesture_forced && !gestures.is_empty()) {
             return;
         }
         let runtime = self.runtime.get_or_insert_with(|| {
@@ -101,6 +138,11 @@ impl Worker {
             runtime
         });
         if system { runtime.cache().request_refresh(DashboardRefreshRequest::SystemStatus); }
+        if recycle {
+            let ticket = runtime.cache().request_refresh_ticket(DashboardRefreshRequest::RecycleBin);
+            *bridge.recycle_ticket.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((recycle_requests, ticket));
+            if ticket.is_none() { wake.notify(); }
+        }
         if new_gestures || (gesture_forced && !gestures.is_empty()) {
             runtime.cache().request_refresh(DashboardRefreshRequest::Gestures);
         }
@@ -269,6 +311,39 @@ pub(super) fn status_tile(
 mod tests {
     use super::{ClipboardSnippetsConfig, DashboardDataSnapshot, Slot, SlotIdentity, SystemSlots, Widget,
         SystemStatusConfig, RefreshMode, Schedule, Duration, Instant, rows, speed, wait};
+
+    #[::core::prelude::v1::test]
+    fn recycle_request_waits_for_generation_and_visibility_without_consuming() {
+        use super::{Bridge, Worker, Ordering};
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let bridge = Bridge::default();
+        let slot = Slot { identity: SlotIdentity::Id { id: "bin".into(), widget: "recycle_bin".into(), occurrence: 0 },
+            widget: Widget::RecycleBin { config: Default::default(), valid: true },
+            overflow: Default::default(), row: 0, col: 0, row_span: 1, col_span: 1 };
+        let mut worker = Worker::default();
+        bridge.visibility(true, &tx);
+        *bridge.recycle_requests.lock().unwrap() = (1, 7);
+        assert!(!worker.take_recycle_request(std::slice::from_ref(&slot), 7, true, &bridge));
+        bridge.generation.store(7, Ordering::Release);
+        assert!(worker.take_recycle_request(std::slice::from_ref(&slot), 7, true, &bridge));
+        assert!(!worker.take_recycle_request(std::slice::from_ref(&slot), 7, true, &bridge));
+        let next = bridge.refresh_recycle(7, &tx);
+        bridge.visibility(false, &tx);
+        bridge.visibility(true, &tx);
+        assert!(!worker.take_recycle_request(std::slice::from_ref(&slot), 7, true, &bridge));
+        let reveal = bridge.refresh_recycle(8, &tx);
+        assert!(reveal > next);
+        assert!(!worker.take_recycle_request(std::slice::from_ref(&slot), 7, true, &bridge));
+        assert!(worker.take_recycle_request(std::slice::from_ref(&slot), 8, true, &bridge));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejected_recycle_ticket_is_terminal_for_exact_request() {
+        let bridge = super::Bridge::default();
+        *bridge.recycle_ticket.lock().unwrap() = Some((4, None));
+        assert!(bridge.recycle_snapshot(5).is_none());
+        assert!(matches!(bridge.recycle_snapshot(4), Some(Err(()))));
+    }
 
     fn slot(id: &str, show_system: bool) -> Slot {
         Slot {

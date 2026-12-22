@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-recycle_bin`. The `RecycleBinWidget::settings_ui` cal
 Use a synthetic totals snapshot. Select `typed_destructive_metadata_maps_all_eight_existing_protocols` and `destructive_confirmation_supports_queue_confirm_and_cancel_paths` without emptying the real bin.
 
 Native and GPUI remain pending.
+
+### GPUI statistics and Refresh
+
+The widget reads shared cache statistics with per-slot refresh scheduling and exact ticket checks. Unavailable statistics remain distinct from an empty bin. Clean remains disabled pending its checked effect path. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)

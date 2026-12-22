@@ -25,6 +25,10 @@ pub(in crate::gpui_frontend) struct Host {
     pub(in crate::gpui_frontend) retiring: Vec<RetiringHashWindow>,
 }
 impl Host {
+    pub(super) fn blocks_membership(&self, cx: &App) -> bool {
+        self.popup.is_some() || self.blocks_close(cx)
+            || self.view.as_ref().is_some_and(|view| view.read(cx).open)
+    }
     pub(in crate::gpui_frontend) fn blocks_close(&self, cx: &App) -> bool {
         self.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
             || self.view.as_ref().is_some_and(|v| v.read(cx).rehosting)

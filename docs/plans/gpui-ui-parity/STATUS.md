@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Calendar membership and Recycle Bin
+
+P0.14 checked Calendar membership blocks changes during live or retiring Calendar presentations and pending work. Direct Search, pinned and radial receipts are fenced while independent Omni, Dashboard and Date Studio owners remain available.
+
+G23 Recycle Bin uses the shared cache ticket and per-slot refresh scheduling, preserving unavailable state. Clean remains disabled pending its checked effect path. Focused verification passed 635/635. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+
 ## Omni Search membership and Windows Overview
 
 P0.06/P0.14 checked Omni Search membership fences old catalog, projection, effect and Quick Tools authority. Direct child providers and shared watchers remain independent. Dirty or busy Omni settings block changes. Re-enable builds fresh authority.

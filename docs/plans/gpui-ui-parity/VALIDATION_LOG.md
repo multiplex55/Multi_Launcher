@@ -1,5 +1,13 @@
 # Validation log
 
+## Calendar membership and Recycle Bin
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(calendar_view) | test(calendar_results) | test(calendar_child) | test(pinned_query_results) | test(radial_runtime) | test(dashboard) | test(recycle_bin) | test(recycle_clean) | test(system_snapshot)'`
+
+Run `11b0a771-fa29-4f59-91c8-64eeb74b1784` built in 10m22s and passed 635/635, with 11537 skipped. Tests took 43.466s, exit 0. Log `gpui-calendar-membership-recycle-card-verification.log`.
+
+Calendar membership fences direct receipts and retains independent Omni, Dashboard and Date Studio owners. Recycle Bin uses the exact shared cache ticket and per-slot refresh scheduling, with unavailable data distinct from empty. Clean remains disabled pending checked effect support. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
 ## Omni membership and Windows Overview
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(omni_search) | test(quick_tools) | test(pinned_query_results) | test(note_editor) | test(calendar_view) | test(external_launch) | test(quick_notes) | test(settings_omni) | test(window_list) | test(windows_overview) | test(dashboard)'`

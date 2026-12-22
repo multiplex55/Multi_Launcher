@@ -24,3 +24,7 @@ The retained Calendar parent can Pop Out and Dock while preserving the current s
 ## Independent Calendar child hosting
 
 The retained parent agenda owns independent editor and details child hosts. Child mount, exact occurrence, draft rebinding, admission and retirement are checked. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)
+
+## Checked Calendar membership
+
+Direct Calendar membership changes wait for live and retiring presentations and pending work. Stale direct Search, pinned and radial receipts are fenced by the membership epoch. Omni, Dashboard and Date Studio retain independent access to the shared Calendar owner. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)

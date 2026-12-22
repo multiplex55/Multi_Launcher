@@ -135,7 +135,7 @@ impl Apps {
 
 #[derive(Clone)]
 enum Engine {
-    Calendar,
+    Calendar(Arc<AtomicU64>, u64),
     History {
         canonical: Arc<[Action]>,
         revision: u64,
@@ -210,7 +210,8 @@ impl Provider {
                 id,
             );
         let engine = match id {
-            "calendar" => Engine::Calendar,
+            "calendar" if enabled && root.calendar_membership_enabled() => Engine::Calendar(
+                root.calendar_membership_epoch.clone(), root.calendar_membership_epoch.load(Ordering::Acquire)),
             "history" => Engine::History {
                 canonical: root.search_catalog.canonical_saved.clone(),
                 revision: root.search_catalog.canonical_revision,
@@ -260,7 +261,9 @@ impl Provider {
         }
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
-            Engine::Calendar => Stamp::Calendar(multi_launcher::plugins::calendar::calendar_version()),
+            Engine::Calendar(epoch, revision) if epoch.load(Ordering::Acquire) == *revision =>
+                Stamp::Calendar(multi_launcher::plugins::calendar::calendar_version()),
+            Engine::Calendar(..) => Stamp::Unavailable,
             Engine::History { revision, .. } => Stamp::History(*revision),
             Engine::Unavailable => Stamp::Unavailable,
             Engine::Folders(_) => Stamp::Folders(folders()),
@@ -335,7 +338,7 @@ impl Provider {
         let mut history = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
-                Engine::Calendar if id == "calendar" => {
+                Engine::Calendar(epoch, revision) if id == "calendar" && epoch.load(Ordering::Acquire) == *revision => {
                     Ok((multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query), None))
                 }
                 Engine::History { canonical, revision, folders } if id == "history" => {
@@ -436,7 +439,7 @@ impl Provider {
                     Some(RowSource::History { snapshot: snapshot.clone(), receipt: receipt.clone().map(Arc::new) })
                 });
                 let source = source.or_else(|| {
-                    (matches!(self.engine, Engine::Calendar) && action.action == "calendar:open" && action.args.is_none())
+                    (matches!(&self.engine, Engine::Calendar(epoch, revision) if epoch.load(Ordering::Acquire) == *revision) && action.action == "calendar:open" && action.args.is_none())
                         .then_some(RowSource::CalendarOpen)
                 });
                 let source = source.or_else(|| {
@@ -1582,9 +1585,23 @@ mod tests {
     }
 
     #[test]
+    fn calendar_membership_epoch_retires_old_publication_after_reenable() {
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut old = provider();
+        old.engine = Engine::Calendar(epoch.clone(), 0);
+        assert!(matches!(old.stamp(), Stamp::Calendar(_)));
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(old.stamp(), Stamp::Unavailable);
+        let mut fresh = provider();
+        fresh.engine = Engine::Calendar(epoch, 1);
+        assert!(matches!(fresh.stamp(), Stamp::Calendar(_)));
+        assert_eq!(old.stamp(), Stamp::Unavailable);
+    }
+
+    #[test]
     fn calendar_rows_preserve_stock_intents_and_only_open_is_executable() {
         let mut provider = provider();
-        provider.engine = Engine::Calendar;
+        provider.engine = Engine::Calendar(Arc::new(AtomicU64::new(0)), 0);
         let mut config = multi_launcher::dashboard::widgets::PinnedQueryResultsConfig {
             engine: "calendar".into(),
             query: "cal".into(),

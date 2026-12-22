@@ -3462,6 +3462,7 @@ struct RootWindow {
     calendar_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, String>>>>,
     calendar_wake: Arc<HashWakeSignal>,
     calendar_results: calendar_results::Owner,
+    calendar_membership_epoch: Arc<AtomicU64>,
     dashboard_source: Arc<dashboard::Source>,
     dashboard_editor: Option<Entity<dashboard_editor::Editor>>,
     dashboard_editor_popup: Option<utility_mount::UtilityPopup>,
@@ -13090,7 +13091,8 @@ impl RootWindow {
             self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.calendar_results.retire();
-        if let Some(view) = &self.calendar_view { view.update(cx, |view, _| view.search_refreshed(&query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())); }
+        let calendar_membership = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if let Some(view) = &self.calendar_view { view.update(cx, |view, _| view.search_refreshed(&query, calendar_membership.as_deref(), self.enabled_capabilities.as_ref())); }
         if preserve_entered_omni { self.external_launch.retire_omni_categories_before_effect(); } else { self.external_launch.retire_omni(); }
         self.folder_authoring.revoke();
         self.bookmark_authoring.revoke();
@@ -13320,7 +13322,7 @@ impl RootWindow {
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
                         || todo_links.iter().any(|row| &row.action == action)
                 } else if provider == "calendar" {
-                    calendar_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.calendar_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {
@@ -15802,7 +15804,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "calendar") {
-            if calendar_view::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            if self.calendar_direct_current(&query, &result.action) {
                 self.open_calendar_view(query, result.action.clone(), result.origin.clone(), None, window, cx);
             }
             return;
@@ -24546,6 +24548,7 @@ pub(crate) fn run_foundation_window(
                 calendar_owner: calendar_slot_for_root.clone(),
                 calendar_wake: calendar_wake_for_root.clone(),
                 calendar_results: calendar_results::Owner::default(),
+                calendar_membership_epoch: Arc::new(AtomicU64::new(0)),
                 dashboard_source: dashboard_source_for_root.clone(),
                 dashboard_editor: None,
                 dashboard_editor_popup: None,

@@ -278,7 +278,7 @@ fn publication_allowed(
     root: &RootWindow, query: &str, provider: &str, action: &Action,
 ) -> Result<bool, String> {
     use super::super::{
-        self as frontend, base_convert_search, batch_rename, calendar_view, color_pick,
+        self as frontend, base_convert_search, batch_rename, color_pick,
         clipboard_history, dashboard_editor, diff_view, duplicate_finder, explorer_tabs,
         folder_size, gesture_editor, hotfolder, multi_manager, ocr_selection,
         search_replace, settings_navigation,
@@ -298,7 +298,7 @@ fn publication_allowed(
         "tempfile" => tempfile_search::publication_allows(query, action, false, enabled, caps),
         "timer" => timer_view::current_provider(query, action, enabled, caps),
         "todo" => todo_view::current_provider(query, action, enabled, caps),
-        "calendar" => calendar_view::current_provider(query, action, enabled, caps),
+        "calendar" => root.calendar_direct_current(query, action),
         "mouse_gestures" => gesture_editor::current_provider(query, action, enabled, caps),
         "favorites" => frontend::favorite_search::is_launchable(action)
             || frontend::is_supported_launcher_search_action(action),

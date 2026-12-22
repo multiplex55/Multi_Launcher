@@ -209,3 +209,7 @@ Window List Close uses the shared checked WM_CLOSE post for the exact current na
 ## Windows Overview
 
 Windows Overview shares window discovery and checked Switch and Close owners with Window List. Each slot retains its own publication and manual refresh authority. Stale results cannot dispatch, and show_close controls Close visibility. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#omni-membership-and-windows-overview)
+
+## Recycle Bin statistics and Refresh
+
+Recycle Bin uses the shared read-only cache and exact refresh ticket with per-slot scheduling. Unavailable data remains distinct from an empty bin. Clean remains disabled pending the checked effect path. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
