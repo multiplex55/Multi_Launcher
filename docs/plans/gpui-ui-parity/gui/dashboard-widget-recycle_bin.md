@@ -12,4 +12,8 @@ Native and GPUI remain pending.
 
 ### GPUI statistics and Refresh
 
-The widget reads shared cache statistics with per-slot refresh scheduling and exact ticket checks. Unavailable statistics remain distinct from an empty bin. Clean remains disabled pending its checked effect path. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+The widget reads shared cache statistics with per-slot refresh scheduling and exact ticket checks. Unavailable statistics remain distinct from an empty bin. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+
+### GPUI checked Clean
+
+Clean requires exact current slot confirmation and one-shot effect admission. Cancellation and stale receipts prevent dispatch. Fake effects passed focused verification. Real Windows cleanup and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-clean-and-now-playing)

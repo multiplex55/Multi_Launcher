@@ -212,4 +212,8 @@ Windows Overview shares window discovery and checked Switch and Close owners wit
 
 ## Recycle Bin statistics and Refresh
 
-Recycle Bin uses the shared read-only cache and exact refresh ticket with per-slot scheduling. Unavailable data remains distinct from an empty bin. Clean remains disabled pending the checked effect path. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+Recycle Bin uses the shared read-only cache and exact refresh ticket with per-slot scheduling. Unavailable data remains distinct from an empty bin. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+
+## Recycle Clean and Now Playing
+
+Recycle Clean uses exact Dashboard confirmation and one-shot checked effect admission. Now Playing supplies the stock Play, Pause, Previous and Next controls and typed visibility settings. Successful actions record history while retaining the launcher query. Focused verification passed with fake effects. Native cleanup, media, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-clean-and-now-playing)

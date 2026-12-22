@@ -49,7 +49,9 @@ pub(super) use snippets_favorites::Origin as FavoriteSnippetOrigin;
 pub(super) use clipboard_snippets::DashboardOrigin as DashboardSnippetOrigin;
 mod clipboard_history;
 mod system_snapshot;
-mod recycle_bin;
+pub(super) mod recycle_bin;
+mod now_playing;
+pub(super) use now_playing::Origin as DashboardMediaOrigin;
 mod gesture_health;
 mod gesture_cards;
 pub(super) use gesture_cards::FocusTarget as DashboardGestureFocusTarget;
@@ -110,6 +112,7 @@ pub(super) enum Widget {
     SnippetsFavorites { config: SnippetsFavoritesConfig, valid: bool },
     SystemStatus(SystemStatusConfig),
     RecycleBin { config: multi_launcher::dashboard::widgets::RecycleBinConfig, valid: bool },
+    NowPlaying { config: multi_launcher::dashboard::widgets::NowPlayingConfig, valid: bool },
     GestureHealth,
     GestureCheatSheet { config: GestureCheatSheetConfig, valid: bool },
     GestureRecent { config: GestureRecentConfig, valid: bool },
@@ -191,6 +194,7 @@ pub(super) struct UiState {
     pinned_results: pinned_query_results::UiState,
     system_status: system_snapshot::Schedule,
     recycle_bin: recycle_bin::Schedule,
+    now_playing: now_playing::State,
     gesture_health: gesture_health::Schedule,
     gesture_cards: gesture_cards::MutationState,
     volume: volume::State,
@@ -356,13 +360,16 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. } | Widget::Windows { .. } | Widget::WindowsOverview { .. } | Widget::RecycleBin { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. } | Widget::Windows { .. } | Widget::WindowsOverview { .. } | Widget::RecycleBin { .. } | Widget::NowPlaying { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
     for slot in next {
         let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
         match (&mut slot.widget, &previous.widget) {
+            (Widget::NowPlaying { config, valid }, Widget::NowPlaying { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
             (Widget::RecycleBin { config, valid }, Widget::RecycleBin { config: old, valid: old_valid }) if !*valid => {
                 *config = old.clone(); *valid = *old_valid;
             }
@@ -426,6 +433,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::RecycleBin { config: config.unwrap_or_default(), valid }
+                }
+                "now_playing" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::NowPlaying { config: config.unwrap_or_default(), valid }
                 }
                 "gesture_health" => Widget::GestureHealth,
                 "gesture_cheat_sheet" => {
@@ -1135,6 +1147,8 @@ impl RootWindow {
     }
 
     fn invalidate_dashboard_actions_inner(&mut self, preserve_process_handoff: bool, preserve_window_handoff: bool) {
+        self.recycle_clean.retire_dashboard();
+        self.dashboard_ui.now_playing.revoke();
         if preserve_window_handoff { self.dashboard_ui.windows.revoke_paint(); }
         else { self.dashboard_ui.windows.revoke(); }
         if preserve_process_handoff {
@@ -1563,6 +1577,12 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_recycle_bin_tile(slot, *valid, generation, epoch, revision, cx)));
+                }
+                Widget::NowPlaying { config, valid } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_now_playing_tile(slot, config, *valid, generation, epoch, revision, cx)));
                 }
                 Widget::Volume(_) => {
                     live_slots.insert(slot.identity.clone());
@@ -2249,6 +2269,21 @@ mod tests {
         empty.slots[0].settings = serde_json::json!({"queries":[" ", ""]});
         assert!(project(&empty).is_empty());
         assert!(body_visible(true, true, ""));
+    }
+
+    #[test]
+    fn now_playing_retains_exact_slot_on_malformed_live_update() {
+        let slot = |id: &str, config, valid| super::Slot {
+            identity: SlotIdentity::Id { id: id.into(), widget: "now_playing".into(), occurrence: 0 },
+            widget: Widget::NowPlaying { config, valid },
+            overflow: Default::default(), row: 0, col: 0, row_span: 1, col_span: 1,
+        };
+        let config = multi_launcher::dashboard::widgets::NowPlayingConfig { show_prev: false, ..Default::default() };
+        let before = [slot("a", config, true)];
+        let mut after = [slot("a", Default::default(), false), slot("b", Default::default(), false)];
+        super::retain_widget_runtime_config(&before, &mut after);
+        assert!(matches!(&after[0].widget, Widget::NowPlaying { config, valid: true } if !config.show_prev));
+        assert!(matches!(&after[1].widget, Widget::NowPlaying { valid: false, .. }));
     }
 
     #[test]

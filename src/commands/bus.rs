@@ -169,6 +169,24 @@ impl CommandBus {
     }
 
     /// Settle a completed Media Search effect using the ordinary launcher policy.
+    pub fn complete_checked_dashboard_media_action(
+        &self, command: super::MediaCommand, action: &Action, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin as _;
+        let command = Command::Media(command);
+        if !crate::plugins::media::MediaPlugin.search("media").iter().any(|stock|
+            stock == action && super::parse_action(stock).ok().as_ref() == Some(&command))
+        {
+            return Err(CommandError::new("media", "Invalid checked Dashboard Media action"));
+        }
+        let invocation = CommandInvocation {
+            command, original_action: action.clone(), query_override: None, source: ActivationSource::Dashboard,
+        };
+        handle_checked_headless_effect(LauncherRunPreferences {
+            clear_query_after_run: false, hide_after_run: false, refocus: false,
+        }, &invocation, result)
+    }
+
     pub fn complete_checked_media_search_action(
         &self,
         command: super::MediaCommand,
@@ -403,6 +421,28 @@ impl CommandBus {
             original_action: action.clone(),
             query_override: None,
             source,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        outcome.toasts.push(super::ToastPolicy::Success("Emptied Recycle Bin".into()));
+        Ok(outcome)
+    }
+
+    /// Settle a Dashboard cleanup without changing the launcher's query or visibility.
+    pub fn complete_checked_dashboard_recycle_clean(
+        &self, action: &Action, source: ActivationSource, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin as _;
+        let command = Command::Storage(super::StorageCommand::RecycleClean);
+        if source != ActivationSource::Dashboard
+            || crate::plugins::recycle::RecyclePlugin.search("rec").first() != Some(action)
+            || super::parse_action(action).ok() != Some(command.clone()) {
+            return Err(CommandError::new("launcher", "Invalid checked Dashboard Recycle Bin cleanup"));
+        }
+        let invocation = CommandInvocation {
+            command, original_action: action.clone(), query_override: None, source,
+        };
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: false, hide_after_run: false, refocus: false,
         };
         let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
         outcome.toasts.push(super::ToastPolicy::Success("Emptied Recycle Bin".into()));
@@ -921,6 +961,40 @@ mod tests {
         assert_eq!(result.visibility, VisibilityPolicy::Hide);
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(None), &action, ActivationSource::Enter, false, prefs, Err(anyhow::anyhow!("published but not opened"))).is_err());
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(Some("other".into())), &action, ActivationSource::Enter, false, prefs, Ok(())).is_err());
+    }
+
+    #[test]
+    fn dashboard_recycle_clean_preserves_launcher_and_records_only_success() {
+        use super::CommandBus;
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy, VisibilityPolicy};
+        use crate::plugin::Plugin as _;
+        let action = crate::plugins::recycle::RecyclePlugin.search("rec").pop().unwrap();
+        let outcome = CommandBus.complete_checked_dashboard_recycle_clean(&action, ActivationSource::Dashboard, Ok(())).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert!(CommandBus.complete_checked_dashboard_recycle_clean(&action, ActivationSource::Dashboard, Err(anyhow::anyhow!("failed"))).is_err());
+        assert!(CommandBus.complete_checked_dashboard_recycle_clean(&action, ActivationSource::Enter, Ok(())).is_err());
+        let mut forged = action;
+        forged.label.push('!');
+        assert!(CommandBus.complete_checked_dashboard_recycle_clean(&forged, ActivationSource::Dashboard, Ok(())).is_err());
+    }
+
+    #[test]
+    fn dashboard_media_records_only_exact_success_without_changing_launcher() {
+        use super::CommandBus;
+        use crate::commands::{HistoryPolicy, MediaCommand, QueryPolicy, VisibilityPolicy};
+        use crate::plugin::Plugin as _;
+        let action = crate::plugins::media::MediaPlugin.search("media play").pop().unwrap();
+        let outcome = CommandBus.complete_checked_dashboard_media_action(MediaCommand::Play, &action, Ok(())).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Keep);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert!(CommandBus.complete_checked_dashboard_media_action(MediaCommand::Play, &action, Err(anyhow::anyhow!("failed"))).is_err());
+        assert!(CommandBus.complete_checked_dashboard_media_action(MediaCommand::Pause, &action, Ok(())).is_err());
+        let mut forged = action;
+        forged.label.push('!');
+        assert!(CommandBus.complete_checked_dashboard_media_action(MediaCommand::Play, &forged, Ok(())).is_err());
     }
 
     #[test]

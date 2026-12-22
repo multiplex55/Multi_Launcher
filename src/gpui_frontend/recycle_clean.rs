@@ -17,12 +17,14 @@ pub(super) struct Owner {
     serial: u64,
     phase: Phase,
     effect: Option<(Arc<AtomicBool>, Arc<external_launch::EffectGate>)>,
+    dashboard: bool,
 }
 
 impl Owner {
     fn begin(&mut self) -> u64 {
         self.serial = self.serial.wrapping_add(1).max(1);
         self.phase = Phase::Reviewing;
+        self.dashboard = false;
         self.serial
     }
 
@@ -76,6 +78,10 @@ impl Owner {
             self.phase = Phase::Revoked;
         }
     }
+
+    pub(super) fn retire_dashboard(&mut self) {
+        if self.dashboard { self.retire(); }
+    }
 }
 
 pub(super) fn current_provider(
@@ -125,10 +131,13 @@ fn exact_result(
         })
 }
 
+enum RequestOrigin {
+    Search { generation: u64, index: usize, epoch: u64 },
+    Dashboard(super::dashboard::recycle_bin::Origin),
+}
+
 struct Request {
-    generation: u64,
-    index: usize,
-    epoch: u64,
+    origin: RequestOrigin,
     query: String,
     action: Action,
     source: ActivationSource,
@@ -141,7 +150,7 @@ struct Request {
 /// The originating Search row crosses the worker boundary without GPUI handles.
 /// The external transport retains the exact focus, query and native window.
 #[derive(Clone)]
-pub(super) struct Delivery {
+pub(super) struct SearchDelivery {
     generation: u64,
     index: usize,
     epoch: u64,
@@ -152,14 +161,27 @@ pub(super) struct Delivery {
     query: String,
 }
 
+#[derive(Clone)]
+pub(super) enum Delivery {
+    Search(SearchDelivery),
+    Dashboard { origin: super::dashboard::recycle_bin::Origin, require_confirmation: bool, query: String },
+}
+
 impl Delivery {
+    pub(super) fn is_dashboard(&self) -> bool { matches!(self, Self::Dashboard { .. }) }
+
+    pub(super) fn refresh_dashboard(&self, root: &mut RootWindow, window: &Window, cx: &mut Context<RootWindow>) {
+        if let Self::Dashboard { origin, .. } = self { root.refresh_dashboard_recycle_bin(origin, window, cx); }
+    }
     fn matches(&self, query: &str, action: &Action, source: ActivationSource) -> bool {
-        self.generation_signal.load(Ordering::Acquire) == self.generation
-            && self.epoch_signal.load(Ordering::Acquire) == self.epoch
-            && self.source == source
-            && matches!(source, ActivationSource::Click | ActivationSource::Enter)
-            && self.query == query
-            && current_provider(query, action, None, None)
+        match self {
+            Self::Search(search) => search.generation_signal.load(Ordering::Acquire) == search.generation
+                && search.epoch_signal.load(Ordering::Acquire) == search.epoch
+                && search.source == source && matches!(source, ActivationSource::Click | ActivationSource::Enter)
+                && search.query == query && current_provider(query, action, None, None),
+            Self::Dashboard { origin, query: expected, .. } => dashboard_matches(
+                source, expected == query, origin.worker_current(), current_provider("rec", action, None, None)),
+        }
     }
 
     pub(super) fn claim(
@@ -184,26 +206,27 @@ impl Delivery {
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
         );
+        let origin_current = match self {
+            Self::Search(search) => !root.dashboard_body_owned(cx)
+                && root.require_confirm_destructive == search.require_confirmation
+                && exact_result(&root.launcher_results, search.generation, search.index, &search.query, &request.action)
+                && current_provider(&search.query, &request.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+            Self::Dashboard { origin, require_confirmation, .. } =>
+                root.require_confirm_destructive == *require_confirmation
+                && origin.scope_current(root, window, cx)
+                && current_provider("rec", &request.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+        };
         window.is_window_active()
             && !window.has_active_dialog(cx)
             && !window.has_active_prompt()
-            && !root.dashboard_body_owned(cx)
-            && root.require_confirm_destructive == self.require_confirmation
             && self.matches(&request.query, &request.action, request.source)
-            && exact_result(
-                &root.launcher_results,
-                self.generation,
-                self.index,
-                &self.query,
-                &request.action,
-            )
-            && current_provider(
-                &self.query,
-                &request.action,
-                enabled.as_deref(),
-                root.enabled_capabilities.as_ref(),
-            )
+            && root.query.read(cx).value().as_str() == request.query
+            && origin_current
     }
+}
+
+fn dashboard_matches(source: ActivationSource, query_current: bool, origin_current: bool, action_current: bool) -> bool {
+    source == ActivationSource::Dashboard && query_current && origin_current && action_current
 }
 
 impl Request {
@@ -212,6 +235,14 @@ impl Request {
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
         );
+        let origin_current = match &self.origin {
+            RequestOrigin::Search { generation, index, epoch } => !root.dashboard_body_owned(cx)
+                && root.search_command_epoch == *epoch
+                && exact_result(&root.launcher_results, *generation, *index, &self.query, &self.action)
+                && current_provider(&self.query, &self.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+            RequestOrigin::Dashboard(origin) => origin.scope_current(root, window, cx)
+                && current_provider("rec", &self.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+        };
         root.root_window
             .is_some_and(|host| host.window_id() == window.window_handle().window_id())
             && root.native_window == Some(self.native)
@@ -227,21 +258,8 @@ impl Request {
             && !root.restart_admission.is_fenced()
             && !root.external_launch.operation_pending()
             && root.require_confirm_destructive == self.require_confirmation
-            && root.search_command_epoch == self.epoch
             && root.query.read(cx).value().as_str() == self.query
-            && exact_result(
-                &root.launcher_results,
-                self.generation,
-                self.index,
-                &self.query,
-                &self.action,
-            )
-            && current_provider(
-                &self.query,
-                &self.action,
-                enabled.as_deref(),
-                root.enabled_capabilities.as_ref(),
-            )
+            && origin_current
     }
 }
 
@@ -267,9 +285,7 @@ impl RootWindow {
             return;
         };
         let request = Request {
-            generation,
-            index,
-            epoch: self.search_command_epoch,
+            origin: RequestOrigin::Search { generation, index, epoch: self.search_command_epoch },
             query,
             action,
             source,
@@ -295,6 +311,25 @@ impl RootWindow {
         }
     }
 
+    pub(super) fn start_dashboard_recycle_clean(
+        &mut self, origin: super::dashboard::recycle_bin::Origin, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !origin.available() || !origin.action_current(self, window, cx) || window.has_active_dialog(cx)
+            || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+            || self.external_launch.operation_pending() { return; }
+        let (Some(native), Some(focus)) = (self.native_window, window.focused(cx)) else { return; };
+        let Some(action) = RecyclePlugin.search("rec").into_iter().next() else { return; };
+        let request = Request {
+            origin: RequestOrigin::Dashboard(origin), query: self.query.read(cx).value().to_string(),
+            action, source: ActivationSource::Dashboard, native,
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), focus,
+            require_confirmation: self.require_confirm_destructive,
+        };
+        if !request.current(self, window, cx) || !self.external_owner_is_current(Some(&request.focus), window, cx) { return; }
+        if request.require_confirmation { self.review_recycle_clean(request, window, cx); }
+        else { self.deliver_recycle_clean(&request, window, cx); }
+    }
+
     fn deliver_recycle_clean(
         &mut self,
         request: &Request,
@@ -308,17 +343,21 @@ impl RootWindow {
         {
             return;
         }
-        let delivery = Delivery {
-            generation: request.generation,
-            index: request.index,
-            epoch: request.epoch,
-            generation_signal: self.launcher_results.generation_signal.clone(),
-            epoch_signal: self.search_command_epoch_signal.clone(),
-            require_confirmation: request.require_confirmation,
-            source: request.source,
-            query: request.query.clone(),
+        if let RequestOrigin::Dashboard(origin) = &request.origin {
+            if !origin.claim_delivery() { return; }
+        }
+        let delivery = match &request.origin {
+            RequestOrigin::Search { generation, index, epoch } => Delivery::Search(SearchDelivery {
+                generation: *generation, index: *index, epoch: *epoch,
+                generation_signal: self.launcher_results.generation_signal.clone(),
+                epoch_signal: self.search_command_epoch_signal.clone(),
+                require_confirmation: request.require_confirmation, source: request.source, query: request.query.clone(),
+            }),
+            RequestOrigin::Dashboard(origin) => Delivery::Dashboard { origin: origin.clone(),
+                require_confirmation: request.require_confirmation, query: request.query.clone() },
         };
         let (catalog, effect_gate) = self.recycle_clean.bind_effect();
+        self.recycle_clean.dashboard = matches!(request.origin, RequestOrigin::Dashboard(_));
         let guard = external_launch::OmniGuard {
             catalog,
             lease: Arc::new(AtomicBool::new(true)),
@@ -346,6 +385,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let serial = self.recycle_clean.begin();
+        self.recycle_clean.dashboard = matches!(request.origin, RequestOrigin::Dashboard(_));
         let request = Rc::new(request);
         let root = cx.entity().downgrade();
         let dialog_focus = cx.focus_handle();
@@ -510,12 +550,29 @@ fn review_owns_focus(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivationSource, Arc, AtomicBool, AtomicU64, Delivery, ForegroundIdentity, HashMap,
+        ActivationSource, Arc, AtomicBool, AtomicU64, Delivery, SearchDelivery, ForegroundIdentity, HashMap,
         HashSet, LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult,
         LauncherSearchResults, NativeWindow, Ordering, Owner, Plugin, RecyclePlugin,
         RestartAdmission, RootVisibility, WindowId, current_provider, exact_result,
         explicit_activation, external_launch, parse_installed_search_invocation,
     };
+
+    #[::core::prelude::v1::test]
+    fn dashboard_clean_requires_exact_live_origin_and_one_shot_gate() {
+        let gate = external_launch::EffectGate::default();
+        let attempt = |source, query, origin, action| {
+            gate.claim(|| super::dashboard_matches(source, query, origin, action))
+        };
+        assert!(!attempt(ActivationSource::Click, true, true, true));
+        assert!(!attempt(ActivationSource::Dashboard, false, true, true));
+        assert!(!attempt(ActivationSource::Dashboard, true, false, true));
+        assert!(!attempt(ActivationSource::Dashboard, true, true, false));
+        assert!(attempt(ActivationSource::Dashboard, true, true, true));
+        assert!(!attempt(ActivationSource::Dashboard, true, true, true));
+        let revoked = external_launch::EffectGate::default();
+        assert!(revoked.revoke_pending());
+        assert!(!revoked.claim(|| super::dashboard_matches(ActivationSource::Dashboard, true, true, true)));
+    }
 
     #[test]
     fn recycle_clean_requires_explicit_current_stock_search_result() {
@@ -593,7 +650,7 @@ mod tests {
         let mut owner = Owner::default();
         let action = RecyclePlugin.search("rec").pop().unwrap();
         let source = ActivationSource::Enter;
-        let delivery = Delivery {
+        let search = SearchDelivery {
             generation: 3,
             index: 0,
             epoch: 8,
@@ -603,17 +660,18 @@ mod tests {
             source,
             query: "rec".into(),
         };
+        let delivery = Delivery::Search(search.clone());
         let (catalog, gate) = owner.bind_effect();
         let current = || catalog.load(Ordering::Acquire);
         assert!(!delivery.claim(&gate, "REC", &action, source, current));
         assert!(!delivery.claim(&gate, "rec", &action, ActivationSource::Click, current));
         assert!(!delivery.claim(&gate, "rec", &action, source, || false));
-        delivery.generation_signal.store(4, Ordering::Release);
+        search.generation_signal.store(4, Ordering::Release);
         assert!(!delivery.claim(&gate, "rec", &action, source, current));
-        delivery.generation_signal.store(3, Ordering::Release);
-        delivery.epoch_signal.store(9, Ordering::Release);
+        search.generation_signal.store(3, Ordering::Release);
+        search.epoch_signal.store(9, Ordering::Release);
         assert!(!delivery.claim(&gate, "rec", &action, source, current));
-        delivery.epoch_signal.store(8, Ordering::Release);
+        search.epoch_signal.store(8, Ordering::Release);
         owner.retire();
         assert!(!current());
         assert!(!delivery.claim(&gate, "rec", &action, source, || true));
@@ -651,7 +709,7 @@ mod tests {
                 admission: admission.clone(),
             };
             let source = ActivationSource::Click;
-            let delivery = Delivery {
+            let delivery = Delivery::Search(SearchDelivery {
                 generation: 1,
                 index: 0,
                 epoch: 1,
@@ -660,7 +718,7 @@ mod tests {
                 require_confirmation: false,
                 source,
                 query: "rec".into(),
-            };
+            });
             let request = external_launch::Request {
                 action: RecyclePlugin.search("rec").pop().unwrap(),
                 command: RunCommand::RecycleClean {

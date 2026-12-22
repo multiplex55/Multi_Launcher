@@ -9,6 +9,30 @@ use multi_launcher::{
     plugins::media::MediaPlugin,
 };
 
+pub(super) fn dashboard_query(command: MediaCommand) -> &'static str {
+    match command {
+        MediaCommand::Play => "media play",
+        MediaCommand::Pause => "media pause",
+        MediaCommand::Previous => "media prev",
+        MediaCommand::Next => "media next",
+    }
+}
+
+pub(super) fn dashboard_action(command: MediaCommand) -> Action {
+    let op = dashboard_query(command).strip_prefix("media ").unwrap_or_default();
+    Action { label: format!("Media {op}"), desc: "Media".into(), action: format!("media:{op}"), args: None }
+}
+
+/// Validate the stock card action before entering the shared media executor.
+pub(super) fn execute_dashboard_checked(command: MediaCommand, action: &Action,
+    execute: impl FnOnce(MediaCommand) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    anyhow::ensure!(*action == dashboard_action(command)
+        && parse_action(action).ok() == Some(Command::Media(command))
+        && provider_is_current(dashboard_query(command), action, None, None),
+        "The Dashboard Media action changed.");
+    execute(command)
+}
+
 pub(super) fn provider_is_current(
     query: &str,
     action: &Action,
@@ -79,6 +103,26 @@ mod tests {
             assert!(super::super::search_providers::search_routed(providers.plugins(), query, Some(&enabled), Some(&caps)).is_empty());
         }
         assert_eq!(MediaPlugin.commands().len(), 4);
+    }
+
+    #[test]
+    fn dashboard_media_uses_exact_stock_actions_without_search_membership() {
+        let calls = Cell::new(0);
+        for command in [MediaCommand::Play, MediaCommand::Pause, MediaCommand::Previous, MediaCommand::Next] {
+            let action = dashboard_action(command);
+            assert!(MediaPlugin.search(dashboard_query(command)).contains(&action));
+            assert!(execute_dashboard_checked(command, &action, |actual| {
+                assert_eq!(actual, command);
+                calls.set(calls.get() + 1);
+                Ok(())
+            }).is_ok());
+            let mut forged = action;
+            forged.label.push('!');
+            assert!(execute_dashboard_checked(command, &forged, |_| panic!("forged")).is_err());
+        }
+        assert_eq!(calls.get(), 4);
+        assert!(execute_dashboard_checked(MediaCommand::Play, &dashboard_action(MediaCommand::Play),
+            |_| Err(anyhow::anyhow!("failed"))).is_err());
     }
 
     #[test]

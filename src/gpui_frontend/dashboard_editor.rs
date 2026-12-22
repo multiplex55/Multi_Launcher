@@ -28,6 +28,7 @@ mod stopwatch_properties;
 mod browser_tabs_properties;
 mod clipboard_snippets_properties;
 mod system_status_properties;
+mod now_playing_properties;
 mod todo_properties;
 mod weather_properties;
 mod tempfiles_properties;
@@ -2031,6 +2032,7 @@ impl Editor {
             "stopwatch" => stopwatch_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
             "system_status" | "volume" => system_status_properties::Properties { editor, disabled }.into_any_element(),
+            "now_playing" => now_playing_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_recent" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),
             _ => return None,

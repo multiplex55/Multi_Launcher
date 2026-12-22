@@ -490,6 +490,15 @@ pub enum SystemStatusProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum NowPlayingProperty {
+    Play(bool),
+    Pause(bool),
+    Previous(bool),
+    Next(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum ClipboardRecentProperty {
     Materialize,
     Count(usize),
@@ -1475,6 +1484,40 @@ impl DashboardDraft {
             }
         };
         if let Some((key, value)) = change { raw.insert(key.into(), value); }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_now_playing_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: NowPlayingProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "now_playing", "Now Playing slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        if !matches!(property, NowPlayingProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: super::widgets::NowPlayingConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        let change = match property {
+            NowPlayingProperty::Play(value) => Some(("show_play", value)),
+            NowPlayingProperty::Pause(value) => Some(("show_pause", value)),
+            NowPlayingProperty::Previous(value) => Some(("show_prev", value)),
+            NowPlayingProperty::Next(value) => Some(("show_next", value)),
+            NowPlayingProperty::Reset => {
+                for key in ["show_play", "show_pause", "show_prev", "show_next"] { raw.remove(key); }
+                None
+            }
+        };
+        if let Some((key, value)) = change { raw.insert(key.into(), to_raw_value(&value)?); }
         let updated = to_raw_value(&raw)?;
         let settings = serde_json::from_str(updated.get())?;
         if slot.slot.settings == settings { return Ok(false); }
@@ -3123,6 +3166,32 @@ mod tests {
                 .is_err()
         );
         assert_eq!(draft.slots()[0].slot, live);
+    }
+
+    #[test]
+    fn now_playing_properties_preserve_siblings_and_opaque_settings() {
+        use super::NowPlayingProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"now_playing","row":0,"col":0,"settings":{"opaque":[1,2]}},
+            {"widget":"now_playing","row":1,"col":0,"settings":null}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let initial = draft.slots()[0].slot.clone();
+        assert!(draft.set_now_playing_property(token, &initial, Prop::Play(false)).unwrap());
+        assert!(draft.set_now_playing_property(token, &initial, Prop::Pause(false)).is_err());
+        for property in [Prop::Pause(false), Prop::Previous(false), Prop::Next(false)] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_now_playing_property(token, &expected, property).unwrap());
+        }
+        let expected = draft.slots()[0].slot.clone();
+        assert_eq!(expected.settings["opaque"], serde_json::json!([1,2]));
+        assert!(draft.set_now_playing_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
     }
 
     #[test]

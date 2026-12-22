@@ -1,5 +1,15 @@
 # Validation log
 
+## Recycle Clean and Now Playing
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(now_playing) | test(media_search) | test(checked_editor) | test(commands::bus) | test(external_launch) | test(dashboard) | test(recycle_clean) | test(recycle_bin)'`
+
+Three compile-only attempts exited 101. The recursive test attribute in now_playing.rs:92 was corrected by qualifying both test attributes. E0308 required a mutable App and E0596 a mutable Window for the retained modal guard. Logs `gpui-recycle-clean-now-playing-verification.log`, `gpui-recycle-clean-now-playing-reverification.log` and `gpui-recycle-clean-now-playing-reverification-2.log`.
+
+Final run `5c6b173d-b28c-4e56-a095-95b1554fb97b` built in 16m45s and passed 636/636, with 11545 skipped. Tests took 38.589s, exit 0. Log `gpui-recycle-clean-now-playing-reverification-3.log`.
+
+Shared exact typed receipts guard Recycle confirmation, cancellation and one-shot cleanup admission. Now Playing retains stock settings and checked media actions. No real native cleanup or media effect was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
 ## Calendar membership and Recycle Bin
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(calendar_view) | test(calendar_results) | test(calendar_child) | test(pinned_query_results) | test(radial_runtime) | test(dashboard) | test(recycle_bin) | test(recycle_clean) | test(system_snapshot)'`

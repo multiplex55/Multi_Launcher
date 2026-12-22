@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Recycle Clean and Now Playing
+
+G23 Recycle Clean uses exact typed Dashboard receipts, confirmation, cancellation and one-shot effect admission. Now Playing provides the four stock media controls and checked settings. Both retain the launcher query and record successful actions only.
+
+Focused verification passed 636/636 after three compile-only corrections. No real cleanup or media effect was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#recycle-clean-and-now-playing)
+
 ## Calendar membership and Recycle Bin
 
 P0.14 checked Calendar membership blocks changes during live or retiring Calendar presentations and pending work. Direct Search, pinned and radial receipts are fenced while independent Omni, Dashboard and Date Studio owners remain available.

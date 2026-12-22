@@ -71,7 +71,7 @@ pub use layouts::LayoutsWidget;
 pub use notes_graph::{NotesGraphConfig, NotesGraphWidget};
 pub use notes_recent::{NotesRecentConfig, NotesRecentWidget};
 pub use notes_tags::{NotesTagsConfig, NotesTagsWidget, project_notes_tags};
-pub use now_playing::NowPlayingWidget;
+pub use now_playing::{NowPlayingConfig, NowPlayingWidget};
 pub use pinned_commands::{PinnedCommandsConfig, PinnedCommandsWidget, PinnedLayout, pinned_settings_choices, resolve_pinned_action};
 pub use pinned_query_results::{ClickBehavior, PinnedQueryResultsConfig, PinnedQueryResultsWidget};
 pub use plugin_home::PluginHomeWidget;

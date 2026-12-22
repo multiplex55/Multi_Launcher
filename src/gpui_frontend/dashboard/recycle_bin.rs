@@ -6,11 +6,54 @@ use std::time::{Duration, Instant};
 
 struct Clock { last: Instant, requested: bool }
 
+struct Publication {
+    info: Option<RecycleBinSnapshot>,
+    lease: Arc<AtomicBool>,
+    claimed: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct Origin {
+    slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
+    source: Arc<Source>, lease: Arc<AtomicBool>, claimed: Arc<AtomicBool>,
+}
+
+impl Origin {
+    pub(in crate::gpui_frontend) fn available(&self) -> bool {
+        self.worker_current() && !self.claimed.load(Ordering::Acquire)
+    }
+
+    pub(in crate::gpui_frontend) fn claim_delivery(&self) -> bool {
+        claim_once(self.worker_current(), &self.claimed)
+    }
+
+    pub(in crate::gpui_frontend) fn worker_current(&self) -> bool {
+        self.lease.load(Ordering::Acquire) && self.source.claim(|snapshot|
+            snapshot.generation == self.generation && snapshot.slots.iter().any(|slot|
+                slot.identity == self.slot && matches!(slot.widget, Widget::RecycleBin { valid: true, .. })))
+    }
+
+    pub(in crate::gpui_frontend) fn scope_current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.worker_current() && root.dashboard_scope_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
+            && root.dashboard_ui.recycle_bin.displayed.get(&self.slot).is_some_and(|p|
+                p.info.is_some() && Arc::ptr_eq(&p.lease, &self.lease))
+    }
+
+    pub(in crate::gpui_frontend) fn action_current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.scope_current(root, window, cx) && root.dashboard_action_current(
+            self.generation, &self.slot, self.epoch, self.revision, window, cx)
+    }
+}
+
+fn claim_once(current: bool, claimed: &AtomicBool) -> bool {
+    current && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     generation: Option<u64>,
     clocks: HashMap<SlotIdentity, Clock>,
-    displayed: HashMap<SlotIdentity, Option<RecycleBinSnapshot>>,
+    displayed: HashMap<SlotIdentity, Publication>,
     pending: Option<(u64, Vec<SlotIdentity>)>,
 }
 
@@ -38,11 +81,18 @@ fn wait(config: &RecycleBinConfig, clock: &Clock, now: Instant) -> Option<Durati
 }
 
 impl Schedule {
-    pub(super) fn clear(&mut self) { *self = Self::default(); }
+    pub(super) fn clear(&mut self) {
+        for publication in self.displayed.values() { publication.lease.store(false, Ordering::Release); }
+        *self = Self::default();
+    }
 
     fn finish(&mut self, info: Option<RecycleBinSnapshot>) {
         if let Some((_, targets)) = self.pending.take() {
-            for id in targets { self.displayed.insert(id, info.clone()); }
+            for id in targets {
+                if let Some(old) = self.displayed.insert(id, Publication {
+                    info: info.clone(), lease: Arc::new(AtomicBool::new(true)), claimed: Arc::new(AtomicBool::new(false)),
+                }) { old.lease.store(false, Ordering::Release); }
+            }
         }
     }
 
@@ -104,6 +154,16 @@ fn size(bytes: u64) -> String {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn refresh_dashboard_recycle_bin(&mut self, origin: &Origin,
+        window: &Window, cx: &mut Context<Self>) {
+        if !origin.scope_current(self, window, cx) { return; }
+        origin.lease.store(false, Ordering::Release);
+        self.dashboard_ui.recycle_bin.request(&origin.slot);
+        if let Some(snapshot) = self.dashboard_source.snapshot() { self.drive_dashboard_system(&snapshot, true); }
+        self.dashboard_tick(cx);
+        cx.notify();
+    }
+
     pub(super) fn dashboard_recycle_bin_tile(&self, slot: &Slot, valid: bool, generation: u64,
         epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
         let mut tile = div().flex().flex_col().gap_1();
@@ -123,12 +183,17 @@ impl RootWindow {
             })));
         match self.dashboard_ui.recycle_bin.displayed.get(&slot.identity) {
             None => tile.child(Label::new("Loading Recycle Bin…")).into_any_element(),
-            Some(None) => tile.child(Label::new("Recycle bin data unavailable.")).into_any_element(),
-            Some(Some(info)) => tile.child(Label::new(format!("Size: {}", size(info.size_bytes))))
+            Some(Publication { info: None, .. }) => tile.child(Label::new("Recycle bin data unavailable.")).into_any_element(),
+            Some(Publication { info: Some(info), lease, claimed }) => {
+                let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
+                    source: self.dashboard_source.clone(), lease: lease.clone(), claimed: claimed.clone() };
+                tile.child(Label::new(format!("Size: {}", size(info.size_bytes))))
                 .child(Label::new(format!("Items: {}", info.items)))
-                .child(Button::new("recycle-bin-clean").small().label("Clean").disabled(true))
-                .child(Label::new("Clean is available through Recycle Bin search."))
-                .into_any_element(),
+                .child(Button::new("recycle-bin-clean").small().label("Clean").disabled(!origin.available())
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.start_dashboard_recycle_clean(origin.clone(), window, cx);
+                    }))).into_any_element()
+            }
         }
     }
 }
@@ -169,8 +234,23 @@ mod tests {
         schedule.pending = Some((4, vec![slot.identity.clone()]));
         schedule.finish(None);
         assert!(schedule.pending.is_none());
-        assert!(matches!(schedule.displayed.get(&slot.identity), Some(None)));
+        assert!(schedule.displayed.get(&slot.identity).is_some_and(|p| p.info.is_none()));
         schedule.request(&slot.identity);
         assert_eq!(schedule.plan(std::slice::from_ref(&slot), 1, now), vec![slot.identity]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn painted_claim_survives_cancel_but_rejects_replay_and_replacement() {
+        let lease = Arc::new(AtomicBool::new(true));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let callback = claimed.clone();
+        // Opening and canceling review never claims the painted action.
+        assert!(!claimed.load(Ordering::Acquire));
+        assert!(claim_once(lease.load(Ordering::Acquire), &callback));
+        assert!(!claim_once(lease.load(Ordering::Acquire), &claimed));
+        let replacement = Arc::new(AtomicBool::new(false));
+        lease.store(false, Ordering::Release);
+        assert!(!claim_once(lease.load(Ordering::Acquire), &replacement));
+        assert!(claim_once(true, &replacement));
     }
 }
