@@ -85,12 +85,22 @@ impl Owner {
     pub(super) fn configure(&mut self, unit: NetUnit, value: Option<&serde_json::Value>) {
         let settings = NetworkPluginSettings::from_saved(unit, value);
         if self.settings != settings {
-            let active = self.ticket.clone();
             self.retire();
             self.settings = settings;
-            if let Some(ticket) = active {
-                self.admit(&ticket.query, ticket.revision, ticket.native);
-            }
+            // Settings adoption is passive. Only the root can re-admit the
+            // current query after checking effective membership and visibility.
+        }
+    }
+
+    pub(super) fn retire_membership(&mut self) {
+        if self.ticket.is_some() {
+            self.retire();
+        } else {
+            self.shutdown.owner.retire();
+            self.snapshot = None;
+            self.rows.clear();
+            self.fresh = false;
+            self.shutdown.wake.notify();
         }
     }
 
@@ -146,6 +156,12 @@ impl Owner {
             settings: self.settings,
         });
         self.shutdown.wake.notify();
+    }
+
+    fn admit_for_membership(&mut self, query: &str, revision: u64, native: Option<NativeWindow>,
+        membership: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) {
+        if enabled(membership, caps) { self.admit(query, revision, native); }
+        else { self.retire(); }
     }
 
     fn publish(&mut self, ticket: &Ticket, rows: Vec<Action>) -> bool {
@@ -218,14 +234,12 @@ impl Plugin for Owner {
 
 impl RootWindow {
     fn network_visible(&self, query: &str, cx: &App) -> Option<u64> {
+        let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         if !is_network_query(&split_action_filters(query).0)
             || self.query.read(cx).value().as_str() != query
             || self.restart_admission.is_fenced()
-            || self
-                .plugin_membership_pending
-                .is_some_and(|plugin| plugin.id() == ID)
             || !enabled(
-                self.enabled_plugins.as_ref(),
+                effective.as_deref(),
                 self.enabled_capabilities.as_ref(),
             )
         {
@@ -246,10 +260,11 @@ impl RootWindow {
 
     pub(super) fn project_network(&mut self, query: &str, cx: &App) {
         if let Some(revision) = self.network_visible(query, cx) {
+            let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
             self.search_catalog
                 .providers
                 .network
-                .admit(query, revision, self.native_window);
+                .admit_for_membership(query, revision, self.native_window, effective.as_deref(), self.enabled_capabilities.as_ref());
         } else {
             self.search_catalog.providers.network.retire();
         }
@@ -539,7 +554,8 @@ mod tests {
         assert_eq!(owner.settings.refresh_rate, 2.5);
         assert_eq!(initial.sample_if_current(|| true), None);
         assert!(!owner.publish(&initial, vec![interface()]));
-        let current = owner.ticket.clone().unwrap();
+        assert!(owner.ticket.is_none()); // Settings adoption never issues a sampling ticket.
+        let current = admit(&mut owner, "net", 8);
         assert_eq!(current.sample_if_current(|| true), Some(true));
         owner.apply_settings(&serde_json::json!({"unit":"garbage"}));
         assert!(current.same(owner.ticket.as_ref().unwrap()));
@@ -596,5 +612,50 @@ mod tests {
             std::future::pending::<()>()
         ));
         assert_eq!(closed.as_mut().poll(&mut cx), Poll::Ready(false));
+    }
+
+    #[test]
+    fn network_membership_revokes_ticket_late_sample_and_timer_without_recreating_watcher() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let mut owner = Owner::default();
+        let lifetime = owner.shutdown_handle();
+        let canonical = HashSet::from(["network".to_owned(), "sysinfo".to_owned(), "virtual_desktop".to_owned(), "custom".to_owned()]);
+        let pending = crate::gpui_frontend::plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::Network)).unwrap();
+        assert!(!pending.contains("network") && pending.contains("sysinfo") && pending.contains("virtual_desktop"));
+        owner.admit_for_membership("net", 3, None, Some(&canonical), None);
+        let initial = owner.ticket.clone().unwrap();
+        assert!(owner.publish(&initial, vec![interface()]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut admitted = std::pin::pin!(wait_for_refresh(&lifetime.wake, std::future::pending::<()>()));
+        assert_eq!(admitted.as_mut().poll(&mut cx), Poll::Ready(true));
+        let mut timer = std::pin::pin!(wait_for_refresh(&lifetime.wake, std::future::pending::<()>()));
+        assert_eq!(timer.as_mut().poll(&mut cx), Poll::Pending);
+        owner.retire_membership(); // Admission cancels any queued sample and interrupts a long interval.
+        assert_eq!(timer.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert!(initial.sample_if_current(|| -> bool { panic!("retired sample") }).is_none());
+        assert!(!owner.publish(&initial, vec![interface()]));
+        assert!(owner.rows.is_empty() && owner.ticket.is_none());
+        owner.admit_for_membership("net", 3, None, Some(pending.as_ref()), None);
+        owner.configure(NetUnit::Mb, Some(&serde_json::json!({"refresh_rate":2.0})));
+        assert!(owner.ticket.is_none());
+        assert!(!owner.current("net", &interface(), Some(pending.as_ref()), None));
+        owner.retire_membership(); // Known cancellation permits only a fresh root admission.
+        owner.admit_for_membership("net", 3, None, Some(&canonical), None);
+        let canceled_then_current = owner.ticket.clone().unwrap();
+        assert!(!initial.same(&canceled_then_current));
+        assert_eq!(canceled_then_current.settings.unit, NetUnit::Mb);
+        assert!(owner.publish(&canceled_then_current, vec![interface()]));
+        owner.retire_membership();
+        let disabled = pending.into_owned();
+        owner.retire_membership(); // Settled or unverified disable remains excluded.
+        owner.admit_for_membership("net", 3, None, Some(&disabled), None);
+        assert!(owner.ticket.is_none());
+        assert!(!owner.publish(&canceled_then_current, vec![interface()]));
+        owner.retire_membership();
+        owner.admit_for_membership("net", 3, None, Some(&canonical), None);
+        let renewed = owner.ticket.as_ref().unwrap();
+        assert!(!initial.same(renewed) && !canceled_then_current.same(renewed));
+        assert!(std::sync::Arc::ptr_eq(&lifetime.wake, &owner.shutdown_handle().wake));
+        assert!(!lifetime.closed.load(std::sync::atomic::Ordering::Acquire));
     }
 }

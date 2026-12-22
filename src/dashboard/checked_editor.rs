@@ -421,6 +421,17 @@ pub enum RecentNotesProperty {
     Reset,
 }
 
+#[derive(Clone)]
+pub enum ScratchpadProperty {
+    Interval(f32),
+    Mode(super::widgets::RefreshMode),
+    Throttle(f32),
+    ManualOnly(bool),
+    Debounce(f32),
+    Path(String),
+    Reset,
+}
+
 pub enum RecentCommandsProperty {
     Count(usize),
     Reset,
@@ -1416,6 +1427,58 @@ impl DashboardDraft {
             return Ok(false);
         }
         slot.slot.settings = parsed;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_scratchpad_property(&mut self, token: SlotToken, expected: &SlotConfig, property: ScratchpadProperty) -> anyhow::Result<bool> {
+        use super::widgets::ScratchpadConfig;
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "scratchpad", "Scratchpad slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(_) if matches!(property, ScratchpadProperty::Reset) && !slot.slot.settings.is_object() => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => match unique_object(value.get().as_bytes()) {
+                Ok(raw) => raw,
+                Err(_) if matches!(property, ScratchpadProperty::Reset) => RawObject::new(),
+                Err(error) => return Err(error),
+            },
+        };
+        if !matches!(property, ScratchpadProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: ScratchpadConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        let change = match property {
+            ScratchpadProperty::Interval(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh interval must be 1 to 300 seconds.");
+                Some(("refresh_interval_secs", to_raw_value(&value)?))
+            }
+            ScratchpadProperty::Mode(value) => {
+                raw.insert("manual_refresh_only".into(), to_raw_value(&(value == super::widgets::RefreshMode::Manual))?);
+                Some(("refresh_mode", to_raw_value(&value)?))
+            }
+            ScratchpadProperty::Throttle(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh throttle must be 1 to 300 seconds.");
+                Some(("refresh_throttle_secs", to_raw_value(&value)?))
+            }
+            ScratchpadProperty::ManualOnly(value) => Some(("manual_refresh_only", to_raw_value(&value)?)),
+            ScratchpadProperty::Debounce(value) => {
+                anyhow::ensure!((0.1..=5.0).contains(&value), "Save debounce must be 0.1 to 5 seconds.");
+                Some(("debounce_secs", to_raw_value(&value)?))
+            }
+            ScratchpadProperty::Path(value) => Some(("storage_path", to_raw_value(&(!value.trim().is_empty()).then_some(value))?)),
+            ScratchpadProperty::Reset => {
+                for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only", "debounce_secs", "storage_path"] { raw.remove(key); }
+                None
+            }
+        };
+        if let Some((key, value)) = change { raw.insert(key.into(), value); }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
         slot.raw.set("settings", 6, Some(updated), &slot_defaults());
         self.slots_changed = true;
         Ok(true)
@@ -3356,7 +3419,25 @@ mod tests {
         draft.save(|| true).unwrap();
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
+    fn scratchpad_properties_preserve_unknown_fields_and_reject_stale_slot() {
+        use super::ScratchpadProperty as Prop;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"widget":"scratchpad","row":0,"col":0,"settings":{"opaque":42}}]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_scratchpad_property(token, &expected, Prop::Debounce(f32::NAN)).is_err());
+        assert!(draft.set_scratchpad_property(token, &expected, Prop::Path("nested/pad.json".into())).unwrap());
+        assert!(draft.set_scratchpad_property(token, &expected, Prop::Debounce(0.2)).is_err());
+        assert_eq!(draft.slots()[0].slot.settings["opaque"], 42);
+        let current = draft.slots()[0].slot.clone();
+        assert!(draft.set_scratchpad_property(token, &current, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings["opaque"], 42);
+    }
+
+    #[::core::prelude::v1::test]
     fn dashboard_timers_properties_materialize_edit_and_reset_exact_slot() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("dashboard.json");

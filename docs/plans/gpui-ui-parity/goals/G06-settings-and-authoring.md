@@ -107,3 +107,7 @@ P0.14 Window Search uses the exact retained Windows provider, implicit-all revie
 ## Browser Tabs Enabled membership checkpoint
 
 P0.14 Browser Tabs uses exact provider identity, implicit-all review and checked membership CAS. Pending exclusion retires Search and Dashboard authority, while busy handoffs and dirty or busy Browser settings block conflicting membership edits. Re-enable admits fresh work when visible. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)
+
+## Network Enabled membership checkpoint
+
+P0.14 Network Enabled uses the exact retained provider, implicit-all review and checked membership CAS. Pending exclusion and transition retirement fence sample and timer authority without replacing the shared watcher. Settings adoption is passive, and re-enable issues a fresh visible query ticket. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

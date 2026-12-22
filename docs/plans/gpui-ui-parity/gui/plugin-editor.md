@@ -41,3 +41,7 @@ Checked Windows provider membership uses the existing implicit-all review and CA
 ## Browser Tabs Enabled membership checkpoint
 
 Browser Tabs Enabled uses the exact retained provider and checked membership writer. Pending exclusion retires Search session and review and independent Dashboard cache and action authority. Busy handoffs and dirty or busy Browser settings block conflicting membership edits. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)
+
+## Network Enabled membership checkpoint
+
+Network Enabled uses the exact retained provider and checked membership writer. Pending exclusion and admission and settlement retirement fence sampling, publication and timer authority while retaining the existing watcher. Dirty or busy Network Settings block conflicting membership edits. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

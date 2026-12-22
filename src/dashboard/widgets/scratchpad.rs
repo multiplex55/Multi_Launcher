@@ -58,6 +58,64 @@ struct ScratchpadStorage {
     content: String,
 }
 
+/// Exact disk state observed by a scratchpad editor. Empty files retain their
+/// bytes so an external rewrite cannot be mistaken for the original baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScratchpadBaseline {
+    Missing,
+    Empty(Vec<u8>),
+    Loaded(Vec<u8>),
+}
+
+fn read_checked_storage(path: &Path) -> Result<(String, ScratchpadBaseline), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), ScratchpadBaseline::Missing)),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok((String::new(), ScratchpadBaseline::Empty(bytes)));
+    }
+    let storage: ScratchpadStorage = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Could not parse {}: {error}", path.display()))?;
+    Ok((storage.content, ScratchpadBaseline::Loaded(bytes)))
+}
+
+pub fn load_scratchpad_checked(path: &Path) -> Result<(String, ScratchpadBaseline), String> {
+    let _transaction = SCRATCHPAD_TRANSACTION.lock().unwrap_or_else(|error| error.into_inner());
+    read_checked_storage(path)
+}
+
+/// Serialize the final comparison and atomic replacement with stock writes.
+pub fn save_scratchpad_checked(path: &Path, expected: &ScratchpadBaseline, content: &str) -> Result<ScratchpadBaseline, String> {
+    save_scratchpad_checked_if(path, expected, content, || true)
+}
+
+pub fn save_scratchpad_checked_if(path: &Path, expected: &ScratchpadBaseline, content: &str, current: impl Fn() -> bool) -> Result<ScratchpadBaseline, String> {
+    use std::io::Write;
+    let _transaction = SCRATCHPAD_TRANSACTION.lock().unwrap_or_else(|error| error.into_inner());
+    if !current() { return Err("Scratchpad save was superseded.".into()); }
+    let (_, disk) = read_checked_storage(path)?;
+    if &disk != expected {
+        return Err("The scratchpad file changed. Reload or discard the draft before saving.".into());
+    }
+    let storage = ScratchpadStorage { content: content.to_owned() };
+    let bytes = serde_json::to_vec_pretty(&storage).map_err(|error| error.to_string())?;
+    let final_check = || current() && read_checked_storage(path).is_ok_and(|(_, disk)| &disk == expected);
+    if matches!(expected, ScratchpadBaseline::Missing) {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        staged.write_all(&bytes).and_then(|_| staged.flush()).and_then(|_| staged.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        if !final_check() { return Err("Scratchpad save was superseded or the file changed.".into()); }
+        staged.persist_noclobber(path).map_err(|error| error.error.to_string())?;
+    } else {
+        crate::common::atomic_file::save_atomic_if(path, &bytes, final_check).map_err(|error| error.to_string())?;
+    }
+    Ok(ScratchpadBaseline::Loaded(bytes))
+}
+
 #[derive(Debug, Clone)]
 enum ScratchpadRequest {
     Load {
@@ -462,13 +520,15 @@ impl Widget for ScratchpadWidget {
     }
 }
 
-fn storage_path_for(cfg: &ScratchpadConfig) -> PathBuf {
+pub fn scratchpad_storage_path(cfg: &ScratchpadConfig) -> PathBuf {
     cfg.storage_path
         .as_ref()
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("scratchpad.json"))
 }
+
+fn storage_path_for(cfg: &ScratchpadConfig) -> PathBuf { scratchpad_storage_path(cfg) }
 
 fn load_storage(path: &Path) -> (String, Option<String>) {
     let _transaction = SCRATCHPAD_TRANSACTION
@@ -492,11 +552,13 @@ fn save_storage(path: &Path, content: &str) -> Result<(), String> {
     save_json_atomic(path, &payload).map_err(|error| error.to_string())
 }
 
-fn format_timestamp(value: NaiveDateTime) -> String {
+pub fn format_scratchpad_timestamp(value: NaiveDateTime) -> String {
     value.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn insert_at_char_index(text: &mut String, insert: &str, char_index: usize) -> usize {
+fn format_timestamp(value: NaiveDateTime) -> String { format_scratchpad_timestamp(value) }
+
+pub fn insert_scratchpad_at_char_index(text: &mut String, insert: &str, char_index: usize) -> usize {
     let total_chars = text.chars().count();
     let clamped_index = char_index.min(total_chars);
     let byte_index = text
@@ -506,6 +568,10 @@ fn insert_at_char_index(text: &mut String, insert: &str, char_index: usize) -> u
         .unwrap_or_else(|| text.len());
     text.insert_str(byte_index, insert);
     clamped_index + insert.chars().count()
+}
+
+fn insert_at_char_index(text: &mut String, insert: &str, char_index: usize) -> usize {
+    insert_scratchpad_at_char_index(text, insert, char_index)
 }
 
 #[cfg(test)]
@@ -519,6 +585,71 @@ mod tests {
     use once_cell::sync::Lazy;
     use std::collections::HashMap;
     use std::sync::mpsc::channel;
+
+    #[::core::prelude::v1::test]
+    fn checked_storage_preserves_exact_baselines_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratchpad.json");
+        let (_, missing) = load_scratchpad_checked(&path).unwrap();
+        assert_eq!(missing, ScratchpadBaseline::Missing);
+        std::fs::write(&path, b" \n").unwrap();
+        let (_, empty) = load_scratchpad_checked(&path).unwrap();
+        assert!(save_scratchpad_checked(&path, &missing, "lost").is_err());
+        std::fs::write(&path, b"\t").unwrap();
+        assert!(save_scratchpad_checked(&path, &empty, "lost").is_err());
+        let (_, empty) = load_scratchpad_checked(&path).unwrap();
+        let saved = save_scratchpad_checked(&path, &empty, "first Ω").unwrap();
+        assert_eq!(load_scratchpad_checked(&path).unwrap(), ("first Ω".into(), saved.clone()));
+        save_scratchpad_checked(&path, &saved, "second").unwrap();
+        assert!(save_scratchpad_checked(&path, &saved, "stale").is_err());
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(load_scratchpad_checked(&path).is_err());
+        assert!(save_scratchpad_checked(&path, &saved, "overwrite").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_storage_revocation_and_aliases_preserve_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratchpad.json");
+        let alias = dir.path().join(".").join("scratchpad.json");
+        let (_, baseline) = load_scratchpad_checked(&path).unwrap();
+        assert!(save_scratchpad_checked_if(&path, &baseline, "revoked", || false).is_err());
+        assert!(!path.exists());
+        save_scratchpad_checked(&alias, &baseline, "other slot").unwrap();
+        assert!(save_scratchpad_checked(&path, &baseline, "stale slot").is_err());
+        assert_eq!(load_scratchpad_checked(&path).unwrap().0, "other slot");
+    }
+
+    #[::core::prelude::v1::test]
+    fn final_check_rejects_external_creation_rewrite_and_revocation() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratchpad.json");
+        let (_, missing) = load_scratchpad_checked(&path).unwrap();
+        let checks = Cell::new(0);
+        assert!(save_scratchpad_checked_if(&path, &missing, "ours", || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 { std::fs::write(&path, br#"{"content":"external"}"#).unwrap(); }
+            true
+        }).is_err());
+        let (external, baseline) = load_scratchpad_checked(&path).unwrap();
+        assert_eq!(external, "external");
+        let checks = Cell::new(0);
+        assert!(save_scratchpad_checked_if(&path, &baseline, "ours", || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 { std::fs::write(&path, br#"{"content":"newer"}"#).unwrap(); }
+            true
+        }).is_err());
+        let (newer, baseline) = load_scratchpad_checked(&path).unwrap();
+        assert_eq!(newer, "newer");
+        let checks = Cell::new(0);
+        assert!(save_scratchpad_checked_if(&path, &baseline, "ours", || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        }).is_err());
+        assert_eq!(load_scratchpad_checked(&path).unwrap().0, "newer");
+    }
 
     fn dashboard_input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {

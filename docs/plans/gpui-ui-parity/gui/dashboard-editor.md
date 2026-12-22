@@ -200,3 +200,7 @@ The [Query List parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-
 ## Query List Refresh mode child Jump
 
 The [child Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. The checked shared mode chooser uses separate Query List targets and exact input, mount and popup receipts. Fresh keyboard activation keeps the menu open. Pointer selection closes it. Escape clears hints before returning to the trigger. Native paired verification remains pending.
+
+## Scratchpad Properties checkpoint
+
+Scratchpad Properties expose the typed storage file, refresh mode, refresh interval, conditional throttle interval, save debounce and reviewed Reset. Exact slot, mount and draft revision protect edits, including active text composition. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

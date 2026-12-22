@@ -76,6 +76,7 @@ pub enum PluginMembershipTarget {
     Calculator,
     Windows,
     BrowserTabs,
+    Network,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -98,6 +99,7 @@ impl PluginMembershipTarget {
             Self::Calculator => <crate::plugins_builtin::CalculatorPlugin as BuiltinIdentity>::ID,
             Self::Windows => <crate::plugins::windows::WindowsPlugin as BuiltinIdentity>::ID,
             Self::BrowserTabs => <crate::plugins::browser_tabs::BrowserTabsPlugin as BuiltinIdentity>::ID,
+            Self::Network => <crate::plugins::network::NetworkPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -115,6 +117,7 @@ impl PluginMembershipTarget {
         else if id == Self::Calculator.id() { Some(Self::Calculator) }
         else if id == Self::Windows.id() { Some(Self::Windows) }
         else if id == Self::BrowserTabs.id() { Some(Self::BrowserTabs) }
+        else if id == Self::Network.id() { Some(Self::Network) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -462,6 +465,7 @@ mod tests {
             (PluginMembershipTarget::Calculator, "calculator"),
             (PluginMembershipTarget::Windows, "windows"),
             (PluginMembershipTarget::BrowserTabs, "browser_tabs"),
+            (PluginMembershipTarget::Network, "network"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -613,6 +617,37 @@ mod tests {
         let caps = settings.enabled_capabilities.unwrap();
         assert_eq!(caps.get("browser_tabs"), Some(&vec!["search".to_owned()]));
         assert_eq!(caps.get("windows"), Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn network_membership_preserves_shared_net_unit_and_unrelated_provider_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["network","Network","sysinfo","virtual_desktop","custom"],"net_unit":"mb","plugin_settings":{"network":{"refresh_rate":2.5,"opaque":123456789012345678901},"virtual_desktop":{"witness":true}},"enabled_capabilities":{"network":["search"],"sysinfo":[]}}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(PluginMembershipTarget::from_id("network"), Some(PluginMembershipTarget::Network));
+        assert!(PluginMembershipTarget::from_id("Network").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin: PluginMembershipTarget::Network, enabled: false, reviewed_all_to_explicit: false };
+        let token = SettingsBooleanSaveToken::new(21);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &baseline, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let result = save_inner(&path, &baseline, request, None, || true, |_| Err(std::io::Error::other("readback unavailable")));
+        assert!(matches!(result, Err(PluginMembershipError::CommittedUnverified(_))));
+        let disabled = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(disabled.enabled, Some(HashSet::from(["Network".into(), "sysinfo".into(), "virtual_desktop".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(enabled.snapshot.enabled, baseline.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(settings.net_unit, crate::settings::NetUnit::Mb);
+        assert_eq!(settings.plugin_settings.get("network").and_then(|value| value.get("refresh_rate")).and_then(serde_json::Value::as_f64), Some(2.5));
+        assert_eq!(settings.plugin_settings.get("virtual_desktop").and_then(|value| value.get("witness")).and_then(serde_json::Value::as_bool), Some(true));
+        let caps = settings.enabled_capabilities.unwrap();
+        assert_eq!(caps.get("network"), Some(&vec!["search".to_owned()]));
+        assert_eq!(caps.get("sysinfo"), Some(&Vec::new()));
     }
 
     #[test]

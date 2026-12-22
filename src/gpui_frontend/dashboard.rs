@@ -23,6 +23,7 @@ mod todo;
 mod context_links;
 mod notes_tags;
 mod notes_recent;
+mod scratchpad;
 mod tempfiles;
 mod weather;
 pub(super) use weather::WeatherOrigin;
@@ -108,6 +109,7 @@ pub(super) enum Widget {
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
     RecentNotes(RecentNotesConfig),
     NotesRecent { config: NotesRecentConfig, valid: bool },
+    Scratchpad { config: multi_launcher::dashboard::widgets::ScratchpadConfig, valid: bool },
     NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
     RecentCommands(RecentCommandsConfig),
     CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
@@ -162,6 +164,7 @@ pub(super) struct UiState {
     recent_notes_request: u64,
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
+    scratchpad: scratchpad::State,
     todo: todo::UiState,
     context_links: context_links::UiState,
     notes_tags: notes_tags::UiState,
@@ -334,7 +337,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::Scratchpad { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -353,6 +356,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::GestureCheatSheet { config, valid: false }, Widget::GestureCheatSheet { config: old, .. }) => *config = old.clone(),
             (Widget::GestureRecent { config, valid: false }, Widget::GestureRecent { config: old, .. }) => *config = old.clone(),
             (Widget::NotesRecent { config, valid: false }, Widget::NotesRecent { config: old, .. }) => *config = old.clone(),
+            (Widget::Scratchpad { config, valid: false }, Widget::Scratchpad { config: old, .. }) => *config = old.clone(),
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
                 retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
@@ -410,6 +414,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::NotesRecent { config: config.unwrap_or_default(), valid }
+                }
+                "scratchpad" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::Scratchpad { config: config.unwrap_or_default(), valid }
                 }
                 "command_history" => Widget::CommandHistory(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -1046,6 +1055,7 @@ impl RootWindow {
     }
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
+        self.dashboard_ui.scratchpad.revoke_copy();
         self.revoke_dashboard_gesture_mutation();
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         self.retire_dashboard_pending_quick_tool();
@@ -1206,6 +1216,11 @@ impl RootWindow {
         self.prune_todo_filter_popup(window, cx);
         let body_owned = self.dashboard_body_owned(cx);
         if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
+            if self.root_visibility.visible.load(Ordering::Acquire) {
+                self.dashboard_ui.scratchpad.revoke_dashboard_copy();
+            } else {
+                self.dashboard_ui.scratchpad.revoke_copy();
+            }
             self.retire_clipboard_scrollbar_drags();
             self.dashboard_ui.volume.clear();
             self.dashboard_ui.system_status.clear();
@@ -1250,6 +1265,7 @@ impl RootWindow {
                 )
                 .into_any_element();
         };
+        self.prepare_dashboard_scratchpad(&snapshot, window, cx);
         let has_timers = snapshot
             .slots
             .iter()
@@ -1491,6 +1507,12 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_notes_recent_tile(slot, config, snapshot.generation, epoch, revision, cx)));
+                }
+                Widget::Scratchpad { .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_scratchpad_tile(slot, generation, epoch, revision, cx)));
                 }
                 Widget::Weather(config) => {
                     live_slots.insert(slot.identity.clone());
@@ -1843,6 +1865,7 @@ impl RootWindow {
         cx.spawn(async move |root, cx| {
             while wake.wait().await {
                 let Ok(editor) = root.update(cx, |root, cx| {
+                    root.drive_dashboard_scratchpad(cx);
                     root.refresh_dashboard_recent_notes(false, cx);
                     root.refresh_dashboard_timer_recent_limit();
                     cx.notify();

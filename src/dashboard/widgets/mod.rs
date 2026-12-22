@@ -86,7 +86,8 @@ pub use recent_notes::{
 pub use recycle_bin::RecycleBinWidget;
 pub use registry::{WidgetDescriptor, WidgetFactory, WidgetMetadata, WidgetRegistry};
 pub use render::{RefreshMode, TimedCache};
-pub use scratchpad::ScratchpadWidget;
+pub use scratchpad::{ScratchpadWidget, ScratchpadConfig, ScratchpadBaseline, scratchpad_storage_path,
+    load_scratchpad_checked, save_scratchpad_checked, save_scratchpad_checked_if, format_scratchpad_timestamp, insert_scratchpad_at_char_index};
 pub use snippets_favorites::{SnippetsFavoritesConfig, SnippetsFavoritesWidget};
 pub use stopwatch::{StopwatchConfig, StopwatchWidget};
 pub use system_actions::SystemWidget;

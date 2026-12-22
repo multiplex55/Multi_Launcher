@@ -9,3 +9,7 @@ G24 owns `plugin-settings-network`. The built-in callback exposes Network refres
 Select `search_returns_actions` and `search_no_panic_with_empty_history` in the network plugin, and `settings_search_catalog_covers_builtin_and_dedicated_control_inventory`. Native and GPUI remain pending.
 
 GPUI source applies the complete canonical effective refresh and unit pair after checked save. Native acceptance remains pending. [Verification](../VALIDATION_LOG.md#hotkey-directory-and-specialized-settings)
+
+## Network membership checkpoint
+
+Checked Enabled membership retires queued and active sample tickets and timer authority. Settings adoption remains passive; only a current visible effective query can admit a fresh ticket. The shared watcher and NetUnit setting remain retained. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

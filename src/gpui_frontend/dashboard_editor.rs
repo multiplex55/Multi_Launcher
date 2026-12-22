@@ -15,6 +15,7 @@ mod jump;
 mod calendar_properties;
 mod layout_warnings;
 mod recent_notes_properties;
+mod scratchpad_properties;
 mod quick_tools_properties;
 mod recent_commands_properties;
 mod pinned_commands_properties;
@@ -334,6 +335,7 @@ pub(super) struct Editor {
     selected: Option<SlotToken>,
     calendar_fields: Option<calendar_properties::Fields>,
     recent_notes_fields: Option<recent_notes_properties::Fields>,
+    scratchpad_fields: Option<scratchpad_properties::Fields>,
     weather_fields: Option<weather_properties::Fields>,
     tempfiles_fields: Option<tempfiles_properties::Fields>,
     pinned_results_fields: Option<pinned_results_properties::Fields>,
@@ -446,6 +448,7 @@ impl Editor {
             selected: None,
             calendar_fields: None,
             recent_notes_fields: None,
+            scratchpad_fields: None,
             weather_fields: None,
             tempfiles_fields: None,
             pinned_results_fields: None,
@@ -570,7 +573,7 @@ impl Editor {
     }
 
     fn fields_composing(&self, cx: &App) -> bool {
-        self.calendar_composing(cx) || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
+        self.scratchpad_composing(cx) || self.calendar_composing(cx) || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
                 || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx)
                 || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)
     }
@@ -661,6 +664,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.scratchpad_composing(cx) { return false; }
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return false;
         }
@@ -775,6 +779,7 @@ impl Editor {
 
     pub(super) fn retire_host(&mut self) {
         self.revoke();
+        self.scratchpad_fields = None;
         self.open = false;
         self.pinned_commands.reset_rows();
         self.owner.retire();
@@ -887,6 +892,7 @@ impl Editor {
                         }
                         view.calendar_fields = None;
                         view.recent_notes_fields = None;
+                        view.scratchpad_fields = None;
                         view.weather_fields = None;
                         view.tempfiles_fields = None;
                         view.pinned_results_fields = None;
@@ -1242,7 +1248,7 @@ impl Editor {
                 }) {
                     return;
                 }
-                if view.calendar_composing(cx) || view.recent_notes_composing(cx) || view.weather_composing(cx) || view.tempfiles_composing(cx) || view.pinned_results_composing(cx) || view.query_list_composing(cx) || view.quick_tools_composing(cx) {
+                if view.scratchpad_composing(cx) || view.calendar_composing(cx) || view.recent_notes_composing(cx) || view.weather_composing(cx) || view.tempfiles_composing(cx) || view.pinned_results_composing(cx) || view.query_list_composing(cx) || view.quick_tools_composing(cx) {
                     view.status = Some("Finish composing the Dashboard property before closing.".into());
                     cx.notify();
                 } else if window.is_window_active() && authority.owns(view, window) {
@@ -1368,6 +1374,7 @@ impl Editor {
         self.preview_pointer = None;
         self.owner.retire();
         self.draft = None;
+        self.scratchpad_fields = None;
         self.dirty = false;
         self.unverified = false;
         if self.popout {
@@ -1431,6 +1438,7 @@ impl Editor {
     }
 
     fn settle_layout_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scratchpad_composing(cx) { return false; }
         if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) || self.quick_tools_composing(cx) {
             self.status = Some("Finish composing the Properties field before changing the layout.".into());
             cx.notify();
@@ -1443,7 +1451,7 @@ impl Editor {
     }
 
     fn settle_property_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
+        self.settle_scratchpad_fields(window, cx) && self.settle_recent_commands_count(window, cx) && self.settle_timers_count(window, cx)
             && self.settle_recent_notes_fields(window, cx)
             && self.settle_calendar_fields(window, cx)
             && self.settle_weather_fields(window, cx)
@@ -1515,6 +1523,7 @@ impl Editor {
                                 view.selected = None;
                                 view.calendar_fields = None;
                                 view.recent_notes_fields = None;
+                                view.scratchpad_fields = None;
                                 view.weather_fields = None;
                                 view.tempfiles_fields = None;
                                 view.pinned_results_fields = None;
@@ -1745,6 +1754,7 @@ impl Editor {
             self.preview_pointer = None;
             if self.selected != Some(token) {
                 self.pinned_commands.selection_changed();
+                self.scratchpad_fields = None;
                 self.recent_notes_focused_field = None;
                 self.weather_focused_field = None;
                 self.tempfiles_focused_field = None;
@@ -1957,7 +1967,7 @@ impl Editor {
             return;
         }
         if selection_after_swap.is_some() {
-            if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) {
+            if self.scratchpad_composing(cx) || self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) || self.todo_has_composition(cx) {
                 self.status = Some("Finish composing the Properties field before swapping.".into());
                 cx.notify();
                 return;
@@ -1982,6 +1992,7 @@ impl Editor {
             self.selected = Some(selected);
             self.calendar_fields = None;
             self.recent_notes_fields = None;
+            self.scratchpad_fields = None;
             self.weather_fields = None;
             self.tempfiles_fields = None;
             self.pinned_results_fields = None;
@@ -2008,6 +2019,7 @@ impl Editor {
             "query_list" => query_list_properties::Properties { editor, disabled }.into_any_element(),
             "notes_tags" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "recent_notes" => recent_notes_properties::Properties { editor, disabled }.into_any_element(),
+            "scratchpad" => scratchpad_properties::Properties { editor, disabled }.into_any_element(),
             "quick_tools" => quick_tools_properties::Properties { editor, disabled }.into_any_element(),
             "command_history" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "todo" => todo_properties::Properties { editor, disabled }.into_any_element(),
@@ -3012,6 +3024,7 @@ impl RootWindow {
             view.host_native = native;
             view.popout = false;
             view.mount = view.owner.attach();
+            view.scratchpad_fields = None;
             view.status = Some("Dashboard Editor returned to the launcher.".into());
             cx.notify();
             Some(view.floating_mount_identity())

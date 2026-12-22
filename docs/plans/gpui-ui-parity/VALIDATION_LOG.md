@@ -6413,3 +6413,15 @@ Initial compilation exited 101 before tests because the imported test attribute 
 Final run c7dec3cc-d6e4-44de-9cff-44d6baf09668 passed 683/683, 11441 skipped. Build 13m08s, tests 43.616s, exit 0. Log gpui-browser-membership-notes-recent-reverification.log.
 
 Browser Tabs Enabled uses the exact retained provider, implicit-all review and checked membership CAS. Pending exclusion retires Search session, signal and review and independent Dashboard caches and action leases at admission and settlement. Busy Dashboard handoffs and dirty or busy Browser settings block a conflicting membership change. Disabled and hidden cards avoid discovery construction and polling; re-enable admits fresh work when visible. The distinct Notes Recent card uses stock count and display defaults, independent snippet and tag flags, and the existing shared off-thread watched note projection. Checked opening uses exact slot, generation, request, version and unique note identity and stock HistoryPolicy::Skip, without history or usage bookkeeping. Actual native desktop and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Network membership and Scratchpad
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(network_search) | test(network) | test(dashboard) | test(scratchpad) | test(checked_editor) | test(atomic_file)'`
+
+Initial compilation exited 101 with E0433 at the Network test NetUnit reference, corrected by qualifying crate::settings::NetUnit::Mb. No tests ran. Initial log gpui-network-membership-scratchpad-verification.log.
+
+Final run 22545655-66ca-4ae6-bb03-9feb999513ed passed 570/570, 11568 skipped. Build 14m11s, tests 35.282s, exit 0. Log gpui-network-membership-scratchpad-reverification.log.
+
+Network Enabled uses the exact retained provider identity, implicit-all review and checked membership CAS. Pending exclusion and admission and settlement retirement fence sampling tickets, queued publication and timer authority while retaining the existing watcher. Settings adoption is passive; a fresh visible effective query admits work after re-enable. Dirty or busy Network Settings block conflicting membership edits. Shared NetUnit, Sysinfo and Virtual Desktop remain independent.
+
+Scratchpad uses exact storage-path and file-baseline CAS, a retained text draft and one background file lane. IME composition protects uncommitted text and edit identity, and caret insertion, undo, checked copy and hidden debounced saves use the retained draft. Newer edits rebase after accepted prior saves. Failed or retired drafts remain recoverable through exact retry, copy and reviewed discard, with stale receipt rejection. Dashboard Editor exposes typed checked storage path, refresh mode, refresh interval, conditional throttle, save debounce and reviewed Reset. This checkpoint supplies source and focused automated evidence. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

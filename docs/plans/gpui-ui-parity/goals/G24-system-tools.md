@@ -104,3 +104,7 @@ Processes Enabled uses the exact installed provider identity and checked members
 ## Window Search Enabled membership checkpoint
 
 Window Search Enabled uses effective membership for query, wake, publication, normal and action-sheet Switch and Close, and radial Window Search routes. Retirement clears Search authority and its deferred wake without retiring shared discovery or Virtual Desktop deferred wake. Re-enabling issues a fresh projection. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
+
+## Network Enabled membership checkpoint
+
+Network membership gates current and pending sampling tickets, queued publication and timer wake. Admission and settlement retire the ticket while preserving the shared watcher. Settings adoption remains passive and re-enable needs a fresh visible effective query. Shared NetUnit, Sysinfo and Virtual Desktop remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

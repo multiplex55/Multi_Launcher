@@ -185,3 +185,7 @@ Gesture Cheat Sheet checkbox uses the existing shared checked Gesture Editor mut
 ## Browser Tabs membership and distinct Notes Recent checkpoint
 
 Browser Tabs Dashboard caches and leases retire with checked membership while busy handoffs are protected. Disabled and hidden cards avoid discovery construction and polling. The distinct Notes Recent card uses stock count and independent display flags over the shared watched note owner, with exact unique note and row receipts and stock HistoryPolicy::Skip when opening the panel. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)
+
+## Scratchpad checkpoint
+
+Scratchpad now uses retained text drafts, exact storage-path and file-baseline CAS, a single background file lane and hidden debounced saves. IME-safe editing, undo, caret insertion and checked copy retain authority. Failed or retired drafts remain recoverable by exact retry, copy or reviewed discard. Dashboard Editor provides checked typed storage path, refresh mode, refresh and throttle intervals, save debounce and Reset. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)

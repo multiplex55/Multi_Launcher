@@ -5236,6 +5236,7 @@ enum RootCloseBlocker {
     TimerRehost,
     GestureEditor,
     DashboardEditor,
+    DashboardScratchpad,
     PasteSequences,
     FileSearchEffect,
     MkMacro,
@@ -6802,6 +6803,7 @@ impl RootWindow {
 
     fn revoke_focus_bound_utility_operations(&mut self, cx: &mut Context<Self>) {
         self.revoke_dashboard_gesture_mutation();
+        self.revoke_dashboard_scratchpad_copy();
         if let Some(view) = &self.note_graph_view {
             view.update(cx, |view, _| view.cancel_drag());
         }
@@ -10486,6 +10488,9 @@ impl RootWindow {
         allow_multi_manager_save: bool,
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
+        if self.dashboard_scratchpad_blocks_close() {
+            return Err("Wait for the Scratchpad save or resolve its unsaved draft before restarting.".into());
+        }
         if self.calendar_blocks_root_close(cx) {
             return Err("Close the Calendar editor or details and wait for pending work before restarting.".into());
         }
@@ -18792,6 +18797,7 @@ impl RootWindow {
 
     fn request_quit(&mut self, cx: &mut Context<Self>) {
         self.revoke_dashboard_gesture_mutation();
+        self.revoke_dashboard_scratchpad_copy();
         if self.calendar_blocks_root_close(cx) {
             self.restart_status = Some("Close the Calendar editor or details and wait for pending work.".into());
             cx.notify();
@@ -18898,6 +18904,7 @@ impl RootWindow {
             Some(RootCloseBlocker::TimerRehost) => { self.restart_status = Some("Wait for the Timer or Alarm window transition and native window retirement to finish before closing.".to_owned()); }
             Some(RootCloseBlocker::GestureEditor) => { self.restart_status = Some("Finish the Mouse Gestures operation, or save or discard its draft before closing.".into()); }
             Some(RootCloseBlocker::DashboardEditor) => { self.restart_status = Some(dashboard_editor::WAIT.into()); }
+            Some(RootCloseBlocker::DashboardScratchpad) => { self.restart_status = Some("Wait for the Scratchpad save or resolve its unsaved draft before closing.".into()); }
             Some(RootCloseBlocker::SnippetsSave) => { self.restart_status = Some(snippets::SAVE_WAIT.to_owned()); }
             Some(RootCloseBlocker::ClipboardHistory) => { self.restart_status = Some(clipboard_history::WAIT.to_owned()); }
             Some(RootCloseBlocker::RegexPresets) => { self.restart_status = Some(regex_presets::WAIT_QUIT.to_owned()); }
@@ -19386,6 +19393,7 @@ impl RootWindow {
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
         { return Some(RootCloseBlocker::TimerRehost); }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::DashboardEditor); }
+        if self.dashboard_scratchpad_blocks_close() { return Some(RootCloseBlocker::DashboardScratchpad); }
         if self.dashboard_gesture_mutation_pending()
             || self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
             || self.gesture_settings.as_ref().is_some_and(|view| {
@@ -19525,6 +19533,7 @@ impl Render for RootWindow {
         self.external_launch.retire_process_if_blocked(command_blocked);
         if command_blocked {
             self.revoke_dashboard_gesture_mutation();
+            self.revoke_dashboard_scratchpad_copy();
             self.revoke_data_folder();
             self.volume.revoke_session_effects();
             if let Some(editor) = &self.gesture_editor
@@ -19761,6 +19770,7 @@ impl Render for RootWindow {
         let result_layout = self.launcher_results.layout;
         let result_generation = self.launcher_results.generation;
         let (dashboard_body, dashboard_jump) = self.render_dashboard(search_width, metrics.item_spacing_x, window, cx);
+        let scratchpad_recovery = self.dashboard_scratchpad_recovery(cx);
         let result_count = if dashboard_body.is_some() { 0 } else { self.launcher_results.actions.len() };
         let jump_mode_enabled = self.search_jump_mode.enabled() && dashboard_body.is_none();
         if dashboard_body.is_some() { self.retire_search_jump_mode(); }
@@ -20437,6 +20447,7 @@ impl Render for RootWindow {
                         .into_any_element(),
                 )
             }))
+            .children(scratchpad_recovery.map(|recovery| inset_dashboard_search_status(recovery)))
             .children(dashboard_body)
             .children(result_viewport)
             .children(launcher_controls::LauncherUtilityControls::visible(self).then(|| {
@@ -25020,6 +25031,7 @@ pub(crate) fn run_foundation_window(
                 let picker_pending = picker_pending_for_root_close.load(Ordering::Acquire);
                 let Ok(blocker) = root_for_window_close.update(app, |root, cx| {
                     root.revoke_dashboard_gesture_mutation();
+                    root.revoke_dashboard_scratchpad_copy();
                     root.cancel_multi_manager_capture(cx);
                     root.cancel_note_graph_capture(cx);
                     root.retire_context_favorite();
@@ -25251,6 +25263,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::TimerRehost) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Timer or Alarm window transition and native window retirement to finish before closing.".to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::GestureEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Finish the Mouse Gestures operation, or save or discard its draft before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DashboardEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(dashboard_editor::WAIT.into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::DashboardScratchpad) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Scratchpad save or resolve its unsaved draft before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SnippetsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(snippets::SAVE_WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ClipboardHistory) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(clipboard_history::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::RegexPresets) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(regex_presets::WAIT_CLOSE.to_owned()); cx.notify(); }); false }
@@ -26811,6 +26824,7 @@ pub(crate) fn run_foundation_window(
                                 root.cancel_docked_hash_preview();
                             }
                             if !desired_visible { root.revoke_focus_bound_utility_operations(cx); }
+                            root.drive_dashboard_scratchpad(cx);
                             (root.native_window, search_focus_selected, utility_focus_delivered)
                         },
                     );

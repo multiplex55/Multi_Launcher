@@ -520,6 +520,7 @@ impl WidgetMenuReceipt {
         if selected && changed {
             view.calendar_fields = None;
             view.recent_notes_fields = None;
+            view.scratchpad_fields = None;
             view.weather_fields = None;
             view.tempfiles_fields = None;
             view.pinned_results_fields = None;
