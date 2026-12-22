@@ -13,3 +13,7 @@ Native and GPUI remain pending.
 ### GPUI checked Switch checkpoint
 
 Switch uses the current exact row and native identity through the shared checked activation owner. Close remains disabled pending a separate checked action path. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+### GPUI checked Close
+
+Close posts WM_CLOSE through the shared checked exact-window owner. The post requests window closure and does not terminate the process. Native close and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-close-and-notes-graph)

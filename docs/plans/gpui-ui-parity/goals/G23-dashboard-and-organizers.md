@@ -201,3 +201,7 @@ The Processes widget binds Kill to the exact current projected process birth and
 ## Window List checked Switch
 
 Window List retains stock grouping and display configuration. Switch checks the exact current row and native identity through the shared activation owner. Close remains disabled pending its separate checked path. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## Window Close and Notes Graph
+
+Window List Close uses the shared checked WM_CLOSE post for the exact current native window. Notes Graph uses the shared watched note snapshot and graph engine, retaining surviving layout physics. Checked unique note links open the Dashboard note without history bookkeeping. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-close-and-notes-graph)

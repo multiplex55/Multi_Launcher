@@ -39,13 +39,20 @@ impl std::error::Error for WindowCloseError {}
 
 /// Success means the close message was queued; the target decides how to respond.
 pub fn post_checked_window_close(request: CheckedWindowClose) -> Result<(), WindowCloseError> {
+    post_checked_window_close_with_claim(request, &|| true)
+}
+
+/// Claim the caller's one-shot effect immediately before posting WM_CLOSE.
+pub fn post_checked_window_close_with_claim(
+    request: CheckedWindowClose, claim: &dyn Fn() -> bool,
+) -> Result<(), WindowCloseError> {
     #[cfg(windows)]
     {
-        checked_close_with(&mut NativeBackend, &request)
+        checked_close_with_claim(&mut NativeBackend, &request, claim)
     }
     #[cfg(not(windows))]
     {
-        let _ = request;
+        let _ = (request, claim);
         Err(WindowCloseError::Unsupported)
     }
 }
@@ -91,9 +98,18 @@ fn validate_published_target(
     Ok(())
 }
 
+#[cfg(test)]
 fn checked_close_with(
     backend: &mut impl CloseBackend,
     request: &CheckedWindowClose,
+) -> Result<(), WindowCloseError> {
+    checked_close_with_claim(backend, request, &|| true)
+}
+
+fn checked_close_with_claim(
+    backend: &mut impl CloseBackend,
+    request: &CheckedWindowClose,
+    claim: &dyn Fn() -> bool,
 ) -> Result<(), WindowCloseError> {
     validate_published_target(backend, request)?;
     // The stock Close action posts directly to the exact target, including on
@@ -111,6 +127,9 @@ fn checked_close_with(
         || backend.foreground() != Some(request.initiating)
         || !(request.is_current)()
     {
+        return Err(WindowCloseError::Superseded);
+    }
+    if !claim() || !(request.is_current)() {
         return Err(WindowCloseError::Superseded);
     }
     backend
@@ -148,7 +167,7 @@ impl CloseBackend for NativeBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckedWindowClose, CloseBackend, WindowCloseError, checked_close_with};
+    use super::{CheckedWindowClose, CloseBackend, WindowCloseError, checked_close_with, checked_close_with_claim};
     use crate::window_catalog::{
         WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity,
     };
@@ -275,6 +294,29 @@ mod tests {
             Err(WindowCloseError::PostFailed("denied".into()))
         );
         assert_eq!(fake.posts, vec![2]);
+    }
+
+    #[test]
+    fn checked_close_claim_is_adjacent_to_post_and_cannot_be_reused() {
+        let (mut fake, request, _) = fixture();
+        let claimed = AtomicBool::new(false);
+        let claim = || !claimed.swap(true, Ordering::AcqRel);
+        assert_eq!(checked_close_with_claim(&mut fake, &request, &claim), Ok(()));
+        assert_eq!(checked_close_with_claim(&mut fake, &request, &claim), Err(WindowCloseError::Superseded));
+        assert_eq!(fake.posts, vec![2]);
+        let (mut fake, request, _) = fixture();
+        fake.fail_post = true;
+        let claimed = AtomicBool::new(false);
+        let claim = || !claimed.swap(true, Ordering::AcqRel);
+        assert!(matches!(checked_close_with_claim(&mut fake, &request, &claim), Err(WindowCloseError::PostFailed(_))));
+        assert_eq!(checked_close_with_claim(&mut fake, &request, &claim), Err(WindowCloseError::Superseded));
+        assert_eq!(fake.posts, vec![2]);
+        let (mut fake, request, current) = fixture();
+        assert_eq!(checked_close_with_claim(&mut fake, &request, &|| {
+            current.store(false, Ordering::Release);
+            true
+        }), Err(WindowCloseError::Superseded));
+        assert!(fake.posts.is_empty());
     }
 
     #[test]

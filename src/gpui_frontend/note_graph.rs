@@ -690,7 +690,7 @@ fn screen_point(p: gpui::Point<Pixels>) -> [f32; 2] {
     [p.x.as_f32(), p.y.as_f32()]
 }
 
-fn paint_graph(
+pub(super) fn paint_graph(
     primitives: &multi_launcher::graph::note_graph::NoteGraphDrawPrimitives,
     selected: Option<&str>,
     labels: bool,

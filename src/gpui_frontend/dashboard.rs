@@ -23,6 +23,7 @@ mod todo;
 mod context_links;
 mod notes_tags;
 mod notes_recent;
+mod notes_graph;
 mod process_list;
 pub(super) use process_list::Origin as DashboardProcessOrigin;
 mod window_list;
@@ -113,6 +114,7 @@ pub(super) enum Widget {
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
     RecentNotes(RecentNotesConfig),
     NotesRecent { config: NotesRecentConfig, valid: bool },
+    NotesGraph { config: multi_launcher::dashboard::widgets::NotesGraphConfig, valid: bool },
     Scratchpad { config: multi_launcher::dashboard::widgets::ScratchpadConfig, valid: bool },
     Processes { config: multi_launcher::dashboard::widgets::ProcessesConfig, valid: bool },
     Windows { config: multi_launcher::dashboard::widgets::WindowsConfig, valid: bool },
@@ -170,6 +172,7 @@ pub(super) struct UiState {
     recent_notes_request: u64,
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
+    notes_graph: notes_graph::State,
     scratchpad: scratchpad::State,
     processes: process_list::State,
     windows: window_list::State,
@@ -221,6 +224,10 @@ impl RecentNoteOrigin {
         match &self.slot {
             SlotIdentity::Id { widget, .. } | SlotIdentity::Position { widget, .. } => widget == "notes_recent",
         }
+    }
+
+    fn is_notes_graph(&self) -> bool {
+        matches!(&self.slot, SlotIdentity::Id { widget, .. } | SlotIdentity::Position { widget, .. } if widget == "notes_graph")
     }
 
 }
@@ -345,7 +352,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::Scratchpad { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -364,6 +371,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::GestureCheatSheet { config, valid: false }, Widget::GestureCheatSheet { config: old, .. }) => *config = old.clone(),
             (Widget::GestureRecent { config, valid: false }, Widget::GestureRecent { config: old, .. }) => *config = old.clone(),
             (Widget::NotesRecent { config, valid: false }, Widget::NotesRecent { config: old, .. }) => *config = old.clone(),
+            (Widget::NotesGraph { config, valid: false }, Widget::NotesGraph { config: old, .. }) => *config = old.clone(),
             (Widget::Scratchpad { config, valid: false }, Widget::Scratchpad { config: old, .. }) => *config = old.clone(),
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
@@ -422,6 +430,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::NotesRecent { config: config.unwrap_or_default(), valid }
+                }
+                "notes_graph" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::NotesGraph { config: config.unwrap_or_default(), valid }
                 }
                 "scratchpad" => {
                     let config = serde_json::from_value(slot.settings.clone());
@@ -884,7 +897,7 @@ impl RootWindow {
         self.dashboard_source.settings.enabled
             && self.dashboard_source.settings.show_when_query_empty
             && self.dashboard_source.snapshot().is_some_and(|layout| {
-                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::NotesRecent { .. } | Widget::NotesTags(_) | Widget::ContextLinks))
+                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::NotesTags(_) | Widget::ContextLinks))
             })
     }
 
@@ -900,11 +913,13 @@ impl RootWindow {
             })),
             _ => None,
         }).collect();
-        if configs.is_empty() || !self.dashboard_source.settings.enabled
+        let has_graph = layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::NotesGraph { .. }));
+        if (configs.is_empty() && !has_graph) || !self.dashboard_source.settings.enabled
             || !self.dashboard_source.settings.show_when_query_empty || self.restart_admission.is_fenced()
         {
             self.dashboard_ui.recent_notes_target = None;
             self.dashboard_ui.recent_notes = None;
+            self.dashboard_ui.notes_graph.clear();
             return;
         }
         self.ensure_notes_owner(cx);
@@ -919,16 +934,16 @@ impl RootWindow {
         let task = cx.background_executor().spawn(async move {
             let (version, notes) = note::note_cache_snapshot_with_version().map_err(|error| error.to_string())?;
             let unique_slugs = notes_recent::unique_slugs(&notes);
-            let notes: Vec<_> = notes.into_iter().filter(|note| {
+            let recent: Vec<_> = notes.iter().filter(|note| {
                 configs.iter().any(|(_, config)| config.matches_tag(note))
             }).map(|note| {
-                let modified = recent_note_modified_ts(&note);
-                (Arc::new(note), modified)
+                let modified = recent_note_modified_ts(note);
+                (Arc::new(note.clone()), modified)
             }).collect();
             let rows = configs.into_iter().map(|(identity, config)| {
-                (identity, project_recent_notes(&config, &notes))
+                (identity, project_recent_notes(&config, &recent))
             }).collect();
-            Ok::<_, String>((version, rows, unique_slugs))
+            Ok::<_, String>((version, rows, unique_slugs, Arc::new(notes)))
         });
         cx.spawn(async move |root, cx| {
             let result = task.await;
@@ -941,11 +956,18 @@ impl RootWindow {
                 {
                     return;
                 }
-                let (rows, unique_slugs) = match result {
-                    Ok((current, rows, unique_slugs)) if current == version => (Ok(rows), unique_slugs),
+                let (rows, unique_slugs, notes) = match result {
+                    Ok((current, rows, unique_slugs, notes)) if current == version => (Ok(rows), unique_slugs, notes),
                     Ok(_) => return,
-                    Err(error) => (Err(error), Default::default()),
+                    Err(error) => (Err(error), Default::default(), Arc::new(Vec::new())),
                 };
+                if rows.is_ok() {
+                    if let Some(layout) = root.dashboard_source.snapshot() {
+                        root.dashboard_ui.notes_graph.sync(&layout, &notes, version);
+                    }
+                } else {
+                    root.dashboard_ui.notes_graph.clear();
+                }
                 root.dashboard_ui.recent_notes = Some(RecentNotesSnapshot {
                     layout: generation, version, request, rows, unique_slugs,
                 });
@@ -1046,18 +1068,25 @@ impl RootWindow {
         window: &Window,
         cx: &App,
     ) -> bool {
-        origin.note.as_ref() == expected
+        !self.notes_membership_pending() && origin.note.as_ref() == expected
             && origin.version == version
             && note::note_version() == version
             && self.dashboard_ui.recent_notes_request == origin.request
             && self.dashboard_action_current(origin.layout, &origin.slot, origin.epoch, origin.revision, window, cx)
-            && self.dashboard_ui.recent_notes.as_ref().is_some_and(|rows| matching_recent_note(rows, origin))
+            && self.dashboard_ui.recent_notes.as_ref().is_some_and(|rows| {
+                if origin.is_notes_graph() {
+                    rows.layout == origin.layout && rows.version == origin.version && rows.request == origin.request
+                        && rows.unique_slugs.contains(&origin.note.slug)
+                        && self.dashboard_ui.notes_graph.matches(origin)
+                } else { matching_recent_note(rows, origin) }
+            })
             && self.dashboard_source.claim(|snapshot| {
                 current_slot(snapshot, origin.layout, &origin.slot)
                     && snapshot.slots.iter().any(|slot| {
                         slot.identity == origin.slot && match &slot.widget {
                             Widget::RecentNotes(config) => config.open_mode == origin.mode && !origin.is_notes_recent(),
                             Widget::NotesRecent { .. } => origin.is_notes_recent() && origin.mode == NoteOpenMode::Panel,
+                            Widget::NotesGraph { .. } => origin.is_notes_graph() && origin.mode == NoteOpenMode::Panel,
                             _ => false,
                         }
                     })
@@ -1168,11 +1197,14 @@ impl RootWindow {
                 || self.root_visibility.active.load(Ordering::Acquire));
         let now = std::time::Instant::now();
         let ordinary = self.dashboard_ui.pinned_results.heartbeat(eligible, now);
-        self.dashboard_source.snapshot().and_then(|snapshot|
+        let heartbeat = self.dashboard_source.snapshot().and_then(|snapshot|
             self.dashboard_ui.system_status.heartbeat(&snapshot.slots, snapshot.generation, eligible, now)
         ).map_or(ordinary, |wait| ordinary.min(wait))
             .min(self.dashboard_ui.gesture_health.heartbeat(eligible, now))
-            .min(self.dashboard_ui.volume.heartbeat(eligible, now))
+            .min(self.dashboard_ui.volume.heartbeat(eligible, now));
+        if eligible && self.dashboard_ui.notes_graph.needs_tick() {
+            heartbeat.min(Duration::from_millis(16))
+        } else { heartbeat }
     }
 
     fn drive_dashboard_system(&mut self, snapshot: &Snapshot, visible: bool) {
@@ -1207,6 +1239,7 @@ impl RootWindow {
                             root.drive_dashboard_volume(&snapshot, visible, cx);
                             root.drive_dashboard_processes(false, cx);
                             root.drive_dashboard_windows(false, cx);
+                            if visible { root.dashboard_ui.notes_graph.step(); }
                         }
                         let keep = root.root_visibility.visible.load(Ordering::Acquire)
                             && root.dashboard_body_owned(cx)
@@ -1215,7 +1248,7 @@ impl RootWindow {
                                     && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
                                     || ((!root.dashboard_source.reduce_work_when_unfocused
                                         || root.root_visibility.active.load(Ordering::Acquire))
-                                        && (root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                                        && (root.dashboard_ui.notes_graph.needs_tick() || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
                                              || browser_tabs::needs_tick(&snapshot, root.browser_tabs_membership_enabled()) || stopwatch::needs_tick(&snapshot)
                                              || command_history::enabled(&snapshot)
                                              || calendar::enabled(&snapshot)
@@ -1550,6 +1583,16 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_notes_recent_tile(slot, config, snapshot.generation, epoch, revision, cx)));
+                }
+                Widget::NotesGraph { .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_notes_graph_tile(slot, generation, epoch, revision, cx)));
+                    if self.dashboard_ui.notes_graph.needs_tick()
+                        && self.root_visibility.visible.load(Ordering::Acquire)
+                        && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
+                    { self.dashboard_tick(cx); }
                 }
                 Widget::Scratchpad { .. } => {
                     live_slots.insert(slot.identity.clone());

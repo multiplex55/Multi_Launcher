@@ -6453,3 +6453,15 @@ Final default-stack run `96a7e981-ff83-40fa-8636-6ef63bd392df` built in 5m04s an
 Notes Enabled uses exact provider identity, implicit-all review and checked membership persistence. Live editors, Quick Notes, graph, pending opens, removals and writes, and dirty or busy Notes settings prevent conflicting changes. Admission and settlement retire old open and removal authority. Shared cached notes and watchers remain available to Omni under its independent include-notes setting. Existing Dashboard and Todo owners retain their checked routes after settlement.
 
 Window List Switch binds the current widget row and exact native window identity through shared checked activation. Close remains disabled pending a separate checked action path. Stable executable PID 28184 remains present. Native, visual and formal acceptance remain pending.
+
+## Window Close and Notes Graph
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(window_search) | test(window_switch) | test(window_close) | test(window_list) | test(notes_graph) | test(note_graph) | test(dashboard) | test(external_launch) | test(commands::bus)'`
+
+Initial compilation exited 101 with E0063 in the Notes Graph test Snapshot initializer. The missing pinned_favorites and pinned_favorites_stamp fields were set to None. No tests ran in this attempt, and production behavior was unchanged by the correction. Log `gpui-window-close-notes-graph-verification.log`.
+
+Final run `325cb774-d92c-4e10-bfea-368d2134f02d` built in 8m37s and passed 665/665, with 11493 skipped. Tests took 42.374s, exit 0. Log `gpui-window-close-notes-graph-reverification.log`.
+
+Window List Close binds the current row and exact native identity to the shared checked WM_CLOSE posting path. Posting requests window closure and does not terminate the process. No real native close was exercised.
+
+Notes Graph uses the shared watched note snapshot and NoteGraphEngine with backlinks. Each slot retains its engine and surviving node physics across source rebuilds and display-limit changes. Visible animation uses one layout iteration per tick with a bounded frame budget. Exact unique note rows use checked Dashboard opening without history bookkeeping. Focused tests cover limits, duplicate slugs, stale receipts and retained physics. Stable executable PID 28184 remains present. Native, visual and formal acceptance remain pending.

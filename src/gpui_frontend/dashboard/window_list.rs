@@ -37,9 +37,12 @@ pub(in crate::gpui_frontend) struct Origin {
 impl Origin {
     pub(in crate::gpui_frontend) fn action(&self) -> Action { self.row.action.clone() }
     pub(in crate::gpui_frontend) fn row(&self) -> WindowOperationRow { self.row.clone() }
+    pub(in crate::gpui_frontend) fn is_switch(&self) -> bool { self.row.operation == WindowOperation::Switch }
+    pub(in crate::gpui_frontend) fn is_close(&self) -> bool { self.row.operation == WindowOperation::Close }
     pub(in crate::gpui_frontend) fn birth_current(&self) -> bool { self.projection.birth_current(&self.row) }
     fn source_current(&self) -> bool {
-        self.projection.switch_row(&self.row) && self.source.claim(|snapshot| snapshot.generation == self.generation
+        (self.projection.switch_row(&self.row) || self.projection.close_row(&self.row))
+            && self.source.claim(|snapshot| snapshot.generation == self.generation
             && snapshot.slots.iter().any(|slot| slot.identity == self.slot && matches!(&slot.widget, Widget::Windows { config, valid: true } if config.limit > 0)))
     }
     pub(in crate::gpui_frontend) fn current(&self) -> bool {
@@ -208,9 +211,16 @@ impl RootWindow {
                         }
                     })));
             }
-            if close.is_some() {
-                row = row.child(Button::new("close").small().label("Close").disabled(true)
-                    .tooltip("Checked Dashboard window closing is unavailable."));
+            if let Some(target) = close {
+                let origin = Origin { source: self.dashboard_source.clone(), slot: slot.identity.clone(), generation, epoch, revision,
+                    projection: projection.clone(), row: target, lease: state.lease.clone(), settlement: state.settlement.clone(),
+                    claimed: Arc::new(AtomicBool::new(false)) };
+                row = row.child(Button::new("close").small().label("Close").disabled(!origin.current())
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if origin.current_ui(root, window, cx) && !window.has_active_dialog(cx) && !window.has_active_prompt() {
+                            root.start_dashboard_window_close(origin.clone(), window, cx);
+                        }
+                    })));
             }
             tile = tile.child(row.child(Label::new(title).text_size(px(12.0))));
         }

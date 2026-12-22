@@ -68,7 +68,7 @@ pub use gesture_cheat_sheet::{GestureCheatSheetConfig, GestureCheatSheetWidget};
 pub use gesture_health::GestureHealthWidget;
 pub use gesture_recent::{GestureRecentConfig, GestureRecentWidget};
 pub use layouts::LayoutsWidget;
-pub use notes_graph::NotesGraphWidget;
+pub use notes_graph::{NotesGraphConfig, NotesGraphWidget};
 pub use notes_recent::{NotesRecentConfig, NotesRecentWidget};
 pub use notes_tags::{NotesTagsConfig, NotesTagsWidget, project_notes_tags};
 pub use now_playing::NowPlayingWidget;

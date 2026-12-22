@@ -738,3 +738,7 @@ G23 Dashboard Process Kill uses exact process birth and checked native owner gat
 Notes Enabled uses the exact installed provider and checked membership CAS. Live or busy note surfaces, pending opens and writes, and dirty or busy Notes settings block changes. Transition fencing retires stale open and removal authority while retaining drafts, the shared watcher and independent Omni inclusion.
 
 Window List uses checked exact-identity Switch through the shared native owner. Close remains disabled pending its separate checked action path. Focused default-stack Nextest passed 847/847 after correcting two existing egui test fixtures. Native PID 28184 still holds the stable executable. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## G23 Window Close and Notes Graph
+
+Window List Close now uses the shared checked WM_CLOSE post for the exact current native window. No process termination or native close was exercised. Notes Graph shares the watched note snapshot and graph engine, retaining surviving layout physics across source and display-limit changes. Exact unique note links use checked Dashboard opening. Focused Nextest passed 665/665. Native PID 28184 remains present. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#window-close-and-notes-graph)

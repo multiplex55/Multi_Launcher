@@ -56,7 +56,7 @@ pub(super) struct DashboardProjection {
     catalog: Arc<WindowSwitchCatalog>,
     generation: u64,
     pub(super) rows: Vec<WindowOperationRow>,
-    births: HashMap<usize, u64>,
+    births: HashMap<usize, (multi_launcher::window_catalog::WindowSwitchIdentity, u64)>,
     epoch: Arc<AtomicU64>,
     revision: u64,
 }
@@ -70,7 +70,7 @@ impl DashboardProjection {
             let native = row.identity.native;
             let birth = multi_launcher::window_catalog::process_creation_filetime(native.pid)?;
             (multi_launcher::window_catalog::current_switch_identity(native.hwnd).as_ref() == Some(&row.identity))
-                .then_some((native.hwnd, birth))
+                .then_some((native.hwnd, (row.identity.clone(), birth)))
         }).collect();
         let projection = Self { catalog, generation, rows, births, epoch, revision };
         if !current() || !projection.current() { return Err("Window snapshot changed"); }
@@ -83,11 +83,19 @@ impl DashboardProjection {
     }
 
     pub(super) fn switch_row(&self, row: &WindowOperationRow) -> bool {
-        self.current() && self.births.contains_key(&row.identity.native.hwnd) && dashboard_switch_row(&self.rows, row)
+        self.current() && self.has_birth_identity(row) && dashboard_switch_row(&self.rows, row)
+    }
+
+    pub(super) fn close_row(&self, row: &WindowOperationRow) -> bool {
+        self.current() && self.has_birth_identity(row) && dashboard_close_row(&self.rows, row)
+    }
+
+    fn has_birth_identity(&self, row: &WindowOperationRow) -> bool {
+        self.births.get(&row.identity.native.hwnd).is_some_and(|(identity, birth)| identity == &row.identity && *birth != 0)
     }
 
     pub(super) fn birth_current(&self, row: &WindowOperationRow) -> bool {
-        self.switch_row(row) && dashboard_birth_matches(self.births.get(&row.identity.native.hwnd).copied(),
+        (self.switch_row(row) || self.close_row(row)) && dashboard_birth_matches(self.births.get(&row.identity.native.hwnd).map(|(_, birth)| *birth),
             multi_launcher::window_catalog::process_creation_filetime(row.identity.native.pid))
     }
 }
@@ -102,6 +110,13 @@ fn dashboard_birth_matches(expected: Option<u64>, observed: Option<u64>) -> bool
 
 fn dashboard_switch_row(rows: &[WindowOperationRow], row: &WindowOperationRow) -> bool {
     row.operation == WindowOperation::Switch && row_matches_action(row, &row.action)
+        && rows.iter().filter(|candidate| candidate.action == row.action).count() == 1
+        && rows.iter().any(|candidate| candidate == row)
+}
+
+fn dashboard_close_row(rows: &[WindowOperationRow], row: &WindowOperationRow) -> bool {
+    row.operation == WindowOperation::Close && row_matches_action(row, &row.action)
+        && row.action.label == format!("Close {}", row.published_title)
         && rows.iter().filter(|candidate| candidate.action == row.action).count() == 1
         && rows.iter().any(|candidate| candidate == row)
 }
@@ -548,6 +563,18 @@ mod tests {
         let mut close = row.clone();
         close.operation = WindowOperation::Close;
         assert!(!super::dashboard_switch_row(std::slice::from_ref(&close), &close));
+        close.action.label = "Close Editor".into();
+        close.action.action = "window:close:42".into();
+        assert!(super::dashboard_close_row(std::slice::from_ref(&close), &close));
+        assert!(!super::dashboard_close_row(&[close.clone(), close.clone()], &close));
+        let mut stale_title = close.clone();
+        stale_title.published_title = "Other".into();
+        assert!(!super::dashboard_close_row(std::slice::from_ref(&stale_title), &stale_title));
+        assert!(!super::dashboard_close_row(std::slice::from_ref(&close), &stale_title));
+        let mut reused = close.clone();
+        reused.identity.native.pid += 1;
+        assert!(!super::dashboard_close_row(std::slice::from_ref(&close), &reused));
+        assert!(!super::dashboard_close_row(std::slice::from_ref(&row), &row));
         assert!(super::dashboard_birth_matches(Some(123), Some(123)));
         assert!(!super::dashboard_birth_matches(Some(123), Some(124)));
         assert!(!super::dashboard_birth_matches(None, None));
