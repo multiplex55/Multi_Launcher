@@ -6313,3 +6313,11 @@ Manual connector Add, Remove and Reset use the shared route geometry and transac
 Initial compilation exited 101 with E0382, corrected before retry. Initial log gpui-omni-connector-drag-verification.log. Corrected retry ea307be9-b320-4886-a57a-f5e05c695f20 passed 298/298, 11756 skipped. Build 3m05s, tests 27.867s, exit 0. Retry log gpui-omni-connector-drag-verification-retry.log.
 
 Diagram connector point dragging uses shared handles and geometry, exact original route, camera, mount, selection and capture authority, and validated preview with fast-release handling and one undo transaction. Quick Tools terminal Omni activation requires an exact complete installed projection and checks the issued association basis immediately before canonical ranked-first activation. Unsupported and incomplete results remain available for manual Search. Provisional Omni arrival is outside this checkpoint. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Connector endpoint reconnect and cold Omni Quick Tools
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(quick_tools) | test(omni_search) | test(calculator_search) | test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene)'`
+
+Run f3b09d83-9e6f-4edb-a618-8a23721c2505 passed 302/302, 11756 skipped. Build 8m44s, tests 24.870s, exit 0. Log gpui-cold-omni-endpoint-verification.log.
+
+Diagram connector endpoint reconnect uses shared target hit testing and rotated anchors, with frozen original route, camera, capture and selection. It preserves the route and opposite endpoint, checks the preview and commits one undoable transaction. Dashboard Quick Tools accepts the exact in-flight Omni app-catalog completion receipt, expected catalog and result generation, complete unchanged other sources and current association and membership basis. Canonical first-result activation is one-shot; unsupported or incomplete results remain available for manual Search. Both source reviews cleared. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

@@ -93,3 +93,7 @@ Manual connector Add, Remove and Reset use the shared geometry and transaction o
 ## Connector point dragging checkpoint
 
 Manual connector points use shared handles and geometry. Exact original route, camera, mount, selection and capture checks protect preview and fast release. A validated final preview commits one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)
+
+## Connector endpoint reconnect checkpoint
+
+Connector endpoint reconnect uses shared target hit testing and rotated anchors, frozen original route, camera, capture and selection, and preserves the route and opposite endpoint. Checked preview commits one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)

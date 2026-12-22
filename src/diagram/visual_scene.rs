@@ -639,7 +639,7 @@ fn connector_parallel_lanes(connectors: &[&VisualObject]) -> BTreeMap<VisualObje
     lanes
 }
 
-pub(crate) fn connector_attachment(
+pub fn connector_attachment(
     projection: &VisualSceneProjection,
     object: &VisualObject,
     anchor: VisualAnchor,

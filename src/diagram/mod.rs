@@ -146,4 +146,4 @@ pub(crate) use persistence::{
     stage_export_unoccupied,
 };
 
-pub(crate) use visual_scene::connector_attachment as visual_connector_attachment;
+pub use visual_scene::connector_attachment as visual_connector_attachment;

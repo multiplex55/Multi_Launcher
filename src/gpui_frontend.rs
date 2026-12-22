@@ -13055,7 +13055,7 @@ impl RootWindow {
     }
 
     fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
-        self.retire_dashboard_calculator_quick_tool();
+        self.retire_dashboard_pending_quick_tool();
         self.project_network(&query, cx);
         self.project_layout_preview(&query, cx);
         self.external_launch.retire_timer_before_effect();
@@ -13790,7 +13790,7 @@ impl RootWindow {
         if self.launcher_results.query != self.query.read(cx).value().to_string() {
             return false;
         }
-        self.retire_dashboard_calculator_quick_tool();
+        self.retire_dashboard_pending_quick_tool();
         match self.launcher_results.dispatch_navigation(
             movement,
             physical_keypad,
@@ -14810,7 +14810,7 @@ impl RootWindow {
     }
 
     fn claim_search_command_epoch(&mut self) -> u64 {
-        self.retire_dashboard_calculator_quick_tool();
+        self.retire_dashboard_pending_quick_tool();
         self.recycle_clean.retire();
         self.search_command_epoch = self.search_command_epoch.wrapping_add(1).max(1);
         self.search_command_epoch_signal.store(self.search_command_epoch, Ordering::Release);
@@ -15142,7 +15142,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if origin != LauncherResultActivationOrigin::DashboardQuickTool {
-            self.retire_dashboard_calculator_quick_tool();
+            self.retire_dashboard_pending_quick_tool();
         }
         if self.dashboard_body_owned(cx) { return; }
         let query = self.query.read(cx).value().to_string();
@@ -24773,7 +24773,7 @@ pub(crate) fn run_foundation_window(
                                 }
                             }
                             InputEvent::PressEnter { secondary, shift } => {
-                                root.retire_dashboard_calculator_quick_tool();
+                                root.retire_dashboard_pending_quick_tool();
                                 let marker = root.fresh_search_enter.take();
                                 if root.dashboard_body_owned(cx) { return; }
                                 if *secondary || *shift {

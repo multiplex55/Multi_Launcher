@@ -58,6 +58,11 @@ impl OmniBasis {
     fn association_stamp(watch: &omni_search::AssociationWatch) -> (u64, u64) {
         (watch.folders_revision.load(Ordering::Acquire), watch.bookmarks_revision.load(Ordering::Acquire))
     }
+    fn completed_catalog(&self) -> Self {
+        let mut expected = self.clone();
+        expected.catalog.0 = expected.catalog.0.wrapping_add(1);
+        expected
+    }
 }
 
 fn omni_row_supported(projection: &omni_search::Projection, row: &LauncherSearchResult) -> bool {
@@ -89,6 +94,31 @@ pub(super) struct PendingCalculator {
     canonical_revision: u64,
     index_generation: Option<u64>,
     published: bool,
+}
+
+pub(in crate::gpui_frontend) struct PendingOmni {
+    submission: Submission,
+    painted: Arc<Snapshot>,
+    source: Arc<Source>,
+    slot: SlotIdentity,
+    index: usize,
+    occurrence: usize,
+    action: Action,
+    native: NativeWindow,
+    revision: u64,
+    focus: FocusHandle,
+    focus_live: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    owner_generation: u64,
+    authority: Arc<AtomicBool>,
+    original_projection: Arc<omni_search::Projection>,
+    basis: OmniBasis,
+}
+
+impl PendingOmni {
+    fn expected_basis(&self) -> OmniBasis {
+        self.basis.completed_catalog()
+    }
 }
 
 fn calculator_publication_matches(query: &str, provisional: u64, expected_query: &str,
@@ -204,12 +234,16 @@ impl RootWindow {
         })
     }
 
-    fn quick_tool_terminal_omni(&self, query: &str) -> Option<Arc<omni_search::Projection>> {
+    fn quick_tool_omni_projection(&self, query: &str, cold_apps: bool) -> Option<Arc<omni_search::Projection>> {
         let providers = &self.search_catalog.providers;
         if providers.omni.settings().include_notes && (!providers.notes_started.load(Ordering::Acquire)
             || !providers.notes_error.lock().is_ok_and(|error| error.is_none())) { return None; }
         self.omni_search.current_authority()?;
-        providers.omni.terminal_projection(query)
+        if cold_apps { providers.omni.cold_app_projection(query) } else { providers.omni.terminal_projection(query) }
+    }
+
+    fn quick_tool_terminal_omni(&self, query: &str) -> Option<Arc<omni_search::Projection>> {
+        self.quick_tool_omni_projection(query, false)
     }
 
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
@@ -250,8 +284,61 @@ impl RootWindow {
         )
     }
 
-    pub(in crate::gpui_frontend) fn retire_dashboard_calculator_quick_tool(&mut self) {
+    pub(in crate::gpui_frontend) fn retire_dashboard_pending_quick_tool(&mut self) {
         self.dashboard_ui.pending_quick_tool_calculator = None;
+        self.dashboard_ui.pending_quick_tool_omni = None;
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_omni_quick_tool(&mut self) {
+        self.dashboard_ui.pending_quick_tool_omni = None;
+    }
+
+    pub(in crate::gpui_frontend) fn quick_tool_omni_refresh_echo(&mut self, request: &PendingOmni) {
+        if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() {
+            echo.adopt_calculator_publication(&request.submission.query, request.submission.generation, self.launcher_results.generation);
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn claim_quick_tool_omni_publication(&mut self, generation: u64,
+        authority: &Arc<AtomicBool>, cx: &App) -> Option<PendingOmni> {
+        let request = self.dashboard_ui.pending_quick_tool_omni.take()?;
+        if request.owner_generation != generation || !Arc::ptr_eq(&request.authority, authority)
+            || !authority.load(Ordering::Acquire) || !request.focus_live.load(Ordering::Acquire)
+            || self.launcher_results.generation != request.submission.generation
+            || self.launcher_results.query != request.submission.query || self.launcher_results.selected.is_some()
+            || self.query.read(cx).value().as_str() != request.submission.query
+            || self.dashboard_epoch != request.submission.dashboard_epoch
+            || self.search_command_epoch != request.submission.command_epoch
+            || self.quick_tool_omni_basis().as_ref() != Some(&request.basis)
+            || !self.quick_tool_omni_projection(&request.submission.query, true)
+                .is_some_and(|current| Arc::ptr_eq(&current, &request.original_projection))
+        { return None; }
+        Some(request)
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_quick_tool_omni_publication(&mut self, mut request: PendingOmni,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let actual = request.submission.query.clone();
+        let terminal = self.launcher_results.generation;
+        let expected = request.expected_basis();
+        if terminal != request.submission.generation.wrapping_add(1).max(1)
+            || self.launcher_results.query != actual || self.launcher_results.selected.is_some()
+            || self.query.read(cx).value().as_str() != actual
+            || !request.focus_live.load(Ordering::Acquire) || !request.focus.is_focused(window)
+            || !self.quick_tool_host_current(request.native, request.revision, window, cx)
+            || !Arc::ptr_eq(&self.dashboard_source, &request.source)
+            || !self.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, request.painted.as_ref())
+                && matching_tool(snapshot, request.painted.generation, &request.slot, request.index, request.occurrence, &request.action))
+            || !self.omni_search.authority(request.owner_generation).is_some_and(|current| Arc::ptr_eq(&current, &request.authority))
+            || self.quick_tool_omni_basis().as_ref() != Some(&expected)
+            || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
+        { return; }
+        let Some(projection) = self.quick_tool_terminal_omni(&actual) else { return; };
+        if !request.original_projection.same_other_sources(&projection) { return; }
+        request.submission.generation = terminal;
+        request.submission.omni = Some(projection);
+        request.submission.omni_basis = Some(expected);
+        self.dispatch_quick_tool_first(request.submission, &actual, true, window, cx);
     }
 
     pub(in crate::gpui_frontend) fn quick_tool_calculator_publication(&mut self, query: &str,
@@ -265,7 +352,7 @@ impl RootWindow {
         let Some(request) = self.dashboard_ui.pending_quick_tool_calculator.as_mut() else { return; };
         if request.submission.generation != provisional || request.submission.query != query { return; }
         if !accepted || !request.submission.accept_calculator_publication(&mut request.published, query, provisional, terminal) {
-            self.retire_dashboard_calculator_quick_tool();
+            self.dashboard_ui.pending_quick_tool_calculator = None;
             return;
         }
     }
@@ -374,6 +461,24 @@ impl RootWindow {
         }
         if terminal && omni_basis.is_some() && omni_basis == self.quick_tool_omni_basis() {
             submission.omni = self.quick_tool_terminal_omni(&actual);
+            if submission.omni.is_none()
+                && let Some(basis) = omni_basis.clone()
+                && let Some((owner_generation, authority)) = self.omni_search.building_app_lease()
+                && let Some(original_projection) = self.quick_tool_omni_projection(&actual, true)
+            {
+                let focus = self.query.focus_handle(cx);
+                if !focus.is_focused(window) { return; }
+                let focus_live = Arc::new(AtomicBool::new(true));
+                let lease = focus_live.clone();
+                let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
+                self.dashboard_ui.pending_quick_tool_omni = Some(PendingOmni {
+                    submission, painted: painted.clone(), source: self.dashboard_source.clone(), slot: slot.clone(), index, occurrence,
+                    action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard,
+                    owner_generation, authority, original_projection, basis,
+                });
+                cx.notify();
+                return;
+            }
             submission.omni_basis = omni_basis;
         }
         self.dispatch_quick_tool_first(submission, &actual, terminal, window, cx);
@@ -477,6 +582,27 @@ mod tests {
         (watch.callback(omni_search::Source::Bookmark))();
         current.associations = OmniBasis::association_stamp(&watch);
         assert!(submission.omni_basis.as_ref().is_some_and(|basis| basis != &current));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_cold_omni_allows_only_one_catalog_revision_and_adjacent_echo() {
+        let basis = OmniBasis { catalog: (3, 5), associations: (7, 11), enabled: None,
+            capabilities: None, canonical_revision: 13, index_generation: Some(17) };
+        let expected = basis.completed_catalog();
+        assert_eq!(expected.catalog, (4, 5));
+        assert!(basis != expected && expected != expected.completed_catalog());
+        let mut stale = expected.clone();
+        stale.associations.1 += 1;
+        assert!(expected != stale);
+        let mut echo = SearchEcho { query: "o witness".into(), generation: 21 };
+        echo.adopt_calculator_publication("o other", 21, 22);
+        echo.adopt_calculator_publication("o witness", 21, 23);
+        assert_eq!(echo.generation, 21);
+        echo.adopt_calculator_publication("o witness", 21, 22);
+        assert_eq!(echo.generation, 22);
+        let mut echo = Some(echo);
+        assert!(SearchEcho::consume(&mut echo, "o witness", 22));
+        assert!(!SearchEcho::consume(&mut echo, "o witness", 22));
     }
 
     #[::core::prelude::v1::test]

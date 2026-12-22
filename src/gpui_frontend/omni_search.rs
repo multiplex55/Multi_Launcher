@@ -152,6 +152,16 @@ pub(super) struct Projection {
     catalog_revision: u64,
 }
 impl Projection {
+    pub(super) fn same_other_sources(&self, other: &Self) -> bool {
+        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
+        }
+        same(self.notes.as_ref(), other.notes.as_ref())
+            && same(self.todos.as_ref().map(|(owner, _)| owner), other.todos.as_ref().map(|(owner, _)| owner))
+            && same(self.todos.as_ref().map(|(_, snapshot)| snapshot), other.todos.as_ref().map(|(_, snapshot)| snapshot))
+            && same(self.calendar.as_ref().map(|(owner, _)| owner), other.calendar.as_ref().map(|(owner, _)| owner))
+            && same(self.calendar.as_ref().map(|(_, snapshot)| snapshot), other.calendar.as_ref().map(|(_, snapshot)| snapshot))
+    }
     pub(super) fn settings_current(&self) -> bool { self.settings_revision.0.load(Ordering::Acquire) == self.settings_revision.1 }
     pub fn calendar_stamp(&self) -> Option<(Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>)> {
         self.calendar.clone()
@@ -313,10 +323,19 @@ impl Provider {
 
     /// A Quick Tool can consume only a complete installed projection.
     pub(super) fn terminal_projection(&self, raw_query: &str) -> Option<Arc<Projection>> {
+        self.ready_projection(raw_query, false)
+    }
+
+    pub(super) fn cold_app_projection(&self, raw_query: &str) -> Option<Arc<Projection>> {
+        self.ready_projection(raw_query, true)
+    }
+
+    fn ready_projection(&self, raw_query: &str, cold_apps: bool) -> Option<Arc<Projection>> {
         let projection = self.projection(raw_query)?;
         let settings = self.settings.read().ok()?;
         if self.catalog_stamp() != (projection.catalog_revision, projection.settings_revision.1)
-            || (settings.include_apps && !self.catalog_ready())
+            || (cold_apps && (!settings.include_apps || self.catalog_ready()))
+            || (!cold_apps && settings.include_apps && !self.catalog_ready())
             || (settings.include_folders && self.folders.is_none())
             || (settings.include_bookmarks && self.bookmarks.is_none())
             || (settings.include_notes && !projection.notes.as_ref().is_some_and(|snapshot| {
@@ -381,6 +400,7 @@ impl Provider {
 pub(super) struct Owner {
     generation: u64,
     current: Option<Arc<AtomicBool>>,
+    building: bool,
 }
 impl Owner {
     fn begin(&mut self) -> (u64, Arc<AtomicBool>) {
@@ -390,6 +410,7 @@ impl Owner {
         self.generation = self.generation.wrapping_add(1).max(1);
         let current = Arc::new(AtomicBool::new(true));
         self.current = Some(current.clone());
+        self.building = true;
         (self.generation, current)
     }
     pub fn authority(&self, generation: u64) -> Option<Arc<AtomicBool>> {
@@ -401,10 +422,19 @@ impl Owner {
     pub(super) fn app_lease(&self) -> Option<(u64, Arc<AtomicBool>)> {
         self.current_authority().map(|authority| (self.generation, authority))
     }
+    pub(super) fn building_app_lease(&self) -> Option<(u64, Arc<AtomicBool>)> {
+        self.building.then(|| self.app_lease()).flatten()
+    }
+    fn settle_build(&mut self, generation: u64, authority: &Arc<AtomicBool>) -> bool {
+        if !self.building || !self.authority(generation).is_some_and(|current| Arc::ptr_eq(&current, authority)) { return false; }
+        self.building = false;
+        true
+    }
     pub fn current_authority(&self) -> Option<Arc<AtomicBool>> {
         self.authority(self.generation)
     }
     pub fn retire(&mut self) {
+        self.building = false;
         if let Some(current) = self.current.take() {
             current.store(false, Ordering::Release);
         }
@@ -650,6 +680,7 @@ impl RootWindow {
     }
 
     pub(super) fn rebuild_omni_catalog(&mut self, cx: &mut Context<Self>) {
+        self.retire_dashboard_omni_quick_tool();
         if self
             .enabled_plugins
             .as_ref()
@@ -674,12 +705,13 @@ impl RootWindow {
             let Some(catalog) = task.await else {
                 return;
             };
-            let _ = root.update(cx, |root, cx| {
+            let claimed = root.update(cx, |root, cx| {
                 if root.restart_admission.is_fenced()
-                    || root.omni_search.authority(generation).is_none()
+                    || !root.omni_search.settle_build(generation, &authority)
                 {
-                    return;
+                    return None;
                 }
+                let pending = root.claim_quick_tool_omni_publication(generation, &authority, cx);
                 root.search_catalog
                     .providers
                     .omni
@@ -688,8 +720,20 @@ impl RootWindow {
                 if is_omni_query(&query) {
                     root.refresh_launcher_results_with_viewport(query, false, cx);
                 }
+                if let Some(request) = pending.as_ref() { root.quick_tool_omni_refresh_echo(request); }
                 cx.notify();
+                pending
             });
+            if let Ok(Some(pending)) = claimed {
+                if let Some(root) = root.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_quick_tool_omni_publication(pending, window, cx);
+                        });
+                    }
+                }
+            }
         })
         .detach();
     }
@@ -843,6 +887,37 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn cold_catalog_requires_exact_live_build_and_complete_other_sources() {
+        use multi_launcher::plugins::omni_search::OmniSearchSettings;
+        let mut owner = Owner::default();
+        assert!(owner.building_app_lease().is_none());
+        let (old_generation, old) = owner.begin();
+        let (generation, authority) = owner.begin();
+        assert!(!owner.settle_build(old_generation, &old));
+        assert!(!owner.settle_build(generation, &old));
+        assert!(owner.building_app_lease().is_some_and(|(current, receipt)| current == generation && Arc::ptr_eq(&receipt, &authority)));
+        let provider = Provider::new(None, None, Arc::new(Default::default()), Arc::new(Default::default()));
+        provider.apply_categories(OmniSearchSettings { include_apps: true, include_notes: false,
+            include_todos: false, include_calendar: false, include_folders: false, include_bookmarks: false });
+        provider.search("o witness");
+        let cold = provider.cold_app_projection("o witness").unwrap();
+        assert!(provider.terminal_projection("o witness").is_none());
+        assert!(owner.settle_build(generation, &authority));
+        assert!(!owner.settle_build(generation, &authority));
+        assert!(owner.building_app_lease().is_none());
+        provider.install(Some(Arc::new(OmniAppCatalog::build(Arc::new(Vec::new()), generation, || true).unwrap())));
+        provider.search("o witness");
+        let terminal = provider.terminal_projection("o witness").unwrap();
+        assert!(cold.same_other_sources(&terminal));
+        assert!(provider.cold_app_projection("o witness").is_none());
+        provider.install(None);
+        let mut settings = provider.settings(); settings.include_calendar = true;
+        provider.apply_categories(settings);
+        provider.search("o witness");
+        assert!(provider.cold_app_projection("o witness").is_none());
+    }
 
     #[test]
     fn association_watch_coalesces_both_sources_and_closes_one_receiver() {

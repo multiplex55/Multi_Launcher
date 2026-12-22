@@ -17,3 +17,7 @@ Quick Tools awaits the checked non-Omni Calculator publication for its exact ori
 ## Terminal Omni ExecuteFirst
 
 Quick Tools can activate the exact current ranked first supported Omni child from a complete installed terminal projection. The issued source and association basis are checked before canonical activation. Incomplete, unsupported or empty results remain in Search for manual action. Provisional arrival remains pending. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)
+
+## Cold Omni ExecuteFirst
+
+Quick Tools accepts the exact in-flight Omni app-catalog completion with expected catalog and result generations, complete unchanged other sources, and current association and membership basis. Canonical ranked-first activation is one-shot. Unsupported or incomplete results remain in Search for manual action. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)

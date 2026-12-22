@@ -149,3 +149,7 @@ Dashboard Quick Tools can await non-Omni Calculator publication using the exact 
 ## Terminal Omni Quick Tools
 
 Dashboard Quick Tools can activate the exact current ranked first supported Omni child from a complete installed terminal projection. The issued association basis is revalidated immediately before canonical activation. Provisional Omni arrival remains pending. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)
+
+## Cold Omni Quick Tools
+
+Dashboard Quick Tools accepts the exact in-flight Omni app-catalog completion receipt. Expected catalog and result generations, complete unchanged other sources, and the current association and membership basis protect one-shot canonical first-result activation. Other incomplete owners and unsupported first results remain manual. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)
