@@ -21,3 +21,7 @@ Checked power plan selection validates the exact GUID, active plan and readback,
 ## Shared Brightness read-only
 
 Brightness uses the shared inventory and pane queue with cancellation for read-only display. All-target Brightness Set remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)
+
+## All-monitor Brightness
+
+Brightness uses the shared all-target helper with cancellation, partial and unknown outcomes, and readback. Stale Manual state requires refresh. Focused verification used fake hardware. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)

@@ -120,3 +120,7 @@ Diff membership protects live and busy workspaces and preserves historical Activ
 ## SysInfo Enabled membership
 
 SysInfo transitions retire direct Search projections and exact CPU List mounts and tickets. The aggregate worker and independent Dashboard System Status cache remain retained. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
+## Dashboard Brightness integration
+
+System Controls shares the all-target Brightness helper and exact inventory and readback checks. Cancellation and partial or unknown outcomes retain their distinct states. Stale Manual state requires refresh. Focused verification used fake hardware. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)

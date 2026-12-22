@@ -6539,3 +6539,15 @@ Final run `455839cc-76d7-4bb3-862a-7db9cef3e9e2` built in 14m30s and passed 685/
 System Enabled uses the exact installed identity and checked membership writer. Direct Search publication, activation and receipt checks respect effective membership. Admission and settlement revoke pending SystemSearch authority. Other system action owners remain independent.
 
 Dashboard Brightness uses the shared inventory and pane queue with cancellation for read-only display. All-target Brightness Set remains pending. No native system effects were exercised. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.
+
+## All-monitor Brightness and Dashboard Diagnostics
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(brightness) | test(dashboard) | test(system_controls) | test(gpui_frontend::volume::) | test(diagnostics) | test(note_cache)'`
+
+Initial compilation exited 101 with six errors involving a missing DashboardBatchReceipt, E0308 modal mutability and E0505 pending borrow. The next compilation exited 101 with four nested test import errors, corrected in the exact scope. No tests ran in either attempt. Logs `gpui-brightness-all-targets-diagnostics-verification.log` and `gpui-brightness-all-targets-diagnostics-reverification.log`.
+
+Final run `f770e28e-1d7b-476a-9c9c-2cd4c77ffff0` built in 10m30s and passed 681/681, with 11535 skipped. Tests took 41.594s, exit 0. Log `gpui-brightness-all-targets-diagnostics-reverification-2.log`.
+
+System Controls Brightness uses the shared all-target helper with exact inventory, cancellation, partial and unknown results, and readback. Stale Manual state requires refresh. Hardware effects were tested with fakes only.
+
+Diagnostics samples retained cache counts and measured GPUI card construction durations through the shared 500ms collector. Unavailable counts remain distinct from zero. FPS and presentation frame timing remain unavailable without reliable GPUI metrics. No additional cache readers or native workers are started. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.

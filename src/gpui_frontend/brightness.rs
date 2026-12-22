@@ -32,6 +32,27 @@ pub(in crate::gpui_frontend) struct DashboardReceipt {
     pub(in crate::gpui_frontend) generation: u64,
     pub(in crate::gpui_frontend) targets: Vec<(super::dashboard::SlotIdentity, Arc<std::sync::atomic::AtomicBool>)>,
 }
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct DashboardBatchReceipt {
+    pub slot: super::dashboard::SlotIdentity,
+    pub generation: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub lease: Arc<std::sync::atomic::AtomicBool>,
+    pub authority: Arc<std::sync::atomic::AtomicBool>,
+    pub inventory: Arc<MonitorInventory>,
+    pub percent: u8,
+    pub native_guard: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl DashboardBatchReceipt {
+    fn current(&self) -> bool {
+        self.percent <= 100 && self.lease.load(std::sync::atomic::Ordering::Acquire)
+            && self.authority.load(std::sync::atomic::Ordering::Acquire)
+            && self.inventory.has_complete_unique_targets()
+            && self.inventory.entries.iter().filter(|entry| entry.target.is_some()).all(|entry|
+                entry.unavailable.is_none() && entry.native_range.is_some_and(|range| range.native_for_percent(self.percent).is_ok()))
+    }
+}
 impl DashboardReceipt {
     fn current(&self) -> bool {
         self.targets.iter().any(|(_, lease)| lease.load(std::sync::atomic::Ordering::Acquire))
@@ -1119,6 +1140,10 @@ pub(super) struct Host {
     dashboard_active: bool,
     queued_pane: Option<QueuedPaneRefresh>,
     inventory_cache: Option<(std::time::Instant, MonitorInventory)>,
+    authoritative_inventory: Option<MonitorInventory>,
+    batch_guard: Option<Subscription>,
+    batch_authority: Option<Arc<std::sync::atomic::AtomicBool>>,
+    batch_notice: Option<String>,
 }
 
 struct QueuedPaneRefresh {
@@ -1141,6 +1166,10 @@ impl Host {
             dashboard_active: false,
             queued_pane: None,
             inventory_cache: None,
+            authoritative_inventory: None,
+            batch_guard: None,
+            batch_authority: None,
+            batch_notice: None,
         }
     }
     pub(super) fn active(&self) -> bool {
@@ -1153,6 +1182,8 @@ impl Host {
         self.dashboard_active = false;
         self.queued_pane = None;
         self.inventory_cache = None;
+        self.authoritative_inventory = None;
+        self.revoke_batch();
         self.lifetime.request_shutdown();
     }
     fn retire_pane(&mut self) {
@@ -1164,16 +1195,41 @@ impl Host {
         if !self.dashboard_active { self.lifetime.request_shutdown(); }
     }
     pub(in crate::gpui_frontend) fn set_dashboard_active(&mut self, active: bool) {
+        if !active { self.revoke_batch(); }
         if self.dashboard_active && !active { self.lifetime.cancel_dashboard(); }
         self.dashboard_active = active;
         if !active && self.view.is_none() { self.lifetime.request_shutdown(); }
     }
     pub(in crate::gpui_frontend) fn dashboard_start(&self) { self.lifetime.start(); }
     pub(in crate::gpui_frontend) fn dashboard_refresh(&mut self, request: DashboardReceipt, permit: EffectPermit) -> Result<(), String> {
-        self.inventory_cache = None;
+        self.invalidate_inventory();
         self.lifetime.submit_dashboard(request, permit)
     }
     pub(in crate::gpui_frontend) fn dashboard_idle(&self) -> bool { self.queued_pane.is_none() && self.lifetime.idle() }
+    pub(in crate::gpui_frontend) fn revoke_batch(&mut self) {
+        if let Some(authority) = &self.batch_authority {
+            authority.store(false, std::sync::atomic::Ordering::Release);
+            self.lifetime.cancel_dashboard();
+        }
+    }
+    pub(in crate::gpui_frontend) fn start_batch(&mut self, receipt: DashboardBatchReceipt, guard: Subscription, permit: EffectPermit) -> Result<(), String> {
+        self.inventory_cache = None;
+        if !self.inventory_is_authoritative(&receipt.inventory) { return Err("The monitor inventory changed. Refresh before setting brightness.".into()); }
+        let authority = receipt.authority.clone();
+        self.lifetime.submit_batch(receipt, permit)?;
+        self.batch_authority = Some(authority);
+        self.batch_guard = Some(guard);
+        self.batch_notice = None;
+        Ok(())
+    }
+    pub(in crate::gpui_frontend) fn batch_notice(&self) -> Option<&str> { self.batch_notice.as_deref() }
+    pub(in crate::gpui_frontend) fn inventory_is_authoritative(&self, inventory: &MonitorInventory) -> bool {
+        self.authoritative_inventory.as_ref() == Some(inventory)
+    }
+    fn invalidate_inventory(&mut self) {
+        self.inventory_cache = None;
+        self.authoritative_inventory = None;
+    }
     pub(in crate::gpui_frontend) fn recent_inventory(&self) -> Option<MonitorInventory> {
         self.inventory_cache.as_ref().filter(|(at, _)| self.dashboard_idle() && at.elapsed() < Duration::from_secs(1))
             .map(|(_, inventory)| inventory.clone())
@@ -1380,7 +1436,7 @@ impl RootWindow {
             && let Some(request) = request
             && let Some(permit) = self.restart_admission.admit()
         {
-            self.brightness.inventory_cache = None;
+            self.brightness.invalidate_inventory();
             if self.brightness.lifetime.idle() {
                 self.brightness.lifetime.submit(request, permit)
             } else if self.brightness.lifetime.ready() && self.brightness.queued_pane.is_none()
@@ -1440,7 +1496,7 @@ impl RootWindow {
                 view.update(cx, |panel, cx| { panel.reject(&receipt, "The queued refresh is no longer current. Refresh monitors again.", cx); });
                 return;
             }
-            self.brightness.inventory_cache = None;
+            self.brightness.invalidate_inventory();
             if let Err(error) = self.brightness.lifetime.submit(PendingRequest::Refresh(receipt.clone()), permit) {
                 view.update(cx, |panel, cx| { panel.reject(&receipt, error, cx); });
             }
@@ -1458,13 +1514,41 @@ impl RootWindow {
             Delivery::Completed(_, BrightnessCompletion::Refreshed(Ok(inventory)), _)
             | Delivery::DashboardCompleted(_, BrightnessCompletion::Refreshed(Ok(inventory)), _) => {
                 self.brightness.inventory_cache = Some((std::time::Instant::now(), inventory.clone()));
+                self.brightness.authoritative_inventory = Some(inventory.clone());
             }
-            Delivery::Completed(PendingRequest::Set { .. }, _, _) | Delivery::Retired(_) => {
-                self.brightness.inventory_cache = None;
+            Delivery::Completed(_, _, _) | Delivery::DashboardCompleted(_, _, _) | Delivery::Retired(_) => {
+                self.brightness.invalidate_inventory();
             }
             _ => {}
         }
         match delivery {
+            Delivery::BatchContinue => {
+                self.brightness.authoritative_inventory = self.brightness.lifetime.batch_inventory();
+                let allowed = self.brightness.lifetime.batch_receipt().is_some_and(|receipt|
+                    self.dashboard_brightness_batch_current(&receipt, window, cx));
+                let next = self.brightness.lifetime.advance_batch(allowed);
+                if !matches!(next, Delivery::Waiting) { self.accept_brightness(next, window, cx); }
+            }
+            Delivery::BatchCompleted(report, _permit) => {
+                self.brightness.batch_authority = None;
+                self.brightness.batch_guard = None;
+                self.brightness.inventory_cache = None;
+                self.brightness.authoritative_inventory = report.inventory.clone();
+                let detail = report.message.as_deref().unwrap_or("Brightness change completed.");
+                let notice = format!("{detail} {} completed, {} unknown, {} unattempted.",
+                    report.completed, report.unknown, report.unattempted);
+                tracing::info!(%notice, slot = ?report.receipt.slot, "Dashboard brightness batch settled");
+                self.brightness.batch_notice = Some(notice);
+                if let Some(view) = &self.brightness.view {
+                    view.update(cx, |panel, cx| {
+                        panel.inventory_fresh = false;
+                        if !panel.is_busy() { panel.advance_revision(); }
+                        cx.notify();
+                    });
+                }
+                self.retire_dashboard_brightness_bases();
+                cx.notify();
+            }
             Delivery::DashboardCompleted(receipt, result, _permit) => {
                 // Refresh advances the service generation. Rebind an idle pane
                 // to the same inventory so its old targets cannot be reused.
@@ -1483,7 +1567,15 @@ impl RootWindow {
             Delivery::Retired(notice) => {
                 if let Some(notice) = notice {
                     tracing::warn!(%notice,"Brightness session cleanup");
-                    self.brightness.notice = Some(notice);
+                    if notice.starts_with("Brightness change retired.") {
+                        self.brightness.batch_notice = Some(notice);
+                        self.brightness.batch_authority = None;
+                        self.brightness.batch_guard = None;
+                        self.brightness.invalidate_inventory();
+                        self.retire_dashboard_brightness_bases();
+                    } else {
+                        self.brightness.notice = Some(notice);
+                    }
                 }
                 self.start_brightness_session(window, cx);
             }

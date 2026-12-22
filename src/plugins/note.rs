@@ -325,6 +325,13 @@ impl NoteCache {
 
 static CACHE: Lazy<Arc<Mutex<NoteCache>>> =
     Lazy::new(|| Arc::new(Mutex::new(NoteCache::default())));
+static NOTE_CACHE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Read only the retained cache size without loading or copying note contents.
+pub fn cached_note_count() -> Option<usize> {
+    let cache = CACHE.try_lock().ok()?;
+    NOTE_CACHE_READY.load(std::sync::atomic::Ordering::Acquire).then_some(cache.notes.len())
+}
 
 static TEMPLATE_CACHE: Lazy<Arc<Mutex<HashMap<String, String>>>> =
     Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
@@ -1237,7 +1244,9 @@ fn publish_note_cache(notes: Vec<Note>) -> anyhow::Result<bool> {
     let mut current = CACHE
         .lock()
         .map_err(|_| anyhow::anyhow!("note cache lock poisoned while publishing notes"))?;
-    Ok(replace_note_cache_locked(&mut current, next).is_some())
+    let changed = replace_note_cache_locked(&mut current, next).is_some();
+    NOTE_CACHE_READY.store(true, std::sync::atomic::Ordering::Release);
+    Ok(changed)
 }
 
 fn bump_note_version() {

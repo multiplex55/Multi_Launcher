@@ -38,6 +38,21 @@ impl BrightnessState {
     pub(super) fn request(&mut self, id: &SlotIdentity) {
         if let Some(card) = self.slots.get_mut(id) { card.pending = true; }
     }
+    pub(super) fn basis(&self, id: &SlotIdentity) -> Option<Arc<MonitorInventory>> {
+        let inventory = self.slots.get(id)?.inventory.as_ref()?;
+        (inventory.has_complete_unique_targets()
+            && inventory.entries.iter().filter(|entry| entry.target.is_some()).all(|entry|
+                entry.unavailable.is_none() && entry.native_range.and_then(|range| range.percent().ok()) == entry.percent
+                    && entry.percent.is_some())).then(|| inventory.clone())
+    }
+    pub(super) fn retire_bases(&mut self) {
+        for card in self.slots.values_mut() {
+            card.lease.store(false, Ordering::Release);
+            card.lease = Arc::new(AtomicBool::new(true));
+            card.inventory = None;
+            card.pending = true;
+        }
+    }
     pub(super) fn display(&self, id: &SlotIdentity) -> String {
         let Some(card) = self.slots.get(id) else { return "Brightness unavailable.".into(); };
         if let Some(error) = &card.error { return format!("Brightness unavailable: {error}"); }
@@ -51,6 +66,64 @@ impl BrightnessState {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn retire_dashboard_brightness_bases(&mut self) {
+        self.dashboard_ui.volume.brightness_mut().retire_bases();
+    }
+
+    pub(in crate::gpui_frontend) fn dashboard_brightness_batch_current(&self,
+        receipt: &crate::gpui_frontend::brightness::DashboardBatchReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.dashboard_action_current(receipt.generation, &receipt.slot, receipt.epoch, receipt.revision, window, cx)
+            && window.is_window_active() && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && receipt.authority.load(Ordering::Acquire) && receipt.lease.load(Ordering::Acquire)
+            && self.dashboard_ui.volume.brightness().slots.get(&receipt.slot).is_some_and(|card|
+                Arc::ptr_eq(&card.lease, &receipt.lease)
+                    && card.inventory.as_ref().is_some_and(|inventory| Arc::ptr_eq(inventory, &receipt.inventory)))
+    }
+
+    pub(super) fn set_dashboard_brightness(&mut self, id: &SlotIdentity, generation: u64, epoch: u64,
+        revision: u64, inventory: &Arc<MonitorInventory>, percent: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.brightness.dashboard_idle() || window.has_active_prompt() || window.has_active_dialog(cx)
+            || !self.brightness.inventory_is_authoritative(inventory)
+            || !self.dashboard_action_current(generation, id, epoch, revision, window, cx) { return; }
+        let Some(card) = self.dashboard_ui.volume.brightness().slots.get(id) else { return; };
+        if !card.inventory.as_ref().is_some_and(|live| Arc::ptr_eq(live, inventory)) { return; }
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(native) = self.native_window else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let authority = Arc::new(AtomicBool::new(true));
+        let source = self.dashboard_source.clone();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let command_epoch = self.search_command_epoch_signal.clone();
+        let expected_epoch = command_epoch.load(Ordering::Acquire);
+        let slot = id.clone();
+        let lease = card.lease.clone();
+        let current = authority.clone();
+        let native_guard = Arc::new(move || current.load(Ordering::Acquire) && lease.load(Ordering::Acquire)
+            && !admission.is_fenced() && command_epoch.load(Ordering::Acquire) == expected_epoch
+            && crate::gpui_frontend::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+            && source.claim(|snapshot| super::volume::audio_slot(snapshot, generation, &slot, true)));
+        let receipt = crate::gpui_frontend::brightness::DashboardBatchReceipt {
+            slot: id.clone(), generation, epoch, revision, lease: card.lease.clone(),
+            authority: authority.clone(), inventory: inventory.clone(), percent, native_guard,
+        };
+        if !self.dashboard_brightness_batch_current(&receipt, window, cx) { return; }
+        let blur = authority.clone();
+        let inactive = authority;
+        let guard = Subscription::join(
+            cx.on_blur(&focus, window, move |root, _, _| {
+                blur.store(false, Ordering::Release); root.brightness.revoke_batch();
+            }),
+            cx.observe_window_activation(window, move |root, window, _| {
+                if !window.is_window_active() { inactive.store(false, Ordering::Release); root.brightness.revoke_batch(); }
+            }),
+        );
+        if let Err(error) = self.brightness.start_batch(receipt, guard, permit) {
+            tracing::warn!(%error, "Dashboard brightness change rejected");
+        }
+        cx.notify();
+    }
     pub(in crate::gpui_frontend) fn retire_dashboard_brightness(&mut self) {
         self.dashboard_ui.volume.clear_brightness();
         self.brightness.set_dashboard_active(false);

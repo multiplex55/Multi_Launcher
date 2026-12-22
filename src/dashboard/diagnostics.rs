@@ -47,6 +47,11 @@ impl Default for DashboardDiagnostics {
 }
 
 impl DashboardDiagnostics {
+    /// Drop measurements belonging to removed Dashboard slots.
+    pub fn retain_widgets(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.widget_states.retain(|key, _| keep(key));
+    }
+
     pub fn new() -> Self {
         Self::new_with_config(DIAGNOSTICS_REFRESH_INTERVAL, REFRESH_WARNING_THRESHOLD)
     }

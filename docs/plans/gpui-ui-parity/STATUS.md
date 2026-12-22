@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## All-monitor Brightness and Dashboard Diagnostics
+
+G23 System Controls Brightness uses the shared all-target helper with cancellation, partial and unknown outcomes, and readback. Stale Manual state requires refresh. Diagnostics uses retained cache counts and measured GPUI card construction. FPS and presentation frame timing remain unavailable.
+
+Focused verification passed 681/681 after compile corrections. Hardware effects used fakes only. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)
+
 ## System membership and shared Dashboard Brightness
 
 P0.14 System Enabled controls direct System Search and retires its pending effect authority. Other system action owners remain independent.

@@ -24,6 +24,7 @@ mod context_links;
 mod notes_tags;
 mod notes_recent;
 mod notes_graph;
+mod diagnostics;
 mod process_list;
 pub(super) use process_list::Origin as DashboardProcessOrigin;
 mod window_list;
@@ -105,6 +106,7 @@ pub(super) enum SlotIdentity {
 
 #[derive(Clone, Debug)]
 pub(super) enum Widget {
+    Diagnostics,
     Calendar(calendar::Config),
     Timers(ActiveTimersConfig),
     Stopwatch(multi_launcher::dashboard::widgets::StopwatchConfig),
@@ -175,6 +177,7 @@ pub(super) struct Snapshot {
 
 #[derive(Default)]
 pub(super) struct UiState {
+    diagnostics: diagnostics::State,
     slots: HashMap<SlotIdentity, ScrollHandle>,
     clipboard_scrollbar_dragging: HashMap<SlotIdentity, Rc<Cell<bool>>>,
     clipboard_history_scroll: HashMap<SlotIdentity, ScrollHandle>,
@@ -420,6 +423,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
         .iter()
         .filter_map(|slot| {
             let widget = match slot.widget.as_str() {
+                "diagnostics" => Widget::Diagnostics,
                 "calendar" => Widget::Calendar(calendar::Config::new(&slot.settings)),
                 "timers" => Widget::Timers(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -1268,6 +1272,9 @@ impl RootWindow {
             ).unwrap_or(ordinary))
             .min(self.dashboard_ui.gesture_health.heartbeat(eligible, now))
             .min(self.dashboard_ui.volume.heartbeat(eligible, now));
+        let heartbeat = if eligible && self.dashboard_source.snapshot().is_some_and(|snapshot| diagnostics::configured(&snapshot.slots)) {
+            heartbeat.min(multi_launcher::dashboard::DIAGNOSTICS_REFRESH_INTERVAL)
+        } else { heartbeat };
         if eligible && self.dashboard_ui.notes_graph.needs_tick() {
             heartbeat.min(Duration::from_millis(16))
         } else { heartbeat }
@@ -1307,6 +1314,7 @@ impl RootWindow {
                             root.drive_dashboard_volume(&snapshot, visible, cx);
                             root.drive_dashboard_processes(false, cx);
                             root.drive_dashboard_windows(false, cx);
+                            root.sample_dashboard_diagnostics(&snapshot, visible);
                             if visible { root.dashboard_ui.notes_graph.step(); }
                         }
                         let keep = root.root_visibility.visible.load(Ordering::Acquire)
@@ -1316,7 +1324,7 @@ impl RootWindow {
                                     && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
                                     || ((!root.dashboard_source.reduce_work_when_unfocused
                                         || root.root_visibility.active.load(Ordering::Acquire))
-                                        && (root.dashboard_ui.notes_graph.needs_tick() || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
+                                        && (diagnostics::configured(&snapshot.slots) || root.dashboard_ui.notes_graph.needs_tick() || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
                                              || browser_tabs::needs_tick(&snapshot, root.browser_tabs_membership_enabled()) || stopwatch::needs_tick(&snapshot)
                                              || command_history::enabled(&snapshot)
                                              || calendar::enabled(&snapshot)
@@ -1358,6 +1366,7 @@ impl RootWindow {
         self.prune_todo_filter_popup(window, cx);
         let body_owned = self.dashboard_body_owned(cx);
         if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
+            self.dashboard_ui.diagnostics.clear();
             self.dashboard_ui.processes.revoke();
             self.dashboard_ui.windows.revoke();
             if self.root_visibility.visible.load(Ordering::Acquire) {
@@ -1458,6 +1467,8 @@ impl RootWindow {
         let generation = snapshot.generation;
         let system_visible = self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active());
+        self.sample_dashboard_diagnostics(&snapshot, system_visible);
+        if system_visible && diagnostics::configured(&snapshot.slots) { self.dashboard_tick(cx); }
         self.drive_dashboard_system(&snapshot, system_visible);
         self.drive_dashboard_volume(&snapshot, system_visible, cx);
         self.refresh_dashboard_calendar(&snapshot, cx);
@@ -1492,7 +1503,10 @@ impl RootWindow {
             .overflow_hidden();
         let mut entries: Vec<_> = snapshot.slots.iter().enumerate().collect();
         entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
+        let measure_diagnostics = system_visible && diagnostics::configured(&snapshot.slots);
         for (slot_index, slot) in entries {
+            // Measure GPUI card construction only while Diagnostics is visible.
+            let diagnostic_start = measure_diagnostics.then(std::time::Instant::now);
             let card_width = width * slot.col_span as f32 / columns;
             let framed_card_padding_x = 6.0;
             let framed_card = matches!(
@@ -1548,6 +1562,9 @@ impl RootWindow {
                 )
             });
             match &slot.widget {
+                Widget::Diagnostics => {
+                    card = card.child(self.dashboard_ui.diagnostics.tile());
+                }
                 Widget::Calendar(config) => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
@@ -2008,6 +2025,9 @@ impl RootWindow {
                     }
                     card = card.child(tools);
                 }
+            }
+            if let Some(start) = diagnostic_start {
+                self.dashboard_ui.diagnostics.record(&slot.identity, start, std::time::Instant::now());
             }
             grid = grid.child(card);
         }

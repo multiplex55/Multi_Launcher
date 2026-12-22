@@ -35,13 +35,21 @@ struct Card {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum SliderBasis { Master(MasterSnapshot), Session(SessionSnapshot) }
+enum SliderBasis {
+    Master(MasterSnapshot),
+    Session(SessionSnapshot),
+    Brightness(Arc<multi_launcher::brightness_service::MonitorInventory>),
+}
 impl SliderBasis {
-    fn value(&self) -> u8 { match self { Self::Master(value) => value.percent(), Self::Session(value) => value.value } }
+    fn value(&self) -> u8 { match self {
+        Self::Master(value) => value.percent(), Self::Session(value) => value.value,
+        Self::Brightness(inventory) => inventory.entries.first().and_then(|entry| entry.percent).unwrap_or(0),
+    } }
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Master(a), Self::Master(b)) => a.same_endpoint(b),
             (Self::Session(a), Self::Session(b)) => a.same_session(b),
+            (Self::Brightness(a), Self::Brightness(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -180,6 +188,7 @@ pub(super) fn audio_slot(snapshot: &Snapshot, generation: u64, id: &SlotIdentity
 
 impl RootWindow {
     pub(in crate::gpui_frontend) fn revoke_dashboard_audio_effects(&mut self) {
+        self.brightness.revoke_batch();
         self.dashboard_ui.volume.revoke_effects();
     }
     fn dashboard_volume_enabled(&self) -> bool {
@@ -206,6 +215,7 @@ impl RootWindow {
 
     pub(super) fn drive_dashboard_volume(&mut self, snapshot: &Snapshot, visible: bool, cx: &mut Context<Self>) {
         if self.dashboard_ui.volume.generation != Some(snapshot.generation) {
+            self.brightness.revoke_batch();
             self.dashboard_ui.volume.clear();
             self.dashboard_ui.volume.generation = Some(snapshot.generation);
         }
@@ -291,9 +301,11 @@ impl RootWindow {
     }
 
     fn prepare_volume_sliders(&mut self, id: &SlotIdentity, stamp: (u64, u64, u64), window: &mut Window, cx: &mut Context<Self>) {
+        let brightness = self.dashboard_ui.volume.brightness().basis(id);
         let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
         let mut bases: Vec<_> = card.master.iter().cloned().map(SliderBasis::Master).collect();
         if let Ok(scan) = &card.processes { bases.extend(scan.rows.iter().cloned().map(SliderBasis::Session)); }
+        if card.controls { bases.extend(brightness.map(SliderBasis::Brightness)); }
         card.sliders.retain(|slider| slider.stamp == stamp && bases.iter().any(|basis| basis.same_target(&slider.basis)
             && (slider.draft.0.is_none() || slider.basis == *basis)));
         for basis in bases {
@@ -347,6 +359,11 @@ impl RootWindow {
             self.cancel_volume_draft(id, state, cx);
             return;
         }
+        let stale_brightness = self.dashboard_ui.volume.slots.get(id)
+            .and_then(|card| card.sliders.iter().find(|slider| slider.stamp == stamp && slider.state == *state))
+            .is_some_and(|slider| matches!(&slider.basis, SliderBasis::Brightness(inventory)
+                if !self.brightness.inventory_is_authoritative(inventory) || !self.brightness.dashboard_idle()));
+        if stale_brightness { self.cancel_volume_draft(id, state, cx); return; }
         let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
         if card.busy || !card.lease.load(Ordering::Acquire) { self.cancel_volume_draft(id, state, cx); return; }
         let Some(slider) = card.sliders.iter_mut().find(|slider| slider.stamp == stamp && slider.state == *state) else { return; };
@@ -359,6 +376,7 @@ impl RootWindow {
                 match basis {
                     SliderBasis::Master(basis) => self.set_dashboard_volume(id, generation, epoch, revision, &basis, percent, true, window, cx),
                     SliderBasis::Session(basis) => self.set_dashboard_session(id, generation, epoch, revision, &basis, SessionAction::Level(percent), None, window, cx),
+                    SliderBasis::Brightness(basis) => self.set_dashboard_brightness(id, generation, epoch, revision, &basis, percent, window, cx),
                 }
                 self.dashboard_tick(cx);
                 cx.notify();
@@ -461,6 +479,15 @@ impl RootWindow {
         let enabled = !card.busy && card.lease.load(Ordering::Acquire);
         let brightness = self.dashboard_ui.volume.brightness().display(&id);
         tile = tile.child(Label::new(format!("Brightness · {brightness}")));
+        if let Some(basis) = self.dashboard_ui.volume.brightness().basis(&id) {
+            let authoritative = self.brightness.inventory_is_authoritative(&basis);
+            if let Some(slider) = card.sliders.iter().find(|slider| matches!(&slider.basis, SliderBasis::Brightness(live) if Arc::ptr_eq(live, &basis))) {
+                tile = tile.child(render_slider(slider, enabled && authoritative && self.brightness.dashboard_idle(), "All monitor brightness", cx))
+                    .child(Label::new(format!("{}%", slider.draft.0.unwrap_or_else(|| slider.basis.value()))));
+            }
+            if !authoritative { tile = tile.child(Label::new("Refresh required to change brightness.")); }
+        }
+        if let Some(notice) = self.brightness.batch_notice() { tile = tile.child(Label::new(notice.to_owned())); }
         if let Some(data) = &card.controls_data {
             tile = tile
                 .child(Label::new(format!("Power plan · {}", system_controls::plan_label(&data.plans))));
@@ -497,7 +524,7 @@ impl RootWindow {
                 })));
             if desired.is_none() { tile = tile.child(Label::new("Mute status unavailable.")); }
         }
-        tile.child(Label::new("Brightness changes are unavailable here.")).into_any_element()
+        tile.into_any_element()
     }
 
     fn set_dashboard_power_plan(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64,

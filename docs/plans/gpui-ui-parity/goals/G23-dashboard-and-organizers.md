@@ -233,3 +233,7 @@ System Controls adds checked power plan selection with GUID, active-plan validat
 ## Shared Dashboard Brightness read-only
 
 Dashboard Brightness uses the shared inventory and pane queue with cancellation for read-only display. All-target Brightness Set remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)
+
+## All-monitor Brightness and Diagnostics
+
+System Controls Brightness uses the shared all-target helper with cancellation, partial and unknown outcomes, and readback. Stale Manual state requires refresh. Diagnostics uses retained counts and measured GPUI card construction. FPS and presentation frame timing remain unavailable. Focused verification passed with fake hardware effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)

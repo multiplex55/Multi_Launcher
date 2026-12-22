@@ -887,7 +887,16 @@ impl ServiceTiming {
 
 enum ServiceRequest {
     Refresh,
-    Set { target: MonitorTarget, percent: u8 },
+    Set { target: MonitorTarget, percent: u8, guard: Option<Arc<dyn Fn() -> bool + Send + Sync>> },
+}
+
+fn one_shot_set_guard(current: Arc<dyn Fn() -> bool + Send + Sync>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let claimed = AtomicBool::new(false);
+    Arc::new(move || !claimed.swap(true, Ordering::AcqRel) && current())
+}
+
+fn may_dispatch_set(guard: Option<&Arc<dyn Fn() -> bool + Send + Sync>>, cancellation: &BrightnessCancellation) -> bool {
+    !cancellation.is_cancelled() && guard.is_none_or(|current| current())
 }
 
 struct QueuedRequest {
@@ -992,7 +1001,14 @@ impl BrightnessService {
         self.enqueue(ServiceRequest::Set {
             target: target.clone(),
             percent,
+            guard: None,
         })
+    }
+
+    pub fn set_guarded(&self, target: &MonitorTarget, percent: u8, current: Arc<dyn Fn() -> bool + Send + Sync>)
+        -> Result<BrightnessRequestTicket, BrightnessFailure> {
+        let guard = one_shot_set_guard(current);
+        self.enqueue(ServiceRequest::Set { target: target.clone(), percent, guard: Some(guard) })
     }
 
     fn enqueue(
@@ -1311,7 +1327,7 @@ fn service_worker(
                     }
                 }
             }
-            ServiceRequest::Set { target, percent } => {
+            ServiceRequest::Set { target, percent, guard } => {
                 let Some(inventory) = last_inventory.as_ref() else {
                     publish_completion(
                         &mailbox,
@@ -1345,6 +1361,14 @@ fn service_worker(
                     )
                     .with_set_disposition(BrightnessSetDisposition::NotAttempted)))
                 } else if let Some(session) = helper.as_mut() {
+                    // Admit once after service inventory validation, directly
+                    // before handing the effect to the native helper.
+                    if !may_dispatch_set(guard.as_ref(), &cancellation) {
+                        publish_completion(&mailbox, queued.reply, &cancellation, BrightnessCompletion::Set(Err(
+                            BrightnessFailure::new(BrightnessFailureKind::Cancelled)
+                                .with_set_disposition(BrightnessSetDisposition::NotAttempted))));
+                        continue;
+                    }
                     let operation_deadline = Instant::now() + timing.operation;
                     let result = session.set(
                         queued.id,
@@ -1743,6 +1767,24 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Condvar, MutexGuard};
+
+    #[::core::prelude::v1::test]
+    fn guarded_dispatch_rechecks_native_authority_once_and_honors_cancellation() {
+        let current = Arc::new(AtomicBool::new(true));
+        let native = current.clone();
+        let guard = one_shot_set_guard(Arc::new(move || native.load(Ordering::Acquire)));
+        let cancellation = BrightnessCancellation::new();
+        current.store(false, Ordering::Release);
+        assert!(!may_dispatch_set(Some(&guard), &cancellation));
+        current.store(true, Ordering::Release);
+        assert!(!may_dispatch_set(Some(&guard), &cancellation));
+        let guard = one_shot_set_guard(Arc::new(|| true));
+        cancellation.cancel();
+        assert!(!may_dispatch_set(Some(&guard), &cancellation));
+        let fresh = BrightnessCancellation::new();
+        assert!(may_dispatch_set(Some(&guard), &fresh));
+        assert!(!may_dispatch_set(Some(&guard), &fresh));
+    }
 
     #[derive(Clone)]
     struct FakeGroupSpec {
