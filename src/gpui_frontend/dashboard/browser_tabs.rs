@@ -56,6 +56,7 @@ impl Cache {
 #[derive(Default)]
 pub(super) struct UiState {
     slots: HashMap<SlotIdentity, Cache>,
+    in_flight: Vec<Arc<AtomicBool>>,
 }
 
 impl UiState {
@@ -69,10 +70,27 @@ impl UiState {
         self.slots.retain(|id, _| snapshot.slots.iter().any(|slot|
             &slot.identity == id && matches!(slot.widget, Widget::BrowserTabs(_))));
     }
+
+    fn mutation_busy(&self) -> bool {
+        self.in_flight.iter().any(|busy| busy.load(Ordering::Acquire))
+            || self.slots.values().any(|cache| cache.busy.load(Ordering::Acquire))
+    }
+
+    fn track_busy(&mut self, busy: &Arc<AtomicBool>) {
+        self.in_flight.retain(|entry| entry.load(Ordering::Acquire));
+        if !self.in_flight.iter().any(|entry| Arc::ptr_eq(entry, busy)) {
+            self.in_flight.push(busy.clone());
+        }
+    }
+
+    fn retire_membership(&mut self) {
+        self.slots.clear();
+        self.in_flight.retain(|busy| busy.load(Ordering::Acquire));
+    }
 }
 
-pub(super) fn needs_tick(snapshot: &Snapshot) -> bool {
-    snapshot.slots.iter().any(|slot| matches!(slot.widget, Widget::BrowserTabs(_)))
+pub(super) fn needs_tick(snapshot: &Snapshot, enabled: bool) -> bool {
+    enabled && snapshot.slots.iter().any(|slot| matches!(slot.widget, Widget::BrowserTabs(_)))
 }
 
 fn due(config: &BrowserTabsConfig, elapsed: Duration, pending: bool) -> bool {
@@ -89,7 +107,7 @@ fn due(config: &BrowserTabsConfig, elapsed: Duration, pending: bool) -> bool {
 
 pub(super) fn render(
     state: &mut UiState, slot: &Slot, generation: u64, epoch: u64, revision: u64,
-    slot_index: usize, config: &BrowserTabsConfig, settings: Option<&serde_json::Value>, enabled: bool,
+    slot_index: usize, config: &BrowserTabsConfig, settings: Option<&serde_json::Value>, enabled: bool, visible: bool,
     cx: &Context<RootWindow>,
 ) -> AnyElement {
     let id = slot.identity.clone();
@@ -97,6 +115,7 @@ pub(super) fn render(
         state.slots.remove(&id);
         return Label::new("Browser Tabs search is disabled.").into_any_element();
     }
+    if !visible { return Empty.into_any_element(); }
     let settings = settings.cloned();
     let replace = state.slots.get(&id).is_none_or(|cache| cache.generation != generation || cache.settings != settings);
     if replace {
@@ -111,7 +130,7 @@ pub(super) fn render(
         });
     }
     let cache = state.slots.get_mut(&id).expect("mounted Browser Tabs slot");
-    if due(config, cache.refreshed.elapsed(), cache.pending) {
+    if !cache.busy.load(Ordering::Acquire) && due(config, cache.refreshed.elapsed(), cache.pending) {
         cache.plugin.rebuild_tabs();
         cache.refreshed = Instant::now();
         cache.pending = false;
@@ -120,7 +139,8 @@ pub(super) fn render(
     let refresh_id = id.clone();
     let refresh = Button::new(SharedString::from(format!("browser-tabs-refresh-{slot_index}")))
         .label("Refresh").small().on_click(cx.listener(move |root, _, window, cx| {
-            if !window.has_active_dialog(cx) && root.dashboard_action_current(generation, &refresh_id, epoch, revision, window, cx) {
+            if !window.has_active_dialog(cx) && !window.has_active_prompt() && root.browser_tabs_membership_enabled()
+                && root.dashboard_action_current(generation, &refresh_id, epoch, revision, window, cx) {
                 if let Some(cache) = root.dashboard_ui.browser_tabs.slots.get_mut(&refresh_id) { cache.pending = true; }
                 cx.notify();
             }
@@ -145,6 +165,13 @@ pub(super) fn render(
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn dashboard_browser_tabs_busy(&self) -> bool {
+        self.dashboard_ui.browser_tabs.mutation_busy()
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_browser_tabs_membership(&mut self) {
+        self.dashboard_ui.browser_tabs.retire_membership();
+    }
     fn start_dashboard_browser_tab(
         &mut self, slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
         action: Action, receipt: BrowserTabReceipt, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>,
@@ -174,6 +201,7 @@ impl RootWindow {
         let lease = cache.lease.clone();
         let completed_lease = lease.clone();
         let completed_slot = slot.clone();
+        self.dashboard_ui.browser_tabs.track_busy(&busy);
         let admission = self.restart_admission.clone();
         let visibility = self.root_visibility.clone();
         let command_epoch = self.search_command_epoch_signal.clone();
@@ -219,6 +247,7 @@ impl RootWindow {
                 if let Some(cache) = root.dashboard_ui.browser_tabs.slots.get_mut(&completed_slot) {
                     cache.finish_action(&completed_lease);
                 }
+                root.dashboard_ui.browser_tabs.in_flight.retain(|busy| busy.load(Ordering::Acquire));
                 cx.notify();
             });
         }).detach();
@@ -268,6 +297,46 @@ mod tests {
         assert!(state.slots[&slot].lease.load(Ordering::Acquire));
         assert_eq!(state.slots[&slot].generation, 7);
         assert!(state.slots[&slot].busy.load(Ordering::Acquire));
+    }
+
+    #[::core::prelude::v1::test]
+    fn browser_tabs_membership_retires_cache_lease_and_keeps_busy_handoff_until_drained() {
+        let mut state = UiState::default();
+        let slot = SlotIdentity::Position { widget: "browser_tabs".into(), row: 0, col: 0, occurrence: 0 };
+        let cache = || Cache { generation: 7, settings: None, plugin: BrowserTabsPlugin::for_gpui(Arc::new(|| {})),
+            refreshed: Instant::now(), pending: false, lease: Arc::new(AtomicBool::new(true)),
+            busy: Arc::new(AtomicBool::new(false)), focus: HashMap::new(), pending_action: None };
+        state.slots.insert(slot.clone(), cache());
+        assert!(state.slots.get_mut(&slot).unwrap().admit_action());
+        let busy = state.slots[&slot].busy.clone();
+        let issued = state.slots[&slot].lease.clone();
+        state.track_busy(&busy);
+        assert!(state.mutation_busy());
+        state.slots.remove(&slot); // Layout can independently retire a cache while its worker drains.
+        assert!(!issued.load(Ordering::Acquire));
+        assert!(state.mutation_busy());
+        busy.store(false, Ordering::Release);
+        assert!(!state.mutation_busy());
+        state.slots.insert(slot.clone(), cache());
+        let current = state.slots[&slot].lease.clone();
+        state.retire_membership();
+        assert!(state.slots.is_empty() && state.in_flight.is_empty());
+        assert!(!current.load(Ordering::Acquire));
+        state.slots.insert(slot.clone(), cache());
+        assert!(state.slots[&slot].lease.load(Ordering::Acquire));
+        assert!(!state.slots[&slot].owns_action(&issued) && !state.slots[&slot].owns_action(&current));
+    }
+
+    #[::core::prelude::v1::test]
+    fn disabled_browser_tabs_card_never_requests_a_tick() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"id":"tabs","widget":"browser_tabs","row":0,"col":0}]}"#).unwrap();
+        let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let slots = project(&layout);
+        let snapshot = Snapshot { generation: 1, layout, slots, pinned_favorites: None, pinned_favorites_stamp: None };
+        assert!(needs_tick(&snapshot, true));
+        assert!(!needs_tick(&snapshot, false));
     }
 
     #[::core::prelude::v1::test]

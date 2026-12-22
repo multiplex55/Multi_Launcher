@@ -13072,7 +13072,7 @@ impl RootWindow {
         self.project_network(&query, cx);
         self.project_layout_preview(&query, cx);
         self.external_launch.retire_timer_before_effect();
-        if self.search_catalog.providers.browser_tabs.needs_resume(&query) {
+        if self.browser_tabs_resume_needed(&query) {
             self.admit_browser_query(&query, cx);
         }
         {
@@ -27483,7 +27483,7 @@ pub(crate) fn run_foundation_window(
                                 root.refresh_dashboard_notes_tags(false, cx);
                                 let query = root.query.read(cx).value().to_string();
                                 root.invalidate_active_desktop_projection(&query);
-                                if root.search_catalog.providers.browser_tabs.needs_resume(&query)
+                                if root.browser_tabs_resume_needed(&query)
                                     || root.resume_sysinfo(&query)
                                     || root.resume_processes(&query)
                                     || root.project_virtual_desktop(&query)

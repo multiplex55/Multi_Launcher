@@ -181,3 +181,7 @@ Gesture Cheat Sheet and Recent use stock ordering, configured count, filtering, 
 ## Gesture Cheat Sheet checkbox checkpoint
 
 Gesture Cheat Sheet checkbox uses the existing shared checked Gesture Editor mutation owner. Exact rendered old gesture and unique identity, current source and layout, host and focus check a one-shot Enabled edit. Checked owner readback settles the mutation and refreshes the current source. Stale or ambiguous gestures remain ineligible. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
+
+## Browser Tabs membership and distinct Notes Recent checkpoint
+
+Browser Tabs Dashboard caches and leases retire with checked membership while busy handoffs are protected. Disabled and hidden cards avoid discovery construction and polling. The distinct Notes Recent card uses stock count and independent display flags over the shared watched note owner, with exact unique note and row receipts and stock HistoryPolicy::Skip when opening the panel. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)

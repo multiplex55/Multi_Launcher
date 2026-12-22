@@ -68,3 +68,7 @@ Every owned editor, graph, asset, export, print, and settings surface has behavi
 ## Independent Note Graph checkpoint
 
 Note Graph is an independent attached floating workspace. Same normalized requests reveal retained state, while changed explicit requests update the graph source. Fresh mounts guard actions after reopen. Graph state, camera, pins, filters and drafts remain owned by the retained view. Canvas capture retires on hide or close, and authenticated Escape cancels a drag or closes the graph. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)
+
+## Distinct Notes Recent card checkpoint
+
+Notes Recent uses the shared watched note projection with stock count, snippet and tag flags. Exact slot and unique note receipts authorize checked panel opening with stock HistoryPolicy::Skip. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)

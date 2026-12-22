@@ -37,3 +37,7 @@ Calculator Enabled uses the exact retained provider and checked membership write
 ## Window Search Enabled membership checkpoint
 
 Checked Windows provider membership uses the existing implicit-all review and CAS writer. Pending and disabled membership fence Window Search, action-sheet and radial Window Search receipts. Admission and settlement retire Search and Quick Tools authority and Search-only deferred wake, retaining shared discovery and Virtual Desktop deferred wake. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
+
+## Browser Tabs Enabled membership checkpoint
+
+Browser Tabs Enabled uses the exact retained provider and checked membership writer. Pending exclusion retires Search session and review and independent Dashboard cache and action authority. Busy handoffs and dirty or busy Browser settings block conflicting membership edits. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)

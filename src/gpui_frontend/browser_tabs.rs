@@ -197,6 +197,11 @@ impl Owner {
         })
     }
 
+    fn take_enabled_wake(&self, wake: &Arc<HashWakeSignal>, membership: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+        enabled(membership, caps) && self.take_wake(wake)
+    }
+
     pub(super) fn rows(
         &self,
         query: &str,
@@ -484,6 +489,21 @@ impl Delivery {
 }
 
 impl RootWindow {
+    pub(super) fn browser_tabs_membership_enabled(&self) -> bool {
+        let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn browser_tabs_resume_needed(&self, query: &str) -> bool {
+        self.search_catalog.providers.browser_tabs.needs_resume(query)
+            && self.browser_tabs_membership_enabled() && self.browser_host_visible()
+    }
+
+    pub(super) fn retire_browser_tabs_membership(&mut self) {
+        self.search_catalog.providers.browser_tabs.retire();
+        self.retire_dashboard_browser_tabs_membership();
+    }
+
     fn browser_host_visible(&self) -> bool {
         !self.restart_admission.is_fenced()
             && json_utility::native_host_current(
@@ -521,12 +541,10 @@ impl RootWindow {
             while signal.wait().await {
                 if root
                     .update(cx, |root, cx| {
+                        let effective = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
                         if !root.browser_host_visible()
-                            || !root
-                                .search_catalog
-                                .providers
-                                .browser_tabs
-                                .take_wake(&signal)
+                            || !root.search_catalog.providers.browser_tabs.take_enabled_wake(&signal,
+                                effective.as_deref(), root.enabled_capabilities.as_ref())
                         {
                             return;
                         }
@@ -713,10 +731,10 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::external_launch::EffectGate;
-    use super::{CacheEffect, ForegroundIdentity, ID, Owner, claim_handoff};
+    use super::{CacheEffect, ForegroundIdentity, ID, Owner, claim_handoff, enabled, plugin_editor};
     use multi_launcher::plugin::Plugin as _;
     use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::Ordering};
 
     #[test]
     fn foreground_handoff_requires_current_authority_and_exact_identity_once() {
@@ -851,5 +869,34 @@ mod tests {
             owner.apply_control(&next, "tab clear", action, None, None),
             Some(CacheEffect::Cleared)
         );
+    }
+
+    #[test]
+    fn browser_tabs_membership_retirement_revokes_search_signal_review_and_reenable_uses_new_session() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let mut owner = Owner::default();
+        let canonical = HashSet::from([ID.to_owned(), "windows".to_owned(), "custom".to_owned()]);
+        let pending = plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::BrowserTabs)).unwrap();
+        assert!(!enabled(Some(pending.as_ref()), None));
+        assert!(pending.contains("windows") && pending.contains("custom"));
+        let first = owner.admit("tab clear", Some(&canonical), None).unwrap();
+        let action = owner.rows("tab clear", Some(&canonical), None).remove(0).1;
+        let alive = owner.session.as_ref().unwrap().alive.clone();
+        let review = owner.review_epoch;
+        assert!(alive.load(Ordering::Acquire));
+        assert!(!owner.take_enabled_wake(&first, Some(pending.as_ref()), None));
+        owner.retire();
+        assert!(!alive.load(Ordering::Acquire) && first.state.lock().unwrap().closed);
+        assert_ne!(owner.review_epoch, review);
+        assert!(owner.admit("tab clear", Some(pending.as_ref()), None).is_none());
+        assert!(owner.session.is_none() && owner.rows("tab clear", Some(pending.as_ref()), None).is_empty());
+        assert!(owner.apply_control(&first, "tab clear", &action, Some(pending.as_ref()), None).is_none());
+        owner.retire(); // Known cancellation or re-enable acknowledgement retires again.
+        let next = owner.admit("tab clear", Some(&canonical), None).unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(!owner.take_enabled_wake(&first, Some(&canonical), None));
+        assert!(owner.apply_control(&first, "tab clear", &action, Some(&canonical), None).is_none());
+        assert!(owner.current("tab clear", &action, Some(&canonical), None));
+        assert_eq!(owner.apply_control(&next, "tab clear", &action, Some(&canonical), None), Some(CacheEffect::Cleared));
     }
 }

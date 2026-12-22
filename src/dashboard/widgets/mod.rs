@@ -69,7 +69,7 @@ pub use gesture_health::GestureHealthWidget;
 pub use gesture_recent::{GestureRecentConfig, GestureRecentWidget};
 pub use layouts::LayoutsWidget;
 pub use notes_graph::NotesGraphWidget;
-pub use notes_recent::NotesRecentWidget;
+pub use notes_recent::{NotesRecentConfig, NotesRecentWidget};
 pub use notes_tags::{NotesTagsConfig, NotesTagsWidget, project_notes_tags};
 pub use now_playing::NowPlayingWidget;
 pub use pinned_commands::{PinnedCommandsConfig, PinnedCommandsWidget, PinnedLayout, pinned_settings_choices, resolve_pinned_action};

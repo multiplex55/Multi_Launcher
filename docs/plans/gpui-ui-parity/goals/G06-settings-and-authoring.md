@@ -103,3 +103,7 @@ P0.14 Calculator Enabled uses the exact retained provider identity, implicit-all
 ## Window Search Enabled membership checkpoint
 
 P0.14 Window Search uses the exact retained Windows provider, implicit-all review and checked membership CAS. Admission and settlement retire Search rows, requests, action-sheet and Quick Tools authority while retaining the shared Recorder and Virtual Desktop discovery catalog. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
+
+## Browser Tabs Enabled membership checkpoint
+
+P0.14 Browser Tabs uses exact provider identity, implicit-all review and checked membership CAS. Pending exclusion retires Search and Dashboard authority, while busy handoffs and dirty or busy Browser settings block conflicting membership edits. Re-enable admits fresh work when visible. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)
