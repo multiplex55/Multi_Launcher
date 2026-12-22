@@ -26,3 +26,7 @@ Child records cover [Comparison Rules](diff-comparison-rules.md), [Folder Rules]
 ## Verification
 
 Use the `diff_plugin` filter on `--test plugin_queries` for command routes. Select affected `--lib` cases such as `native_diff_text_child_inherits_and_keeps_retained_draft`, `host_close_keeps_dirty_owner_until_confirmation`, `rendered_rules_apply_requires_retained_child_pass`, `folder_operation_stale_preview_cannot_dispatch_after_root_change`, `m3c_file_folder_child_selection_compares_once_and_back_restores_file_state` and `binary_viewport_never_exceeds_workspace_or_depends_on_row_width` for the changed seam. `diff_sessions`, `diff_watch` and `diff_file_ops` are grouped modules under `--test domain`. Native evidence starts with `diff g08-left.txt g08-right.txt` from the fixture root. Binary, Folder, child forms, file mutations, watchers and native host behavior each need their own fixtures at G08.
+
+## Retained Folder Compare checkpoint
+
+Closed Folder Compare retains its workspace and Activity resolves the exact retained comparison receipt before attaching a new mount. Old mounts and replaced comparisons reject stale navigation. Focused verification passed with native reopening and window behavior still pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)

@@ -125,3 +125,7 @@ The dashboard uses shared gesture statistics and bounded visible refresh. Fixed 
 Checked session level and mute controls bind endpoint, session instance and process birth. Duplicate and expired identities reject writes. Unavailable sessions are isolated, and writes use single-use admission and readback. Mute-active, sliders and native acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-temporary-files-and-dashboard-session-volume)
 
 Volume sliders use per-slot exact endpoint or session identity, local drafts and one-shot checked release with readback. Keyboard adjustments use the same path. Cancellation retires the slider entity and disabled thumbs reject input independently. Native pointer, keyboard and accessibility acceptance remain pending. [Verification](../VALIDATION_LOG.md#saved-gesture-associations-and-volume-sliders)
+
+## Retained Folder Compare navigation and local Inbox clear
+
+Activity can reopen an exact retained Folder comparison after its view closes. Notification Inbox adds explicit local clear by selected source, selected Windows app or all records. Typed session-bound commands, unique confirmation generations and persisted worker outcomes protect local changes. Source review cleared corrections. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)

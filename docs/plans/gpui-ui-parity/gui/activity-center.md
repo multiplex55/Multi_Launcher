@@ -16,3 +16,5 @@ The app-owned shared center receives Hash progress, cancellation and terminal fa
 All-owner projection supports checked copy, cancellation and deferred navigation to supported owners. Other owner navigation remains pending. [Verification](../VALIDATION_LOG.md#chart-axis-reset-and-activity-projection)
 
 Activity adds checked navigation to retained or mounted owners. Historical closed Folder Compare reopening remains pending. [Verification](../VALIDATION_LOG.md#search-recovery-and-activity-navigation)
+
+Activity now checks the exact retained Folder comparison receipt and can reopen the closed view on a fresh mount. Replacement and stale receipts reject navigation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)

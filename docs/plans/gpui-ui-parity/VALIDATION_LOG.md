@@ -6257,3 +6257,11 @@ Run 1886dcbe-93ad-4569-961b-fcd1bb8d395a passed 677/677, 11340 skipped. Build 2m
 File Search offers one-time Locate or Dismiss for exact Ripgrep to Native fallback. Owned picker checks native, mount and diagnostic, resolves selected path and uses fresh disk scoped CAS/ack preserving siblings. Future searches adopt configuration without interrupting current work. Tests use fake and temporary data.
 
 Activity navigates retained mounted Folder Compare, existing Screenshot editor with exact mount focus and no recapture, Hot Folder, Recorder Open, Live Pin, Indexing/OCR launcher focus, and exact Windows transfer job key selection and highlight. Expired deferred navigation restores Activity with guarded epoch, native and visibility. Historical closed Folder Compare reopen awaits retained session lifecycle. Native, visual and formal acceptance remain pending.
+
+## Retained Folder Compare and local Inbox clear
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diff_view) | test(diff_folder) | test(activity) | test(notification_inbox) | test(timer_session) | test(notifications)'`
+
+Run 0c3f08c5-2861-44a0-8482-fc31ddc8324b passed 137/137, 11885 skipped. Build 19m10s, tests 8.185s, exit 0. Log gpui-diff-activity-notifications-timer-verification.log. Branch feat/gpui-ui-parity, predecessor b35682267.
+
+Folder Compare retains its workspace after close and remounts the exact current session. Activity checks the retained comparison receipt before reopening. Inbox commands clear local records by selected source, selected Windows app or all records. Unique confirmation generations, current selected fact, session, mount and restart checks protect submission. The shared worker provides durable or memory-only outcomes. Tests use disposable local data. Independent source review cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

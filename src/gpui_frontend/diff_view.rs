@@ -27,6 +27,19 @@ mod folder;
 mod folder_rules;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
+
+pub(super) fn mutation_active() -> bool {
+    folder::mutation_active()
+}
+
+fn remounted_diff(old: MountIdentity, generation: u64) -> MountIdentity {
+    MountIdentity { generation, session_epoch: old.session_epoch }
+}
+
+fn retained_folder_receipt(mount: MountIdentity, workspace: &DiffWorkspace) -> Option<(u64, u64)> {
+    matches!(workspace.current_view.view, DomainView::FolderCompare(_))
+        .then_some((mount.session_epoch, workspace.current_view.id))
+}
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 440.0,
     height: 350.0,
@@ -288,6 +301,32 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn retained_folder_receipt_survives_remount_and_rejects_replacement() {
+        let mount = MountIdentity { generation: 2, session_epoch: 2 };
+        let mut workspace = super::DiffWorkspace::default();
+        let prepared = super::PreparedPaths::from_folder_rescan(Default::default());
+        let id = workspace.adopt_prepared_paths(prepared);
+        let before = workspace.current_view.view.clone();
+        let receipt = super::retained_folder_receipt(mount, &workspace).unwrap();
+        let remounted = super::remounted_diff(mount, 3);
+        assert_eq!(super::retained_folder_receipt(remounted, &workspace), Some((2, id)));
+        assert_eq!(workspace.current_view.view, before);
+        let replacement = workspace.adopt_prepared_paths(super::PreparedPaths::from_folder_rescan(Default::default()));
+        assert_ne!(replacement, id);
+        assert_ne!(super::retained_folder_receipt(remounted, &workspace), Some(receipt));
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_diff_remount_preserves_session_and_rejects_old_mount() {
+        let old = super::MountIdentity { generation: 4, session_epoch: 2 };
+        let new = super::remounted_diff(old, 5);
+        assert_eq!(new.session_epoch, old.session_epoch);
+        assert_ne!(new, old);
+        let replacement = super::MountIdentity { generation: 6, session_epoch: 6 };
+        assert_ne!(replacement.session_epoch, new.session_epoch);
+    }
+
     use super::{
         DiffOpener, MountIdentity, PathPickerRequest, line_ranges, load_paths,
         path_draft_with_picked_path, path_picker_request_is_current, provider_is_current,
@@ -812,6 +851,7 @@ mod tests {
 }
 
 pub(super) struct DiffView {
+    open: bool,
     pub(super) mount: MountIdentity,
     root: WeakEntity<RootWindow>,
     running: Rc<std::cell::Cell<bool>>,
@@ -838,9 +878,12 @@ pub(super) struct DiffView {
 }
 
 impl DiffView {
-    pub(super) fn activity_folder_receipt(&self) -> Option<(MountIdentity, u64)> {
-        matches!(self.workspace.current_view.view, DomainView::FolderCompare(_))
-            .then_some((self.mount, self.workspace.current_view.id))
+    pub(super) fn activity_folder_receipt(&self) -> Option<(u64, u64)> {
+        retained_folder_receipt(self.mount, &self.workspace)
+    }
+
+    pub(super) fn picker_pending(&self) -> bool {
+        self.path_picker.is_some()
     }
 
     fn new(
@@ -869,6 +912,7 @@ impl DiffView {
             })
         });
         Self {
+            open: true,
             mount,
             root,
             running,
@@ -1355,6 +1399,7 @@ impl DiffView {
     }
 
     fn poll_file_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.open { return; }
         let id = self.workspace.current_view.id;
         let Some(watched) = self.file_watches.get_mut(&id) else {
             return;
@@ -1878,6 +1923,42 @@ impl Drop for DiffView {
 }
 
 impl RootWindow {
+    pub(super) fn activity_folder_receipt(&self, cx: &App) -> Option<(u64, u64)> {
+        let view = self.diff_view.as_ref()?.read(cx);
+        if view.open && !self.floating_workspace.is_mounted(KEY, view.mount) {
+            return None;
+        }
+        view.activity_folder_receipt()
+    }
+
+    fn attach_retained_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let view = self.diff_view.clone()?;
+        let old = view.read(cx).mount;
+        if view.read(cx).open && self.floating_workspace.is_mounted(KEY, old) {
+            return Some(old);
+        }
+        self.diff_sequence = self.diff_sequence.wrapping_add(1).max(1);
+        let mount = remounted_diff(old, self.diff_sequence);
+        view.update(cx, |view, cx| {
+            view.mount = mount;
+            view.open = true;
+            cx.notify();
+        });
+        self.floating_workspace.mount(KEY, mount);
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        Some(mount)
+    }
+
+    pub(super) fn reveal_activity_folder(&mut self, receipt: (u64, u64), window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() || self.activity_folder_receipt(cx) != Some(receipt) {
+            return;
+        }
+        if let Some(mount) = self.attach_retained_diff(window, cx) {
+            self.raise_floating_workspace_window(KEY, mount, window, cx);
+            cx.notify();
+        }
+    }
+
     #[inline(never)]
     pub(super) fn open_diff_view(
         &mut self,
@@ -1893,8 +1974,9 @@ impl RootWindow {
         {
             return;
         }
-        let mount = if let Some(view) = &self.diff_view {
-            view.read(cx).mount
+        let mount = if self.diff_view.is_some() {
+            let Some(mount) = self.attach_retained_diff(window, cx) else { return; };
+            mount
         } else {
             self.diff_sequence = self.diff_sequence.wrapping_add(1).max(1);
             let mount = MountIdentity {
@@ -1923,7 +2005,15 @@ impl RootWindow {
         if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
             return;
         }
-        self.diff_view = None;
+        if folder::mutation_active() || self.diff_view.as_ref().is_some_and(|view| view.read(cx).picker_pending()) { return; }
+        if let Some(view) = &self.diff_view {
+            view.update(cx, |view, cx| {
+                view.open = false;
+                view.cancel_paths();
+                view.path_picker = None;
+                cx.notify();
+            });
+        }
         self.floating_workspace.retire(KEY);
         self.focus_focused_floating_window(window, cx);
         cx.notify();

@@ -7,7 +7,7 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::{
     notification_inbox::NotificationInboxPlugin,
     timer_session::{
-        InboxFactId, InboxPersistence, InboxReadOutcome, InboxReadRequest, InboxSnapshot,
+        InboxClearRequest, InboxClearTarget, InboxFactId, InboxPersistence, InboxReadOutcome, InboxReadRequest, InboxSnapshot,
         TimerSession,
     },
 };
@@ -30,6 +30,12 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 const STALE: &str = "The notification changed or is no longer available.";
 const MEMORY_ONLY: &str = "Inbox history is unavailable; this session is memory only.";
 const PAGE_SIZE: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClearConfirmation<T = InboxClearTarget> {
+    generation: u64,
+    target: T,
+}
 
 pub(super) fn current_provider(
     query: &str,
@@ -129,6 +135,9 @@ pub(super) struct InboxView {
     snapshot: Option<InboxSnapshot>,
     selected: Option<InboxFactId>,
     pending: Option<InboxReadRequest>,
+    clear: Option<ClearConfirmation>,
+    clear_generation: u64,
+    clear_pending: Option<InboxClearRequest>,
     notice: Option<String>,
     filter: ReadFilter,
     page: usize,
@@ -176,6 +185,9 @@ impl InboxView {
             session,
             selected: None,
             pending: None,
+            clear: None,
+            clear_generation: 0,
+            clear_pending: None,
             notice: None,
             filter: ReadFilter::All,
             page: 0,
@@ -203,6 +215,8 @@ impl InboxView {
         self.lifetime.retire();
         self.open = false;
         self.pending = None;
+        self.clear = None;
+        self.clear_pending = None;
         self.selected = None;
         self.snapshot = None;
         self.notice = None;
@@ -212,6 +226,10 @@ impl InboxView {
         let Some(snapshot) = self.session.try_inbox_snapshot() else {
             return;
         };
+        if let Some(outcome) = self.clear_pending.as_ref().and_then(|request| snapshot.clear_outcome(request)) {
+            self.clear_pending = None;
+            self.notice = notice(outcome).map(str::to_owned);
+        }
         if let Some(outcome) = self
             .pending
             .as_ref()
@@ -227,7 +245,54 @@ impl InboxView {
         {
             self.selected = None;
         }
+        if self.clear.as_ref().is_some_and(|confirmation|
+            !confirmation.target.matches_selection(self.selected.as_ref())
+                || !snapshot.clear_target_current(&confirmation.target))
+        {
+            self.clear = None;
+        }
         self.snapshot = Some(snapshot);
+    }
+
+    fn clear_action_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.current_action(mount, window, cx) || !self.owns_focus(window, cx)
+            || self.pending.is_some() || self.clear_pending.is_some() { return false; }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        !root.restart_admission.is_fenced()
+            && root.floating_workspace.focused_window() == Some(KEY)
+            && !plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending)
+                .is_some_and(|enabled| !enabled.contains("notification_inbox"))
+            && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notification_inbox")
+    }
+
+    fn begin_clear(&mut self, mount: MountIdentity, target: InboxClearTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clear_action_current(mount, window, cx) || self.clear.is_some()
+            || !target.matches_selection(self.selected.as_ref())
+            || self.session.try_inbox_snapshot().is_none_or(|snapshot| !snapshot.clear_target_current(&target))
+        { return; }
+        let Some(generation) = self.clear_generation.checked_add(1) else { return; };
+        self.clear_generation = generation;
+        self.clear = Some(ClearConfirmation { generation, target });
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn finish_clear(&mut self, mount: MountIdentity, confirmation: &ClearConfirmation, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clear_action_current(mount, window, cx) || self.clear.as_ref() != Some(confirmation) { return; }
+        let target = self.clear.take().unwrap().target;
+        if confirm && target.matches_selection(self.selected.as_ref()) {
+            let Some(root) = self.root.upgrade() else { return; };
+            let admission = &root.read(cx).restart_admission;
+            let Some(_permit) = admission.admit() else { return; };
+            if let Some(result) = admission.claim_if_unfenced(|| self.session.clear_inbox(&target)) {
+                match result {
+                    Ok(request) => { self.clear_pending = Some(request); self.notice = None; }
+                    Err(error) => self.notice = Some(error),
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn current_action(
@@ -272,7 +337,7 @@ impl InboxView {
         cx: &mut Context<Self>,
     ) {
         if !self.current_action(mount, window, cx)
-            || self.pending.is_some()
+            || self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some()
             || self.selected.as_ref() != Some(id)
             || !self.owns_focus(window, cx)
         {
@@ -550,6 +615,28 @@ impl Render for InboxView {
                     (page + 1 < pages).then_some(page + 1),
                 )),
         );
+        let all = snapshot.clear_all();
+        pane = pane.child(Button::new("inbox-clear-all").small().label("Clear all locally…")
+            .disabled(self.pending.is_some() || self.clear_pending.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.begin_clear(mount, all.clone(), window, cx);
+            })));
+        if let Some(confirmation) = self.clear.clone() {
+            let confirm = confirmation.clone();
+            pane = pane.child(
+                div().flex().flex_col()
+                    .child(Label::new(confirmation.target.prompt()).id("inbox-clear-prompt"))
+                    .child(Label::new("This does not dismiss or delete notifications from Windows or their source.").id("inbox-clear-warning"))
+                    .child(Button::new("inbox-clear-confirm").small().label("Confirm local clear")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear(mount, &confirm, true, window, cx);
+                        })))
+                    .child(Button::new("inbox-clear-cancel").small().label("Cancel")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear(mount, &confirmation, false, window, cx);
+                        }))),
+            );
+        }
         let mut previous = None;
         for (day, timestamp, row) in rows.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
             if previous.as_ref() != Some(&day) {
@@ -585,6 +672,9 @@ impl Render for InboxView {
                                 .is_some_and(|snapshot| snapshot.record(&id).is_some())
                             {
                                 view.selected = Some(id.clone());
+                                if view.clear.as_ref().is_some_and(|confirmation| !confirmation.target.matches_selection(view.selected.as_ref())) {
+                                    view.clear = None;
+                                }
                             } else {
                                 view.notice = Some(STALE.into());
                             }
@@ -595,6 +685,8 @@ impl Render for InboxView {
         }
         if let Some(row) = self.selected.as_ref().and_then(|id| snapshot.record(id)) {
             let id = row.id();
+            let source_clear = row.clear_source();
+            let app_clear = row.clear_app();
             let was_read = row.read();
             pane = pane
                 .child(
@@ -629,12 +721,24 @@ impl Render for InboxView {
                     Button::new("inbox-toggle-read")
                         .small()
                         .label(if was_read { "Mark unread" } else { "Mark read" })
-                        .disabled(self.pending.is_some())
+                        .disabled(self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.toggle(mount, &id, was_read, window, cx);
                         })),
                 ),
             );
+            pane = pane.child(Button::new("inbox-clear-source").small().label("Clear this source…")
+                .disabled(self.pending.is_some() || self.clear_pending.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.begin_clear(mount, source_clear.clone(), window, cx);
+                })));
+            if let Some(target) = app_clear {
+                pane = pane.child(Button::new("inbox-clear-app").small().label("Clear this app…")
+                    .disabled(self.pending.is_some() || self.clear_pending.is_some())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.begin_clear(mount, target.clone(), window, cx);
+                    })));
+            }
         }
         pane.into_any_element()
     }
@@ -880,6 +984,14 @@ mod tests {
     use super::{NotificationInboxPlugin, ReadFilter, current_provider, date, page_limits};
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
+
+    #[test]
+    fn inbox_clear_confirmation_rejects_old_callback_after_reopen() {
+        let old = super::ClearConfirmation { generation: 1, target: "same target" };
+        let reopened = super::ClearConfirmation { generation: 2, target: "same target" };
+        assert_ne!(Some(&old), Some(&reopened));
+        assert!(Some(&reopened) == Some(&reopened));
+    }
 
     #[test]
     fn inbox_provider_requires_current_alias_exact_action_and_membership() {

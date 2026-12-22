@@ -5166,11 +5166,13 @@ const SETTINGS_DIRTY_RESTART_STATUS: &str =
     "Save or Cancel the dirty Settings preference before restarting in egui.";
 const PREFERENCE_COMMIT_CLOSE_STATUS: &str =
     "A Settings preference is committing; Multi Launcher will close after it finishes.";
+const DIFF_CLOSE_WAIT: &str = "Wait for the Diff operation to finish before closing Multi Launcher.";
 const TOAST_LOG_OPEN_PENDING_STATUS: &str =
     "Wait for the Toast Log open request to finish before closing Multi Launcher.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootCloseBlocker {
+    Diff,
     RadialDesigner,
     HashClipboard(&'static str),
     HashFilePicker,
@@ -10385,6 +10387,9 @@ impl RootWindow {
         allow_multi_manager_save: bool,
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
+        if self.diff_blocks_root_close(cx) {
+            return Err("Wait for the Diff operation to finish before restarting.".into());
+        }
         stopwatch_search::active_restart_blocker()?;
         #[cfg(windows)]
         if !self.radial_runtime.idle() {
@@ -18631,6 +18636,11 @@ impl RootWindow {
     }
 
     fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.diff_blocks_root_close(cx) {
+            self.restart_status = Some(DIFF_CLOSE_WAIT.into());
+            cx.notify();
+            return;
+        }
         self.cancel_multi_manager_capture(cx);
         self.retire_context_favorite();
         let blocker = self.current_root_close_blocker(
@@ -18666,6 +18676,7 @@ impl RootWindow {
             Some(RootCloseBlocker::DateTimeStudio) => { self.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); }
             Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
+            Some(RootCloseBlocker::Diff) => { self.restart_status = Some(DIFF_CLOSE_WAIT.into()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
             Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
             Some(RootCloseBlocker::Ocr) => self.cancel_ocr_for_close(cx),
@@ -18865,6 +18876,11 @@ impl RootWindow {
     }
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
+        if self.diff_blocks_root_close(cx) {
+            self.restart_status = Some(DIFF_CLOSE_WAIT.into());
+            cx.notify();
+            return;
+        }
         if self.xml_terminal_quit
             || self.defer_data_recovery_quit(cx)
             || self.begin_pad_recovery_exit_flush(cx)
@@ -19153,12 +19169,18 @@ impl RootWindow {
         }).detach();
     }
 
+    fn diff_blocks_root_close(&self, cx: &App) -> bool {
+        self.diff_running.get() || diff_view::mutation_active()
+            || self.diff_view.as_ref().is_some_and(|view| view.read(cx).picker_pending())
+    }
+
     fn current_root_close_blocker(
         &self,
         clipboard_message: Option<&'static str>,
         file_picker_pending: bool,
         cx: &App,
     ) -> Option<RootCloseBlocker> {
+        if self.diff_blocks_root_close(cx) { return Some(RootCloseBlocker::Diff); }
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
@@ -24765,6 +24787,13 @@ pub(crate) fn run_foundation_window(
                     return false;
                 };
                 match blocker {
+                    Some(RootCloseBlocker::Diff) => {
+                        let _ = root_for_window_close.update(app, |root, cx| {
+                            root.restart_status = Some(DIFF_CLOSE_WAIT.into());
+                            cx.notify();
+                        });
+                        false
+                    }
                     None => {
                         let deferred = root_for_window_close.update(app, |root, cx| {
                             root.defer_native_root_close(cx)

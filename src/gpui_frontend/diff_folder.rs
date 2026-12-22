@@ -1261,7 +1261,7 @@ impl DiffView {
     // directory itself is replaced. Recheck only the retained identity off
     // the UI thread, without running an idle tree scan.
     fn schedule_folder_root_check(&mut self, cx: &mut Context<Self>) {
-        if self.running.get() {
+        if !self.open || self.running.get() {
             return;
         }
         let now = std::time::Instant::now();
@@ -1289,6 +1289,7 @@ impl DiffView {
                 let Some(presentation) = view.folders.get_mut(&id) else {
                     return;
                 };
+                if presentation.watch_generation != generation { return; }
                 presentation.root_check_pending = false;
                 if let Err(error) = result
                     && presentation.roots.as_ref() == Some(&expected)
@@ -1304,6 +1305,7 @@ impl DiffView {
     }
 
     fn poll_folder_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.open { return; }
         let id = self.workspace.current_view.id;
         let now = std::time::Instant::now();
         let mut refresh = false;

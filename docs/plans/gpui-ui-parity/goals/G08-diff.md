@@ -78,3 +78,7 @@ Verified integration sources include `tests/domain_cases/diff_text_engine.rs`, `
 ## Exit and continuation
 
 Each comparison mode and child surface has its own accepted row; no text-only milestone closes the full goal. Required operations, source decisions, exports, watchers, and window modes must have evidence. Record outstanding external dependencies honestly and continue independent file-tool work. Carry shared host changes back to previously accepted GUI rows and continue G09–G11 and G25 integration.
+
+## Retained Folder Compare checkpoint
+
+Folder Compare retains the workspace across close and checked remount. Activity brings the exact retained Folder comparison forward using its mount and session receipt. Reopening retains the comparison without replaying an operation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)

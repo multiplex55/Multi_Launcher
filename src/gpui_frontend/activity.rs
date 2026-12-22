@@ -69,7 +69,7 @@ fn owner_available(owner: ActivityOwner) -> bool {
 enum NavigationReceipt {
     Tool,
     LauncherFocus,
-    Folder(floating_workspace::MountIdentity, u64),
+    Folder(u64, u64),
     Screenshot(u64, floating_workspace::MountIdentity),
     #[cfg(windows)]
     Transfer(multi_launcher::file_transfer::TransferJobId),
@@ -102,9 +102,7 @@ fn navigation_receipt(root: &RootWindow, key: ActivityKey, cx: &App) -> Option<N
     match key.owner() {
         ActivityOwner::Indexing | ActivityOwner::Ocr => Some(NavigationReceipt::LauncherFocus),
         ActivityOwner::FolderCompare => {
-            let (mount, id) = root.diff_view.as_ref()?.read(cx).activity_folder_receipt()?;
-            root.floating_workspace_mount_is_current(diff_view::KEY, mount, cx)
-                .then_some(NavigationReceipt::Folder(mount, id))
+            root.activity_folder_receipt(cx).map(|(session, id)| NavigationReceipt::Folder(session, id))
         }
         ActivityOwner::Screenshot => root.screenshot_editors.iter().filter_map(|(&id, editor)| {
             let mount = editor.read(cx).activity_mount()?;
@@ -273,8 +271,8 @@ impl ActivityView {
                 match key.owner() {
                     ActivityOwner::Indexing | ActivityOwner::Ocr => root.query.focus_handle(cx).focus(window, cx),
                     ActivityOwner::FolderCompare => {
-                        if let NavigationReceipt::Folder(mount, _) = receipt {
-                            root.raise_floating_workspace_window(diff_view::KEY, mount, window, cx);
+                        if let NavigationReceipt::Folder(session, id) = receipt {
+                            root.reveal_activity_folder((session, id), window, cx);
                         }
                     }
                     ActivityOwner::Screenshot => {
