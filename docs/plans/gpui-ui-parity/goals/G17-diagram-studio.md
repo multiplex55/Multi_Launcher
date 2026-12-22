@@ -101,3 +101,7 @@ Connector endpoint reconnect uses shared target hit testing and rotated anchors,
 ## Resize and rotate checkpoint
 
 Individual and multiselection resize and rotate use shared expanded-selection and pivot geometry, frozen capture and validated preview committing one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)
+
+## Mermaid Viewer hosting checkpoint
+
+Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and document. Exact parent and child mounts, exclusive host ownership, existing attached and native focus, staged dock focus and guarded retirement, geometry and quit protect the retained viewer. Parent rehosting remains restricted while the child is active. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)

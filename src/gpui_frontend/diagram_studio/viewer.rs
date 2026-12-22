@@ -20,8 +20,17 @@ impl Receipt {
     }
 }
 
-pub(in crate::gpui_frontend) struct CloseRequested(pub(in crate::gpui_frontend) Receipt);
-impl EventEmitter<CloseRequested> for Viewer {}
+fn transfer_document_current(expected: Option<&RenderKey>, receipt: &Receipt) -> bool {
+    expected == Some(&receipt.document)
+}
+
+fn render_root_viewer(rehosting: bool, attached_to_parent: bool, mounted_on_root: bool, staged_dock_current: bool) -> bool {
+    !attached_to_parent && mounted_on_root && (!rehosting || staged_dock_current)
+}
+
+fn staged_root_dock_current(source_popout: Option<bool>, parent_current: bool, document_current: bool, registered: bool) -> bool {
+    source_popout == Some(true) && parent_current && document_current && registered
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 enum Camera {
@@ -58,7 +67,17 @@ impl Camera {
 
 pub(in crate::gpui_frontend) struct Viewer {
     parent: WeakEntity<DiagramStudio>,
-    host: WindowId,
+    root: WeakEntity<RootWindow>,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    popout: bool,
+    attached_to_parent: bool,
+    rehosting: bool,
+    transfer_source: Option<hash_dock::Gesture>,
+    transfer_host: Option<(AnyWindowHandle, bool)>,
+    transfer_document: Option<RenderKey>,
+    open: bool,
+    notice: Option<String>,
     key: FloatingWindowKey,
     owner: MountOwner,
     receipt: Receipt,
@@ -101,7 +120,12 @@ impl DiagramStudio {
 
     pub(super) fn retire_viewer(&mut self, cx: &mut Context<Self>) {
         if let Some(child) = self.viewer.take() {
+            let id = child.entity_id();
             child.update(cx, |viewer, cx| viewer.retire(cx));
+            let root = self.root.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| root.retire_diagram_viewer(id, cx));
+            }).detach();
         }
     }
 
@@ -141,9 +165,14 @@ impl DiagramStudio {
                             return;
                         };
                         let studio = parent.read(cx);
-                        if !root.diagram_input_allowed(FLOATING_KEY, window, cx)
-                            || !studio.mount.matches(&mount)
-                            || !studio.mounted(window.window_handle().window_id(), false)
+                        let source_current = studio.mounted(window.window_handle().window_id(), studio.popout)
+                            && window.is_window_active() && !window.has_active_prompt()
+                            && checked_native_window(window).ok().flatten() == studio.native
+                            && studio.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                            && if studio.popout {
+                                root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == studio.host.window_id() && popup.native == studio.native)
+                            } else { root.diagram_input_allowed(FLOATING_KEY, window, cx) };
+                        if !source_current || !studio.mount.matches(&mount)
                             || studio.busy()
                             || studio.pending()
                             || document_key(studio) != document
@@ -159,6 +188,11 @@ impl DiagramStudio {
                         {
                             return;
                         }
+                        let parent_popout = studio.popout;
+                        let fresh = studio.viewer.is_none();
+                        if fresh && (root.diagram_viewer_view.is_some() || root.diagram_viewer_popup.is_some() || !root.diagram_viewer_retiring.is_empty()) {
+                            return;
+                        }
                         let child = if let Some(view) = &studio.viewer {
                             view.clone()
                         } else {
@@ -170,21 +204,26 @@ impl DiagramStudio {
                             }) else {
                                 return;
                             };
-                            cx.subscribe_in(
-                                &child,
-                                window,
-                                |root, child, event: &CloseRequested, window, cx| {
-                                    if root.diagram_viewer(cx).as_ref() == Some(child) {
-                                        root.close_diagram_viewer(&event.0, window, cx);
-                                    }
-                                },
-                            )
-                            .detach();
+                            root.diagram_viewer_view = Some(child.clone());
                             child
                         };
+                        if child.read(cx).popout {
+                            root.reveal_diagram_viewer(window, parent_popout, cx);
+                            return;
+                        }
                         if let Some(mount) = child.read(cx).mount() {
-                            root.mount_diagram_frame(VIEWER_KEY, mount);
-                            root.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
+                            let remembered = multi_launcher::settings::UtilityToolKey::parse("diagram-viewer").ok()
+                                .is_some_and(|key| root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+                            if !parent_popout {
+                                root.mount_diagram_frame(VIEWER_KEY, mount);
+                                root.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
+                            } else if !fresh {
+                                root.reveal_docked_diagram_viewer(window, cx);
+                            }
+                            if fresh && (parent_popout || remembered) {
+                                let child = child.clone();
+                                window.defer(cx, move |window, app| { let _ = child.update(app, |view, cx| view.request_rehost(window, cx)); });
+                            }
                             cx.notify();
                         }
                     });
@@ -194,8 +233,271 @@ impl DiagramStudio {
 }
 
 impl RootWindow {
+    fn return_diagram_viewer_focus(&self, parent_mount: &MountReceipt, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(not(windows))]
+        { let _ = (parent_mount, window, cx); return; }
+        #[cfg(windows)]
+        {
+            let Some(source) = checked_native_window(window).ok().flatten() else { return; };
+            if current_foreground_identity() != Some(source.identity)
+                || !self.diagram_viewer_popup.as_ref().is_some_and(|p| p.native == Some(source) && p.window.window_id() == window.window_handle().window_id())
+                || self.restart_admission.is_fenced() { return; }
+            let Some(parent) = self.diagram_studio.clone() else { return; };
+            let studio = parent.read(cx);
+            if !parent_mount.matches(&studio.mount) || !parent_mount.is_current() || !studio.mounted(studio.host.window_id(), studio.popout) { return; }
+            let (host, popout) = (studio.host, studio.popout);
+            let Some(native) = studio.native else { return; };
+            if popout && !self.diagram_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == host.window_id() && p.native == Some(native)) { return; }
+            if !popout && (!self.root_window.is_some_and(|root| root.window_id() == host.window_id()) || self.native_window != Some(native)) { return; }
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let expected = visibility.request_revision.load(Ordering::Acquire);
+            let mut revision = expected;
+            let mut was_visible = true;
+            let mut shown = popout;
+            if !popout {
+                let _ = visibility.claim_without_visibility_request(|| {
+                    if visibility.request_revision.load(Ordering::Acquire) != expected || current_foreground_identity() != Some(source.identity) || !parent_mount.is_current() { return 0; }
+                    was_visible = visibility.visible.load(Ordering::Acquire);
+                    revision = if was_visible { expected } else { visibility.set_visible(true).0 };
+                    shown = set_native_window_visible(native, true).is_ok();
+                    if !shown && !was_visible { visibility.set_visible(false); let _ = set_native_window_visible(native, false); }
+                    revision
+                });
+            }
+            if !shown { return; }
+            let mount = parent_mount.clone();
+            let guard = AtomicU64::new(1);
+            let activated = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
+                mount.is_current() && !admission.is_fenced() && visibility.request_revision.load(Ordering::Acquire) == revision
+                && (popout || visibility.is_current(revision, true)));
+            if !activated {
+                if !popout && !was_visible {
+                    let _ = visibility.claim_without_visibility_request(|| {
+                        if visibility.is_current(revision, true) { visibility.set_visible(false); let _ = set_native_window_visible(native, false); }
+                        revision
+                    });
+                }
+                return;
+            }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                for _ in 0..100 {
+                    if current_foreground_identity() == Some(native.identity) || !mount.is_current() || admission.is_fenced() { break; }
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                }
+                if current_foreground_identity() != Some(native.identity) || !mount.is_current() || admission.is_fenced() { return; }
+                let Some(root) = root.upgrade() else { return; };
+                let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                    if !mount.is_current() || !visibility.is_current(revision, true) && !popout
+                        || checked_native_window(window).ok().flatten() != Some(native) || window.has_active_dialog(cx) || window.has_active_prompt()
+                        || current_foreground_identity() != Some(native.identity) || !root.diagram_studio.as_ref().is_some_and(|v| v == &parent)
+                    { return; }
+                    if !popout && let Some(mount) = root.sync_diagram_studio_workspace_mount(cx) {
+                        root.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+                    }
+                    parent.update(cx, |studio, cx| { if studio.mount.matches(&mount) { studio.focus_host(window, cx); } });
+                });
+            }).detach();
+        }
+    }
+
+    fn reveal_docked_diagram_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(windows))]
+        { let _ = (window, cx); return; }
+        #[cfg(windows)]
+        {
+            let (Some(host), Some(native), Some(source)) = (self.root_window, self.native_window, checked_native_window(window).ok().flatten()) else { return; };
+            let Some(view) = self.diagram_viewer(cx) else { return; };
+            let viewer = view.read(cx);
+            if viewer.popout || viewer.rehosting || viewer.attached_to_parent || !viewer.mounted(host.window_id(), false)
+                || !viewer.transfer_parent_current(cx) { return; }
+            let receipt = viewer.receipt();
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let expected = visibility.request_revision.load(Ordering::Acquire);
+            if !self.diagram_studio_popup.as_ref().is_some_and(|p| p.native == Some(source) && p.window.window_id() == window.window_handle().window_id()) { return; }
+            let Some(permit) = admission.admit() else { return; };
+            let mut was_visible = true;
+            let mut claimed = false;
+            let Some(revision) = visibility.claim_without_visibility_request(|| {
+                if visibility.request_revision.load(Ordering::Acquire) != expected || !receipt.child.is_current()
+                    || !receipt.parent.is_current() || !json_utility::native_host_current(&visibility, expected, Some(source), true)
+                { return 0; }
+                was_visible = visibility.visible.load(Ordering::Acquire);
+                let revision = if was_visible { expected } else { visibility.set_visible(true).0 };
+                if set_native_window_visible(native, true).is_err() {
+                    if !was_visible { visibility.set_visible(false); let _ = set_native_window_visible(native, false); }
+                    return revision;
+                }
+                claimed = true;
+                revision
+            }) else { return; };
+            if !claimed { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| root.diagram_viewer(cx).is_some_and(|v| v == view
+                    && v.read(cx).receipt.matches(&receipt) && v.read(cx).transfer_parent_current(cx)
+                    && v.read(cx).mounted(host.window_id(), false) && !v.read(cx).rehosting && !v.read(cx).attached_to_parent)).unwrap_or(false);
+                let guard = AtomicU64::new(1);
+                let activated = current && activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
+                    receipt.child.is_current() && receipt.parent.is_current() && !admission.is_fenced()
+                    && json_utility::native_host_current(&visibility, revision, Some(source), true)
+                    && visibility.is_current(revision, true));
+                if activated {
+                    for _ in 0..100 {
+                        if current_foreground_identity() == Some(native.identity) || !visibility.is_current(revision, true) || !receipt.child.is_current() { break; }
+                        cx.background_executor().timer(Duration::from_millis(10)).await;
+                    }
+                }
+                if !activated || current_foreground_identity() != Some(native.identity) {
+                    if !was_visible {
+                        let _ = visibility.claim_without_visibility_request(|| {
+                            if visibility.is_current(revision, true) { visibility.set_visible(false); let _ = set_native_window_visible(native, false); }
+                            revision
+                        });
+                    }
+                    return;
+                }
+                let Some(root) = root.upgrade() else { return; };
+                let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                    if !admission.is_fenced() && visibility.is_current(revision, true)
+                        && checked_native_window(window).ok().flatten() == Some(native)
+                        && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx)
+                        && root.diagram_viewer(cx).is_some_and(|v| v == view && v.read(cx).receipt.matches(&receipt))
+                    { root.focus_attached_diagram_viewer(&receipt, window, cx); }
+                });
+            }).detach();
+        }
+    }
+
+    fn reveal_diagram_viewer(&mut self, window: &mut Window, source_popout: bool, cx: &mut Context<Self>) {
+        let (Some(view), Some(popup), Some(source)) = (self.diagram_viewer_view.clone(), self.diagram_viewer_popup.as_ref(), checked_native_window(window).ok().flatten()) else { return; };
+        let (Some(native), host) = (popup.native, popup.window) else { return; };
+        let receipt = view.read(cx).receipt();
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let Some(permit) = admission.admit() else { return; };
+        let root = cx.entity().downgrade();
+        let guard = Arc::new(AtomicU64::new(1));
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let current = root.update(cx, |root, cx| root.diagram_viewer_view.as_ref().is_some_and(|v| v == &view)
+                && root.diagram_viewer_popup.as_ref().is_some_and(|p| p.window.window_id() == host.window_id() && p.native == Some(native))
+                && view.read(cx).receipt.matches(&receipt) && view.read(cx).popout).unwrap_or(false);
+            if !current || !receipt.child.is_current() || !receipt.parent.is_current() { return; }
+            let activated = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
+                receipt.child.is_current() && receipt.parent.is_current() && !admission.is_fenced()
+                    && json_utility::native_host_current(&visibility, revision, Some(source), source_popout));
+            if !activated || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(native.identity) { return; }
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if view.receipt.matches(&receipt) && view.mounted(window.window_handle().window_id(), true)
+                    && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) {
+                    view.focus(window, cx);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn sync_diagram_viewer_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let mount = self.root_window.and_then(|host| {
+            let viewer = self.diagram_viewer_view.as_ref()?.read(cx);
+            viewer.mounted(host.window_id(), false).then(|| viewer.mount()).flatten()
+        });
+        if let Some(mount) = mount { self.mount_diagram_frame(VIEWER_KEY, mount); }
+        else { self.floating_workspace.unmount(VIEWER_KEY); }
+        mount
+    }
+
+    pub(in crate::gpui_frontend) fn rendered_diagram_viewer_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let (Some(host), Some(view)) = (self.root_window, self.diagram_viewer(cx)) else {
+            self.floating_workspace.unmount(VIEWER_KEY);
+            return None;
+        };
+        let viewer = view.read(cx);
+        let mount = viewer.mount();
+        let staged_dock = viewer.rehosting && viewer.transfer_source.is_some() && staged_root_dock_current(
+            viewer.transfer_host.map(|(_, popout)| popout), viewer.transfer_parent_current(cx),
+            transfer_document_current(viewer.transfer_document.as_ref(), &viewer.receipt),
+            mount.is_some_and(|mount| self.floating_workspace.is_mounted(VIEWER_KEY, mount)),
+        );
+        if !render_root_viewer(viewer.rehosting, viewer.attached_to_parent, viewer.mounted(host.window_id(), false), staged_dock) {
+            self.floating_workspace.unmount(VIEWER_KEY);
+            return None;
+        }
+        if viewer.rehosting { return mount; }
+        self.sync_diagram_viewer_mount(cx)
+    }
+
+    fn focus_attached_diagram_viewer(&mut self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.diagram_viewer(cx) else { return false; };
+        let Some(parent) = self.diagram_studio.as_ref() else { return false; };
+        let viewer = view.read(cx);
+        let Some(host) = self.root_window else { return false; };
+        let Some(native) = self.native_window else { return false; };
+        let Some(mount) = viewer.mount() else { return false; };
+        if viewer.rehosting || viewer.popout || viewer.attached_to_parent || !viewer.mounted(host.window_id(), false)
+            || !viewer.accepts(receipt, parent.read(cx), cx) || !self.floating_workspace.is_mounted(VIEWER_KEY, mount)
+            || window.window_handle().window_id() != host.window_id() || !window.is_window_active()
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || window.has_active_prompt() || window.has_active_dialog(cx) || self.restart_admission.is_fenced()
+        { return false; }
+        self.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
+        view.update(cx, |viewer, cx| viewer.focus(window, cx));
+        cx.notify();
+        true
+    }
+
+    pub(in crate::gpui_frontend) fn focus_diagram_viewer_dock(&mut self, receipt: &MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.diagram_viewer(cx) else { return false; };
+        let viewer = view.read(cx);
+        let Some(mount) = viewer.mount() else { return false; };
+        let Some(native) = self.native_window else { return false; };
+        if viewer.locked || !viewer.accepts_dock(receipt, window.window_handle().window_id()) || !viewer.transfer_parent_current(cx)
+            || !self.floating_workspace.is_mounted(VIEWER_KEY, mount) || !window.is_window_active()
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || window.has_active_prompt() || window.has_active_dialog(cx) || self.restart_admission.is_fenced()
+        { return false; }
+        self.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
+        view.update(cx, |view, cx| view.focus(window, cx));
+        true
+    }
+
     pub(in crate::gpui_frontend) fn diagram_viewer(&self, cx: &App) -> Option<Entity<Viewer>> {
-        self.diagram_studio.as_ref()?.read(cx).viewer.clone()
+        let view = self.diagram_viewer_view.clone()?;
+        self.diagram_studio.as_ref()?.read(cx).viewer.as_ref().is_some_and(|child| child == &view).then_some(view)
+    }
+
+    pub(super) fn retire_diagram_viewer(&mut self, id: gpui::EntityId, cx: &mut Context<Self>) {
+        if self.diagram_viewer_view.as_ref().is_none_or(|view| view.entity_id() != id) { return; }
+        self.drain_host_geometry::<Viewer>(cx, true);
+        let view = self.diagram_viewer_view.take().unwrap();
+        if let Some(parent) = self.diagram_studio.clone() {
+            parent.update(cx, |studio, cx| {
+                if studio.viewer.as_ref().is_some_and(|child| child.entity_id() == id) {
+                    studio.retire_viewer(cx);
+                }
+            });
+        }
+        if view.read(cx).open { view.update(cx, |view, cx| view.retire(cx)); }
+        self.floating_workspace.unmount(VIEWER_KEY);
+        if let Some(popup) = self.diagram_viewer_popup.take() {
+            let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+            self.diagram_viewer_retiring.push(retiring);
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                if remove_and_wait_for_hash_window(cx, retiring).await {
+                    let _ = root.update(cx, |root, cx| {
+                        root.diagram_viewer_retiring.retain(|old| old.window.window_id() != retiring.window.window_id());
+                        cx.notify();
+                    });
+                }
+            }).detach();
+        }
+        cx.notify();
     }
 
     // Check GPUI's active dialog before borrowing any retained entity for delivery.
@@ -246,32 +548,83 @@ impl RootWindow {
             return;
         };
         let viewer = child.read(cx);
-        if !self.diagram_input_allowed(VIEWER_KEY, window, cx)
-            || !viewer
-                .mount()
-                .is_some_and(|mount| self.floating_workspace.is_mounted(VIEWER_KEY, mount))
+        let host_current = viewer.open && !viewer.rehosting && viewer.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active() && !window.has_active_prompt()
+            && checked_native_window(window).ok().flatten() == viewer.native
+            && viewer.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && if viewer.popout {
+                self.diagram_viewer_popup.as_ref().is_some_and(|popup| popup.window.window_id() == viewer.host.window_id() && popup.native == viewer.native)
+            } else {
+                self.diagram_input_allowed(VIEWER_KEY, window, cx)
+                    && viewer.mount().is_some_and(|mount| self.floating_workspace.is_mounted(VIEWER_KEY, mount))
+            };
+        if !host_current
             || !viewer.accepts(receipt, parent.read(cx), cx)
         {
             return;
         }
+        let was_popout = viewer.popout;
+        if was_popout { self.return_diagram_viewer_focus(&receipt.parent, window, cx); }
         parent.update(cx, |studio, cx| {
             studio.retire_viewer(cx);
             cx.notify();
         });
         self.floating_workspace.unmount(VIEWER_KEY);
-        self.focus_focused_floating_window(window, cx);
+        if !was_popout { self.focus_focused_floating_window(window, cx); }
         cx.notify();
     }
 }
 
 impl Viewer {
+    pub(super) fn transfer_pending(&self) -> bool { self.rehosting }
+    fn transfer_parent_current(&self, cx: &App) -> bool {
+        self.parent.upgrade().is_some_and(|parent| self.accepts(&self.receipt, parent.read(cx), cx))
+    }
+    pub(in crate::gpui_frontend) fn accepts_dock(&self, receipt: &MountReceipt, window: WindowId) -> bool {
+        self.rehosting && transfer_document_current(self.transfer_document.as_ref(), &self.receipt)
+            && self.receipt.child.matches(receipt) && self.mounted(window, false)
+    }
+
+    fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.host.window_id() == id && self.mount().is_some()
+    }
+
+    fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.attached_to_parent = self.parent.upgrade().is_some_and(|parent| {
+            let parent = parent.read(cx);
+            parent.popout && parent.host.window_id() == host.window_id()
+        });
+        self.host = host;
+        self.native = native;
+        self.receipt.child = self.owner.attach();
+        cx.notify();
+    }
+
+    fn host_current(&self, window: &mut Window, cx: &App) -> bool {
+        self.open && self.host.window_id() == window.window_handle().window_id()
+            && window.is_window_active() && !window.has_active_prompt()
+            && checked_native_window(window).ok().flatten() == self.native
+            && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                if self.popout {
+                    root.diagram_viewer_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+                } else if self.attached_to_parent {
+                    root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+                } else {
+                    self.mount().is_some_and(|mount| root.floating_workspace.is_mounted(self.key, mount))
+                        && root.diagram_input_allowed(self.key, window, cx)
+                }
+            })
+    }
+
     pub(in crate::gpui_frontend) fn open(
         studio: &DiagramStudio,
         key: FloatingWindowKey,
         cx: &mut Context<DiagramStudio>,
     ) -> Option<Entity<Self>> {
-        let host = studio.host.window_id();
-        if !studio.mounted(host, false) || studio.busy() || studio.pending() {
+        let host = studio.host;
+        if !studio.mounted(host.window_id(), studio.popout) || studio.busy() || studio.pending() {
             return None;
         }
         let owner = MountOwner::default();
@@ -282,7 +635,17 @@ impl Viewer {
         };
         let mut view = Self {
             parent: cx.weak_entity(),
+            root: studio.root.clone(),
             host,
+            native: studio.native,
+            popout: false,
+            attached_to_parent: studio.popout,
+            rehosting: false,
+            transfer_source: None,
+            transfer_host: None,
+            transfer_document: None,
+            open: true,
+            notice: None,
             key,
             owner,
             receipt,
@@ -333,7 +696,7 @@ impl Viewer {
     ) -> bool {
         if self.mount().is_none()
             || !self.receipt.parent.matches(&studio.mount)
-            || !studio.mounted(self.host, false)
+            || !studio.mounted(studio.host.window_id(), studio.popout)
         {
             return false;
         }
@@ -373,7 +736,7 @@ impl Viewer {
         !self.locked
             && receipt.matches(&self.receipt)
             && receipt.parent.matches(&studio.mount)
-            && studio.mounted(self.host, false)
+            && studio.mounted(studio.host.window_id(), studio.popout)
             && !studio.busy()
             && !studio.pending()
             && !studio.admission.is_fenced()
@@ -394,7 +757,7 @@ impl Viewer {
         let Some(mount) = self.mount() else {
             return false;
         };
-        if window.window_handle().window_id() != self.host
+        if window.window_handle().window_id() != self.host.window_id()
             || !window.is_window_active()
             || window.has_active_prompt()
             || window.has_active_dialog(cx)
@@ -411,18 +774,14 @@ impl Viewer {
             return false;
         };
         let studio = parent.read(cx);
-        self.accepts(receipt, studio, cx)
-            && studio.root.upgrade().is_some_and(|root| {
-                let root = root.read(cx);
-                root.floating_workspace.is_mounted(self.key, mount)
-                    && root.diagram_input_allowed(self.key, window, cx)
-            })
+        self.accepts(receipt, studio, cx) && self.host_current(window, cx)
+            && self.mount() == Some(mount) && !self.rehosting
     }
 
     pub(in crate::gpui_frontend) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mount().is_some()
             && !self.locked
-            && window.window_handle().window_id() == self.host
+            && window.window_handle().window_id() == self.host.window_id()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
         {
@@ -437,9 +796,142 @@ impl Viewer {
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
         self.owner.retire();
+        self.open = false;
         self.frame = None;
         cx.notify();
     }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.input_current(&self.receipt, window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(source) = self.native else { return; };
+        let gesture = hash_dock::Gesture {
+            source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire),
+        };
+        self.transfer_source = Some(gesture);
+        self.transfer_host = Some((self.host, self.attached_to_parent));
+        self.transfer_document = Some(self.receipt.document.clone());
+        self.rehosting = true;
+        let mount = self.receipt.child.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<Viewer>(true, Some(gesture), mount, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    fn request_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.input_current(&self.receipt, window, cx) { return; }
+        let Some(source) = self.native else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let gesture = hash_dock::Gesture { source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
+        self.transfer_source = Some(gesture);
+        self.transfer_host = Some((self.host, true));
+        self.transfer_document = Some(self.receipt.document.clone());
+        self.rehosting = true;
+        let mount = self.receipt.child.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<Viewer>(false, Some(gesture), mount, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+}
+
+impl utility_host::HostedUtility for Viewer {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DiagramViewer;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "diagram-viewer";
+    const TITLE: &'static str = "Diagram Viewer";
+    const INITIAL: (f32, f32) = (920.0, 700.0);
+    const MINIMUM: (f32, f32) = (480.0, 360.0);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.diagram_viewer_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> { root.diagram_viewer_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> { &mut root.diagram_viewer_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.diagram_viewer_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.diagram_viewer_view.clone() { view.update(cx, |view, cx| { view.notice = value; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: multi_launcher::settings::RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout { root.floating_workspace.unmount(VIEWER_KEY); }
+        else { root.sync_diagram_viewer_mount(cx); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.diagram_viewer_view.as_ref().is_some_and(|view| view.read(cx).receipt.child.matches(destination))
+            && root.sync_diagram_viewer_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.floating_workspace.unmount(VIEWER_KEY); cx.notify(); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_diagram_viewer_mount(cx); cx.notify(); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.diagram_viewer_view.clone() { root.retire_diagram_viewer(view.entity_id(), cx); }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn popout(&self) -> bool { self.popout }
+    fn popout_activation_source(&self, _: &RootWindow) -> Option<(AnyWindowHandle, bool)> { Some((self.host, self.popout || self.attached_to_parent)) }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transfer_parent_current(cx) && transfer_document_current(self.transfer_document.as_ref(), &self.receipt)
+            && self.transfer_source.zip(self.transfer_host).is_some_and(|(gesture, (host, popout))| !modal && !window.has_active_prompt()
+            && window.window_handle().window_id() == host.window_id()
+            && checked_native_window(window).ok().flatten() == Some(gesture.source)
+            && current_foreground_identity() == Some(gesture.source.identity)
+            && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
+            && !root.restart_admission.is_fenced() && self.receipt.parent.is_current())
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.open && self.transfer_parent_current(cx) && self.receipt.parent.is_current() && transfer_document_current(self.transfer_document.as_ref(), &self.receipt)
+            && self.popout && self.native.is_some_and(|native|
+            native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+                && root.diagram_viewer_popup.as_ref().is_some_and(|popup| popup.native == Some(native) && popup.window.window_id() == self.host.window_id()))
+    }
+    fn fenced(&self) -> bool { !self.open || !self.receipt.parent.is_current() }
+    fn receipt(&self) -> MountReceipt { self.receipt.child.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { Viewer::mounted(self, id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value {
+            self.transfer_source = None;
+            self.transfer_host = None;
+            self.transfer_document = None;
+            if self.attached_to_parent && !self.popout {
+                let root = self.root.clone();
+                let id = cx.entity_id();
+                cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.retire_diagram_viewer(id, cx)); }).detach();
+            }
+        }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.notice = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.notice = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { Viewer::focus(self, window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.retire(cx); }
+    fn close_blocked(&self, _: &App) -> bool { self.rehosting }
+    fn allow_native_close_in_window(&mut self, id: WindowId, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.rehosting || !self.mounted(id, true) || self.native != native || window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
+        let mount = self.receipt.parent.clone();
+        if let Some(root) = self.root.upgrade() {
+            let _ = root.update(cx, |root, cx| root.return_diagram_viewer_focus(&mount, window, cx));
+        }
+        true
+    }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.diagram_viewer_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.diagram_viewer_view.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn pinned(_: &RootWindow) -> bool { false }
 }
 
 impl Render for Viewer {
@@ -458,16 +950,28 @@ impl Render for Viewer {
                         view.camera = camera;
                         cx.notify();
                     } else {
-                        cx.emit(CloseRequested(receipt.clone()));
+                        let root = view.root.clone();
+                        let receipt = receipt.clone();
+                        window.defer(cx, move |window, app| {
+                            let _ = root.update(app, |root, cx| root.close_diagram_viewer(&receipt, window, cx));
+                        });
                     }
                 }))
         };
+        let rehost_receipt = self.receipt();
+        let presentation = Button::new("diagram-viewer-presentation")
+            .label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.locked || self.rehosting)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !view.input_current(&rehost_receipt, window, cx) { return; }
+                if view.popout { view.request_dock(window, cx); } else { view.request_rehost(window, cx); }
+            }));
         let toolbar = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_1()
             .child(Label::new("Diagram Viewer"))
+            .child(presentation)
             .child(button(
                 "diagram-viewer-minus",
                 "−",
@@ -489,7 +993,7 @@ impl Render for Viewer {
         let owner = cx.weak_entity();
         let receipt = self.receipt();
         let viewport = self.viewport;
-        let host = self.host;
+        let host = self.host.window_id();
         let measure = canvas(
             move |bounds, window, app| {
                 let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
@@ -537,6 +1041,7 @@ impl Render for Viewer {
             .track_focus(&self.focus)
             .child(toolbar)
             .child(Label::new(self.status.clone()))
+            .when_some(self.notice.clone(), |view, notice| view.child(Label::new(notice)))
             .child(pane)
     }
 }
@@ -546,6 +1051,50 @@ mod tests {
     use super::{Camera, MountOwner, Receipt, RenderDocumentIdentity, RenderKey, RenderOptions};
     use super::{FLOATING_KEY, VIEWER_KEY};
     use crate::gpui_frontend::floating_workspace::{FloatingWorkspace, MountIdentity};
+
+    #[::core::prelude::v1::test]
+    fn only_committed_root_viewer_can_render_in_launcher() {
+        assert!(super::render_root_viewer(false, false, true, false));
+        assert!(!super::render_root_viewer(true, false, true, false));
+        assert!(!super::render_root_viewer(false, true, true, false));
+        assert!(!super::render_root_viewer(false, false, false, false));
+        assert!(super::render_root_viewer(true, false, true, true));
+        assert!(!super::render_root_viewer(true, true, true, true));
+        assert!(!super::render_root_viewer(true, false, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn staged_root_viewer_requires_current_dock_source_and_destination() {
+        assert!(super::staged_root_dock_current(Some(true), true, true, true));
+        assert!(!super::staged_root_dock_current(Some(false), true, true, true));
+        assert!(!super::staged_root_dock_current(None, true, true, true));
+        assert!(!super::staged_root_dock_current(Some(true), false, true, true));
+        assert!(!super::staged_root_dock_current(Some(true), true, false, true));
+        assert!(!super::staged_root_dock_current(Some(true), true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn viewer_transfer_keeps_camera_and_rejects_changed_publication() {
+        let child = MountOwner::default();
+        let parent = MountOwner::default();
+        let original = Receipt {
+            child: child.attach(),
+            parent: parent.attach(),
+            document: RenderKey::new(RenderDocumentIdentity::fresh(), 4, RenderOptions::default()),
+        };
+        let camera = Camera::Manual(1.75);
+        let expected = original.document.clone();
+        let mut destination = original.clone();
+        destination.child = child.attach();
+        assert!(!original.matches(&destination));
+        assert!(super::transfer_document_current(Some(&expected), &destination));
+        assert_eq!(camera.zoom((100., 100.), None), 1.75);
+        destination.document.accepted_revision += 1;
+        assert!(!super::transfer_document_current(Some(&expected), &destination));
+        assert!(!super::transfer_document_current(None, &destination));
+        parent.retire();
+        assert!(!destination.matches(&destination));
+    }
 
     #[test]
     fn viewer_unmount_restores_studio_and_revokes_old_capture() {

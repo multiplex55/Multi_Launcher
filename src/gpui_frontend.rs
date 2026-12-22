@@ -3487,6 +3487,9 @@ struct RootWindow {
     note_open_epoch: Arc<AtomicU64>,
     markdown_studio_popup: Option<utility_mount::UtilityPopup>,
     diagram_studio_popup: Option<utility_mount::UtilityPopup>,
+    diagram_viewer_view: Option<Entity<diagram_studio::Viewer>>,
+    diagram_viewer_popup: Option<utility_mount::UtilityPopup>,
+    diagram_viewer_retiring: Vec<RetiringHashWindow>,
     markdown_studio_retiring: Vec<RetiringHashWindow>,
     diagram_studio_retiring: Vec<RetiringHashWindow>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
@@ -10918,6 +10921,14 @@ impl RootWindow {
             native_windows.push(host.native);
         }
         if let Some(popup) = &self.clipboard_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard History window has no checked native handle.".to_owned()); } }
+        if self.diagram_studio_blocks_close(cx) { return Err(diagram_studio::CLOSE_REQUIRED.into()); }
+        for (popup, title) in [(self.diagram_studio_popup.as_ref(), "Diagram Studio"), (self.diagram_viewer_popup.as_ref(), "Diagram Viewer")] {
+            if let Some(popup) = popup {
+                child_windows.push(popup.window);
+                if let Some(native) = popup.native { native_windows.push(native); }
+                else if cfg!(windows) { return Err(format!("{title} has no checked native handle.")); }
+            }
+        }
         if self.blocks_table_utility_root_close(cx) {
             return Err("Table Utility is busy or changing presentation.".into());
         }
@@ -11633,7 +11644,7 @@ impl RootWindow {
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
         if let Some(view) = &self.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         self.snippets_search.wake.close();
-        self.window_search.retire();
+        self.retire_window_search();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
@@ -13088,7 +13099,7 @@ impl RootWindow {
         self.retire_search_jump_mode();
         self.calculator_search.pending = None;
         self.calculator_search.retire_history();
-        self.window_search.retire();
+        self.retire_window_search();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
@@ -18971,6 +18982,8 @@ impl RootWindow {
             || self.xml_view.is_some()
             || self.markdown_studio_popup.is_some()
             || self.diagram_studio_popup.is_some()
+            || self.diagram_viewer_popup.is_some()
+            || !self.diagram_viewer_retiring.is_empty()
             || !self.markdown_studio_retiring.is_empty()
             || !self.diagram_studio_retiring.is_empty()
             || self.file_lock_popup.is_some()
@@ -19157,7 +19170,7 @@ impl RootWindow {
         self.data_health.retire();
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
-        self.window_search.retire();
+        self.retire_window_search();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
@@ -19273,6 +19286,8 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.zip_extractor_retiring));
         if let Some(popup) = self.markdown_studio_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.diagram_studio_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.diagram_viewer_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_search.extend(std::mem::take(&mut self.diagram_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.markdown_studio_retiring));
         retiring_search.extend(std::mem::take(&mut self.diagram_studio_retiring));
         self.shutdown_markdown_studio(cx);
@@ -22636,6 +22651,7 @@ impl RootWindow {
             utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
             utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
+            utility_mount::UtilityKind::DiagramViewer => self.diagram_viewer_view.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::CalculationDependencies => self.dependencies_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::CalculationSensitivity => self.sensitivity_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::CalculationCharts => self.charts_destination(receipt, window, cx).is_some(),
@@ -24018,6 +24034,13 @@ pub(crate) fn run_foundation_window(
                     root.retire_json_workspace(cx);
                     root.drain_markdown_studio_geometry(cx, true);
                     root.drain_diagram_studio_geometry(cx, true);
+                    table_windows.append(&mut root.diagram_viewer_retiring);
+                    table_windows.append(&mut root.diagram_studio_retiring);
+                    for popup in [root.diagram_viewer_popup.take(), root.diagram_studio_popup.take()].into_iter().flatten() {
+                        table_windows.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+                    }
+                    if let Some(view) = root.diagram_viewer_view.take() { view.update(cx, |view, cx| utility_host::HostedUtility::shutdown(view, cx)); }
+                    root.shutdown_diagram_studio(cx);
                     root.drain_regex_native_geometry(cx, true);
                     root.drain_clipboard_native_geometry(cx, true);
                     root.drain_clipboard_modify_geometry(cx, true);
@@ -24524,6 +24547,9 @@ pub(crate) fn run_foundation_window(
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
                 markdown_studio_popup: None,
                 diagram_studio_popup: None,
+                diagram_viewer_view: None,
+                diagram_viewer_popup: None,
+                diagram_viewer_retiring: Vec::new(),
                 markdown_studio_retiring: Vec::new(),
                 diagram_studio_retiring: Vec::new(),
                 file_lock_popup: None,
@@ -25027,7 +25053,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
@@ -25068,7 +25094,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
@@ -26264,6 +26290,7 @@ pub(crate) fn run_foundation_window(
 
                                 let studio_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MarkdownStudio).map(|(receipt, _)| receipt);
                                 let diagram_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramStudio).map(|(receipt, _)| receipt);
+                                let viewer_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramViewer).map(|(receipt, _)| receipt);
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let dependency_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationDependencies).map(|(receipt, _)| receipt);
                                 let sensitivity_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalculationSensitivity).map(|(receipt, _)| receipt);
@@ -26361,6 +26388,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(receipt) = diagram_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_diagram_studio_dock(receipt, window, cx);
+                                } else if let Some(receipt) = viewer_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_diagram_viewer_dock(receipt, window, cx);
                                 } else if let Some(receipt) = note_form_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_form_dock(receipt, window, cx);
@@ -26980,7 +27010,7 @@ pub(crate) fn run_foundation_window(
                                     root.retire_context_favorite();
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
-                                    root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                                    root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                     root.search_catalog.providers.browser_tabs.retire();
                                     root.search_catalog.providers.network.retire();
                                     root.search_catalog.providers.layout.retire();
@@ -26991,7 +27021,7 @@ pub(crate) fn run_foundation_window(
                             );
                         } else {
                             let _ = root_view.update(&mut *cx, |root, cx| {
-                                root.window_search.retire();
+                                root.retire_window_search();
                                 root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                 root.search_catalog.providers.browser_tabs.retire();
                                 root.search_catalog.providers.network.retire();

@@ -152,9 +152,7 @@ pub(in crate::gpui_frontend) fn render_current_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let mount = if key == VIEWER_KEY {
-        let Some(mount) = root
-            .diagram_viewer(cx)
-            .and_then(|view| view.read(cx).mount())
+        let Some(mount) = root.rendered_diagram_viewer_mount(cx)
         else {
             root.floating_workspace.unmount(VIEWER_KEY);
             return None;

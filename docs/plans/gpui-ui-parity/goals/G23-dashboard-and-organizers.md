@@ -153,3 +153,7 @@ Dashboard Quick Tools can activate the exact current ranked first supported Omni
 ## Cold Omni Quick Tools
 
 Dashboard Quick Tools accepts the exact in-flight Omni app-catalog completion receipt. Expected catalog and result generations, complete unchanged other sources, and the current association and membership basis protect one-shot canonical first-result activation. Other incomplete owners and unsupported first results remain manual. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)
+
+## Asynchronous Window Switch Quick Tools
+
+Dashboard Quick Tools awaits the exact Window Search provisional request and accepts only the current terminal rank-zero Switch row through canonical checked activation. Adjacent generation, current owner and exact source receipts protect one-shot execution. Close and unsupported first results remain manual, and stale receipts or matching programmatic echoes cannot repeat activation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)

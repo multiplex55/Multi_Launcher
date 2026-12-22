@@ -2914,7 +2914,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3279,6 +3279,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::NotePrint | utility_mount::UtilityKind::NoteForm => &mut root.note_print_retiring,
         utility_mount::UtilityKind::MarkdownStudio => &mut root.markdown_studio_retiring,
         utility_mount::UtilityKind::DiagramStudio => &mut root.diagram_studio_retiring,
+        utility_mount::UtilityKind::DiagramViewer => &mut root.diagram_viewer_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         #[cfg(windows)]
         utility_mount::UtilityKind::FileOperationsCenter => &mut root.file_operations_retiring,
@@ -3366,6 +3367,7 @@ impl RootWindow {
     }
     pub(super) fn reattach_diagram_studio_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<DiagramStudio>(cx);
+        self.reattach_host_geometry::<super::diagram_studio::Viewer>(cx);
     }
     fn reattach_regex_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<super::regex_tester::RegexWorkspace>(cx);
@@ -4387,6 +4389,7 @@ impl RootWindow {
     }
     pub(super) fn drain_diagram_studio_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<DiagramStudio>(cx, detach);
+        self.drain_host_geometry::<super::diagram_studio::Viewer>(cx, detach);
     }
     pub(super) fn start_batch_rename_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<batch_rename::BatchRenameView>(popout, gesture, source, None, None, cx);
@@ -4488,7 +4491,7 @@ impl RootWindow {
         };
         let root_native = self.native_window;
         let (failed_popout_host, failed_popout_native) = if matches!(T::KIND,
-            utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::CalendarChild) && popout
+            utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::DiagramViewer) && popout
         {
             let source_native = gesture
                 .map(|gesture| gesture.source)

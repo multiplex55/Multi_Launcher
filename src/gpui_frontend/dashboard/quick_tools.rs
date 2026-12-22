@@ -28,8 +28,8 @@ impl SearchEcho {
         slot.take().is_some_and(|echo| echo.generation == generation && echo.query == query)
     }
 
-    fn adopt_calculator_publication(&mut self, query: &str, provisional: u64, terminal: u64) {
-        if calculator_publication_matches(query, provisional, &self.query, self.generation, terminal) {
+    fn adopt_adjacent_publication(&mut self, query: &str, provisional: u64, terminal: u64) {
+        if adjacent_publication_matches(query, provisional, &self.query, self.generation, terminal) {
             self.generation = terminal;
         }
     }
@@ -115,13 +115,46 @@ pub(in crate::gpui_frontend) struct PendingOmni {
     basis: OmniBasis,
 }
 
+pub(in crate::gpui_frontend) struct PendingWindow {
+    submission: Submission,
+    painted: Arc<Snapshot>,
+    source: Arc<Source>,
+    slot: SlotIdentity,
+    index: usize,
+    occurrence: usize,
+    action: Action,
+    native: NativeWindow,
+    revision: u64,
+    focus: FocusHandle,
+    focus_live: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    owner: window_search::SearchRequest,
+    configuration: radial_runtime::query::QueryConfigurationWitness,
+    enabled: Option<HashSet<String>>,
+    capabilities: Option<HashMap<String, Vec<String>>>,
+    canonical_revision: u64,
+    index_generation: Option<u64>,
+    ranking: (bool, f32, f32),
+    associations: (u64, u64),
+}
+
+impl PendingWindow {
+    fn configuration_current(&self, root: &RootWindow) -> bool {
+        self.configuration.current() && self.enabled == root.enabled_plugins && self.capabilities == root.enabled_capabilities
+            && self.canonical_revision == root.search_catalog.canonical_revision && self.index_generation == root.search_catalog.index_generation
+            && self.ranking == (root.search_catalog.match_exact, root.search_catalog.fuzzy_weight, root.search_catalog.usage_weight)
+            && self.associations == OmniBasis::association_stamp(&root.search_catalog.providers.association_watch)
+            && root.plugin_membership_pending.is_none()
+    }
+}
+
 impl PendingOmni {
     fn expected_basis(&self) -> OmniBasis {
         self.basis.completed_catalog()
     }
 }
 
-fn calculator_publication_matches(query: &str, provisional: u64, expected_query: &str,
+fn adjacent_publication_matches(query: &str, provisional: u64, expected_query: &str,
     expected_provisional: u64, terminal: u64) -> bool {
     query == expected_query && provisional == expected_provisional
         && terminal == provisional.wrapping_add(1).max(1)
@@ -167,7 +200,7 @@ impl Submission {
     }
 
     fn accept_calculator_publication(&mut self, published: &mut bool, query: &str, provisional: u64, terminal: u64) -> bool {
-        if *published || !calculator_publication_matches(query, provisional, &self.query, self.generation, terminal) {
+        if *published || !adjacent_publication_matches(query, provisional, &self.query, self.generation, terminal) {
             return false;
         }
         self.generation = terminal;
@@ -287,6 +320,53 @@ impl RootWindow {
     pub(in crate::gpui_frontend) fn retire_dashboard_pending_quick_tool(&mut self) {
         self.dashboard_ui.pending_quick_tool_calculator = None;
         self.dashboard_ui.pending_quick_tool_omni = None;
+        self.dashboard_ui.pending_quick_tool_window = None;
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_window_quick_tool(&mut self) {
+        self.dashboard_ui.pending_quick_tool_window = None;
+    }
+
+    pub(in crate::gpui_frontend) fn claim_quick_tool_window_publication(&mut self,
+        owner: window_search::SearchRequest, query: &str, provisional: u64, epoch: u64, provisional_unselected: bool, cx: &App) -> Option<PendingWindow> {
+        let terminal = self.launcher_results.generation;
+        if owner.matches_publication(query, provisional, epoch, terminal) {
+            if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() { echo.adopt_adjacent_publication(query, provisional, terminal); }
+        }
+        let mut request = self.dashboard_ui.pending_quick_tool_window.take()?;
+        if !provisional_unselected || request.owner != owner || !owner.matches_publication(query, provisional, epoch, terminal)
+            || request.submission.query != query || request.submission.generation != provisional
+            || request.submission.dashboard_epoch != self.dashboard_epoch || request.submission.command_epoch != self.search_command_epoch
+            || self.launcher_results.query != query || self.launcher_results.selected.is_some()
+            || self.query.read(cx).value().as_str() != query || !request.focus_live.load(Ordering::Acquire)
+            || !request.configuration_current(self) { return None; }
+        request.submission.generation = terminal;
+        Some(request)
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_quick_tool_window_publication(&mut self, request: PendingWindow,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let query = &request.submission.query;
+        let generation = request.submission.generation;
+        if self.launcher_results.generation != generation || self.launcher_results.selected.is_some()
+            || self.launcher_results.query.as_str() != query.as_str() || self.query.read(cx).value().as_str() != query.as_str()
+            || request.submission.dashboard_epoch != self.dashboard_epoch || request.submission.command_epoch != self.search_command_epoch
+            || !request.configuration_current(self) || !request.focus_live.load(Ordering::Acquire) || !request.focus.is_focused(window)
+            || !self.quick_tool_host_current(request.native, request.revision, window, cx)
+            || !Arc::ptr_eq(&self.dashboard_source, &request.source)
+            || !self.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, request.painted.as_ref())
+                && matching_tool(snapshot, request.painted.generation, &request.slot, request.index, request.occurrence, &request.action))
+            || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
+        { return; }
+        let Some(first) = self.launcher_results.resolve_result(generation, 0, query) else { return; };
+        if !self.window_search.quick_tool_switch_current(&request.owner, generation, query, &first) {
+            self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
+            cx.notify();
+            return;
+        }
+        if !request.configuration_current(self) { return; }
+        self.activate_launcher_result(generation, 0, ActivationSource::Dashboard,
+            LauncherResultActivationOrigin::DashboardQuickTool, window, cx);
     }
 
     pub(in crate::gpui_frontend) fn retire_dashboard_omni_quick_tool(&mut self) {
@@ -295,7 +375,7 @@ impl RootWindow {
 
     pub(in crate::gpui_frontend) fn quick_tool_omni_refresh_echo(&mut self, request: &PendingOmni) {
         if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() {
-            echo.adopt_calculator_publication(&request.submission.query, request.submission.generation, self.launcher_results.generation);
+            echo.adopt_adjacent_publication(&request.submission.query, request.submission.generation, self.launcher_results.generation);
         }
     }
 
@@ -346,7 +426,7 @@ impl RootWindow {
         let terminal = self.launcher_results.generation;
         if accepted && terminal == provisional.wrapping_add(1).max(1) {
             if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() {
-                echo.adopt_calculator_publication(query, provisional, terminal);
+                echo.adopt_adjacent_publication(query, provisional, terminal);
             }
         }
         let Some(request) = self.dashboard_ui.pending_quick_tool_calculator.as_mut() else { return; };
@@ -440,6 +520,26 @@ impl RootWindow {
             || !self.quick_tool_host_current(native, revision, window, cx)
             || !self.dashboard_source.claim(still_painted)
         {
+            return;
+        }
+        if !terminal && !omni_search::is_omni_query(&actual)
+            && let Some(owner) = self.window_search.quick_tool_request(&actual, submission.generation)
+        {
+            let focus = self.query.focus_handle(cx);
+            if !focus.is_focused(window) { return; }
+            let focus_live = Arc::new(AtomicBool::new(true));
+            let lease = focus_live.clone();
+            let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
+            self.dashboard_ui.pending_quick_tool_window = Some(PendingWindow {
+                submission, painted: painted.clone(), source: self.dashboard_source.clone(), slot: slot.clone(), index, occurrence,
+                action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard, owner,
+                configuration: radial_runtime::query::QueryConfigurationWitness::capture(self),
+                enabled: self.enabled_plugins.clone(), capabilities: self.enabled_capabilities.clone(),
+                canonical_revision: self.search_catalog.canonical_revision, index_generation: self.search_catalog.index_generation,
+                ranking: (self.search_catalog.match_exact, self.search_catalog.fuzzy_weight, self.search_catalog.usage_weight),
+                associations: OmniBasis::association_stamp(&self.search_catalog.providers.association_watch),
+            });
+            cx.notify();
             return;
         }
         if !terminal && !omni_search::is_omni_query(&actual)
@@ -595,14 +695,29 @@ mod tests {
         stale.associations.1 += 1;
         assert!(expected != stale);
         let mut echo = SearchEcho { query: "o witness".into(), generation: 21 };
-        echo.adopt_calculator_publication("o other", 21, 22);
-        echo.adopt_calculator_publication("o witness", 21, 23);
+        echo.adopt_adjacent_publication("o other", 21, 22);
+        echo.adopt_adjacent_publication("o witness", 21, 23);
         assert_eq!(echo.generation, 21);
-        echo.adopt_calculator_publication("o witness", 21, 22);
+        echo.adopt_adjacent_publication("o witness", 21, 22);
         assert_eq!(echo.generation, 22);
         let mut echo = Some(echo);
         assert!(SearchEcho::consume(&mut echo, "o witness", 22));
         assert!(!SearchEcho::consume(&mut echo, "o witness", 22));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_window_echo_tracks_only_adjacent_terminal_publication() {
+        let mut echo = SearchEcho { query: "win editor".into(), generation: 31 };
+        echo.adopt_adjacent_publication("win other", 31, 32);
+        echo.adopt_adjacent_publication("win editor", 30, 31);
+        echo.adopt_adjacent_publication("win editor", 31, 33);
+        assert_eq!(echo.generation, 31);
+        echo.adopt_adjacent_publication("win editor", 31, 32);
+        echo.adopt_adjacent_publication("win editor", 31, 32);
+        assert_eq!(echo.generation, 32);
+        let mut echo = Some(echo);
+        assert!(SearchEcho::consume(&mut echo, "win editor", 32));
+        assert!(!SearchEcho::consume(&mut echo, "win editor", 32));
     }
 
     #[::core::prelude::v1::test]
@@ -743,10 +858,10 @@ mod tests {
     #[::core::prelude::v1::test]
     fn delayed_calculator_retargets_only_the_original_programmatic_echo() {
         let mut echo = SearchEcho { query: "= 2+2".into(), generation: 9 };
-        echo.adopt_calculator_publication("= other", 9, 10);
-        echo.adopt_calculator_publication("= 2+2", 8, 9);
+        echo.adopt_adjacent_publication("= other", 9, 10);
+        echo.adopt_adjacent_publication("= 2+2", 8, 9);
         assert_eq!(echo.generation, 9);
-        echo.adopt_calculator_publication("= 2+2", 9, 10);
+        echo.adopt_adjacent_publication("= 2+2", 9, 10);
         let mut slot = Some(echo);
         assert!(SearchEcho::consume(&mut slot, "= 2+2", 10));
         assert!(!SearchEcho::consume(&mut slot, "= 2+2", 10));

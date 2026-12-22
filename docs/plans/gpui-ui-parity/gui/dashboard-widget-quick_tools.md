@@ -21,3 +21,7 @@ Quick Tools can activate the exact current ranked first supported Omni child fro
 ## Cold Omni ExecuteFirst
 
 Quick Tools accepts the exact in-flight Omni app-catalog completion with expected catalog and result generations, complete unchanged other sources, and current association and membership basis. Canonical ranked-first activation is one-shot. Unsupported or incomplete results remain in Search for manual action. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)
+
+## Asynchronous Window Switch ExecuteFirst
+
+Quick Tools awaits the exact Window Search provisional request. The terminal owner, adjacent result generation and exact rank-zero Switch row authorize canonical window activation once. Close and unsupported first results remain available for manual Search, with stale receipts and matching programmatic echoes unable to repeat activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)

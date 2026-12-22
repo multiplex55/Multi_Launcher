@@ -46,8 +46,50 @@ pub(super) struct Owner {
     generation: u64,
     rows: HashMap<usize, WindowOperationRow>,
     deferred_update: bool,
+    pending: Option<SearchRequest>,
 }
+
+#[derive(Clone, Debug)]
+pub(super) struct SearchRequest {
+    query: String,
+    provisional: u64,
+    epoch: u64,
+    owner: Arc<AtomicU64>,
+}
+
+impl PartialEq for SearchRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query && self.provisional == other.provisional && self.epoch == other.epoch
+            && Arc::ptr_eq(&self.owner, &other.owner)
+    }
+}
+impl Eq for SearchRequest {}
+
+impl SearchRequest {
+    pub(super) fn matches_publication(&self, query: &str, provisional: u64, epoch: u64, terminal: u64) -> bool {
+        self.query == query && self.provisional == provisional && self.epoch == epoch
+            && terminal == provisional.wrapping_add(1).max(1)
+    }
+}
+
 impl Owner {
+    pub(super) fn quick_tool_request(&self, query: &str, generation: u64) -> Option<SearchRequest> {
+        self.pending.as_ref().filter(|request| request.query == query && request.provisional == generation
+            && Arc::ptr_eq(&request.owner, &self.epoch) && request.epoch == self.epoch.load(Ordering::Acquire)).cloned()
+    }
+
+    fn take_quick_tool_request(&mut self, query: &str, generation: u64) -> Option<SearchRequest> {
+        self.quick_tool_request(query, generation)?;
+        self.pending.take()
+    }
+
+    pub(super) fn quick_tool_switch_current(&self, request: &SearchRequest, terminal: u64,
+        query: &str, first: &LauncherSearchResult) -> bool {
+        self.generation == terminal && Arc::ptr_eq(&request.owner, &self.epoch) && request.matches_publication(query, request.provisional,
+            self.epoch.load(Ordering::Acquire), terminal)
+            && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "windows")
+            && self.rows.get(&0).is_some_and(|row| row.operation == WindowOperation::Switch && row_matches_action(row, &first.action))
+    }
     pub(super) fn sheet_close(
         &self,
         generation: u64,
@@ -83,6 +125,7 @@ impl Owner {
     pub fn retire(&mut self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.rows.clear();
+        self.pending = None;
     }
 }
 impl Drop for Owner {
@@ -164,6 +207,11 @@ impl Plugin for SnapshotPlugin<'_> {
 }
 
 impl RootWindow {
+    pub(super) fn retire_window_search(&mut self) {
+        self.window_search.retire();
+        self.retire_dashboard_window_quick_tool();
+    }
+
     pub(super) fn shared_window_catalog(&mut self) -> Arc<WindowSwitchCatalog> {
         self.window_search.catalog.get_or_insert_with(|| {
             let catalog = Arc::new(WindowSwitchCatalog::new());
@@ -202,11 +250,13 @@ impl RootWindow {
         self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         let generation = self.launcher_results.generation;
         let epoch = self.window_search.epoch.load(Ordering::Acquire);
+        self.window_search.pending = Some(SearchRequest { query: query.clone(), provisional: generation, epoch, owner: self.window_search.epoch.clone() });
         let catalog = self.shared_window_catalog();
         let plugins = self.enabled_plugins.clone();
         let caps = self.enabled_capabilities.clone();
         let task_query = query.clone();
         let task_epoch = self.window_search.epoch.clone();
+        let publication_epoch = task_epoch.clone();
         let task_visibility = self.root_visibility.clone();
         let task = cx.background_executor().spawn(async move {
             let (filtered, _) = multi_launcher::common::query::split_action_filters(&task_query);
@@ -234,8 +284,8 @@ impl RootWindow {
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let (rows, routed) = task.await;
-            let _ = owner.update(cx, |root, cx| {
-                if !publication_current(
+            let accepted = owner.update(cx, |root, cx| {
+                if !Arc::ptr_eq(&publication_epoch, &root.window_search.epoch) || !publication_current(
                     epoch,
                     root.window_search.epoch.load(Ordering::Acquire),
                     generation,
@@ -251,19 +301,34 @@ impl RootWindow {
                         root.enabled_capabilities.as_ref(),
                     ),
                 ) {
-                    return;
+                    return None;
                 }
+                let request = root.window_search.take_quick_tool_request(&query, generation);
+                let provisional_unselected = root.launcher_results.selected.is_none();
                 let mut all = other;
                 all.splice(insert_at..insert_at, routed);
-                root.publish_launcher_provider_results(query, all, false, cx);
+                root.publish_launcher_provider_results(query.clone(), all, false, cx);
                 root.window_search.generation = root.launcher_results.generation;
                 root.window_search.rows = root.launcher_results.actions.iter().enumerate()
                     .filter_map(|(index, result)| {
                         if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows") { return None; }
-                        rows.iter().find(|row| row.action == result.action).cloned().map(|row| (index, row))
+                        let mut matches = rows.iter().filter(|row| row.action == result.action);
+                        let row = matches.next()?;
+                        matches.next().is_none().then(|| (index, row.clone()))
                     }).collect();
                 cx.notify();
+                request.and_then(|request| root.claim_quick_tool_window_publication(request, &query, generation, epoch, provisional_unselected, cx))
             });
+            if let Ok(Some(request)) = accepted {
+                if let Some(root) = owner.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_quick_tool_window_publication(request, window, cx);
+                        });
+                    }
+                }
+            }
         })
         .detach();
     }
@@ -388,6 +453,50 @@ mod tests {
     use super::{SnapshotPlugin, action_is_operation, enabled, publication_current, query_is_windows, row_matches_action};
     use multi_launcher::actions::Action;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn dashboard_quick_tool_window_publication_consumes_exact_request_and_only_switch_zero() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, Ordering};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let mut owner = super::Owner::default();
+        let query = "win editor";
+        let request = super::SearchRequest { query: query.into(), provisional: 5, epoch: 0, owner: owner.epoch.clone() };
+        let other = super::Owner::default();
+        let forged = super::SearchRequest { owner: other.epoch.clone(), ..request.clone() };
+        assert_ne!(forged, request);
+        owner.pending = Some(request.clone());
+        assert!(owner.take_quick_tool_request("win other", 5).is_none());
+        assert!(owner.take_quick_tool_request(query, 4).is_none());
+        assert_eq!(owner.take_quick_tool_request(query, 5), Some(request.clone()));
+        assert!(owner.take_quick_tool_request(query, 5).is_none());
+        assert!(request.matches_publication(query, 5, 0, 6));
+        assert!(!request.matches_publication(query, 5, 0, 7));
+        assert!(!request.matches_publication(query, 5, 1, 6));
+        let descriptor = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None };
+        let identity = WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 }, descriptor: WindowTargetIdentity::from_descriptor(&descriptor) };
+        let switch_action = Action { label: "Switch to Editor".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None };
+        let switch = WindowOperationRow { operation: WindowOperation::Switch, identity: identity.clone(), published_title: descriptor.title.clone(), action: switch_action.clone() };
+        let mut first = LauncherSearchResult { action: switch_action, origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
+        owner.generation = 6;
+        owner.rows.insert(1, switch.clone());
+        assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
+        owner.rows.insert(0, switch);
+        assert!(owner.quick_tool_switch_current(&request, 6, query, &first));
+        assert!(!owner.quick_tool_switch_current(&forged, 6, query, &first));
+        assert!(!owner.quick_tool_switch_current(&request, 7, query, &first));
+        assert!(!owner.quick_tool_switch_current(&request, 6, "win other", &first));
+        first.origin = LauncherResultOrigin::Saved;
+        assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
+        first.origin = LauncherResultOrigin::Provider("windows".into());
+        first.action.action = "window:close:42".into();
+        owner.rows.insert(0, WindowOperationRow { operation: WindowOperation::Close, identity, published_title: descriptor.title, action: first.action.clone() });
+        assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
+        owner.epoch.store(1, Ordering::Release);
+        assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
+        owner.retire();
+        assert!(owner.quick_tool_request(query, 5).is_none());
+    }
 
     #[test]
     fn deferred_catalog_wakes_coalesce_until_receipt() {

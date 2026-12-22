@@ -12,6 +12,7 @@ mod floating;
 mod markdown_link;
 mod preview;
 mod viewer;
+pub(super) use viewer::Viewer;
 mod visual_canvas;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, VIEWER_KEY, VIEWER_SIZE, render_current_frame,
@@ -461,6 +462,7 @@ impl DiagramStudio {
         self.open
             && (self.busy()
                 || self.pending()
+                || self.viewer.as_ref().is_some_and(|view| view.read(cx).transfer_pending())
                 || self.visual_properties_dirty(cx)
                 || self.document.as_ref().is_some_and(|document| {
                     document.is_dirty()
@@ -488,7 +490,8 @@ impl DiagramStudio {
     }
 
     pub(super) fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy() || self.pending() || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
+        if self.busy() || self.pending() || self.viewer.as_ref().is_some_and(|view| view.read(cx).transfer_pending())
+            || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
             return false;
         }
         let Some(document) = &mut self.document else {
@@ -873,7 +876,7 @@ impl Render for DiagramStudio {
                         cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
                     ),
             )
-            .when(!self.popout && is_mermaid, |row| {
+            .when(is_mermaid, |row| {
                 row.child(self.viewer_button(locked, cx))
             })
             .child(
@@ -1111,6 +1114,7 @@ impl RootWindow {
         self.diagram_studio
             .as_ref()
             .is_some_and(|view| view.read(cx).blocks_root_close(cx))
+            || self.diagram_viewer_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
     }
 
     pub(super) fn diagram_studio_focus_is_active(&self, window: &Window, cx: &App) -> bool {

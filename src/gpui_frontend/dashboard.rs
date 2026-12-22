@@ -169,6 +169,7 @@ pub(super) struct UiState {
     quick_tool_echo: Option<quick_tools::SearchEcho>,
     pending_quick_tool_calculator: Option<quick_tools::PendingCalculator>,
     pending_quick_tool_omni: Option<quick_tools::PendingOmni>,
+    pending_quick_tool_window: Option<quick_tools::PendingWindow>,
 }
 
 struct RecentNotesSnapshot {

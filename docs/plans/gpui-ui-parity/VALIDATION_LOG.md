@@ -6331,3 +6331,11 @@ Initial run f43796b1-4720-4203-beb0-1a0c0ce91b0f passed 424/426 with 11638 skipp
 Corrected retry fded066a-de40-41b7-b949-53104f8de36b passed 427/427, 11638 skipped. Build 1m52s, tests 37.502s, exit 0. Log gpui-transform-tempfile-designer-verification-retry.log.
 
 Diagram individual and multiselection resize and rotate use shared expanded-selection and pivot geometry with frozen capture, validated preview and one undo transaction. Radial Designer ExecuteFirst includes Temporary Files New, Remove and Alias with exact listed identities for mutations, exact acknowledged visibility and native authority, one-shot worker admission and a separate checked effect claim. Stock Clear confirmation remains intact. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Mermaid Viewer hosting and asynchronous Window Switch Quick Tools
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(utility_host) | test(utility_mount) | test(floating_workspace) | test(quick_tools) | test(window_search) | test(window_activation)'`
+
+Initial compilation exited 101 with E0502, corrected before retry. Initial log gpui-viewer-window-switch-verification.log. Corrected retry 8423c33f-7809-455f-96e6-b1c943ebf31e passed 368/368, 11702 skipped. Build 3m25s, tests 28.614s, exit 0. Retry log gpui-viewer-window-switch-verification-retry.log.
+
+Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and document, exact parent and child mounts, exclusive host ownership, existing attached and native focus and staged dock focus, and guarded retirement, geometry and quit. Parent rehosting remains restricted while the child is active. Dashboard Quick Tools accepts the exact provisional and terminal Window Search owner, adjacent generation, and current rank-zero Switch identity through canonical activation. Close, unsupported first rows and lower rows cannot auto-submit. Stale receipts and matching programmatic echoes cannot repeat activation. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
