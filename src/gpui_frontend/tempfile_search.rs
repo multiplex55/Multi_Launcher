@@ -145,6 +145,10 @@ impl RadialProjection {
         self.complete && self.query == query && self.rows.is_empty() && self.immediate.is_empty()
     }
 }
+pub(super) fn requires_listed_target(command: &Command) -> bool {
+    matches!(command, Command::External(_) | Command::Storage(StorageCommand::TempfileRemove(_) | StorageCommand::TempfileAlias { .. }))
+}
+
 /// Execute through the same checked storage effects and command completions as Search.
 pub(super) fn execute_radial(
     command: Command, action: &Action, listed: Option<&ListedTempFile>, source: ActivationSource,
@@ -312,6 +316,71 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn designer_tempfile_mutations_require_exact_unique_listing_and_live_effect() {
+        use super::{RadialProjection, Command, StorageCommand, ActivationSource, requires_listed_target, execute_radial};
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owned.txt");
+        let sibling = dir.path().join("sibling.txt");
+        std::fs::write(&file, b"owned").unwrap();
+        std::fs::write(&sibling, b"sibling").unwrap();
+        let settings = super::external_launch::Settings { preserve_command: false, clear_query_after_run: false,
+            hide_after_run: false, history_limit: 10, enable_toasts: false, show_error_toasts: false,
+            show_inline_errors: false, toast_duration: 1.0, clipboard_modify_hide_after_apply: false };
+        let new = RadialProjection::project_in(dir.path(), "tmp new witness", || true).unwrap();
+        let command = new.command("tmp new witness", &new.rows()[0], None, None).unwrap();
+        assert!(matches!(command, Command::Storage(StorageCommand::TempfileNew(_))));
+        assert!(!requires_listed_target(&command));
+        for query in ["tmp alias owned.txt invalid/alias", "tmp alias owned.txt witness"] {
+            let mut projection = RadialProjection::project_in(dir.path(), query, || true).unwrap();
+            let action = projection.rows()[0].clone();
+            let listed = projection.select(&action).unwrap();
+            let command = projection.command(query, &action, None, None).unwrap();
+            assert!(requires_listed_target(&command));
+            projection.rows.push(listed.clone());
+            assert!(projection.select(&action).is_none());
+            assert!(projection.command(query, &action, None, None).is_none());
+            assert!(execute_radial(command.clone(), &action, None, ActivationSource::RadialRelease, &settings, &|| true, || panic!("missing listing" )).is_err());
+            assert!(execute_radial(command.clone(), &action, Some(&listed), ActivationSource::RadialRelease, &settings, &|| false, || panic!("stale reveal")).is_err());
+            if !query.contains('/') {
+                let host_live = AtomicBool::new(true);
+                assert!(execute_radial(command.clone(), &action, Some(&listed), ActivationSource::RadialRelease, &settings,
+                    &|| host_live.load(Ordering::Acquire), || { host_live.store(false, Ordering::Release); true }).is_err());
+                assert!(file.exists());
+            }
+            let claimed = AtomicBool::new(false);
+            let claim = || claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            let outcome = execute_radial(command, &action, Some(&listed), ActivationSource::RadialRelease, &settings, &|| true, claim);
+            if query.contains('/') {
+                assert!(outcome.is_err());
+                assert!(!claimed.load(Ordering::Acquire));
+                assert!(file.exists());
+            } else {
+                assert!(outcome.is_ok());
+                assert!(claimed.load(Ordering::Acquire));
+                assert!(!file.exists());
+            }
+        }
+        let renamed = dir.path().join("temp_witness.txt");
+        let query = "tmp rm witness";
+        let projection = RadialProjection::project_in(dir.path(), query, || true).unwrap();
+        let action = projection.rows()[0].clone();
+        let command = projection.command(query, &action, None, None).unwrap();
+        let listed = projection.select(&action).unwrap();
+        let claim = AtomicBool::new(false);
+        let attempt = || execute_radial(command.clone(), &action, Some(&listed), ActivationSource::RadialRelease, &settings,
+            &|| true, || claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        assert!(attempt().is_ok());
+        assert!(attempt().is_err());
+        assert!(!renamed.exists());
+        std::fs::write(&renamed, b"replacement").unwrap();
+        assert!(execute_radial(command, &action, Some(&listed), ActivationSource::RadialRelease, &settings,
+            &|| true, || panic!("replacement cannot claim the old operation")).is_err());
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
+    }
     #[::core::prelude::v1::test]
     fn designer_tempfile_empty_and_duplicate_admission() {
         let directory = tempfile::tempdir().unwrap();

@@ -6321,3 +6321,13 @@ Diagram connector point dragging uses shared handles and geometry, exact origina
 Run f3b09d83-9e6f-4edb-a618-8a23721c2505 passed 302/302, 11756 skipped. Build 8m44s, tests 24.870s, exit 0. Log gpui-cold-omni-endpoint-verification.log.
 
 Diagram connector endpoint reconnect uses shared target hit testing and rotated anchors, with frozen original route, camera, capture and selection. It preserves the route and opposite endpoint, checks the preview and commits one undoable transaction. Dashboard Quick Tools accepts the exact in-flight Omni app-catalog completion receipt, expected catalog and result generation, complete unchanged other sources and current association and membership basis. Canonical first-result activation is one-shot; unsupported or incomplete results remain available for manual Search. Both source reviews cleared. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Diagram resize and rotate, and Designer Temporary Files
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(radial_designer) | test(radial_runtime) | test(tempfile) | test(root_visibility)'`
+
+Initial run f43796b1-4720-4203-beb0-1a0c0ce91b0f passed 424/426 with 11638 skipped. Build 2m33s, tests 37.161s, exit 100. Log gpui-transform-tempfile-designer-verification.log. Two existing radial query tests exposed an unrelated Process owner requiring a retained projection for every query. The installed provider gate now uses the exact stock Process grammar to prove unrelated queries empty while matching queries still require a receipt. Existing assertions were preserved and a targeted regression added.
+
+Corrected retry fded066a-de40-41b7-b949-53104f8de36b passed 427/427, 11638 skipped. Build 1m52s, tests 37.502s, exit 0. Log gpui-transform-tempfile-designer-verification-retry.log.
+
+Diagram individual and multiselection resize and rotate use shared expanded-selection and pivot geometry with frozen capture, validated preview and one undo transaction. Radial Designer ExecuteFirst includes Temporary Files New, Remove and Alias with exact listed identities for mutations, exact acknowledged visibility and native authority, one-shot worker admission and a separate checked effect claim. Stock Clear confirmation remains intact. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

@@ -97,3 +97,7 @@ Manual connector points use shared handles and geometry. Exact original route, c
 ## Connector endpoint reconnect checkpoint
 
 Connector endpoint reconnect uses shared target hit testing and rotated anchors, frozen original route, camera, capture and selection, and preserves the route and opposite endpoint. Checked preview commits one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-endpoint-reconnect-and-cold-omni-quick-tools)
+
+## Resize and rotate checkpoint
+
+Individual and multiselection resize and rotate use shared expanded-selection and pivot geometry, frozen capture and validated preview committing one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)

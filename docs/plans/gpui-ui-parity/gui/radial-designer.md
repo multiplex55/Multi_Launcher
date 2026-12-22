@@ -115,3 +115,7 @@ GPUI retains radial publication and observer handoff with rollback and fencing. 
 Package replacement and managed audition use checked publication and preview stop receipts. Legacy LivePreview remains unavailable in GPUI. [Verification](../VALIDATION_LOG.md#radial-package-and-explicit-macro-parameters)
 
 Cell media supports checked tooltip and icon inheritance, clearing and source selection with atomic undo. [Verification](../VALIDATION_LOG.md#radial-cell-media-and-process-search)
+
+## Temporary Files ExecuteFirst checkpoint
+
+Temporary Files New, Remove and Alias use checked storage effects with exact listed file identities for mutations, acknowledged visibility and native authority, one-shot worker admission and a separate checked effect claim. Stock Clear confirmation remains intact. Unrelated Process queries are proven empty using the stock grammar. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)

@@ -1309,10 +1309,14 @@ impl InstalledLauncherProviders {
             "data" => !starts("data"),
             "link" => !starts("link"),
             "history" => !starts("hi"),
+            // The retained Process adapter is routed globally because it does
+            // not expose prefix metadata. Its stock parser can prove unrelated
+            // queries empty without publishing a foreground process snapshot.
+            "processes" => !multi_launcher::plugins::processes::ProcessesPlugin::is_process_query(query),
             // The remaining installed adapters route by explicit prefix.
             "notes" | "screenshot" | "pinboard" | "screen_draw" | "timer"
             | "calendar" | "todo" | "mouse_gestures" | "clipboard"
-            | "snippets" | "shell" | "tempfile" | "browser_tabs" | "sysinfo" | "processes"
+            | "snippets" | "shell" | "tempfile" | "browser_tabs" | "sysinfo"
             | "network" | "clipboard_modify" | "paste_sequence" | "file_search"
             | "mkmacro" | "macros" | "diff" | "random" | "windows"
             | "recording" | "image_compare" | "brightness" | "volume"

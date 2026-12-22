@@ -27357,7 +27357,7 @@ pub(crate) fn run_foundation_window(
                             && turn.current() && !turn.pending() && !restart_admission_for_hotkey.is_fenced()
                         {
                             let dispatched = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
-                                if let Err(error) = root.deliver_designer_query(reveal, window, cx) {
+                                if let Err(error) = root.deliver_designer_query(reveal, revision, window, cx) {
                                     let (message, dispatched) = error.settlement();
                                     root.launcher_search_error = Some(message);
                                     cx.notify();

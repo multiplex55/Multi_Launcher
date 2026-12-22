@@ -233,3 +233,7 @@ Designer Timer cancel/remove checks occurrence kind, generation and paused state
 ## Contextual Test
 
 Contextual Test captures the foreground and pointer before opening, including the actual prior radial LastExternal target. Missing targets and cursor failures reject admission. Checked switch and close use native identity including process birth, exact-target confirmation and one-shot admission. Other contextual shapes and native and visual evidence remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)
+
+## Designer Temporary Files ExecuteFirst
+
+Designer ExecuteFirst supports Temporary Files New, Remove and Alias through checked storage effects. Remove and Alias require exact listed identities. Acknowledged visibility and native authority protect one-shot worker admission and the separate checked effect claim. Stock Clear confirmation is preserved. Unrelated Process queries now return the proven empty projection from the stock grammar. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)

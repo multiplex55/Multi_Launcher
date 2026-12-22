@@ -831,8 +831,16 @@ fn timer_effect_current(live: bool, configuration: bool, fenced: bool, epoch: u6
     live && configuration && !fenced && epoch == expected_epoch && revision == expected_revision && foreground
 }
 
-fn timer_effect_claim(current: bool, claimed: &std::sync::atomic::AtomicBool) -> bool {
+fn designer_effect_claim(current: bool, claimed: &std::sync::atomic::AtomicBool) -> bool {
     current && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+fn tempfile_direct_host_admitted(native_current: bool, visible_current: bool, pending_visibility: bool) -> bool {
+    native_current && visible_current && !pending_visibility
+}
+
+fn tempfile_accepted_reveal_revision(issued: u64, acknowledged: u64, current: u64) -> bool {
+    acknowledged == issued.wrapping_add(1).max(1) && current == acknowledged
 }
 
 #[derive(Clone)]
@@ -905,7 +913,7 @@ impl RootWindow {
                 admission.is_fenced(), signal.load(Ordering::Acquire), epoch,
                 visibility.request_revision.load(Ordering::Acquire), revision,
                 current_foreground_identity() == Some(native.identity) && native_window_is_valid(native));
-            let claim = || timer_effect_claim(current(), &claimed);
+            let claim = || designer_effect_claim(current(), &claimed);
             let effect = (|| -> anyhow::Result<()> {
                 anyhow::ensure!(projection.current() && current(), "Stopwatch changed.");
                 match &command {
@@ -948,6 +956,16 @@ impl RootWindow {
             && json_utility::native_host_current(&self.root_visibility,
                 self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false)
             && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+
+    fn tempfile_designer_direct_host_current(visibility: &RootVisibility, revision: u64, native: NativeWindow) -> bool {
+        let native_current = native_window_is_valid(native) && current_foreground_identity() == Some(native.identity);
+        let visible_current = json_utility::native_host_current(visibility, revision, Some(native), false);
+        #[cfg(windows)]
+        let pending = visibility.has_current_visibility_request();
+        #[cfg(not(windows))]
+        let pending = false;
+        tempfile_direct_host_admitted(native_current, visible_current, pending)
     }
 
     fn designer_window_enabled(&self) -> bool {
@@ -1557,7 +1575,7 @@ impl RootWindow {
                     let _permit = permit;
                     let _lane = lane;
                     let claimed = std::sync::atomic::AtomicBool::new(false);
-                    let claim = || timer_effect_claim(current(), &claimed);
+                    let claim = || designer_effect_claim(current(), &claimed);
                     let prefs = multi_launcher::commands::LauncherRunPreferences {
                         clear_query_after_run: false, hide_after_run: false, refocus: false,
                     };
@@ -1713,7 +1731,7 @@ impl RootWindow {
     }
 
     pub(in crate::gpui_frontend) fn deliver_designer_query(
-        &mut self, reveal: QueryReveal, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, reveal: QueryReveal, accepted_revision: u64, window: &mut Window, cx: &mut Context<Self>,
     ) -> Result<(), QueryDeliveryError> {
         use QueryDeliveryError::Stale;
         if !self.designer_query_current(&reveal, window, cx) || !window.is_window_active()
@@ -1721,6 +1739,13 @@ impl RootWindow {
             return Err(Stale("The Designer test destination changed.".into()));
         }
         if let Some(test) = &reveal.tempfile_test {
+            // RootVisibility acknowledges every accepted reveal with a new revision,
+            // including a request to reveal an already visible root.
+            if !tempfile_accepted_reveal_revision(reveal.revision, accepted_revision,
+                self.root_visibility.request_revision.load(Ordering::Acquire))
+                || !self.root_visibility.is_current(accepted_revision, true) {
+                return Err(Stale("The Temporary files reveal was superseded.".into()));
+            }
             let ActionBinding::LauncherQuery { query, mode: QueryRunMode::ExecuteFirst } = &reveal.receipt.binding else {
                 return Err(Stale("The Temporary files binding changed.".into()));
             };
@@ -1738,9 +1763,11 @@ impl RootWindow {
                     let epoch = previous_epoch.wrapping_add(1).max(1);
                     let signal = self.search_command_epoch_signal.clone();
                     let visibility = self.root_visibility.clone();
+                    let direct_visibility = visibility.clone();
                     let admission = self.restart_admission.clone();
-                    let revision = reveal.revision;
+                    let revision = accepted_revision;
                     let live = reveal.receipt.live.clone();
+                    let effect_claimed = reveal.receipt.effect_claimed.clone();
                     let configuration = reveal.configuration.clone();
                     let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
                         let actual = signal.load(Ordering::Acquire);
@@ -1758,7 +1785,7 @@ impl RootWindow {
                         if !current() {
                             return Err(Stale("The Temporary files destination changed.".into()));
                         }
-                        let listed = if matches!(&command, Command::External(_)) {
+                        let listed = if super::super::tempfile_search::requires_listed_target(&command) {
                             Some(test.projection.select(&row.action)
                                 .ok_or_else(|| Stale("The selected Temporary file changed.".into()))?)
                         } else { None };
@@ -1768,12 +1795,17 @@ impl RootWindow {
                         let history_query = query.clone();
                         let task = cx.background_executor().spawn(async move {
                             let _permit = permit;
-                            let claimed = std::sync::atomic::AtomicBool::new(false);
-                            let claim = || current_foreground_identity() == Some(native.identity)
-                                && native_window_is_valid(native) && current()
-                                && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
+                            let direct_current = || current()
+                                && RootWindow::tempfile_designer_direct_host_current(&direct_visibility, revision, native);
+                            // Admit the worker once before any file creation. The distinct
+                            // effect claim remains available at the checked association or mutation.
+                            if !designer_effect_claim(direct_current(), &effect_claimed) {
+                                return Err("The Temporary files destination changed or was already dispatched.".into());
+                            }
+                            let association_claimed = std::sync::atomic::AtomicBool::new(false);
+                            let claim = || designer_effect_claim(direct_current(), &association_claimed);
                             let outcome = super::super::tempfile_search::execute_radial(command, &action, listed.as_ref(),
-                                ActivationSource::RadialRelease, &preferences, current.as_ref(), claim);
+                                ActivationSource::RadialRelease, &preferences, &direct_current, claim);
                             RootWindow::bookkeep_radial_outcome(outcome, action, history_query,
                                 ActivationSource::RadialRelease, preferences.history_limit)
                         });
@@ -2526,9 +2558,47 @@ mod tests {
             assert!(!current);
         }
         let claimed = std::sync::atomic::AtomicBool::new(false);
-        assert!(!timer_effect_claim(false, &claimed));
-        assert!(timer_effect_claim(true, &claimed));
-        assert!(!timer_effect_claim(true, &claimed));
+        assert!(!designer_effect_claim(false, &claimed));
+        assert!(designer_effect_claim(true, &claimed));
+        assert!(!designer_effect_claim(true, &claimed));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tempfile_designer_worker_requires_native_host_before_create_and_before_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.txt");
+        let worker = std::sync::atomic::AtomicBool::new(false);
+        let effect = std::sync::atomic::AtomicBool::new(false);
+        let admission = |native, visible, pending| tempfile_direct_host_admitted(native, visible, pending);
+        for (native, visible, pending) in [(false, true, false), (true, false, false), (true, true, true)] {
+            if designer_effect_claim(admission(native, visible, pending), &worker) {
+                std::fs::write(&path, b"unexpected").unwrap();
+            }
+            assert!(!path.exists());
+        }
+        assert!(designer_effect_claim(admission(true, true, false), &worker));
+        std::fs::write(&path, b"owned").unwrap();
+        assert!(!designer_effect_claim(admission(true, true, false), &worker));
+        if designer_effect_claim(admission(false, true, false), &effect) {
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"owned");
+        assert!(designer_effect_claim(admission(true, true, false), &effect));
+        assert!(!designer_effect_claim(admission(true, true, false), &effect));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tempfile_designer_reveal_uses_acknowledged_revision_for_hidden_and_visible_root() {
+        let visibility = RootVisibility::new();
+        let (before, _) = visibility.set_visible(false);
+        let (accepted, _) = visibility.set_visible(true);
+        assert!(tempfile_accepted_reveal_revision(before, accepted, accepted));
+        assert!(!tempfile_accepted_reveal_revision(before, before, accepted));
+        let (already_visible_ack, _) = visibility.set_visible(true);
+        assert!(tempfile_accepted_reveal_revision(accepted, already_visible_ack, already_visible_ack));
+        assert!(!tempfile_accepted_reveal_revision(before, accepted, already_visible_ack));
+        assert!(!tempfile_accepted_reveal_revision(before, already_visible_ack, already_visible_ack));
+        assert!(tempfile_accepted_reveal_revision(u64::MAX, 1, 1));
     }
 
     #[::core::prelude::v1::test]

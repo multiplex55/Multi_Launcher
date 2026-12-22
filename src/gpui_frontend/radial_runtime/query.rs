@@ -141,6 +141,14 @@ fn query_requirement(close_window: bool, confirmation_required: bool, action: &m
     else { multi_launcher::radial::handoff::interaction_requirement(action) }
 }
 
+fn designer_tempfile_command_allowed(command: &Command) -> bool {
+    use multi_launcher::commands::StorageCommand;
+    matches!(command, Command::External(_) | Command::Query(QueryCommand::Set { .. })
+        | Command::Storage(StorageCommand::TempfileNew(_) | StorageCommand::TempfileRemove(_)
+            | StorageCommand::TempfileAlias { .. } | StorageCommand::TempfileClear
+            | StorageCommand::TempfileDialog | StorageCommand::TempfileOpen))
+}
+
 pub(super) struct QueryReceipt {
     pub identity: RadialDispatchIdentity,
     pub query: String,
@@ -366,11 +374,8 @@ impl RootWindow {
         }
         let command = projection.command(query, &row.action, effective.as_deref(), self.enabled_capabilities.as_ref())
             .ok_or("Temporary file result changed")?;
-        if !matches!(&command, Command::External(_) | Command::Query(QueryCommand::Set { .. })
-            | Command::Storage(multi_launcher::commands::StorageCommand::TempfileClear
-                | multi_launcher::commands::StorageCommand::TempfileDialog
-                | multi_launcher::commands::StorageCommand::TempfileOpen))
-            || matches!(&command, Command::External(_)) && projection.select(&row.action).is_none()
+        if !designer_tempfile_command_allowed(&command)
+            || super::super::tempfile_search::requires_listed_target(&command) && projection.select(&row.action).is_none()
             || !matches!(&selection.binding, FrozenBinding::Runtime { selected_action, action_id, .. }
                 if selected_action == &row.action && *action_id == action_ids::RESULT_EXECUTE)
         { return Err("Temporary file operation requires a different checked destination".into()); }
@@ -706,6 +711,25 @@ mod tests {
     use super::{Action, HashSet};
 
     #[::core::prelude::v1::test]
+    fn designer_tempfile_admits_only_typed_stock_mutation_routes() {
+        use super::{Command, parse_action};
+        use multi_launcher::commands::StorageCommand;
+        use crate::gpui_frontend::tempfile_search::requires_listed_target;
+        for (command, listed) in [
+            (StorageCommand::TempfileNew(Some("witness".into())), false),
+            (StorageCommand::TempfileRemove("witness.txt".into()), true),
+            (StorageCommand::TempfileAlias { path: "witness.txt".into(), alias: "new".into() }, true),
+            (StorageCommand::TempfileClear, false),
+        ] {
+            let command = Command::Storage(command);
+            assert!(super::designer_tempfile_command_allowed(&command));
+            assert_eq!(requires_listed_target(&command), listed);
+        }
+        let malformed = Action { action: "tempfile:alias:missing-delimiter".into(), label: "bad".into(), desc: String::new(), args: None };
+        assert!(!super::designer_tempfile_command_allowed(&parse_action(&malformed).unwrap()));
+    }
+
+    #[::core::prelude::v1::test]
     fn isolated_file_projection_obeys_provider_filter_and_terminal_empty() {
         use crate::gpui_frontend::{file_search, search_providers};
         let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
@@ -864,6 +888,19 @@ mod tests {
         let projected = super::project_terminal_rows(providers.plugins(), "xml", Some(&disabled), None, None,
             |plugin, effective| providers.retained_projection(plugin, effective)).unwrap();
         assert!(projected.rows.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn unrelated_process_owner_does_not_block_terminal_first_but_matching_query_requires_receipt() {
+        use crate::gpui_frontend::search_providers;
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let process = providers.plugins().find(|plugin| plugin.name() == "processes").unwrap();
+        for unrelated in ["notepad", "app Notepad", "tmp new witness", "tmp alias owned.txt witness"] {
+            assert!(providers.retained_projection(process, unrelated).unwrap().is_empty(), "{unrelated}");
+        }
+        for matching in ["ps", "PSK notepad", "pss chrome"] {
+            assert!(providers.retained_projection(process, matching).is_err_and(|error| error.contains("processes")), "{matching}");
+        }
     }
 
     #[::core::prelude::v1::test]

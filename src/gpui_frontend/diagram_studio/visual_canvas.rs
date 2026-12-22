@@ -5,7 +5,7 @@ use multi_launcher::diagram::{
     VisualLayerId, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
     VisualStyle, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test, visual_canvas_selection_handles,
-    visual_canvas_connector_target_hit_test,
+    visual_canvas_connector_target_hit_test, visual_canvas_selection_bounds,
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
     VisualConnectorRoute, VisualColor, VisualOwnedLabel, VisualManualRoute, VisualRoutePoint, VisualSceneProjection,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
@@ -239,6 +239,7 @@ struct Drag {
     objects: Vec<VisualObject>,
     connector: Option<ConnectorPointDrag>,
     endpoint: Option<ConnectorEndpointDrag>,
+    transform: Option<TransformDrag>,
 }
 
 struct ConnectorPointDrag {
@@ -252,6 +253,12 @@ struct ConnectorEndpointDrag {
     mapping: CanvasMapping,
     projection: Arc<VisualSceneProjection>,
     target: Option<VisualConnectorEndpoint>,
+}
+
+struct TransformDrag {
+    mode: VisualTransformMode,
+    mapping: CanvasMapping,
+    selection: BTreeSet<VisualObjectId>,
 }
 
 impl CanvasState {
@@ -348,10 +355,17 @@ fn drag_objects(drag: &Drag) -> Option<Vec<VisualObject>> {
         connector.manual_route = Some(route);
         return Some(vec![object]);
     }
-    preview_visual_transforms(&drag.objects, VisualTransformMode::Translate, drag.start, drag.current)
+    if drag.start == drag.current { return None; }
+    let mode = drag.transform.as_ref().map_or(VisualTransformMode::Translate, |transform| transform.mode);
+    let objects = preview_visual_transforms(&drag.objects, mode, drag.start, drag.current)?;
+    (objects != drag.objects).then_some(objects)
 }
 
 fn drag_source_current(drag: &Drag, scene: &VisualScene, selected: &BTreeSet<VisualObjectId>) -> bool {
+    if let Some(transform) = &drag.transform {
+        return transform.selection == *selected && !drag.objects.is_empty()
+            && drag.objects.iter().all(|original| scene.objects.iter().find(|object| object.id == original.id) == Some(original));
+    }
     if drag.connector.is_none() && drag.endpoint.is_none() { return true; }
     let Some(original) = drag.objects.first() else { return false; };
     selected.len() == 1 && selected.contains(&original.id)
@@ -365,17 +379,40 @@ fn drag_preview(scene: &VisualScene, drag: &Drag) -> Option<VisualScene> {
         let id = object.id;
         *preview.objects.iter_mut().find(|item| item.id == id)? = object;
     }
-    if drag.connector.is_some() || drag.endpoint.is_some() { project_visual_scene(&preview).ok()?; }
+    if drag.connector.is_some() || drag.endpoint.is_some() || drag.transform.is_some() { project_visual_scene(&preview).ok()?; }
     Some(preview)
 }
 
 fn update_drag_pointer(drag: &mut Drag, scene: Option<&VisualScene>, fallback: CanvasMapping, screen: ScenePoint) {
     let map = drag.endpoint.as_ref().map(|endpoint| endpoint.mapping)
-        .or_else(|| drag.connector.as_ref().map(|point| point.mapping)).unwrap_or(fallback);
+        .or_else(|| drag.connector.as_ref().map(|point| point.mapping))
+        .or_else(|| drag.transform.as_ref().map(|transform| transform.mapping)).unwrap_or(fallback);
     drag.current = map.screen_to_world(screen);
     if let Some(endpoint) = &mut drag.endpoint {
         endpoint.target = scene.and_then(|scene| connector_target(scene, &endpoint.projection, map, screen));
     }
+}
+
+fn transform_handle_mode(
+    scene: &VisualScene, projection: &VisualSceneProjection, selection: &BTreeSet<VisualObjectId>, kind: CanvasHandleKind,
+) -> Option<(VisualTransformMode, Vec<VisualObject>)> {
+    let membership = multi_launcher::diagram::visual_canvas_resolve_membership(scene, selection)?;
+    let objects: Vec<_> = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)
+        && !matches!(object.kind, VisualObjectKind::Connector { .. })).cloned().collect();
+    let mode = match kind {
+        CanvasHandleKind::ResizeCorner { object_id, sign_x, sign_y } if objects.len() == 1 && objects[0].id == object_id =>
+            VisualTransformMode::ResizeCorner { sign_x, sign_y },
+        CanvasHandleKind::RotateObject { object_id } if objects.len() == 1 && objects[0].id == object_id =>
+            VisualTransformMode::RotateObject,
+        CanvasHandleKind::ResizeSelection | CanvasHandleKind::RotateSelection if objects.len() > 1 => {
+            let bounds = visual_canvas_selection_bounds(scene, projection, selection, projection.items.len())?;
+            let pivot = ScenePoint { x: (bounds.min.x + bounds.max.x) / 2.0, y: (bounds.min.y + bounds.max.y) / 2.0 };
+            if kind == CanvasHandleKind::ResizeSelection { VisualTransformMode::ResizeSelection { pivot } }
+            else { VisualTransformMode::RotateSelection { pivot } }
+        }
+        _ => return None,
+    };
+    Some((mode, objects))
 }
 
 fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, target: Option<VisualConnectorEndpoint>, images: &assets::Images, bounds: gpui::Bounds<Pixels>, map: CanvasMapping, window: &mut Window, app: &mut App) {
@@ -454,6 +491,17 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, target:
             let text = if end == CanvasConnectorEnd::From { "F" } else { "T" };
             let shaped = window.text_system().shape_line(text.into(), size, &[run], None);
             let _ = shaped.paint(gpui::point(px(center.x as f32 - 3.5), px(center.y as f32 - 5.0)), size, gpui::TextAlign::Left, None, window, app);
+            continue;
+        }
+        if matches!(handle.kind, CanvasHandleKind::ResizeCorner { .. } | CanvasHandleKind::ResizeSelection
+            | CanvasHandleKind::RotateObject { .. } | CanvasHandleKind::RotateSelection)
+        {
+            let radius = if matches!(handle.kind, CanvasHandleKind::RotateObject { .. } | CanvasHandleKind::RotateSelection) { 5.0 } else { 0.0 };
+            let rect = gpui::Bounds::from_corners(
+                gpui::point(px(center.x as f32 - 5.0), px(center.y as f32 - 5.0)),
+                gpui::point(px(center.x as f32 + 5.0), px(center.y as f32 + 5.0)),
+            );
+            window.paint_quad(gpui::quad(rect, px(radius), gpui::rgb(0xffffff), px(1.5), gpui::rgb(0x2675d8), gpui::BorderStyle::Solid));
             continue;
         }
         if !matches!(handle.kind, CanvasHandleKind::ConnectorPoint { .. }) { continue; }
@@ -874,9 +922,9 @@ impl DiagramStudio {
                     return;
                 }
                 if studio.document.as_ref().and_then(DiagramDocumentController::visual_scene) != Some(scene) { return; }
+                if studio.visual.selected != down_selected { return; }
                 if studio.visual.selected == down_selected {
-                    let handles: Vec<_> = visual_canvas_selection_handles(scene, &projection, &down_selected, projection.items.len(), map)
-                        .into_iter().filter(|handle| matches!(handle.kind, CanvasHandleKind::ConnectorPoint { .. } | CanvasHandleKind::ConnectorEndpoint { .. })).collect();
+                    let handles = visual_canvas_selection_handles(scene, &projection, &down_selected, projection.items.len(), map);
                     let hit = visual_canvas_hit_test(&projection, projection.items.len(), &handles, map, screen, 8.0);
                     if let CanvasHit::Handle(CanvasHandleKind::ConnectorPoint { object_id, index }) = hit {
                         let Some(object) = scene.objects.iter().find(|object| object.id == object_id) else { return; };
@@ -887,7 +935,7 @@ impl DiagramStudio {
                         studio.begin_visual_drag(Drag {
                             token: Rc::new(()), capture: capture.clone(), _activation: None, mount: down_mount.clone(),
                             identity: down_identity.clone(), revision: revision.unwrap(), start, current: start,
-                            objects: vec![object.clone()], connector: Some(ConnectorPointDrag { index, route, mapping: map }), endpoint: None,
+                            objects: vec![object.clone()], connector: Some(ConnectorPointDrag { index, route, mapping: map }), endpoint: None, transform: None,
                         }, window, cx);
                         return;
                     }
@@ -897,9 +945,21 @@ impl DiagramStudio {
                             token: Rc::new(()), capture: capture.clone(), _activation: None, mount: down_mount.clone(),
                             identity: down_identity.clone(), revision: revision.unwrap(), start: map.screen_to_world(screen),
                             current: map.screen_to_world(screen), objects: vec![object.clone()], connector: None,
-                            endpoint: Some(ConnectorEndpointDrag { end, mapping: map, projection: Arc::new(projection), target: None }),
+                            endpoint: Some(ConnectorEndpointDrag { end, mapping: map, projection: Arc::new(projection), target: None }), transform: None,
                         }, window, cx);
                         return;
+                    }
+                    if let CanvasHit::Handle(kind) = hit {
+                        if let Some((mode, objects)) = transform_handle_mode(scene, &projection, &down_selected, kind) {
+                            let start = map.screen_to_world(screen);
+                            studio.begin_visual_drag(Drag {
+                                token: Rc::new(()), capture: capture.clone(), _activation: None, mount: down_mount.clone(),
+                                identity: down_identity.clone(), revision: revision.unwrap(), start, current: start, objects,
+                                connector: None, endpoint: None,
+                                transform: Some(TransformDrag { mode, mapping: map, selection: down_selected.clone() }),
+                            }, window, cx);
+                            return;
+                        }
                     }
                 }
                 studio.visual.cancel_drag();
@@ -921,12 +981,16 @@ impl DiagramStudio {
                     studio.visual.selected.insert(id);
                     studio.visual.primary = Some(id);
                     let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, &studio.visual.selected) else { return; };
-                    let objects = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)).cloned().collect();
+                    let objects: Vec<_> = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)
+                        && !matches!(object.kind, VisualObjectKind::Connector { .. })).cloned().collect();
+                    if objects.is_empty() { cx.notify(); return; }
                     let start = map.screen_to_world(screen);
+                    let selection = studio.visual.selected.clone();
                     studio.begin_visual_drag(Drag {
                         token: Rc::new(()), capture: capture.clone(), _activation: None,
                         mount: down_mount.clone(), identity: down_identity.clone(), revision: revision.unwrap(),
                         start, current: start, objects, connector: None, endpoint: None,
+                        transform: Some(TransformDrag { mode: VisualTransformMode::Translate, mapping: map, selection }),
                     }, window, cx);
                 }
                 cx.notify();
@@ -1148,7 +1212,7 @@ mod tests {
         let route = multi_launcher::diagram::seed_manual_route(connector, item).unwrap();
         Drag {
             token: Rc::new(()), capture: Rc::new(Cell::new(true)), _activation: None, mount, identity, revision: document.visual_revision().unwrap(),
-            start, current: start, objects: vec![object], connector: Some(ConnectorPointDrag { index, route, mapping: map }), endpoint: None,
+            start, current: start, objects: vec![object], connector: Some(ConnectorPointDrag { index, route, mapping: map }), endpoint: None, transform: None,
         }
     }
 
@@ -1163,7 +1227,7 @@ mod tests {
             mount: utility_mount::MountOwner::default().attach(), identity: RenderDocumentIdentity::fresh(),
             revision: document.visual_revision().unwrap(), start, current: start,
             objects: vec![scene.objects.iter().find(|object| object.id == id).unwrap().clone()],
-            connector: None, endpoint: Some(ConnectorEndpointDrag { end, mapping: map, projection, target: None }),
+            connector: None, endpoint: Some(ConnectorEndpointDrag { end, mapping: map, projection, target: None }), transform: None,
         }
     }
 
@@ -1231,6 +1295,79 @@ mod tests {
             let handle = handles.iter().find(|handle| handle.kind == kind).unwrap();
             assert_eq!(visual_canvas_hit_test(&projection, projection.items.len(), &handles, map, map.world_to_screen(handle.center), 1.0), CanvasHit::Handle(kind));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn rotated_corner_and_object_rotation_use_shared_transform_geometry() {
+        let (mut document, _) = route_test_document();
+        let mut object = document.visual_scene().unwrap().objects.iter()
+            .find(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).unwrap().clone();
+        object.transform.rotation_degrees = 90.0;
+        let id = object.id;
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(object.clone())]).unwrap();
+        let scene = document.visual_scene().unwrap();
+        let projection = project_visual_scene(scene).unwrap();
+        let selected = BTreeSet::from([id]);
+        let (mode, objects) = transform_handle_mode(scene, &projection, &selected,
+            CanvasHandleKind::ResizeCorner { object_id: id, sign_x: 1, sign_y: 1 }).unwrap();
+        let resized = preview_visual_transforms(&objects, mode, ScenePoint::default(), ScenePoint { x: -10.0, y: 20.0 }).unwrap();
+        assert!((resized[0].transform.width - object.transform.width - 20.0).abs() < 1e-8);
+        assert!((resized[0].transform.height - object.transform.height - 10.0).abs() < 1e-8);
+        let (mode, objects) = transform_handle_mode(scene, &projection, &selected, CanvasHandleKind::RotateObject { object_id: id }).unwrap();
+        let center = ScenePoint { x: object.transform.x, y: object.transform.y };
+        let rotated = preview_visual_transforms(&objects, mode,
+            ScenePoint { x: center.x + 50.0, y: center.y }, ScenePoint { x: center.x, y: center.y + 50.0 }).unwrap();
+        assert!((rotated[0].transform.rotation_degrees + 180.0).abs() < 1e-8);
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(rotated[0].clone())]).unwrap();
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|item| item.id == id), Some(&object));
+    }
+
+    #[::core::prelude::v1::test]
+    fn group_and_multi_transform_handles_use_expanded_bounds_and_exclude_connectors() {
+        let (mut document, connector) = route_test_document();
+        let ids: Vec<_> = document.visual_scene().unwrap().objects.iter()
+            .filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).map(|object| object.id).collect();
+        let grouped = document.apply_visual_transaction(&[VisualOperation::Group {
+            frame: VisualObjectDraft {
+                layer_id: DEFAULT_LAYER_ID, transform: VisualTransform::default(),
+                style: VisualStyle::default(), kind: VisualObjectKind::Container { label: "Group".into() },
+            }, members: ids.clone(),
+        }]).unwrap().created_objects[0];
+        let scene = document.visual_scene().unwrap();
+        let projection = project_visual_scene(scene).unwrap();
+        let selection = BTreeSet::from([grouped, connector]);
+        let bounds = visual_canvas_selection_bounds(scene, &projection, &selection, projection.items.len()).unwrap();
+        let (mode, objects) = transform_handle_mode(scene, &projection, &selection, CanvasHandleKind::RotateSelection).unwrap();
+        let pivot = ScenePoint { x: (bounds.min.x + bounds.max.x) / 2.0, y: (bounds.min.y + bounds.max.y) / 2.0 };
+        assert_eq!(mode, VisualTransformMode::RotateSelection { pivot });
+        assert_eq!(objects.len(), 3);
+        assert!(objects.iter().all(|object| object.id != connector));
+        let (mode, _) = transform_handle_mode(scene, &projection, &selection, CanvasHandleKind::ResizeSelection).unwrap();
+        assert_eq!(mode, VisualTransformMode::ResizeSelection { pivot });
+        let mut drag = Drag {
+            token: Rc::new(()), capture: Rc::new(Cell::new(true)), _activation: None,
+            mount: utility_mount::MountOwner::default().attach(), identity: RenderDocumentIdentity::fresh(),
+            revision: document.visual_revision().unwrap(), start: pivot, current: pivot, objects,
+            connector: None, endpoint: None,
+            transform: Some(TransformDrag { mode, mapping: CanvasMapping {
+                viewport: bounds, clip: bounds, center: pivot, zoom: 1.0,
+            }, selection: selection.clone() }),
+        };
+        assert!(drag_objects(&drag).is_none());
+        assert!(drag_source_current(&drag, scene, &selection));
+        assert!(!drag_source_current(&drag, scene, &BTreeSet::from([grouped])));
+        drag.start = ScenePoint { x: pivot.x + 100.0, y: pivot.y };
+        drag.current = ScenePoint { x: f64::NAN, y: pivot.y };
+        assert!(drag_objects(&drag).is_none());
+        drag.current = ScenePoint { x: pivot.x + 200.0, y: pivot.y };
+        let edited = drag_objects(&drag).unwrap();
+        assert!(drag_preview(scene, &drag).is_some());
+        let operations: Vec<_> = edited.into_iter().map(VisualOperation::ReplaceObject).collect();
+        document.apply_visual_transaction(&operations).unwrap();
+        assert!(!drag_source_current(&drag, document.visual_scene().unwrap(), &selection));
+        assert!(document.undo().unwrap());
+        assert!(drag_source_current(&drag, document.visual_scene().unwrap(), &selection));
     }
 
     #[::core::prelude::v1::test]
@@ -1528,7 +1665,7 @@ mod tests {
             start: ScenePoint::default(), current: ScenePoint { x: 20.0, y: 10.0 },
             objects: document.visual_scene().unwrap().objects.iter()
                 .filter(|object| object.id == outcome.created_objects[0]).cloned().collect(),
-            connector: None, endpoint: None,
+            connector: None, endpoint: None, transform: None,
         };
         assert!(drag_current(&drag, &mount, &identity, Some(revision)));
         assert!(same_drag(Some(&drag), Some(&drag.token)));
