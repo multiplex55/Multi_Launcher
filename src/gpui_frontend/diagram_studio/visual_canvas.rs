@@ -570,6 +570,9 @@ impl CanvasState {
 
     pub(super) fn cancel_minimap(&mut self) -> bool { self.minimap.take().is_some() }
     pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() }
+    pub(super) fn template_interaction_blocked(&self) -> bool {
+        self.drag.is_some() || self.minimap.is_some() || self.properties.is_some()
+    }
 
     pub(super) fn cancel_edit(&mut self) {
         self.cancel_drag();
@@ -1664,6 +1667,19 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn template_admission_rejects_a_pointer_started_after_menu_paint() {
+        let (document, connector) = route_test_document();
+        let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 800., y: 600. } };
+        let map = CanvasMapping { viewport, clip: viewport, center: ScenePoint::default(), zoom: 1. };
+        let mut canvas = CanvasState::default();
+        assert!(!canvas.template_interaction_blocked());
+        canvas.drag = Some(point_test_drag(&document, connector, 0, map, utility_mount::MountOwner::default().attach(), RenderDocumentIdentity::fresh()));
+        assert!(canvas.template_interaction_blocked());
+        canvas.cancel_drag();
+        assert!(!canvas.template_interaction_blocked());
+    }
 
     #[::core::prelude::v1::test]
     fn minimap_uses_visible_clip_without_changing_canvas_camera() {

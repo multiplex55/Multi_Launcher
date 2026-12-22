@@ -46,3 +46,7 @@ The original rank-zero Todo result uses checked self-publication and terminal se
 ## Direct provider associations
 
 Query ExecuteFirst uses checked rank-zero Folder, Bookmark and Web source and settings receipts. One-shot Shell admission and current terminal presentation guard delivery. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)
+
+## Gesture Clipboard Modify
+
+Complete ad hoc, named template and saved pipeline results use checked one-shot stamped writes. Superseded Gesture receipts cannot change terminal presentation. Focused verification passed with fake clipboard effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)

@@ -60,3 +60,7 @@ Visual alignment and distribution use shared expanded-group and rotated-bound ge
 ## Visual minimap
 
 Independent clipped minimap cameras leave document dirtiness and undo unchanged. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)
+
+## Authoring template Save As
+
+Exact mode, mount, source and dirty draft guard linked Save As with active pointer and IME ownership. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)

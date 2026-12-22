@@ -16164,25 +16164,8 @@ impl RootWindow {
             return;
         }
         if result.action.action == "clipboard_modify:execute" {
-            if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
-                && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("clipboard_modify"))
-                && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "clipboard_modify") {
-                if let Some((published_query, effective, generation, catalog)) = &self.clipboard_modify_startup.published {
-                    if published_query == &query && *generation == self.launcher_results.generation
-                        && search_providers::clipboard_catalog_is_current(&self.search_catalog.providers.clipboard_modify_catalog(), catalog) {
-                        let intent = multi_launcher::plugins::clipboard_modify::execution_from_catalog(effective, &result.action, catalog);
-                        let payload = result.action.args.as_deref().and_then(|args| multi_launcher::clipboard_modify::actions::decode_action_payload::<multi_launcher::clipboard_modify::actions::ClipboardModifyActionPayload>(args).ok());
-                        let canonical = match payload {
-                            Some(multi_launcher::clipboard_modify::actions::ClipboardModifyActionPayload::ExecuteAdHocStages { canonical_command, .. })
-                            | Some(multi_launcher::clipboard_modify::actions::ClipboardModifyActionPayload::ExecuteTemplate { canonical_command, .. })
-                            | Some(multi_launcher::clipboard_modify::actions::ClipboardModifyActionPayload::ExecuteSavedPipeline { canonical_command, .. }) => Some(canonical_command),
-                            _ => None,
-                        };
-                        if let (Some(intent), Some(canonical)) = (intent, canonical) {
-                            self.start_clipboard_execute(result.action, intent, catalog.clone(), canonical, query, source, window, cx);
-                        }
-                    }
-                }
+            if let Some((intent, catalog, canonical)) = self.clipboard_execution_current(&query, &result, generation) {
+                self.start_clipboard_execute(result.action, intent, catalog, canonical, query, source, None, window, cx);
             }
             return;
         }

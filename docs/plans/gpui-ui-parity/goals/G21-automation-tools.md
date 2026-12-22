@@ -118,3 +118,7 @@ MkMacro membership uses checked macro-only route settlement and preserves the ex
 ## Direct Gesture associations
 
 Query ExecuteFirst binds exact rank-zero Folder, Bookmark and Web results to checked source, settings and one-shot Shell authority. Superseded receipts cannot settle the presentation. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)
+
+## Gesture Clipboard Modify
+
+P0.18/P0.07 admits complete ad hoc, named template and saved pipeline results through the shared stamped writer. The original Gesture receipt guards one-shot write admission and terminal presentation. Rejected writes preserve prior Undo. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)

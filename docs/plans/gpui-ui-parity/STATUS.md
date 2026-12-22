@@ -838,3 +838,9 @@ P0.15 Gesture Omni Todo Done uses the original rank-zero result and checked self
 G17 Visual minimaps use independent clipped cameras without changing document dirtiness or undo history.
 
 P0.18 Gesture Query ExecuteFirst covers exact rank-zero direct Folder, Bookmark and Web results. Source, settings, release, visibility and one-shot launch authority guard execution and terminal presentation. Focused verification passed 414/414 after compile corrections. No native launch or visual evidence was collected. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)
+
+## Diagram authoring templates and Gesture Clipboard Modify
+
+G17 template Save As binds the exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership.
+
+P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)

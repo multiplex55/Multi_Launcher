@@ -132,6 +132,8 @@ fn admitted_query_outcome(action: Action) -> Option<QueryOutcome> {
 #[cfg(any(test, windows))]
 enum FirstRoute {
     Utility,
+    Clipboard(multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
+        Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String, ProviderSettingsWitness),
     Saved(ExternalCommand),
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     ProviderAssociation(ExternalCommand, external_launch::AssociationKind, super::search_providers::AssociationAuthority, ProviderSettingsWitness),
@@ -197,13 +199,41 @@ pub(super) struct GestureProviderReceipt {
     pub action: Action,
 }
 
-#[cfg(any(test, windows))]
 #[derive(Clone)]
 struct ProviderSettingsWitness { signal: Arc<AtomicU64>, epoch: u64 }
 
-#[cfg(any(test, windows))]
 impl ProviderSettingsWitness {
     fn current(&self) -> bool { self.signal.load(Ordering::Acquire) == self.epoch }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureClipboardReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_epoch: u64,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    action: Action,
+    claim: Arc<AtomicBool>,
+}
+
+impl GestureClipboardReceipt {
+    pub(super) fn current(&self) -> bool {
+        gesture_omni_identity_current(
+            self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending(),
+        ) && self.settings.current()
+    }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
+        self.query == query && self.action == *action && self.current()
+    }
+    pub(super) fn claim(&self) -> bool {
+        self.current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
 }
 
 #[cfg(windows)]
@@ -702,6 +732,32 @@ mod tests {
 }
 
 impl RootWindow {
+    pub(super) fn clipboard_execution_current(&self, query: &str, row: &LauncherSearchResult, generation: u64)
+        -> Option<(multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
+            Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String)> {
+        use multi_launcher::clipboard_modify::actions::{decode_action_payload, ClipboardModifyActionPayload};
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
+            || self.plugin_membership_uncertain || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::ClipboardModify)
+            || self.enabled_plugins.as_ref().is_some_and(|set| !set.contains("clipboard_modify"))
+            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "clipboard_modify")
+            || self.launcher_results.actions.iter().filter(|candidate| *candidate == row).count() != 1
+        { return None; }
+        let (raw, effective, issued, catalog) = self.clipboard_modify_startup.published.as_ref()?;
+        if raw != query || *issued != generation || self.launcher_results.generation != generation
+            || *effective != multi_launcher::common::query::split_action_filters(query).0
+            || !search_providers::clipboard_catalog_is_current(&self.search_catalog.providers.clipboard_modify_catalog(), catalog)
+        { return None; }
+        let intent = multi_launcher::plugins::clipboard_modify::execution_from_catalog(effective, &row.action, catalog)?;
+        let payload: ClipboardModifyActionPayload = decode_action_payload(row.action.args.as_deref()?).ok()?;
+        let canonical = match payload {
+            ClipboardModifyActionPayload::ExecuteAdHocStages { canonical_command, .. }
+            | ClipboardModifyActionPayload::ExecuteTemplate { canonical_command, .. }
+            | ClipboardModifyActionPayload::ExecuteSavedPipeline { canonical_command, .. } => canonical_command,
+            _ => return None,
+        };
+        Some((intent, catalog.clone(), canonical))
+    }
+
     #[cfg(windows)]
     pub(super) fn apply_gesture_query_outcome(
         &mut self,
@@ -739,6 +795,13 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if row.action.action == "clipboard_modify:execute" {
+                if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+                let (intent, catalog, canonical) = self.clipboard_execution_current(&execution.query, &row, self.launcher_results.generation)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Clipboard(intent, catalog, canonical, settings)));
+            }
             if let LauncherResultOrigin::OmniNote { version, note } = &row.origin {
                 if self.plugin_membership_pending.is_some() || !self.omni_search_enabled()
                     || !super::omni_search::notes_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
@@ -840,6 +903,17 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::Clipboard(intent, catalog, canonical, settings) => {
+                if !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                    || !self.clipboard_execution_current(&query, &row, generation).is_some_and(|(live, shared, command)|
+                        live == intent && Arc::ptr_eq(&shared, &catalog) && command == canonical) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)) };
+                self.start_clipboard_execute(row.action, intent, catalog, canonical, query, source, Some(receipt), window, cx);
+            }
             FirstRoute::Process(authority) => {
                 let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
                 if authority.live() && self.search_catalog.providers.processes.current(
@@ -934,7 +1008,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

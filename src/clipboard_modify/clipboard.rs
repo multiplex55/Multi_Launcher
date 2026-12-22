@@ -374,6 +374,15 @@ impl<B: ClipboardBackend> ClipboardService<B> {
         cancellation: &C,
         current: &dyn Fn() -> bool,
     ) -> Result<bool, ClipboardError> {
+        self.execute_checked_with_claim(intent, catalog, label, cancellation, current, &|| true)
+    }
+
+    /// The claim is called by the acquired, stamped writer immediately before
+    /// replacement. Polling `current` during acquisition never consumes it.
+    pub fn execute_checked_with_claim<C: Cancellation + ?Sized>(
+        &self, intent: &ClipboardModifyIntent, catalog: &ClipboardModifierCatalog,
+        label: &str, cancellation: &C, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipboardError> {
         if matches!(intent, ClipboardModifyIntent::Undo) {
             return Err(ClipboardError::Config(
                 "Undo requires its own checked action".into(),
@@ -425,7 +434,7 @@ impl<B: ClipboardBackend> ClipboardService<B> {
         }
         let write = self
             .backend
-            .write_stamped_if(&output, stamp, &|| !cancelled());
+            .write_stamped_if(&output, stamp, &|| !cancelled() && claim() && !cancelled());
         let written = match write {
             Ok(written) => written,
             Err(_) if cancelled() => return Ok(false),
@@ -843,20 +852,32 @@ mod tests {
         assert!(service.backend.state.lock().unwrap().writes.is_empty());
         let sequence = service.backend.state.lock().unwrap().sequence;
         service.backend.state.lock().unwrap().revoke_writer = true;
+        let claimed = AtomicBool::new(false);
+        let claim = || claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
         assert!(
             !service
-                .execute_checked(&intent, &catalog, "direct", &cancelled, &current)
+                .execute_checked_with_claim(&intent, &catalog, "direct", &cancelled, &current, &claim)
                 .unwrap()
         );
+        assert!(!claimed.load(Ordering::Acquire));
         assert_eq!(service.backend.state.lock().unwrap().sequence, sequence);
+        assert!(service.backend.state.lock().unwrap().writes.is_empty());
+        assert_eq!(service.undo_record(), Some(prior.clone()));
+        live.store(true, Ordering::Release);
+        let revoke_at_claim = || { live.store(false, Ordering::Release); true };
+        assert!(!service.execute_checked_with_claim(
+            &intent, &catalog, "direct", &cancelled, &current, &revoke_at_claim,
+        ).unwrap());
         assert!(service.backend.state.lock().unwrap().writes.is_empty());
         assert_eq!(service.undo_record(), Some(prior.clone()));
         live.store(true, Ordering::Release);
         assert!(
             service
-                .execute_checked(&intent, &catalog, "direct", &cancelled, &current)
+                .execute_checked_with_claim(&intent, &catalog, "direct", &cancelled, &current, &claim)
                 .unwrap()
         );
+        assert!(claimed.load(Ordering::Acquire));
+        assert!(!service.execute_checked_with_claim(&intent, &catalog, "direct", &cancelled, &current, &claim).unwrap());
         assert_eq!(
             service.undo_record().unwrap().original_text,
             "replacement B 😀"

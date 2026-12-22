@@ -963,6 +963,7 @@ pub(super) enum RunCommand {
         hide: bool,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
         lease: Arc<std::sync::atomic::AtomicBool>,
+        gesture: Option<super::gesture_query::GestureClipboardReceipt>,
     },
     SnippetRun {
         radial: bool,
@@ -2875,9 +2876,10 @@ fn execute_request(
         RunCommand::ClipboardUndo(current, _) => {
             clipboard_undo_outcome(multi_launcher::clipboard_modify::runtime::clipboard_service().undo_checked(current.as_ref()))
         }
-        RunCommand::ClipboardExecute { intent, catalog, hide, current, .. } => {
-            let result = multi_launcher::clipboard_modify::runtime::clipboard_service().execute_checked(
+        RunCommand::ClipboardExecute { intent, catalog, hide, current, gesture, .. } => {
+            let result = multi_launcher::clipboard_modify::runtime::clipboard_service().execute_checked_with_claim(
                 intent, catalog, &request.action.label, &|| false, current.as_ref(),
+                &|| gesture.as_ref().is_none_or(|receipt| receipt.claim()),
             );
             clipboard_execute_outcome(result, &request.action.label, *hide)
         }
@@ -4123,12 +4125,16 @@ impl RootWindow {
     pub(super) fn start_clipboard_execute(
         &mut self, action: Action, intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
         catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, canonical: String,
-        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+        query: String, source: ActivationSource, gesture: Option<super::gesture_query::GestureClipboardReceipt>,
+        window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.clipboard_modify_startup.pending || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
             || window.has_active_dialog(cx) || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
         let Some(native) = self.native_window else { return; };
+        if gesture.as_ref().is_some_and(|receipt| source != ActivationSource::Gesture || !receipt.matches(&query, &action)) { return; }
+        if gesture.is_some() && (!self.query.focus_handle(cx).is_focused(window)
+            || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())) { return; }
         if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
             || current_foreground_identity() != Some(native.identity) { return; }
         let shared = self.search_catalog.providers.clipboard_modify_catalog();
@@ -4139,12 +4145,14 @@ impl RootWindow {
         let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_lease = lease.clone();
         let expected = catalog.clone();
+        let gesture_current = gesture.clone();
         let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
             && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
-            && shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &expected)));
+            && shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &expected))
+            && gesture_current.as_ref().is_none_or(|receipt| receipt.current()));
         let hide = clipboard_modify_hide(&intent, self.external_launch_preferences.clipboard_modify_hide_after_apply);
-        self.start_run(action, RunCommand::ClipboardExecute { intent, catalog, canonical, hide, current, lease }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::ClipboardExecute { intent, catalog, canonical, hide, current, lease, gesture }, query, source, None, window, cx);
     }
     pub(super) fn start_clipboard_undo(&mut self, action: Action, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         if self.clipboard_modify_startup.pending {
@@ -4728,6 +4736,7 @@ impl RootWindow {
         };
         let search_focus_lease = match &request.command {
             RunCommand::GestureSaved { guard, .. } => Some(&guard.lease),
+            RunCommand::ClipboardExecute { lease, gesture: Some(_), .. } => Some(lease),
             RunCommand::WindowClose(_, invocation) => invocation.focus_lease(),
             _ => None,
         };
@@ -5448,6 +5457,11 @@ impl RootWindow {
                     && current_foreground_identity() == Some(initiating)
             }
             RunCommand::ClipboardUndo(current, _) => current() && window.is_window_active(),
+            RunCommand::ClipboardExecute { current, gesture: Some(gesture), .. } => current()
+                && receipt.request.source == ActivationSource::Gesture
+                && gesture.matches(&receipt.request.query, &receipt.request.action)
+                && self.query.read(cx).value().as_str() == receipt.request.query
+                && !window.has_active_dialog(cx) && !window.has_active_prompt() && window.is_window_active(),
             RunCommand::ClipboardExecute { current, .. } => current() && window.is_window_active(),
             RunCommand::SnippetRun { current, .. } => current() && window.is_window_active(),
             RunCommand::SnippetUpsert { owner, receipt_current, .. } => {
@@ -5699,10 +5713,12 @@ impl RootWindow {
                     } else if let RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
-                                RunCommand::ClipboardExecute { catalog, .. } => {
+                                RunCommand::ClipboardExecute { catalog, gesture, .. } => {
                                     let catalog = catalog.clone();
+                                    let gesture = gesture.clone();
                                     let shared = self.search_catalog.providers.clipboard_modify_catalog();
-                                    Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))))
+                                    Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))
+                                        && gesture.as_ref().is_none_or(|receipt| receipt.current())))
                                 }
                                 RunCommand::SnippetRun { owner, snapshot, dashboard, .. } => {
                                     let owner = owner.clone();
@@ -5824,7 +5840,7 @@ impl RootWindow {
                 }
             }
             Err(error) => {
-                if let RunCommand::ClipboardExecute { canonical, .. } = &receipt.request.command {
+                if let RunCommand::ClipboardExecute { canonical, gesture: None, .. } = &receipt.request.command {
                     if self.query.read(cx).value().as_str() != canonical {
                         changed_query = Some(canonical.clone());
                         self.query_history.reset();
@@ -6900,7 +6916,7 @@ mod tests {
             command: RunCommand::ClipboardExecute {
                 intent: ClipboardModifyIntent::Stages(vec![]), catalog,
                 canonical: "cm uppercase".into(), hide: true,
-                current: Arc::new(|| true), lease: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                current: Arc::new(|| true), lease: Arc::new(std::sync::atomic::AtomicBool::new(true)), gesture: None,
             },
             query: "CM UPPERCASE -id:other".into(), source: ActivationSource::Click,
             settings: Settings { preserve_command: false, clear_query_after_run: false, hide_after_run: false, history_limit: 10, enable_toasts: true, show_error_toasts: true, show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: true },

@@ -125,3 +125,7 @@ Visual alignment and distribution use shared expanded-group and rotated-bound ge
 ## Visual minimap checkpoint
 
 The Visual minimap uses an independent clipped camera without changing document dirtiness or undo history. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)
+
+## Diagram authoring templates
+
+Save As binds exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)

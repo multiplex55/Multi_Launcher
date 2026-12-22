@@ -6643,3 +6643,11 @@ Initial compile-only run exited 101 with a minimap.as_ref typo and four missing 
 Final run `cacbe611-6534-41de-b14d-ffc6bb9591d1` built in 3m59s and passed 414/414, with 11872 skipped. Tests took 31.528s, exit 0. Log `gpui-visual-minimap-gesture-provider-association-reverification.log`.
 
 Visual minimaps use clipped independent cameras and leave document dirtiness and undo unchanged. Direct Gesture Folder, Bookmark and Web launches bind the exact rank-zero stock source and settings, release, visibility and one-shot lease. Durable association checks precede Shell admission. Terminal presentation rejects superseded receipts. Tests used fake launch effects. No native launch or visual evidence was collected. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Diagram authoring templates and Gesture Clipboard Modify
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(gesture_query) | test(clipboard_modify) | test(external_launch) | test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(document_templates) | test(diagram_document)'`
+
+Run `811fcb07-5837-44dc-ad25-cb024fa7ff22` built in 11m08s and passed 622/622, with 11668 skipped. Tests took 53.193s, exit 0. Log `gpui-templates-gesture-clipboard-modify-verification.log`.
+
+Diagram authoring templates bind Save As to exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership. Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline results only. The original Gesture authority guards the acquired stamped writer, which checks current authority again after the one-shot claim. Rejected writes preserve the prior Undo record. Terminal presentation rejects stale receipts. Tests used fake clipboard effects. No real clipboard or native effect was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

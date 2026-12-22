@@ -9,6 +9,7 @@ use multi_launcher::diagram::{
 use preview::{Preview, PreviewKey, Request};
 
 mod floating;
+mod document_templates;
 mod markdown_link;
 mod preview;
 mod viewer;
@@ -62,6 +63,7 @@ pub(super) struct DiagramStudio {
     visual: visual_canvas::CanvasState,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
+    template_preset: Option<multi_launcher::diagram::MermaidTheme>,
     pub(super) open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
@@ -186,6 +188,7 @@ impl DiagramStudio {
             visual: visual_canvas::CanvasState::default(),
             viewer: None,
             mode: ViewMode::Split,
+            template_preset: None,
             open: true,
             popout: false,
             rehosting: false,
@@ -854,6 +857,7 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(
                     Button::new("diagram-use-in-markdown")
