@@ -48,3 +48,7 @@ Individual and multiselection resize and rotate use shared expanded-selection an
 ## Visual presets checkpoint
 
 Visual presets include primitive filtering, stable selected ID, first-survivor selection, stock 150 square grid and default layer. The shared undo, persistence and projection owner protects preset application. Focused verification passed. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)
+
+## Visual canvas clipboard checkpoint
+
+Visual canvas Select All, Copy, Cut, Paste and Delete use shared scene fragments and transactions with exact document, mount, revision, selection, native foreground and focus checks. Cut writes before deletion and repeat Paste offsets only identical text. Completed mutations use shared undo. Focused verification passed. Native clipboard interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)

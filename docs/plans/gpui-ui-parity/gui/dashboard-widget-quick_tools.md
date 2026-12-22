@@ -33,3 +33,7 @@ Quick Tools awaits the exact single-flight File Search probe and adjacent termin
 ## Listed Temporary File Open ExecuteFirst
 
 Quick Tools accepts the exact single-flight complete Temporary File scan. Only the current rank-zero actual listed Open receipt authorizes canonical checked native activation and history. Incomplete scans remain available for ordinary manual Search, while strict Designer scanning is preserved. Source receipts and matching programmatic echoes protect one-shot activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)
+
+## Terminal Process Switch ExecuteFirst
+
+Quick Tools activates only the current rank-zero checked Process Switch from an exact fresh, complete installed projection with known identities. The canonical native path revalidates PID birth and uses existing history. Kill, unknown or ambiguous candidates, unsupported first results and cold or refreshing Process sources remain manual. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)

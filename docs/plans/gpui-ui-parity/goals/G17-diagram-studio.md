@@ -113,3 +113,7 @@ Visual Viewer projects the typed committed shared scene using the parent asset c
 ## Visual presets checkpoint
 
 Visual presets include primitive filtering, stable selected ID, first-survivor selection, stock 150 square grid and default layer, using the shared undo, persistence and projection owner. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)
+
+## Visual canvas clipboard checkpoint
+
+Visual canvas Select All, Copy, Cut, Paste and Delete use the shared selection, scene fragment and transaction owner. Exact document, mount, revision, selection, native foreground and focus checks protect the shortcuts. Cut writes before deletion, matching-text repeated Paste uses stock offsets, and a completed mutation uses the shared undo path. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)

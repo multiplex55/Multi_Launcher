@@ -44,6 +44,33 @@ struct Submission {
     omni_basis: Option<OmniBasis>,
 }
 
+struct QuickSearchBasis {
+    configuration: radial_runtime::query::QueryConfigurationWitness,
+    enabled: Option<HashSet<String>>,
+    capabilities: Option<HashMap<String, Vec<String>>>,
+    canonical_revision: u64,
+    index_generation: Option<u64>,
+    ranking: (bool, f32, f32),
+    associations: (u64, u64),
+}
+
+impl QuickSearchBasis {
+    fn capture(root: &RootWindow) -> Self {
+        Self { configuration: radial_runtime::query::QueryConfigurationWitness::capture(root),
+            enabled: root.enabled_plugins.clone(), capabilities: root.enabled_capabilities.clone(),
+            canonical_revision: root.search_catalog.canonical_revision, index_generation: root.search_catalog.index_generation,
+            ranking: (root.search_catalog.match_exact, root.search_catalog.fuzzy_weight, root.search_catalog.usage_weight),
+            associations: OmniBasis::association_stamp(&root.search_catalog.providers.association_watch) }
+    }
+    fn current(&self, root: &RootWindow) -> bool {
+        self.configuration.current() && self.enabled == root.enabled_plugins && self.capabilities == root.enabled_capabilities
+            && self.canonical_revision == root.search_catalog.canonical_revision && self.index_generation == root.search_catalog.index_generation
+            && self.ranking == (root.search_catalog.match_exact, root.search_catalog.fuzzy_weight, root.search_catalog.usage_weight)
+            && self.associations == OmniBasis::association_stamp(&root.search_catalog.providers.association_watch)
+            && root.plugin_membership_pending.is_none()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct OmniBasis {
     catalog: (u64, u64),
@@ -133,24 +160,14 @@ pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     focus_live: Arc<AtomicBool>,
     _focus_guard: Subscription,
     owner: Owner,
-    configuration: radial_runtime::query::QueryConfigurationWitness,
-    enabled: Option<HashSet<String>>,
-    capabilities: Option<HashMap<String, Vec<String>>>,
-    canonical_revision: u64,
-    index_generation: Option<u64>,
-    ranking: (bool, f32, f32),
-    associations: (u64, u64),
+    basis: QuickSearchBasis,
     file_settings: Option<multi_launcher::file_search::settings::FileSearchSettings>,
 }
 
 impl<Owner: PartialEq> PendingSearch<Owner> {
     fn configuration_current(&self, root: &RootWindow) -> bool {
-        self.configuration.current() && self.enabled == root.enabled_plugins && self.capabilities == root.enabled_capabilities
-            && self.canonical_revision == root.search_catalog.canonical_revision && self.index_generation == root.search_catalog.index_generation
-            && self.ranking == (root.search_catalog.match_exact, root.search_catalog.fuzzy_weight, root.search_catalog.usage_weight)
-            && self.associations == OmniBasis::association_stamp(&root.search_catalog.providers.association_watch)
+        self.basis.current(root)
             && self.file_settings.as_ref().is_none_or(|settings| settings == &root.file_search_settings)
-            && root.plugin_membership_pending.is_none()
     }
 
     fn accept_publication(&mut self, root: &RootWindow, owner: &Owner, query: &str, provisional: u64,
@@ -249,7 +266,7 @@ impl Submission {
         if self.dashboard_epoch != dashboard_epoch || self.command_epoch != command_epoch {
             return Ok(None);
         }
-        if !terminal || (omni_search::is_omni_query(&self.query) && self.omni.is_none()) {
+        if !terminal || process_search::query_is_process(&self.query) || (omni_search::is_omni_query(&self.query) && self.omni.is_none()) {
             return Err("Auto submit is unavailable for this search. Choose a result when ready.");
         }
         if results.generation != self.generation || results.query != self.query
@@ -279,6 +296,14 @@ impl Submission {
             return Ok(Some(FirstResult::Utility(installed)));
         }
         Err("The first result doesn't support auto submit. Choose a result in Search.")
+    }
+
+    fn first_process(&self, results: &LauncherSearchResults, terminal: bool, dashboard_epoch: u64,
+        command_epoch: u64) -> Option<LauncherSearchResult> {
+        if !terminal || !process_search::query_is_process(&self.query)
+            || self.dashboard_epoch != dashboard_epoch || self.command_epoch != command_epoch
+            || results.generation != self.generation || results.query != self.query || results.selected.is_some() { return None; }
+        results.resolve_result(self.generation, 0, &self.query)
     }
 }
 
@@ -579,11 +604,7 @@ impl RootWindow {
         Some(PendingSearch {
             submission, painted: painted.clone(), source: self.dashboard_source.clone(), slot: slot.clone(), index, occurrence,
             action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard, owner,
-            configuration: radial_runtime::query::QueryConfigurationWitness::capture(self),
-            enabled: self.enabled_plugins.clone(), capabilities: self.enabled_capabilities.clone(),
-            canonical_revision: self.search_catalog.canonical_revision, index_generation: self.search_catalog.index_generation,
-            ranking: (self.search_catalog.match_exact, self.search_catalog.fuzzy_weight, self.search_catalog.usage_weight),
-            associations: OmniBasis::association_stamp(&self.search_catalog.providers.association_watch),
+            basis: QuickSearchBasis::capture(self),
             file_settings: None,
         })
     }
@@ -612,6 +633,7 @@ impl RootWindow {
         let Some(query) = query_set_outcome_text(&outcome).map(str::to_owned) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let omni_basis = omni_search::is_omni_query(&query).then(|| self.quick_tool_omni_basis()).flatten();
+        let process_basis = process_search::query_is_process(&query).then(|| QuickSearchBasis::capture(self));
         let mut submission = Submission::new(
             query, self.launcher_results.generation, epoch, self.claim_search_command_epoch(),
         );
@@ -631,6 +653,10 @@ impl RootWindow {
             || !self.quick_tool_host_current(native, revision, window, cx)
             || !self.dashboard_source.claim(still_painted)
         {
+            return;
+        }
+        if let Some(basis) = process_basis {
+            self.dispatch_quick_tool_process(submission, basis, terminal, window, cx);
             return;
         }
         if !terminal && !omni_search::is_omni_query(&actual)
@@ -734,6 +760,22 @@ impl RootWindow {
         }
         cx.notify();
     }
+
+    fn dispatch_quick_tool_process(&mut self, submission: Submission, basis: QuickSearchBasis, terminal: bool,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !basis.current(self) { return; }
+        let Some(row) = submission.first_process(&self.launcher_results, terminal, self.dashboard_epoch, self.search_command_epoch) else { return; };
+        let processes = &self.search_catalog.providers.processes;
+        let Some(issued) = processes.quick_tool_switch(&submission.query, &row, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) else {
+            self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
+            cx.notify();
+            return;
+        };
+        if !processes.quick_tool_switch_current(&issued, &submission.query, &row, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || !basis.current(self) { return; }
+        self.activate_launcher_result(submission.generation, 0, ActivationSource::Dashboard,
+            LauncherResultActivationOrigin::DashboardQuickTool, window, cx);
+    }
 }
 
 #[cfg(test)]
@@ -742,6 +784,29 @@ mod tests {
 
     fn action(command: &str) -> Action {
         Action { label: command.into(), desc: String::new(), action: command.into(), args: None }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_process_never_uses_generic_or_lower_ranked_result() {
+        let mut results = LauncherSearchResults::default();
+        let query = "pss witness";
+        let first = LauncherSearchResult { action: action("hash:open"), origin: LauncherResultOrigin::Saved, display_label: None, hide_description: false };
+        let switch = LauncherSearchResult { action: Action { label: "Switch to witness".into(), desc: "PID 42".into(), action: "process:switch:42".into(), args: None },
+            origin: LauncherResultOrigin::Provider("processes".into()), display_label: None, hide_description: false };
+        let submit = Submission::new(query.into(), results.generation, 7, 9);
+        let generic = Submission::new(query.into(), results.generation, 7, 9);
+        results.replace(query.into(), vec![first.clone(), switch.clone()], Default::default(), 10);
+        assert_eq!(submit.first_process(&results, true, 8, 9), Some(first));
+        assert!(generic.first(&results, true, 8, 9).is_err());
+        assert!(submit.first_process(&results, false, 8, 9).is_none());
+        assert!(submit.first_process(&results, true, 9, 9).is_none());
+        assert!(submit.first_process(&results, true, 8, 10).is_none());
+        let current = Submission::new(query.into(), results.generation, 7, 9);
+        results.replace(query.into(), vec![switch.clone()], Default::default(), 10);
+        assert!(submit.first_process(&results, true, 8, 9).is_none());
+        assert_eq!(current.first_process(&results, true, 8, 9), Some(switch));
+        results.selected = Some(0);
+        assert!(current.first_process(&results, true, 8, 9).is_none());
     }
 
     #[::core::prelude::v1::test]

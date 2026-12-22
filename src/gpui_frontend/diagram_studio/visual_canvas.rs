@@ -9,9 +9,11 @@ use multi_launcher::diagram::{
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
     VisualConnectorRoute, VisualColor, VisualOwnedLabel, VisualManualRoute, VisualRoutePoint, VisualSceneProjection,
     VisualPresetDraft, VisualPresetId, MAX_VISUAL_PRESET_COMPONENTS,
+    VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
 
@@ -39,6 +41,66 @@ impl VisualViewerSnapshot {
 }
 
 impl DiagramStudio {
+    pub(super) fn visual_clipboard_shortcut(&mut self, action: VisualClipboardAction, window: &mut Window, cx: &mut Context<Self>) {
+        let mount = self.mount.clone();
+        let identity = self.identity.clone();
+        let Some(revision) = self.document.as_ref().and_then(DiagramDocumentController::visual_revision) else { return; };
+        let selection = self.visual.selected.clone();
+        if window.has_active_prompt() || !self.visual_current(&mount, &identity, Some(revision), window, cx)
+            || self.visual.drag.is_some() || !self.settle_visual_properties(cx) { return; }
+        let (Some(native), Some(root)) = (self.native, self.root.upgrade()) else { return; };
+        let visibility = root.read(cx).root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.admission.clone();
+        let popout = self.popout;
+        let current = || mount.is_current() && !admission.is_fenced()
+            && visibility.request_revision.load(Ordering::Acquire) == visibility_revision
+            && current_foreground_identity() == Some(native.identity)
+            && json_utility::native_host_current(&visibility, visibility_revision, Some(native), popout);
+        let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
+        let effect = prepare_visual_clipboard(action, scene, &selection, self.visual.last_paste.as_ref(), &ArboardClipboardBackend, &current);
+        if !current() || window.has_active_prompt() || !self.visual_current(&mount, &identity, Some(revision), window, cx)
+            || self.visual.selected != selection { return; }
+        match effect {
+            Ok(VisualClipboardEffect::Select(selected)) => {
+                self.visual.primary = selected.last().copied();
+                self.visual.selected = selected;
+            }
+            Ok(VisualClipboardEffect::Copied) => { self.visual.last_paste = None; self.message = None; }
+            Ok(VisualClipboardEffect::Cut(ids)) => {
+                self.visual.last_paste = None;
+                self.delete_visual_selection(ids, cx);
+            }
+            Ok(VisualClipboardEffect::Delete(ids)) => self.delete_visual_selection(ids, cx),
+            Ok(VisualClipboardEffect::Paste { fragment, text, count }) => {
+                let Some(document) = self.document.as_mut() else { return; };
+                let result = document.apply_visual_transaction(&[VisualOperation::InsertClipboard {
+                    fragment, offset: f64::from(count) * 24.,
+                }]);
+                match result {
+                    Ok(outcome) => {
+                        self.visual.last_paste = Some((text, count));
+                        self.visual.primary = outcome.created_objects.last().copied();
+                        self.visual.selected = outcome.created_objects.into_iter().collect();
+                        self.message = None;
+                        self.publish_viewer(cx);
+                    }
+                    Err(error) => self.message = Some(error.to_string()),
+                }
+            }
+            Err(error) => self.message = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn delete_visual_selection(&mut self, ids: Vec<VisualObjectId>, cx: &mut Context<Self>) {
+        if ids.is_empty() { return; }
+        self.visual_apply(&[VisualOperation::DeleteSelection(ids)], cx);
+        self.visual.selected.retain(|id| self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .is_some_and(|scene| scene.objects.iter().any(|object| object.id == *id)));
+        self.visual.primary = self.visual.selected.last().copied();
+    }
+
     pub(super) fn visual_viewer_snapshot(&self) -> Option<VisualViewerSnapshot> {
         let scene = self.document.as_ref()?.visual_scene()?;
         let projection = project_visual_scene(scene).map(Arc::new).map_err(|error| error.to_string());
@@ -56,6 +118,7 @@ pub(super) struct CanvasState {
     selected: BTreeSet<VisualObjectId>,
     primary: Option<VisualObjectId>,
     selected_preset: Option<VisualPresetId>,
+    last_paste: Option<(String, u32)>,
     drag: Option<Drag>,
     center: ScenePoint,
     zoom: f64,
@@ -67,7 +130,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, selected_preset: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -97,6 +160,44 @@ fn preset_instance(scene: &VisualScene, id: VisualPresetId) -> Option<VisualObje
             width: 150., height: 150., rotation_degrees: 0. },
         style: VisualStyle::default(), kind: VisualObjectKind::PresetInstance { preset_id: id },
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisualClipboardAction { SelectAll, Copy, Cut, Paste, Delete }
+
+enum VisualClipboardEffect {
+    Select(BTreeSet<VisualObjectId>),
+    Copied,
+    Cut(Vec<VisualObjectId>),
+    Delete(Vec<VisualObjectId>),
+    Paste { fragment: VisualClipboardFragment, text: String, count: u32 },
+}
+
+fn prepare_visual_clipboard(
+    action: VisualClipboardAction, scene: &VisualScene, selection: &BTreeSet<VisualObjectId>,
+    last_paste: Option<&(String, u32)>, clipboard: &dyn ClipboardBackend, current: &dyn Fn() -> bool,
+) -> Result<VisualClipboardEffect, String> {
+    if !current() { return Err("Visual clipboard request was superseded.".into()); }
+    match action {
+        VisualClipboardAction::SelectAll => Ok(VisualClipboardEffect::Select(scene.objects.iter()
+            .filter(|object| object.id != TITLE_OBJECT_ID).map(|object| object.id).collect())),
+        VisualClipboardAction::Delete => Ok(VisualClipboardEffect::Delete(selection.iter().copied().filter(|id| *id != TITLE_OBJECT_ID).collect())),
+        VisualClipboardAction::Copy | VisualClipboardAction::Cut => {
+            let text = VisualClipboardFragment::capture(scene, selection).and_then(|fragment| fragment.encode())
+                .map_err(|error| error.to_string())?;
+            let written = clipboard.write_text_if(&text, current).map_err(|error| error.to_string())?;
+            if !written || !current() { return Err("Visual clipboard request was superseded.".into()); }
+            if action == VisualClipboardAction::Cut { Ok(VisualClipboardEffect::Cut(selection.iter().copied().filter(|id| *id != TITLE_OBJECT_ID).collect())) }
+            else { Ok(VisualClipboardEffect::Copied) }
+        }
+        VisualClipboardAction::Paste => {
+            let text = clipboard.read_text().map_err(|error| error.to_string())?;
+            if !current() { return Err("Visual clipboard request was superseded.".into()); }
+            let fragment = VisualClipboardFragment::decode(&text).map_err(|error| error.to_string())?;
+            let count = last_paste.filter(|(previous, _)| previous == &text).map_or(1, |(_, count)| count.saturating_add(1));
+            Ok(VisualClipboardEffect::Paste { fragment, text, count })
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1344,6 +1445,80 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeVisualClipboard {
+        text: std::sync::Mutex<String>,
+        fail_write: bool,
+        revoke_on_write: bool,
+        revoked: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeVisualClipboard {
+        fn new(fail_write: bool, revoke_on_write: bool) -> Self {
+            Self { text: Default::default(), fail_write, revoke_on_write, revoked: Default::default() }
+        }
+    }
+
+    impl ClipboardBackend for FakeVisualClipboard {
+        fn read_text(&self) -> Result<String, multi_launcher::clipboard_modify::clipboard::ClipboardError> {
+            Ok(self.text.lock().unwrap().clone())
+        }
+        fn write_text(&self, text: &str) -> Result<(), multi_launcher::clipboard_modify::clipboard::ClipboardError> {
+            if self.fail_write { return Err(multi_launcher::clipboard_modify::clipboard::ClipboardError::Permanent("write failed".into())); }
+            *self.text.lock().unwrap() = text.into();
+            if self.revoke_on_write { self.revoked.store(true, std::sync::atomic::Ordering::Release); }
+            Ok(())
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_clipboard_writes_before_cut_and_repeats_only_identical_text() {
+        let (mut document, _) = route_test_document();
+        let scene = document.visual_scene().unwrap().clone();
+        let selection: BTreeSet<_> = scene.objects.iter().map(|object| object.id).collect();
+        let clipboard = FakeVisualClipboard::new(true, false);
+        assert!(prepare_visual_clipboard(VisualClipboardAction::Cut, &scene, &selection, None, &clipboard, &|| true).is_err());
+        assert_eq!(document.visual_scene(), Some(&scene));
+        let clipboard = FakeVisualClipboard::new(false, false);
+        let VisualClipboardEffect::Select(all) = prepare_visual_clipboard(VisualClipboardAction::SelectAll, &scene, &selection, None, &clipboard, &|| true).unwrap() else { panic!("expected selection") };
+        assert!(!all.contains(&TITLE_OBJECT_ID));
+        assert!(matches!(prepare_visual_clipboard(VisualClipboardAction::Copy, &scene, &all, None, &clipboard, &|| true).unwrap(), VisualClipboardEffect::Copied));
+        let VisualClipboardEffect::Paste { text, count, .. } = prepare_visual_clipboard(VisualClipboardAction::Paste, &scene, &all, None, &clipboard, &|| true).unwrap() else { panic!("expected paste") };
+        assert_eq!(count, 1);
+        let last = (text, count);
+        let VisualClipboardEffect::Paste { fragment, count, .. } = prepare_visual_clipboard(VisualClipboardAction::Paste, &scene, &all, Some(&last), &clipboard, &|| true).unwrap() else { panic!("expected paste") };
+        assert_eq!(count, 2);
+        let created = document.apply_visual_transaction(&[VisualOperation::InsertClipboard { fragment, offset: f64::from(count) * 24. }]).unwrap().created_objects;
+        assert!(!created.is_empty());
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene(), Some(&scene));
+        *clipboard.text.lock().unwrap() = "invalid".into();
+        assert!(prepare_visual_clipboard(VisualClipboardAction::Paste, &scene, &all, Some(&last), &clipboard, &|| true).is_err());
+        assert!(prepare_visual_clipboard(VisualClipboardAction::Cut, &scene, &all, None, &clipboard, &|| false).is_err());
+        assert_eq!(*clipboard.text.lock().unwrap(), "invalid");
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_cut_revalidates_after_write_and_deletes_once_with_undo() {
+        let (mut document, _) = route_test_document();
+        let scene = document.visual_scene().unwrap().clone();
+        let selection: BTreeSet<_> = scene.objects.iter().map(|object| object.id).collect();
+        let revoked = FakeVisualClipboard::new(false, true);
+        let current = || !revoked.revoked.load(std::sync::atomic::Ordering::Acquire);
+        assert!(prepare_visual_clipboard(VisualClipboardAction::Cut, &scene, &selection, None, &revoked, &current).is_err());
+        assert_eq!(document.visual_scene(), Some(&scene));
+        let clipboard = FakeVisualClipboard::new(false, false);
+        let VisualClipboardEffect::Cut(ids) = prepare_visual_clipboard(VisualClipboardAction::Cut, &scene, &selection, None, &clipboard, &|| true).unwrap() else { panic!("expected cut") };
+        assert!(!ids.contains(&TITLE_OBJECT_ID));
+        document.apply_visual_transaction(&[VisualOperation::DeleteSelection(ids)]).unwrap();
+        assert_eq!(document.visual_scene().unwrap().objects.len(), 1);
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene(), Some(&scene));
+        let no_clipboard = FakeVisualClipboard::new(true, false);
+        let VisualClipboardEffect::Delete(ids) = prepare_visual_clipboard(VisualClipboardAction::Delete, &scene, &selection, None, &no_clipboard, &|| true).unwrap() else { panic!("expected delete") };
+        assert!(!ids.contains(&TITLE_OBJECT_ID));
+        assert!(no_clipboard.text.lock().unwrap().is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn presets_filter_selection_bind_identity_and_roundtrip_instances() {

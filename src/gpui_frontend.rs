@@ -15212,6 +15212,14 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "processes") {
+            if origin == LauncherResultActivationOrigin::DashboardQuickTool {
+                if let Some(issued) = self.search_catalog.providers.processes.quick_tool_switch(
+                    &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ) {
+                    self.start_checked_process_switch(result.action, issued.into_authority(), query, source, window, cx);
+                }
+                return;
+            }
             if let Some(authority) = self.search_catalog.providers.processes.kill_identity(
                 &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {

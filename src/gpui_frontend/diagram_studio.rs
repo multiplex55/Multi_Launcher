@@ -616,13 +616,33 @@ impl DiagramStudio {
         } else {
             modifiers.control && !modifiers.platform
         };
-        if key == "escape" {
+        if matches!(key, "delete" | "backspace") && !modifiers.control && !modifiers.platform
+            && !modifiers.alt && !modifiers.shift && !modifiers.function
+            && self.document.as_ref().and_then(DiagramDocumentController::visual_revision).is_some()
+        {
+            self.visual_clipboard_shortcut(visual_canvas::VisualClipboardAction::Delete, window, cx);
+        } else if key == "escape" {
             if self.pending() {
                 self.file_action(FileAction::Resolve(TransitionDecision::Cancel), window, cx);
             } else {
                 self.close(window, cx);
             }
         } else if primary && !modifiers.alt && !modifiers.function {
+            if !modifiers.shift && self.document.as_ref().and_then(DiagramDocumentController::visual_revision).is_some() {
+                let action = match key {
+                    "a" => Some(visual_canvas::VisualClipboardAction::SelectAll),
+                    "c" => Some(visual_canvas::VisualClipboardAction::Copy),
+                    "x" => Some(visual_canvas::VisualClipboardAction::Cut),
+                    "v" => Some(visual_canvas::VisualClipboardAction::Paste),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.visual_clipboard_shortcut(action, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             match (key, modifiers.shift) {
                 ("n", false) => self.new_document(NewKind::Mermaid, window, cx),
                 ("o", false) if !self.pending() => self.file_action(FileAction::Open, window, cx),

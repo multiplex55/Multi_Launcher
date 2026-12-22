@@ -165,3 +165,7 @@ Dashboard Quick Tools accepts the exact single-flight File Search probe, adjacen
 ## Asynchronous listed Temporary File Quick Tools
 
 Dashboard Quick Tools accepts the exact single-flight complete Temporary File scan and current rank-zero actual listed Open receipt through canonical checked native activation and history. Ordinary best-effort Search and strict Designer scanning are preserved. Stale source receipts and matching programmatic echoes cannot repeat activation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)
+
+## Terminal Process Switch Quick Tools
+
+Dashboard Quick Tools accepts only the current rank-zero checked Process Switch from an exact fresh, complete installed projection with known identities. Canonical native activation revalidates PID birth and uses the existing history path. Unknown or ambiguous candidates, Kill, unsupported first results and cold or refreshing sources remain manual. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)

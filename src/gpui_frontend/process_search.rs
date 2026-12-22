@@ -3,7 +3,7 @@
 use super::*;
 use multi_launcher::common::query::split_action_filters;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::processes::{ProcessIdentity, ProcessesPlugin};
+use multi_launcher::plugins::processes::{ProcessIdentity, ProcessProjectionStamp, ProcessesPlugin};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone)]
@@ -33,11 +33,13 @@ pub(super) struct Authority {
     identity: ProcessIdentity,
     epoch: Arc<AtomicU64>,
     revision: u64,
+    quick_snapshot: Option<SnapshotWitness>,
 }
 
 impl Authority {
     pub(super) fn identity(&self) -> ProcessIdentity { self.identity }
-    pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision }
+    pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision
+        && self.quick_snapshot.as_ref().is_none_or(SnapshotWitness::current) }
     pub(super) fn process_current(&self) -> bool { self.live() && self.identity.is_current() && self.live() }
 }
 
@@ -58,7 +60,67 @@ impl Shutdown {
 
 pub(super) struct Owner {
     shutdown: Shutdown,
-    projected: Mutex<Option<(String, Vec<(Action, Option<ProcessIdentity>)>)>>,
+    projected: Mutex<Option<Projection>>,
+}
+
+struct Projection {
+    query: String,
+    rows: Vec<(Action, Option<ProcessIdentity>)>,
+    snapshot: Option<SnapshotWitness>,
+}
+
+impl Projection {
+    /// Ordinary publication hides unverifiable process rows. Auto-submit must
+    /// not promote another row if an otherwise routed candidate was hidden.
+    fn complete_for_query(&self, raw_query: &str) -> bool {
+        use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters};
+        let (_, filters) = split_action_filters(raw_query);
+        let mut distinct = HashSet::new();
+        self.rows.iter().filter(|(action, _)| action_matches_filters(&ActionFilterMetadata::from_action(action), &filters))
+            .all(|(action, identity)| identity.is_some_and(|identity| {
+                distinct.insert((&action.label, &action.desc, &action.action, &action.args))
+                    && matches!(parse_action(action), Ok(Command::System(
+                        multi_launcher::commands::SystemCommand::ProcessSwitch(pid) | multi_launcher::commands::SystemCommand::ProcessKill(pid)
+                    )) if pid == identity.pid())
+            }))
+    }
+}
+
+#[derive(Clone)]
+enum SnapshotWitness {
+    Live(ProcessProjectionStamp),
+    #[cfg(test)]
+    Fixture(Arc<AtomicBool>),
+}
+
+impl SnapshotWitness {
+    fn current(&self) -> bool {
+        match self {
+            Self::Live(snapshot) => snapshot.current(),
+            #[cfg(test)]
+            Self::Fixture(current) => current.load(Ordering::Acquire),
+        }
+    }
+    fn same_snapshot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Live(left), Self::Live(right)) => left.same_snapshot(right),
+            #[cfg(test)]
+            (Self::Fixture(left), Self::Fixture(right)) => Arc::ptr_eq(left, right),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct QuickSwitch {
+    query: String,
+    action: Action,
+    authority: Authority,
+}
+
+impl QuickSwitch {
+    pub(super) fn into_authority(self) -> Authority { self.authority }
 }
 
 impl Default for Owner {
@@ -86,6 +148,10 @@ fn eligible(query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMa
         && ProcessesPlugin::is_process_query(&split_action_filters(query).0)
 }
 
+pub(super) fn query_is_process(query: &str) -> bool {
+    ProcessesPlugin::is_process_query(&split_action_filters(query).0)
+}
+
 impl Owner {
     pub(super) fn shutdown_handle(&self) -> Shutdown { self.shutdown.clone() }
 
@@ -99,13 +165,42 @@ impl Owner {
         let (effective, _) = split_action_filters(query);
         if !eligible(query, enabled, caps) || !self.shutdown.provider.lock().ok()?.is_some() { return None; }
         let projection = self.projected.lock().ok()?;
-        let (projected, rows) = projection.as_ref()?;
-        if projected != &effective { return None; }
-        let mut matches = rows.iter().filter(|(action, _)| action == row);
+        let projected = projection.as_ref()?;
+        self.switch_authority(projected, &effective, row)
+    }
+
+    fn switch_authority(&self, projected: &Projection, effective: &str, row: &Action) -> Option<Authority> {
+        if projected.query != effective { return None; }
+        let mut matches = projected.rows.iter().filter(|(action, _)| action == row);
         let identity = matches.next()?.1?;
         if matches.next().is_some() || !matches!(multi_launcher::commands::parse_action(row),
             Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessSwitch(pid))) if pid == identity.pid()) { return None; }
-        Some(Authority { identity, epoch: self.shutdown.epoch.clone(), revision: self.shutdown.epoch.load(Ordering::Acquire) })
+        Some(Authority { identity, epoch: self.shutdown.epoch.clone(), revision: self.shutdown.epoch.load(Ordering::Acquire), quick_snapshot: None })
+    }
+
+    pub(super) fn quick_tool_switch(&self, query: &str, row: &LauncherSearchResult, enabled: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>) -> Option<QuickSwitch> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "processes")
+            || !eligible(query, enabled, caps) || !self.shutdown.provider.lock().ok()?.is_some() { return None; }
+        let (effective, _) = split_action_filters(query);
+        let projected = self.projected.lock().ok()?;
+        let projected = projected.as_ref()?;
+        if !projected.complete_for_query(query) { return None; }
+        let mut authority = self.switch_authority(projected, &effective, &row.action)?;
+        let snapshot = projected.snapshot.as_ref()?.clone();
+        if !snapshot.current() || !authority.live() { return None; }
+        authority.quick_snapshot = Some(snapshot);
+        Some(QuickSwitch { query: query.into(), action: row.action.clone(), authority })
+    }
+
+    pub(super) fn quick_tool_switch_current(&self, issued: &QuickSwitch, query: &str, row: &LauncherSearchResult,
+        enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+        issued.query == query && issued.action == row.action && issued.authority.live()
+            && self.quick_tool_switch(query, row, enabled, caps).is_some_and(|current|
+                Arc::ptr_eq(&issued.authority.epoch, &current.authority.epoch)
+                    && issued.authority.revision == current.authority.revision && issued.authority.identity == current.authority.identity
+                    && issued.authority.quick_snapshot.as_ref().zip(current.authority.quick_snapshot.as_ref())
+                        .is_some_and(|(issued, current)| issued.same_snapshot(current)))
     }
 
     pub(super) fn current(&self, query: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -116,9 +211,9 @@ impl Owner {
         let effective = split_action_filters(query).0;
         if !eligible(query, enabled, caps) || !self.shutdown.provider.lock().ok()?.is_some() { return None; }
         let projection = self.projected.lock().ok()?;
-        let (projected, rows) = projection.as_ref()?;
-        if projected != &effective { return None; }
-        let mut matches = rows.iter().filter(|(action, _)| action == row);
+        let projected = projection.as_ref()?;
+        if projected.query != effective { return None; }
+        let mut matches = projected.rows.iter().filter(|(action, _)| action == row);
         let identity = matches.next()?.1?;
         if matches.next().is_some() || !matches!(parse_action(row),
             Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessKill(pid))) if pid == identity.pid()) { return None; }
@@ -140,15 +235,14 @@ impl Plugin for Owner {
         self.shutdown.provider.lock().ok().and_then(|p| p.as_ref().map(Plugin::commands)).unwrap_or_default()
     }
     fn search(&self, query: &str) -> Vec<Action> {
-        let rows = self.shutdown.provider.lock().ok()
-            .and_then(|p| p.as_ref().map(|p| p.search_with_identity(query))).unwrap_or_default();
+        let (rows, snapshot) = self.shutdown.provider.lock().ok()
+            .and_then(|p| p.as_ref().map(|p| p.search_identity_projection(query))).unwrap_or_default();
         let actions = rows.iter().map(|(action, _)| action.clone()).collect();
         if let Ok(mut projection) = self.projected.lock() {
-            let next = Some((query.to_owned(), rows));
-            if *projection != next {
+            if !projection.as_ref().is_some_and(|current| current.query == query && current.rows == rows) {
                 self.shutdown.epoch.fetch_add(1, Ordering::AcqRel);
-                *projection = next;
             }
+            *projection = Some(Projection { query: query.to_owned(), rows, snapshot: snapshot.map(SnapshotWitness::Live) });
         }
         actions
     }
@@ -196,7 +290,7 @@ mod tests {
         let owner = Owner::default();
         let row = Action { label: "Kill sample.exe".into(), desc: "PID 42".into(), action: "process:kill:42".into(), args: None };
         let identity = ProcessIdentity::from_snapshot(42, 123).unwrap();
-        *owner.projected.lock().unwrap() = Some(("psk sample".into(), vec![(row.clone(), Some(identity))]));
+        *owner.projected.lock().unwrap() = Some(Projection { query: "psk sample".into(), rows: vec![(row.clone(), Some(identity))], snapshot: None });
         assert!(owner.identity("psk sample", &row, None, None).is_none());
         assert!(owner.kill_identity("psk sample", &row, Some(&HashSet::new()), None).is_none());
         let authority = owner.kill_identity("psk sample", &row, None, None).unwrap();
@@ -208,7 +302,7 @@ mod tests {
         assert!(authority.execute_with(&|| false, |_| panic!("blocked")).is_err());
         owner.retire();
         assert!(authority.execute_with(&|| true, |_| panic!("retired")).is_err());
-        *owner.projected.lock().unwrap() = Some(("psk sample".into(), vec![(row.clone(), None)]));
+        *owner.projected.lock().unwrap() = Some(Projection { query: "psk sample".into(), rows: vec![(row.clone(), None)], snapshot: None });
         assert!(owner.kill_identity("psk sample", &row, None, None).is_none());
     }
 
@@ -217,7 +311,7 @@ mod tests {
         let owner = Owner::default();
         let row = Action { label: "Switch to sample.exe".into(), desc: "PID 42".into(),
             action: "process:switch:42".into(), args: None };
-        *owner.projected.lock().unwrap() = Some(("ps sample".into(), vec![(row.clone(), None)]));
+        *owner.projected.lock().unwrap() = Some(Projection { query: "ps sample".into(), rows: vec![(row.clone(), None)], snapshot: None });
         assert!(owner.identity("ps sample", &row, None, None).is_none());
         let epoch = owner.shutdown.epoch.load(Ordering::Acquire);
         owner.retire();
@@ -237,5 +331,57 @@ mod tests {
         assert!(!owner.accepts_wake(&owner.shutdown.signal, "pss sample", Some(&HashSet::new()), None));
         assert!(!owner.accepts_wake(&owner.shutdown.signal, "pss sample", Some(&enabled), Some(&denied)));
         assert!(!owner.accepts_wake(&owner.shutdown.signal, "unrelated", Some(&enabled), None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_process_switch_requires_exact_fresh_snapshot_and_identity() {
+        let owner = Owner::default();
+        let query = "pss sample";
+        let action = Action { label: "Switch to sample.exe".into(), desc: "PID 42".into(), action: "process:switch:42".into(), args: None };
+        let row = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Provider("processes".into()), display_label: None, hide_description: false };
+        let identity = ProcessIdentity::from_snapshot(42, 123).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let install = |rows, snapshot| *owner.projected.lock().unwrap() = Some(Projection { query: query.into(), rows, snapshot });
+        install(vec![(action.clone(), Some(identity))], None);
+        assert!(owner.identity(query, &action, None, None).is_some()); // Ordinary Search can use last-known rows.
+        assert!(owner.quick_tool_switch(query, &row, None, None).is_none());
+        install(vec![(action.clone(), Some(identity))], Some(SnapshotWitness::Fixture(live.clone())));
+        let issued = owner.quick_tool_switch(query, &row, None, None).unwrap();
+        assert!(owner.quick_tool_switch_current(&issued, query, &row, None, None));
+        assert!(!owner.quick_tool_switch_current(&issued, "pss other", &row, None, None));
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, Some(&HashSet::new()), None));
+        let denied = HashMap::from([("processes".to_owned(), Vec::new())]);
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, Some(&denied)));
+        let mut forged = row.clone();
+        forged.action.label.push('!');
+        assert!(owner.quick_tool_switch(query, &forged, None, None).is_none());
+        forged = row.clone();
+        forged.origin = LauncherResultOrigin::Saved;
+        assert!(owner.quick_tool_switch(query, &forged, None, None).is_none());
+        install(vec![(action.clone(), Some(identity)), (action.clone(), Some(identity))], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(owner.quick_tool_switch(query, &row, None, None).is_none());
+        let unknown = Action { label: "Switch to another sample".into(), desc: "PID 43".into(), action: "process:switch:43".into(), args: None };
+        install(vec![(action.clone(), Some(identity)), (unknown, None)], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(owner.identity(query, &action, None, None).is_some());
+        assert!(owner.quick_tool_switch(query, &row, None, None).is_none());
+        install(vec![(action.clone(), None)], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(owner.quick_tool_switch(query, &row, None, None).is_none());
+        install(vec![(action.clone(), ProcessIdentity::from_snapshot(43, 123))], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(owner.quick_tool_switch(query, &row, None, None).is_none());
+        install(vec![(action.clone(), ProcessIdentity::from_snapshot(42, 124))], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, None));
+        install(vec![(action.clone(), Some(identity))], Some(SnapshotWitness::Fixture(Arc::new(AtomicBool::new(true)))));
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, None));
+        let mut kill = row.clone();
+        kill.action.action = "process:kill:42".into();
+        install(vec![(kill.action.clone(), Some(identity))], Some(SnapshotWitness::Fixture(live.clone())));
+        assert!(owner.quick_tool_switch(query, &kill, None, None).is_none());
+        install(vec![(action.clone(), Some(identity))], Some(SnapshotWitness::Fixture(live.clone())));
+        live.store(false, Ordering::Release);
+        assert!(!issued.authority.live());
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, None));
+        assert!(owner.identity(query, &action, None, None).is_some());
+        owner.retire();
+        assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, None));
     }
 }

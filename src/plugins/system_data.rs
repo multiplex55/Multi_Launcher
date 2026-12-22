@@ -199,6 +199,12 @@ impl SystemDataCache {
         }
         state.snapshot.as_ref().map(Arc::clone)
     }
+
+    pub(crate) fn fresh_snapshot_is_current(&self, snapshot: &Arc<SystemDataSnapshot>) -> bool {
+        self.state.lock().is_ok_and(|state| !state.in_flight && !state.shutting_down && !state.terminal
+            && state.fresh_until.is_some_and(|deadline| Instant::now() < deadline)
+            && state.snapshot.as_ref().is_some_and(|current| Arc::ptr_eq(current, snapshot)))
+    }
 }
 
 pub(crate) struct SystemDataRuntime {
@@ -286,6 +292,33 @@ impl Drop for SystemDataRuntime {
             let _ = worker.join();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn process_terminal_witness_requires_exact_fresh_idle_snapshot() {
+    let cache = SystemDataCache::from_snapshot(SystemDataSnapshot::default());
+    let snapshot = cache.snapshot_and_refresh().unwrap();
+    assert!(cache.fresh_snapshot_is_current(&snapshot));
+    assert!(!cache.fresh_snapshot_is_current(&Arc::new((*snapshot).clone())));
+    cache.state.lock().unwrap().in_flight = true;
+    assert!(!cache.fresh_snapshot_is_current(&snapshot));
+    {
+        let mut state = cache.state.lock().unwrap();
+        state.in_flight = false;
+        state.fresh_until = Some(Instant::now());
+    }
+    assert!(!cache.fresh_snapshot_is_current(&snapshot));
+    {
+        let mut state = cache.state.lock().unwrap();
+        state.snapshot = Some(Arc::new((*snapshot).clone()));
+        state.fresh_until = Some(Instant::now() + REFRESH_TTL);
+    }
+    assert!(!cache.fresh_snapshot_is_current(&snapshot));
+    let replacement = cache.snapshot_and_refresh().unwrap();
+    assert!(cache.fresh_snapshot_is_current(&replacement));
+    cache.state.lock().unwrap().terminal = true;
+    assert!(!cache.fresh_snapshot_is_current(&replacement));
 }
 
 fn run_worker(

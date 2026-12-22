@@ -1,11 +1,23 @@
 use crate::actions::Action;
 use crate::plugin::{Plugin, PluginSearchUpdates};
-use crate::plugins::system_data::{ProcessSnapshot, SystemDataCache, SystemDataRuntime};
+use crate::plugins::system_data::{ProcessSnapshot, SystemDataCache, SystemDataRuntime, SystemDataSnapshot};
 use std::sync::Arc;
 
 pub struct ProcessesPlugin {
     cache: SystemDataCache,
     _runtime: Option<SystemDataRuntime>,
+}
+
+/// Read-only witness for the exact immutable snapshot that produced rows.
+#[derive(Clone)]
+pub struct ProcessProjectionStamp {
+    cache: SystemDataCache,
+    snapshot: Arc<SystemDataSnapshot>,
+}
+
+impl ProcessProjectionStamp {
+    pub fn current(&self) -> bool { self.cache.fresh_snapshot_is_current(&self.snapshot) }
+    pub fn same_snapshot(&self, other: &Self) -> bool { Arc::ptr_eq(&self.snapshot, &other.snapshot) }
 }
 
 /// Identity of the process represented by a stock process search result.
@@ -115,9 +127,13 @@ impl ProcessesPlugin {
 
     /// Projects rows and their identities from one immutable snapshot.
     pub fn search_with_identity(&self, query: &str) -> Vec<(Action, Option<ProcessIdentity>)> {
-        let Some((mode, filter)) = parse_query(query) else { return Vec::new(); };
-        let Some(snapshot) = self.cache.snapshot_and_refresh() else { return Vec::new(); };
-        snapshot.processes.iter()
+        self.search_identity_projection(query).0
+    }
+
+    pub fn search_identity_projection(&self, query: &str) -> (Vec<(Action, Option<ProcessIdentity>)>, Option<ProcessProjectionStamp>) {
+        let Some((mode, filter)) = parse_query(query) else { return (Vec::new(), None); };
+        let Some(snapshot) = self.cache.snapshot_and_refresh() else { return (Vec::new(), None); };
+        let rows = snapshot.processes.iter()
             .filter(|process| filter.is_empty() || process.name.to_lowercase().contains(&filter))
             .flat_map(|process| {
                 let identity = process.birth.and_then(|birth| ProcessIdentity::from_snapshot(process.pid, birth));
@@ -127,7 +143,8 @@ impl ProcessesPlugin {
                         .then_some(identity).flatten();
                     (action, identity)
                 })
-            }).collect()
+            }).collect();
+        (rows, Some(ProcessProjectionStamp { cache: self.cache.clone(), snapshot }))
     }
 
     pub(crate) fn new(cache: SystemDataCache) -> Self {
