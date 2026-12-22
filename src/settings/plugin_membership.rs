@@ -74,6 +74,7 @@ pub enum PluginMembershipTarget {
     VirtualDesktop,
     Processes,
     Calculator,
+    Windows,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -94,6 +95,7 @@ impl PluginMembershipTarget {
             Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
             Self::Processes => <crate::plugins::processes::ProcessesPlugin as BuiltinIdentity>::ID,
             Self::Calculator => <crate::plugins_builtin::CalculatorPlugin as BuiltinIdentity>::ID,
+            Self::Windows => <crate::plugins::windows::WindowsPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -109,6 +111,7 @@ impl PluginMembershipTarget {
         else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
         else if id == Self::Processes.id() { Some(Self::Processes) }
         else if id == Self::Calculator.id() { Some(Self::Calculator) }
+        else if id == Self::Windows.id() { Some(Self::Windows) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -454,6 +457,7 @@ mod tests {
             (PluginMembershipTarget::VirtualDesktop, "virtual_desktop"),
             (PluginMembershipTarget::Processes, "processes"),
             (PluginMembershipTarget::Calculator, "calculator"),
+            (PluginMembershipTarget::Windows, "windows"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -547,6 +551,35 @@ mod tests {
         let caps = settings.enabled_capabilities.unwrap();
         assert_eq!(caps.get("calculator"), Some(&vec!["search".to_owned()]));
         assert_eq!(caps.get("dropcalc"), Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn windows_membership_preserves_virtual_desktop_and_recorder_with_exact_checked_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["windows","Windows","window","virtual_desktop","recording","custom"],"enabled_capabilities":{"windows":["search"],"virtual_desktop":["search"]},"opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(PluginMembershipTarget::from_id("windows"), Some(PluginMembershipTarget::Windows));
+        assert!(PluginMembershipTarget::from_id("Windows").is_none());
+        assert!(PluginMembershipTarget::from_id("window").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin: PluginMembershipTarget::Windows, enabled: false, reviewed_all_to_explicit: false };
+        let token = SettingsBooleanSaveToken::new(19);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &baseline, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let result = save_inner(&path, &baseline, request, None, || true, |_| Err(std::io::Error::other("readback unavailable")));
+        assert!(matches!(result, Err(PluginMembershipError::CommittedUnverified(_))));
+        let disabled = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(disabled.enabled, Some(HashSet::from(["Windows".into(), "window".into(), "virtual_desktop".into(), "recording".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(enabled.snapshot.enabled, baseline.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        let caps = settings.enabled_capabilities.unwrap();
+        assert_eq!(caps.get("windows"), Some(&vec!["search".to_owned()]));
+        assert_eq!(caps.get("virtual_desktop"), Some(&vec!["search".to_owned()]));
     }
 
     #[test]

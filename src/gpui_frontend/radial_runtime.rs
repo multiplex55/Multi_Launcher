@@ -1322,7 +1322,7 @@ impl RootWindow {
                         }, .. } = &envelope.binding
                             && envelope.force_open_query.is_none()
                         {
-                            if super::window_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::window_search::query_is_windows(query) {
+                            if self.window_search_membership_enabled() && super::window_search::query_is_windows(query) {
                                 let query = query.clone();
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Windows, turn, cx);
                                 continue;

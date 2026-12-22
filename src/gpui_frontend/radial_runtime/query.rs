@@ -85,7 +85,7 @@ pub(super) fn pending_owner(
     if file_search::enabled(configured, caps) && file_search::typed_query(query) {
         return Some("File Search");
     }
-    if window_search::enabled(configured, caps) && window_search::query_is_windows(query) {
+    if window_search::enabled(effective, caps) && window_search::query_is_windows(query) {
         return Some("Windows");
     }
     if configured.is_none_or(|set| set.contains("calculator"))
@@ -901,6 +901,15 @@ mod tests {
         for matching in ["ps", "PSK notepad", "pss chrome"] {
             assert!(providers.retained_projection(process, matching).is_err_and(|error| error.contains("processes")), "{matching}");
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_radial_query_owner_obeys_pending_effective_membership() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let enabled = HashSet::from(["windows".to_owned(), "virtual_desktop".to_owned()]);
+        let pending = crate::gpui_frontend::plugin_editor::effective_membership(Some(&enabled), Some(PluginMembershipTarget::Windows)).unwrap();
+        assert_eq!(super::pending_owner("win witness", Some(&enabled), Some(pending.as_ref()), None, false), None);
+        assert_eq!(super::pending_owner("win witness", Some(&enabled), Some(&enabled), None, false), cfg!(windows).then_some("Windows"));
     }
 
     #[::core::prelude::v1::test]

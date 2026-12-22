@@ -6801,6 +6801,7 @@ impl RootWindow {
     }
 
     fn revoke_focus_bound_utility_operations(&mut self, cx: &mut Context<Self>) {
+        self.revoke_dashboard_gesture_mutation();
         if let Some(view) = &self.note_graph_view {
             view.update(cx, |view, _| view.cancel_drag());
         }
@@ -13182,7 +13183,7 @@ impl RootWindow {
             return false;
         }
         if window_search::query_is_windows(&query) && window_search::enabled(
-            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            effective.as_deref(), self.enabled_capabilities.as_ref(),
         ) {
             self.start_window_search(query, raw_provider_actions, scroll_to_search, cx);
             return false;
@@ -18790,6 +18791,7 @@ impl RootWindow {
     }
 
     fn request_quit(&mut self, cx: &mut Context<Self>) {
+        self.revoke_dashboard_gesture_mutation();
         if self.calendar_blocks_root_close(cx) {
             self.restart_status = Some("Close the Calendar editor or details and wait for pending work.".into());
             cx.notify();
@@ -19384,7 +19386,8 @@ impl RootWindow {
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
         { return Some(RootCloseBlocker::TimerRehost); }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::DashboardEditor); }
-        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
+        if self.dashboard_gesture_mutation_pending()
+            || self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
             || self.gesture_settings.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.busy() || view.rehosting()
@@ -19521,6 +19524,7 @@ impl Render for RootWindow {
             || self.root_menu_or_dialog_open(&window.context_stack());
         self.external_launch.retire_process_if_blocked(command_blocked);
         if command_blocked {
+            self.revoke_dashboard_gesture_mutation();
             self.revoke_data_folder();
             self.volume.revoke_session_effects();
             if let Some(editor) = &self.gesture_editor
@@ -25015,6 +25019,7 @@ pub(crate) fn run_foundation_window(
                     hash_clipboard_close_message(clipboard_pending_for_root_close.kind());
                 let picker_pending = picker_pending_for_root_close.load(Ordering::Acquire);
                 let Ok(blocker) = root_for_window_close.update(app, |root, cx| {
+                    root.revoke_dashboard_gesture_mutation();
                     root.cancel_multi_manager_capture(cx);
                     root.cancel_note_graph_capture(cx);
                     root.retire_context_favorite();
@@ -25707,16 +25712,16 @@ pub(crate) fn run_foundation_window(
                         });
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             let query = root.query.read(cx).value().to_string();
+                            let window_query = window_search::query_is_windows(&query)
+                                && root.window_search_membership_enabled() && !root.restart_admission.is_fenced();
+                            let desktop_query = root.virtual_desktop_windows_query(&query);
                             if root.root_visibility.visible.load(Ordering::Acquire)
-                                && ((window_search::query_is_windows(&query)
-                                    && window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
-                                    && !root.restart_admission.is_fenced())
-                                    || root.virtual_desktop_windows_query(&query))
+                                && (window_query || desktop_query)
                             {
                                 if root.external_launch.window_catalog_pending() {
-                                    root.window_search.defer_update();
-                                } else if window_search::query_is_windows(&query)
-                                    || root.virtual_desktop_windows_changed(&query) {
+                                    if window_query { root.window_search.defer_update(true); }
+                                    if desktop_query { root.window_search.defer_update(false); }
+                                } else if window_query || root.virtual_desktop_windows_changed(&query) {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();
                                 }
@@ -26262,7 +26267,7 @@ pub(crate) fn run_foundation_window(
                                 }
                                 let query = root.query.read(cx).value().to_string();
                                 if (window_search::query_is_windows(&query)
-                                    && window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))
+                                    && root.window_search_membership_enabled())
                                     || (file_search::typed_query(&query)
                                         && file_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))
                                     || (tempfile_search::supported_query(&query)

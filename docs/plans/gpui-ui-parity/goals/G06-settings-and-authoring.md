@@ -99,3 +99,7 @@ P0.14 adds the exact retained Processes provider to the checked membership write
 ## Calculator Enabled membership checkpoint
 
 P0.14 Calculator Enabled uses the exact retained provider identity, implicit-all review and checked membership CAS. Admission and settlement fence queued work, history authority and Quick Tools while the one active lane drains. A previously accepted history append completes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)
+
+## Window Search Enabled membership checkpoint
+
+P0.14 Window Search uses the exact retained Windows provider, implicit-all review and checked membership CAS. Admission and settlement retire Search rows, requests, action-sheet and Quick Tools authority while retaining the shared Recorder and Virtual Desktop discovery catalog. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)

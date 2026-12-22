@@ -172,6 +172,7 @@ pub(super) struct UiState {
     pinned_results: pinned_query_results::UiState,
     system_status: system_snapshot::Schedule,
     gesture_health: gesture_health::Schedule,
+    gesture_cards: gesture_cards::MutationState,
     volume: volume::State,
     quick_tool_echo: Option<quick_tools::SearchEcho>,
     pending_quick_tool_calculator: Option<quick_tools::PendingCalculator>,
@@ -1017,6 +1018,7 @@ impl RootWindow {
     }
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
+        self.revoke_dashboard_gesture_mutation();
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         self.retire_dashboard_pending_quick_tool();
         self.retire_dashboard_pinned_jump();

@@ -135,7 +135,7 @@ impl WindowCloseReveal {
             && self.catalog_revision == root.search_catalog.canonical_revision
             && self.versions == multi_launcher::radial::dynamic::MutableResultCatalogVersions::current()
             && self.enabled == root.enabled_plugins && self.caps == root.enabled_capabilities && self.membership_pending == root.plugin_membership_pending
-            && super::window_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && root.window_search_membership_enabled()
             && self.row.operation == WindowOperation::Close && super::window_search::row_matches_action(&self.row, &self.row.action)
     }
 }

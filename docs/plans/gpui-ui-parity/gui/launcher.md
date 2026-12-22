@@ -299,3 +299,7 @@ Ordinary Close also checks the published title and sends one close request to th
 ## Watched saved actions
 
 An external `actions.json` change reaches the same saved catalog publisher as a local edit. The publisher retains the indexed tail and uses the current Search query. Malformed or missing data preserves the last usable rows. An empty file or `[]` clears the saved rows. The [paired replay](../VALIDATION_LOG.md#p002-saved-actions-watch) verified the live replacement, failure and recovery sequence without retyping. GPUI displayed a diagnostic until valid data returned. Stock showed no corresponding banner.
+
+## Window Search membership checkpoint
+
+Effective pending and disabled Windows membership fences search request, wake and publication, Switch and Close, and action-sheet and radial Window Search routes. Admission and settlement retire exact Search authority. The shared discovery catalog and Virtual Desktop wake remain available to the other owners. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)

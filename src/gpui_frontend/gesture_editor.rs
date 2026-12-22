@@ -293,6 +293,7 @@ pub(super) struct GestureEditor {
     pending_add_open: Option<AddOpenRequest>,
     pending_focus_open: Option<FocusOpenRequest>,
     focus_authority: Option<Arc<AtomicBool>>,
+    dashboard_mutation: Option<Arc<AtomicBool>>,
     binding_child: Option<Entity<bind_action::BindAction>>,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
@@ -457,7 +458,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Execute binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Local path or HTTP(S) URL")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, pending_focus_open: None, focus_authority: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, pending_focus_open: None, focus_authority: None, dashboard_mutation: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -1471,6 +1472,40 @@ impl Render for GestureEditor {
 }
 
 impl GestureEditor {
+    pub(super) fn begin_dashboard_mutation(&mut self, owner: &Arc<GpuiGestureOwner>,
+        lease: Arc<AtomicBool>, cx: &mut Context<Self>) -> bool {
+        if !Arc::ptr_eq(&self.owner, owner) || self.busy || self.rehosting || self.recovery_pending()
+            || self.dirty(cx) || self.binding_child.is_some() || self.recording.is_some()
+            || self.pending_projection.is_some() || self.pending_bind_open || self.pending_add_open.is_some()
+            || self.pending_focus_open.is_some() || self.renaming || self.dashboard_mutation.is_some()
+            || (self.open && self.snapshot.as_ref().is_none_or(|snapshot| !owner.editor_snapshot_is_current(snapshot)))
+        { return false; }
+        self.revoke_token_copy();
+        self.dashboard_mutation = Some(lease);
+        self.busy = true;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn finish_dashboard_mutation(&mut self, lease: &Arc<AtomicBool>,
+        snapshot: Option<GestureEditorSnapshot>, cx: &mut Context<Self>) {
+        if !self.dashboard_mutation.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease)) { return; }
+        self.dashboard_mutation = None;
+        self.busy = false;
+        if let Some(snapshot) = snapshot.filter(|s| self.owner.editor_snapshot_is_current(s)) {
+            if let Some((index, previous)) = self.selected.zip(self.selected_basis.as_ref()) {
+                let next = snapshot.database.gestures.get(index).filter(|g| {
+                    let mut expected = previous.clone();
+                    expected.enabled = g.enabled;
+                    **g == expected
+                });
+                if let Some(next) = next { self.selected_basis = Some(next.clone()); }
+                else { self.selected = None; self.selected_basis = None; self.selected_query = None; self.selected_execute = None; }
+            }
+            self.snapshot = Some(snapshot);
+        }
+        cx.notify();
+    }
     // Keep Kit element construction in separate stack frames for Windows debug builds.
     #[inline(never)]
     fn render_native_controls(
@@ -2512,7 +2547,7 @@ impl RootWindow {
     }
 
     pub(super) fn dashboard_gesture_add_available(&self, cx: &App) -> bool {
-        if !self.gesture_membership_enabled() { return false; }
+        if !self.gesture_membership_enabled() || self.dashboard_gesture_mutation_pending() { return false; }
         if self.restart_admission.is_fenced() || self.gesture_owner.is_none() || !self.gesture_retiring.is_empty() {
             return false;
         }
@@ -2577,7 +2612,8 @@ impl RootWindow {
     }
 
     pub(super) fn open_gesture_editor(&mut self, bind: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() || !self.gesture_membership_enabled() { return; }
+        if self.restart_admission.is_fenced() || !self.gesture_membership_enabled()
+            || self.dashboard_gesture_mutation_pending() { return; }
         if let Some(view) = &self.gesture_editor {
             let state = view.read(cx);
             if state.rehosting { return; }

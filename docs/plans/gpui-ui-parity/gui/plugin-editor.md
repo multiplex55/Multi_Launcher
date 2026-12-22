@@ -33,3 +33,7 @@ Processes Enabled uses the exact retained installed provider identity, implicit-
 ## Calculator Enabled membership checkpoint
 
 Calculator Enabled uses the exact retained provider and checked membership writer. Initial, queued and terminal Search obey effective membership. Queued/history/Quick Tools authority retires while the one active lane drains, including any previously accepted history append. Calculation Pad and DropCalc remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)
+
+## Window Search Enabled membership checkpoint
+
+Checked Windows provider membership uses the existing implicit-all review and CAS writer. Pending and disabled membership fence Window Search, action-sheet and radial Window Search receipts. Admission and settlement retire Search and Quick Tools authority and Search-only deferred wake, retaining shared discovery and Virtual Desktop deferred wake. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)

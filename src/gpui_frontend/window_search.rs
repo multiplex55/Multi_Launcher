@@ -21,6 +21,7 @@ impl CloseInvocation {
 
 pub(super) struct SheetClose {
     epoch: u64,
+    owner: Arc<AtomicU64>,
     row: WindowOperationRow,
 }
 
@@ -45,7 +46,8 @@ pub(super) struct Owner {
     epoch: Arc<AtomicU64>,
     generation: u64,
     rows: HashMap<usize, WindowOperationRow>,
-    deferred_update: bool,
+    deferred_search_update: bool,
+    deferred_desktop_update: bool,
     pending: Option<SearchRequest>,
 }
 
@@ -104,28 +106,38 @@ impl Owner {
         let row = self.rows.get(&index)?;
         row_matches_action(row, &result.action).then(|| SheetClose {
             epoch: self.epoch.load(Ordering::Acquire),
+            owner: self.epoch.clone(),
             row: row.clone(),
         })
     }
 
     fn sheet_close_current(&self, receipt: &SheetClose, generation: u64, index: usize) -> bool {
         self.generation == generation
+            && Arc::ptr_eq(&self.epoch, &receipt.owner)
             && self.epoch.load(Ordering::Acquire) == receipt.epoch
             && self.rows.get(&index) == Some(&receipt.row)
     }
 
-    pub fn defer_update(&mut self) {
-        self.deferred_update = true;
+    pub fn defer_update(&mut self, window_search: bool) {
+        if window_search { self.deferred_search_update = true; }
+        else { self.deferred_desktop_update = true; }
     }
 
     pub fn take_deferred_update(&mut self) -> bool {
-        std::mem::take(&mut self.deferred_update)
+        let search = std::mem::take(&mut self.deferred_search_update);
+        let desktop = std::mem::take(&mut self.deferred_desktop_update);
+        search || desktop
     }
 
     pub fn retire(&mut self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.rows.clear();
         self.pending = None;
+    }
+
+    fn retire_membership(&mut self) {
+        self.retire();
+        self.deferred_search_update = false;
     }
 }
 impl Drop for Owner {
@@ -207,6 +219,16 @@ impl Plugin for SnapshotPlugin<'_> {
 }
 
 impl RootWindow {
+    pub(super) fn window_search_membership_enabled(&self) -> bool {
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn retire_window_search_membership(&mut self) {
+        self.window_search.retire_membership();
+        self.retire_dashboard_window_quick_tool();
+    }
+
     pub(super) fn retire_window_search(&mut self) {
         self.window_search.retire();
         self.retire_dashboard_window_quick_tool();
@@ -228,6 +250,7 @@ impl RootWindow {
         scroll: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.window_search_membership_enabled() { return; }
         let names: Vec<_> = self
             .search_catalog
             .providers
@@ -252,7 +275,8 @@ impl RootWindow {
         let epoch = self.window_search.epoch.load(Ordering::Acquire);
         self.window_search.pending = Some(SearchRequest { query: query.clone(), provisional: generation, epoch, owner: self.window_search.epoch.clone() });
         let catalog = self.shared_window_catalog();
-        let plugins = self.enabled_plugins.clone();
+        let plugins = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            .map(|membership| membership.into_owned());
         let caps = self.enabled_capabilities.clone();
         let task_query = query.clone();
         let task_epoch = self.window_search.epoch.clone();
@@ -296,10 +320,7 @@ impl RootWindow {
                     root.root_visibility.active.load(Ordering::Acquire)
                         && root.root_visibility.visible.load(Ordering::Acquire),
                     root.restart_admission.is_fenced(),
-                    enabled(
-                        root.enabled_plugins.as_ref(),
-                        root.enabled_capabilities.as_ref(),
-                    ),
+                    root.window_search_membership_enabled(),
                 ) {
                     return None;
                 }
@@ -342,10 +363,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !enabled(
-            self.enabled_plugins.as_ref(),
-            self.enabled_capabilities.as_ref(),
-        ) || self.window_search.generation != self.launcher_results.generation
+        if !self.window_search_membership_enabled() || self.window_search.generation != self.launcher_results.generation
         {
             return;
         }
@@ -371,7 +389,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if !self.window_search.sheet_close_current(receipt, self.launcher_results.generation, index)
-            || !enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || !self.window_search_membership_enabled()
             || self.restart_admission.is_fenced()
             || self.external_launch.operation_pending()
             || window.has_active_dialog(cx)
@@ -395,6 +413,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.window_search_membership_enabled() { return; }
         #[cfg(windows)]
         let Some(native) = self.native_window else {
             return;
@@ -502,10 +521,66 @@ mod tests {
     fn deferred_catalog_wakes_coalesce_until_receipt() {
         let mut owner = super::Owner::default();
         assert!(!owner.take_deferred_update());
-        owner.defer_update();
-        owner.defer_update();
+        owner.defer_update(true);
+        owner.defer_update(true);
         assert!(owner.take_deferred_update());
         assert!(!owner.take_deferred_update());
+    }
+
+    #[test]
+    fn windows_membership_fences_queued_publication_sheet_and_quick_tool_without_retiring_catalog() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, Ordering};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow, WindowSwitchCatalog};
+        use multi_launcher::settings::PluginMembershipTarget;
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        use std::sync::Arc;
+        let mut owner = super::Owner::default();
+        let catalog = Arc::new(WindowSwitchCatalog::new()); // The idle shared catalog is never asked to enumerate in this test.
+        owner.catalog = Some(catalog.clone());
+        let canonical = HashSet::from(["windows".to_owned(), "virtual_desktop".to_owned(), "recording".to_owned(), "custom".to_owned()]);
+        let pending = super::super::plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::Windows)).unwrap();
+        assert!(!enabled(Some(pending.as_ref()), None));
+        assert!(pending.contains("virtual_desktop") && pending.contains("recording") && pending.contains("custom"));
+        let query = "win witness";
+        let request = super::SearchRequest { query: query.into(), provisional: 5, epoch: 0, owner: owner.epoch.clone() };
+        owner.pending = Some(request.clone());
+        let descriptor = WindowDescriptor { title: "Witness".into(), hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None };
+        let identity = WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 }, descriptor: WindowTargetIdentity::from_descriptor(&descriptor) };
+        let action = Action { label: "Switch to Witness".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None };
+        let row = WindowOperationRow { operation: WindowOperation::Switch, action: action.clone(), identity, published_title: descriptor.title };
+        let first = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
+        owner.generation = 6;
+        owner.rows.insert(0, row.clone());
+        let sheet = owner.sheet_close(6, 0, &first).unwrap();
+        let mut replacement = super::Owner::default();
+        replacement.generation = 6;
+        replacement.rows.insert(0, row.clone());
+        assert!(!replacement.sheet_close_current(&sheet, 6, 0));
+        assert!(owner.quick_tool_switch_current(&request, 6, query, &first));
+        assert!(owner.quick_tool_request(query, 5).is_some());
+        owner.defer_update(true);
+        owner.defer_update(false);
+        owner.retire_membership();
+        assert!(owner.take_deferred_update()); // Desktop catalog refresh still awaits its effect receipt.
+        assert!(!owner.take_deferred_update());
+        assert!(Arc::ptr_eq(owner.catalog.as_ref().unwrap(), &catalog));
+        assert!(owner.quick_tool_request(query, 5).is_none());
+        assert!(!owner.sheet_close_current(&sheet, 6, 0));
+        assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
+        assert!(!publication_current(0, owner.epoch.load(Ordering::Acquire), 5, 5, query, query, query, true, false, true));
+        assert!(!publication_current(1, 1, 5, 5, query, query, query, true, false, enabled(Some(pending.as_ref()), None)));
+        owner.defer_update(true);
+        owner.retire_membership(); // Known cancellation or acknowledgement clears only Search wake intent.
+        assert!(!owner.take_deferred_update());
+        let current = super::SearchRequest { query: query.into(), provisional: 7, epoch: owner.epoch.load(Ordering::Acquire), owner: owner.epoch.clone() };
+        owner.pending = Some(current.clone());
+        owner.generation = 8;
+        owner.rows.insert(0, row);
+        assert_eq!(enabled(Some(&canonical), None), cfg!(windows));
+        assert!(owner.quick_tool_switch_current(&current, 8, query, &first));
+        assert!(!owner.quick_tool_switch_current(&request, 8, query, &first));
+        assert!(!owner.sheet_close_current(&sheet, 8, 0));
+        assert!(Arc::ptr_eq(owner.catalog.as_ref().unwrap(), &catalog));
     }
 
     #[test]

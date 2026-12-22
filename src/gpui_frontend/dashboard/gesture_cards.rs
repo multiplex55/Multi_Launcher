@@ -2,8 +2,60 @@
 use super::*;
 use multi_launcher::dashboard::DashboardDataSnapshot;
 use multi_launcher::dashboard::data_cache::GestureSnapshot;
-use multi_launcher::mouse_gestures::db::{GestureEntry, format_tokens};
+use multi_launcher::mouse_gestures::db::{GestureDb, GestureEntry, format_tokens};
 use multi_launcher::mouse_gestures::usage::GestureUsageEntry;
+use multi_launcher::plugins::mouse_gestures::GestureEdit;
+use gpui_kit::component::input::InputEvent;
+
+struct PendingMutation {
+    lease: Arc<AtomicBool>,
+    origin: ToggleOrigin,
+    _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Default)]
+pub(super) struct MutationState {
+    pending: Option<PendingMutation>,
+    status: Option<String>,
+}
+
+#[derive(Clone)]
+struct ToggleOrigin {
+    source: Arc<Source>,
+    slot: SlotIdentity,
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+    target: FocusTarget,
+}
+
+impl ToggleOrigin {
+    fn current(&self) -> bool {
+        self.source.claim(|snapshot| snapshot.generation == self.generation
+            && snapshot.slots.iter().any(|slot| slot.identity == self.slot
+                && matches!(&slot.widget, Widget::GestureCheatSheet { .. })
+                && self.source.system_snapshot.snapshot().is_some_and(|data|
+                    target_current(&data.gestures, &slot.widget, &self.target))))
+    }
+}
+
+fn toggle_index(database: &GestureDb, target: &FocusTarget, enabled: bool) -> Option<usize> {
+    if target.usage.is_some() || target.binding.is_some() || enabled == target.gesture.enabled { return None; }
+    target.resolve(database).filter(|index| *index == target.position)
+}
+
+fn claim_mutation(claimed: &AtomicBool, current: &dyn Fn() -> bool) -> bool {
+    current() && !claimed.swap(true, Ordering::AcqRel) && current()
+}
+
+fn toggle_with<T>(database: &GestureDb, target: &FocusTarget, enabled: bool, current: &dyn Fn() -> bool,
+    commit: impl FnOnce(usize, GestureEntry, bool, &dyn Fn() -> bool) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let index = toggle_index(database, target, enabled)
+        .ok_or_else(|| anyhow::anyhow!("Gesture changed or is ambiguous. Refresh and try again."))?;
+    let claimed = AtomicBool::new(false);
+    anyhow::ensure!(claim_mutation(&claimed, current), "Gesture change was superseded.");
+    commit(index, target.gesture.clone(), enabled, current)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::gpui_frontend) struct FocusTarget {
@@ -78,9 +130,92 @@ fn target_current(snapshot: &GestureSnapshot, widget: &Widget, target: &FocusTar
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn dashboard_gesture_mutation_pending(&self) -> bool {
+        self.dashboard_ui.gesture_cards.pending.is_some()
+    }
+
+    pub(in crate::gpui_frontend) fn revoke_dashboard_gesture_mutation(&mut self) {
+        if let Some(pending) = &self.dashboard_ui.gesture_cards.pending {
+            pending.lease.store(false, Ordering::Release);
+        }
+    }
+
+    fn toggle_dashboard_gesture(&mut self, origin: ToggleOrigin, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !Arc::ptr_eq(&self.dashboard_source, &origin.source)
+            || !self.dashboard_action_current(origin.generation, &origin.slot, origin.epoch, origin.revision, window, cx)
+            || !origin.current() || !self.dashboard_gesture_add_available(cx)
+            || enabled == origin.target.gesture.enabled
+        { return; }
+        let Some(owner) = self.gesture_owner.clone() else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let lease = Arc::new(AtomicBool::new(true));
+        let editor = self.gesture_editor.clone();
+        if let Some(view) = &editor {
+            if !view.update(cx, |view, cx| view.begin_dashboard_mutation(&owner, lease.clone(), cx)) { return; }
+        }
+        let blur_lease = lease.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| blur_lease.store(false, Ordering::Release));
+        let inactive_lease = lease.clone();
+        let inactive = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive_lease.store(false, Ordering::Release); }
+        });
+        let query_lease = lease.clone();
+        let query = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+            if matches!(event, InputEvent::Change) { query_lease.store(false, Ordering::Release); }
+        });
+        self.dashboard_ui.gesture_cards.pending = Some(PendingMutation {
+            lease: lease.clone(), origin: origin.clone(), _subscriptions: vec![blur, inactive, query],
+        });
+        self.dashboard_ui.gesture_cards.status = None;
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let settings = self.favorite_effect_settings_epoch.clone();
+        let settings_epoch = settings.load(Ordering::Acquire);
+        let worker_lease = lease.clone();
+        let worker_owner = owner.clone();
+        let source = origin.source.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+                && settings.load(Ordering::Acquire) == settings_epoch
+                && json_utility::native_host_current(&visibility, origin.revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity) && origin.current();
+            anyhow::ensure!(current(), "Gesture change was superseded.");
+            let snapshot = worker_owner.editor_snapshot()?;
+            toggle_with(&snapshot.database, &origin.target, enabled, &current, |index, expected, enabled, current| {
+                worker_owner.commit_editor(&snapshot, GestureEdit::Enabled { index, expected, enabled }, current)
+            })
+        });
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if !root.dashboard_ui.gesture_cards.pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.lease, &lease)) { return; }
+                root.dashboard_ui.gesture_cards.pending = None;
+                let (snapshot, status) = match result {
+                    Ok(snapshot) if owner.editor_snapshot_is_current(&snapshot) => (Some(snapshot), None),
+                    Ok(_) => (None, Some("Gesture list changed. Refresh and try again.".into())),
+                    Err(error) => (None, Some(format!("Could not change gesture: {error}"))),
+                };
+                if let Some(editor) = editor {
+                    editor.update(cx, |editor, cx| editor.finish_dashboard_mutation(&lease, snapshot, cx));
+                }
+                root.dashboard_ui.gesture_cards.status = status;
+                source.system_snapshot.refresh_gestures(&source.sender);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn dashboard_gesture_cards_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64,
         snapshot: Option<&DashboardDataSnapshot>, cx: &Context<Self>) -> AnyElement {
         let mut card = div().flex().flex_col().gap_1();
+        if let Some(status) = &self.dashboard_ui.gesture_cards.status {
+            card = card.child(Label::new(status.clone()));
+        }
         let Some(snapshot) = snapshot else { return card.child(Label::new("Gesture data unavailable.")).into_any_element(); };
         let gestures = &snapshot.gestures;
         let mut add = |label: String, target: Option<FocusTarget>, index: usize| {
@@ -116,9 +251,33 @@ impl RootWindow {
                 let rows = cheat(gestures, config);
                 if rows.is_empty() { card = card.child(Label::new("No bound gestures configured.")); }
                 for (index, _, g) in rows {
-                    let label = format!("{} · {} · {} · {}", if g.enabled { "On" } else { "Off" }, g.label, format_tokens(&g.tokens), primary(&g));
-                    let target = FocusTarget { gesture: g, binding: None, position: index, usage: None };
-                    card = card.child(add(label, Some(target), index));
+                    let label = format!("{} · {} · {}", g.label, format_tokens(&g.tokens), primary(&g));
+                    let target = FocusTarget { gesture: g.clone(), binding: None, position: index, usage: None };
+                    let origin = ToggleOrigin { source: self.dashboard_source.clone(), slot: slot.identity.clone(),
+                        generation, epoch, revision, target: target.clone() };
+                    let pending_owns = self.dashboard_ui.gesture_cards.pending.as_ref().is_some_and(|pending|
+                        pending.lease.load(Ordering::Acquire) && pending.origin.generation == generation
+                            && pending.origin.slot == slot.identity && pending.origin.target == target);
+                    let available = (self.dashboard_gesture_add_available(cx) || pending_owns)
+                        && target_current(gestures, &slot.widget, &target);
+                    let colors = appearance::current(cx).palette;
+                    let toggle = Checkbox::new(("dashboard-gesture-enabled", index)).checked(g.enabled)
+                        .min_w(px(26.0)).min_h(px(26.0))
+                        .disabled(!available).accessibility_label(format!("Enable gesture {}", g.label))
+                        .on_change({
+                            let root = cx.weak_entity();
+                            move |state, _, window, cx| {
+                                let _ = root.update(cx, |root, cx| {
+                                    root.toggle_dashboard_gesture(origin.clone(), state == CheckboxState::Checked, window, cx);
+                                });
+                            }
+                        })
+                        .child(CheckboxIndicator::new().checked(g.enabled).size(px(18.0)).rounded(px(3.0))
+                            .border_1().border_color(appearance::to_hsla(colors.control_border))
+                            .when(g.enabled, |indicator| indicator.bg(appearance::to_hsla(colors.accent))
+                                .text_color(appearance::to_hsla(colors.primary_text)))
+                            .items_center().justify_center().child(if g.enabled { "✓" } else { "" }));
+                    card = card.child(div().flex().items_center().gap_1().child(toggle).child(add(label, Some(target), index)));
                 }
             }
             Widget::GestureRecent { config, .. } => {
@@ -137,13 +296,14 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{cheat, primary, recent, target_current, FocusTarget, GestureSnapshot,
+    use super::{cheat, claim_mutation, primary, recent, target_current, toggle_index, toggle_with, FocusTarget, GestureSnapshot,
         GestureCheatSheetConfig, GestureRecentConfig, Widget};
     use multi_launcher::mouse_gestures::{
         db::{BindingEntry, BindingKind, GestureDb, GestureEntry}, engine::DirMode,
         usage::GestureUsageEntry,
     };
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn binding(label: &str, enabled: bool) -> BindingEntry {
         BindingEntry { label: label.into(), enabled, kind: BindingKind::SetQuery,
@@ -240,5 +400,46 @@ mod tests {
         retain_widget_runtime_config(&previous, &mut next);
         assert!(matches!(&next[0].widget, Widget::GestureCheatSheet { config, .. } if config.count == 2 && config.show_disabled));
         assert!(matches!(&next[1].widget, Widget::GestureRecent { config, .. } if config.count == 3));
+    }
+
+    #[test]
+    fn toggle_checks_exact_unique_old_row_and_never_repeats_or_reverses_stale_state() {
+        let row = gesture("A", true, vec![binding("one", true)]);
+        let db = GestureDb { gestures: vec![row.clone()], ..GestureDb::default() };
+        let target = FocusTarget { gesture: row.clone(), binding: None, position: 0, usage: None };
+        assert_eq!(toggle_index(&db, &target, false), Some(0));
+        assert_eq!(toggle_index(&db, &target, true), None);
+        let mut changed = db.clone();
+        changed.gestures[0].enabled = false;
+        assert_eq!(toggle_index(&changed, &target, false), None);
+        changed = db.clone();
+        changed.gestures.push(row);
+        assert_eq!(toggle_index(&changed, &target, false), None);
+        let claimed = AtomicBool::new(false);
+        assert!(claim_mutation(&claimed, &|| true));
+        assert!(!claim_mutation(&claimed, &|| true));
+    }
+
+    #[test]
+    fn toggle_fake_commit_obeys_final_revocation_and_propagates_failure() {
+        let row = gesture("A", true, vec![binding("one", true)]);
+        let db = GestureDb { gestures: vec![row.clone()], ..GestureDb::default() };
+        let target = FocusTarget { gesture: row, binding: None, position: 0, usage: None };
+        let current = AtomicBool::new(true);
+        let writes = AtomicUsize::new(0);
+        let result = toggle_with(&db, &target, false, &|| current.load(Ordering::Acquire), |index, expected, enabled, current_check| {
+            assert_eq!(index, 0);
+            assert!(expected.enabled && !enabled);
+            current.store(false, Ordering::Release);
+            anyhow::ensure!(current_check(), "revoked");
+            writes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(writes.load(Ordering::Acquire), 0);
+        assert!(toggle_with(&db, &target, false, &|| true, |_, _, _, _| -> anyhow::Result<()> {
+            anyhow::bail!("disk failure")
+        }).unwrap_err().to_string().contains("disk failure"));
+        assert!(toggle_with(&db, &target, false, &|| true, |_, _, _, _| Ok(())).is_ok());
     }
 }

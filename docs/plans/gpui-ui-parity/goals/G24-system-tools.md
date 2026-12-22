@@ -100,3 +100,7 @@ Stock Move Active and Follow search rows bind a stable desktop GUID and the exac
 ## Processes Enabled membership checkpoint
 
 Processes Enabled uses the exact installed provider identity and checked membership writer. Pending and disabled membership exclude Search, wakes and Quick Tools. Admission and settlement retirement revoke prior process birth and epoch authority. Re-enabling retains the shared runtime and refreshes the query. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
+
+## Window Search Enabled membership checkpoint
+
+Window Search Enabled uses effective membership for query, wake, publication, normal and action-sheet Switch and Close, and radial Window Search routes. Retirement clears Search authority and its deferred wake without retiring shared discovery or Virtual Desktop deferred wake. Re-enabling issues a fresh projection. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
