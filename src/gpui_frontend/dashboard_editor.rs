@@ -2043,6 +2043,7 @@ impl Editor {
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
             "system_status" | "volume" => system_status_properties::Properties { editor, disabled }.into_any_element(),
             "system_controls" => system_status_properties::SystemControlsProperties { editor, disabled }.into_any_element(),
+            "system" => system_status_properties::SystemActionsProperties { editor, disabled }.into_any_element(),
             "now_playing" => now_playing_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_recent" => recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "pinned_commands" => pinned_commands_properties::Properties { editor, disabled }.into_any_element(),

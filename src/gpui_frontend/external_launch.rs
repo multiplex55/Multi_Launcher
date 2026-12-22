@@ -865,6 +865,7 @@ pub(super) enum RunCommand {
         input_epoch_signal: Arc<AtomicU64>,
     },
     DashboardMedia { origin: super::dashboard::DashboardMediaOrigin, guard: OmniGuard },
+    DashboardSystem { origin: super::dashboard::DashboardSystemOrigin, guard: OmniGuard },
     TaskManagerSearch {
         guard: OmniGuard,
         generation: u64,
@@ -1061,6 +1062,13 @@ fn revoke_on_deactivation(shell_handoff: bool, gate_revoked: bool, exact_dashboa
 fn checked_native_switch_handoff(success: bool, checked_current: bool,
     foreground: Option<ForegroundIdentity>, target: Option<ForegroundIdentity>) -> bool {
     success && checked_current && target.is_some() && foreground == target
+}
+
+fn dashboard_system_settlement_current(
+    entered_success: bool, native_current: bool, source_current: bool,
+    presentation_current: bool, blocked: bool,
+) -> bool {
+    entered_success && native_current && source_current && presentation_current && !blocked
 }
 
 fn process_dashboard_handoff_current(
@@ -1516,8 +1524,8 @@ impl ExternalLaunch {
                 RunCommand::DashboardWindowSwitch { delivery, .. } => Some(delivery.clone()),
                 _ => None,
             },
-            process_kill: matches!(&request.command, RunCommand::ProcessKill { .. } | RunCommand::SystemSearch { .. }),
-            system_search_effect: matches!(&request.command, RunCommand::SystemSearch { .. }),
+            process_kill: matches!(&request.command, RunCommand::ProcessKill { .. } | RunCommand::SystemSearch { .. } | RunCommand::DashboardSystem { .. }),
+            system_search_effect: matches!(&request.command, RunCommand::SystemSearch { .. } | RunCommand::DashboardSystem { .. }),
             virtual_desktop_effect: matches!(&request.command, RunCommand::VirtualDesktop { .. }),
             keys_effect: matches!(&request.command, RunCommand::KeysSearch { .. }),
             media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), dashboard_media_effect: matches!(&request.command, RunCommand::DashboardMedia { .. }), task_manager_effect: matches!(&request.command, RunCommand::TaskManagerSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }),
@@ -1528,13 +1536,13 @@ impl ExternalLaunch {
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
             omni_lease: match &request.command {
                 RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
-                RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+                RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            guard_catalog: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.catalog.clone()), _ => None },
-            omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            guard_catalog: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.catalog.clone()), _ => None },
+            omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
             query_retire_lease: matches!(&request.command,
                 RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
-                | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
+                | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::KeysSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -2059,6 +2067,18 @@ fn execute_request(
     copy: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> Result<CommandOutcome, CommandError> {
     match &request.command {
+        RunCommand::DashboardSystem { origin, guard } => {
+            let current = || guard.current() && !super::system_search::visibility_pending(&guard.visibility)
+                && origin.current();
+            let effect = match origin.command() {
+                Some(command) if request.action == origin.action() && request.source == ActivationSource::Dashboard =>
+                    super::system_search::execute(&command, || current() && origin.claim() && guard.effect_current() && current()),
+                _ => Err(anyhow::anyhow!("System action changed")),
+            };
+            CommandBus.complete_checked_system_action(&request.action, request.source,
+                multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: false,
+                hide_after_run: request.settings.hide_after_run, refocus: true }, effect)
+        }
         RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } => {
             let current = || guard.current() && !super::system_search::visibility_pending(&guard.visibility)
                 && generation_signal.load(Ordering::Acquire) == *generation
@@ -2820,7 +2840,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-            RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
+            RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -3305,6 +3325,24 @@ impl RootWindow {
         let action = origin.action();
         let query = self.query.read(cx).value().to_string();
         self.start_run(action, RunCommand::DashboardMedia { origin, guard }, query,
+            ActivationSource::Dashboard, None, window, cx);
+    }
+
+    pub(super) fn start_dashboard_system(
+        &mut self, origin: super::dashboard::DashboardSystemOrigin, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.pending.is_some()
+            || !origin.current_ui(self, window, cx) { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone(),
+        };
+        let action = origin.action();
+        let query = self.query.read(cx).value().to_string();
+        self.start_run(action, RunCommand::DashboardSystem { origin, guard }, query,
             ActivationSource::Dashboard, None, window, cx);
     }
 
@@ -4560,7 +4598,7 @@ impl RootWindow {
             }
         }
         self.bind_dashboard_snippet_query(ticket, &request, window, cx);
-        if let RunCommand::ProcessKill { guard, .. } | RunCommand::SystemSearch { guard, .. } = &request.command {
+        if let RunCommand::ProcessKill { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let gate = guard.effect_gate.clone();
                 let lease = guard.lease.clone();
@@ -4657,7 +4695,7 @@ impl RootWindow {
             }
         }
         if let RunCommand::TimerSearchMutation { guard, .. }
-        | RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. }
+        | RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. }
         | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. }
         | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } = &request.command
         {
@@ -4691,11 +4729,11 @@ impl RootWindow {
                 pending.query_guard = Some(guard);
             }
         }
-        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
-                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
+                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
                 let shell_focus = matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
@@ -4717,7 +4755,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
+        if matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -4726,6 +4764,10 @@ impl RootWindow {
                         .is_some_and(|pending| {
                             let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
                             let guard_current = match &request.command {
+                                RunCommand::DashboardSystem { origin, guard } => guard.current()
+                                    && root.native_window == Some(guard.native)
+                                    && origin.current_ui(root, window, cx) && request.action == origin.action()
+                                    && !root.root_menu_or_dialog_open(&window.context_stack()),
                                 RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } =>
                                     guard.current() && !super::system_search::visibility_pending(&guard.visibility) && root.native_window == Some(guard.native)
                                     && generation_signal.load(Ordering::Acquire) == *generation && activation_signal.load(Ordering::Acquire) == *activation_epoch
@@ -4913,7 +4955,7 @@ impl RootWindow {
             self.spawn_workspace_binding_worker(ticket, request, window_handle, cx);
             return;
         }
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::GestureExternal { .. } | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -5131,7 +5173,30 @@ impl RootWindow {
                     && (if authority.exact_foreground_handoff() { authority.foreground_target_current() }
                         else { current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity) })
                     && !window.has_active_dialog(cx) && !window.has_active_prompt());
+        // Lock and logoff can remove the foreground before the worker returns.
+        // Only an entered successful effect may settle without local focus.
+        let system_settlement = match &receipt.request.command {
+            RunCommand::DashboardSystem { origin, guard } => dashboard_system_settlement_current(
+                guard.effect_gate.is_entered() && receipt.result.outcome.is_ok(),
+                self.native_window == Some(guard.native) && super::native_window_is_valid(guard.native)
+                    && window.window_handle().window_id() == root.window_id(),
+                receipt.request.source == ActivationSource::Dashboard
+                    && receipt.request.action == origin.action() && origin.settlement_current(self),
+                receipt.stamp.presentation_is_current(
+                    root.window_id(), self.launcher_results.generation, revision,
+                    self.query.read(cx).value().as_str(), self.root_visibility.is_current(revision, true),
+                ) && !super::system_search::visibility_pending(&guard.visibility)
+                    && guard.revision == revision && !self.restart_admission.is_fenced(),
+                window.has_active_dialog(cx) || window.has_active_prompt()
+                    || self.root_menu_or_dialog_open(&window.context_stack()),
+            ),
+            _ => false,
+        };
         let switch_current = match &receipt.request.command {
+            RunCommand::DashboardSystem { origin, guard } =>
+                receipt.request.action == origin.action() && self.native_window == Some(guard.native)
+                && ((guard.current() && origin.current_ui(self, window, cx))
+                    || system_settlement),
             RunCommand::SystemSearch { command, guard, generation, generation_signal, activation_epoch, activation_signal } =>
                 guard.current() && !super::system_search::visibility_pending(&guard.visibility)
                     && self.native_window == Some(guard.native) && generation_signal.load(Ordering::Acquire) == *generation
@@ -5315,11 +5380,14 @@ impl RootWindow {
                 self.query.read(cx).value().as_str(), visible,
             )
         };
-        let current = presentation_current && window.window_handle().window_id() == root.window_id()
+        let current = (presentation_current || system_settlement) && window.window_handle().window_id() == root.window_id()
             && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
                 if window.has_active_dialog(cx) || window.has_active_prompt())
-            && (local_focus_owned || native_switch_handoff
+            && (local_focus_owned || native_switch_handoff || system_settlement
                 || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff) && !window.is_window_active())) && switch_current;
+        if let RunCommand::DashboardSystem { origin, .. } = &receipt.request.command {
+            origin.settle(self);
+        }
         if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
             self.tempfile_clear.cancel(*serial, &guard.lease);
         }
@@ -5804,6 +5872,7 @@ fn bookkeep(
         RunCommand::ProcessKill { dashboard: Some(_), .. } => request.action.label.clone(),
         RunCommand::DashboardWindowSwitch { .. } => request.action.label.clone(),
         RunCommand::DashboardWindowClose { .. } => request.action.label.clone(),
+        RunCommand::DashboardSystem { .. } => request.action.label.clone(),
         RunCommand::RecycleClean { delivery, .. } if delivery.is_dashboard() => request.action.label.clone(),
         RunCommand::DashboardMedia { origin, .. } => origin.query().to_owned(),
         _ => request.dashboard_query_override().unwrap_or(&request.query).to_owned(),
@@ -6363,6 +6432,16 @@ mod tests {
         owner.retire_timer_before_effect();
         assert!(!lease.load(Ordering::Acquire));
         assert_eq!(entered.0.load(Ordering::Acquire), EFFECT_ENTERED);
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_system_settlement_requires_exact_successful_presentation() {
+        assert!(dashboard_system_settlement_current(true, true, true, true, false));
+        assert!(!dashboard_system_settlement_current(false, true, true, true, false));
+        assert!(!dashboard_system_settlement_current(true, false, true, true, false));
+        assert!(!dashboard_system_settlement_current(true, true, false, true, false));
+        assert!(!dashboard_system_settlement_current(true, true, true, false, false));
+        assert!(!dashboard_system_settlement_current(true, true, true, true, true));
     }
 
     #[test]

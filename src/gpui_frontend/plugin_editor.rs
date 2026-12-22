@@ -781,6 +781,7 @@ impl PluginEditorView {
                         view.open || view.rehosting || view.host_effect_pending(cx)
                     })
                     || root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
+                PluginMembershipTarget::Shell => root.shell_editor.blocks_membership_change(),
                 PluginMembershipTarget::Diff => root.diff_membership_blocked(cx),
                 PluginMembershipTarget::Notes => root.notes_membership_blocked(cx),
                 PluginMembershipTarget::OmniSearch => root.omni_reconciliation
@@ -823,7 +824,7 @@ impl PluginEditorView {
                 root.retire_sysinfo_membership(cx);
             }
             if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); }
-            if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); }
+            if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); }
             if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); }
             if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); }
             if plugin == PluginMembershipTarget::Network {
@@ -931,12 +932,12 @@ impl PluginEditorView {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
                     if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); }
-                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
+                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let expected_membership = desired.clone();
                 let expected_dirs = baseline.plugin_dirs.clone();
@@ -987,7 +988,7 @@ impl PluginEditorView {
                                 root.retire_sysinfo_membership(cx);
                             }
                             if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); }
-                            if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); }
+                            if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); }
                             if plugin == PluginMembershipTarget::Network {
                                 root.search_catalog.providers.network.retire_membership();
                             } else if let Ok(Some(enabled)) = &disposition && !enabled.contains("network") {
@@ -2156,6 +2157,21 @@ mod tests {
         assert_eq!(pending.as_ref(), &HashSet::from(["sysinfo", "volume", "custom"].map(str::to_owned)));
         let implicit = effective_membership(None, Some(PluginMembershipTarget::System)).unwrap();
         assert!(!implicit.contains("system") && implicit.contains("sysinfo"));
+        assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
+    }
+
+    #[::core::prelude::v1::test]
+    fn shell_enabled_membership_preserves_sibling_settings() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        assert_eq!(providers.plugins().filter(|provider| provider.name() == "shell" && provider.capabilities().contains(&"search")).count(), 1);
+        assert_eq!(editable_membership("shell"), Some(PluginMembershipTarget::Shell));
+        assert!(editable_membership("Shell").is_none());
+        let canonical = HashSet::from(["shell", "system", "custom"].map(str::to_owned));
+        let pending = effective_membership(Some(&canonical), Some(PluginMembershipTarget::Shell)).unwrap();
+        assert_eq!(pending.as_ref(), &HashSet::from(["system", "custom"].map(str::to_owned)));
+        let implicit = effective_membership(None, Some(PluginMembershipTarget::Shell)).unwrap();
+        assert!(!implicit.contains("shell") && implicit.contains("system"));
         assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
     }
 

@@ -6551,3 +6551,13 @@ Final run `f770e28e-1d7b-476a-9c9c-2cd4c77ffff0` built in 10m30s and passed 681/
 System Controls Brightness uses the shared all-target helper with exact inventory, cancellation, partial and unknown results, and readback. Stale Manual state requires refresh. Hardware effects were tested with fakes only.
 
 Diagnostics samples retained cache counts and measured GPUI card construction durations through the shared 500ms collector. Unavailable counts remain distinct from zero. FPS and presentation frame timing remain unavailable without reliable GPUI metrics. No additional cache readers or native workers are started. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.
+
+## Shell membership and System Actions
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(shell_commands) | test(system_search) | test(system_actions) | test(external_launch) | test(commands::bus) | test(checked_editor) | test(dashboard)'`
+
+Initial compile-only run exited 101 with 17 duplicate test/import errors (E0428/E0252) in checked_editor. Independent review removed only the introduced duplicate block, retaining baseline tests. Log `gpui-shell-membership-system-actions-verification.log`.
+
+Final run `596fe2b3-1816-4466-a379-330a59d36b91` built in 14m33s and passed 707/707, with 11519 skipped. Tests took 45.368s, exit 0. Log `gpui-shell-membership-system-actions-reverification.log`.
+
+Shell membership blocks changes while the exact modal or its workers remain live and revokes old authority across transitions. System Actions retains stock per-slot settings and typed immediate one-shot admission. Successful settlement preserves the launcher query and records history, including when inactive. Effects used fakes only. No native lock, logoff, shutdown or reboot was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

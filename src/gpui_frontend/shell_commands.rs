@@ -1,6 +1,73 @@
 //! Saved shell command editor. Execution remains owned by the shell plugin.
 use super::*;
 use multi_launcher::plugins::shell::{self, ShellCmdBaseline, ShellCmdEntry, ShellCmdSnapshot};
+use multi_launcher::settings::PluginMembershipTarget;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::Shell)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::Shell.id()))
+}
+
+impl RootWindow {
+    pub(super) fn shell_direct_current(&self, query: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
+// The modal and its background work can outlive each other. Keep both in
+// membership admission until the actual owner and all workers have drained.
+#[derive(Clone, Default)]
+pub(super) struct Host {
+    epoch: Arc<AtomicU64>,
+    modal: Arc<AtomicBool>,
+    workers: Arc<AtomicUsize>,
+}
+
+impl Host {
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.modal.load(Ordering::Acquire) || self.workers.load(Ordering::Acquire) != 0
+    }
+
+    pub(super) fn retire(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn begin(&self) -> Option<ModalLease> {
+        if self.workers.load(Ordering::Acquire) != 0
+            || self.modal.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return None;
+        }
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        Some(ModalLease { host: self.clone(), epoch })
+    }
+
+    fn worker(&self) -> WorkerLease {
+        self.workers.fetch_add(1, Ordering::AcqRel);
+        WorkerLease(self.clone())
+    }
+
+    fn current(&self, epoch: u64) -> bool {
+        self.modal.load(Ordering::Acquire) && self.epoch.load(Ordering::Acquire) == epoch
+    }
+}
+
+struct ModalLease { host: Host, epoch: u64 }
+impl Drop for ModalLease {
+    fn drop(&mut self) {
+        self.host.retire();
+        self.host.modal.store(false, Ordering::Release);
+    }
+}
+
+struct WorkerLease(Host);
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(super) fn current_provider(
     query: &str,
@@ -24,7 +91,45 @@ fn preserve_original(original: Option<&str>, initial: Option<&str>, displayed: S
 
 #[cfg(test)]
 mod tests {
-    use super::{OperationLease, local_interaction_current, preserve_original};
+    use super::{Host, OperationLease, PluginMembershipTarget, local_interaction_current, membership_enabled, preserve_original};
+    use std::collections::HashSet;
+
+    #[::core::prelude::v1::test]
+    fn membership_fences_only_shell_and_preserves_siblings() {
+        let enabled = HashSet::from(["shell", "system", "custom"].map(str::to_owned));
+        assert!(membership_enabled(Some(&enabled), None));
+        assert!(!membership_enabled(Some(&enabled), Some(PluginMembershipTarget::Shell)));
+        assert!(membership_enabled(Some(&enabled), Some(PluginMembershipTarget::System)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::Shell)));
+        assert!(!membership_enabled(Some(&HashSet::new()), None));
+        assert!(membership_enabled(None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn modal_and_worker_drain_block_membership_and_revoke_old_authority() {
+        let host = Host::default();
+        assert!(!host.blocks_membership_change());
+        let modal = host.begin().unwrap();
+        let epoch = modal.epoch;
+        assert!(host.current(epoch));
+        assert!(host.blocks_membership_change());
+        assert!(host.begin().is_none());
+        let worker = host.worker();
+        drop(modal);
+        assert!(!host.current(epoch));
+        assert!(host.blocks_membership_change());
+        assert!(host.begin().is_none());
+        drop(worker);
+        assert!(!host.blocks_membership_change());
+        host.retire();
+        let next = host.begin().unwrap();
+        assert!(host.current(next.epoch));
+        assert!(!host.current(epoch));
+        host.retire();
+        assert!(!host.current(next.epoch));
+        drop(next);
+        assert!(!host.blocks_membership_change());
+    }
 
     #[test]
     fn local_dismissal_requires_current_owned_nonpending_modal() {
@@ -77,11 +182,13 @@ struct Origin {
     visibility: RootVisibility,
     admission: Arc<RestartAdmission>,
     revision: u64,
+    host: Host,
+    epoch: u64,
 }
 
 impl Origin {
     fn current(&self) -> bool {
-        !self.admission.is_fenced()
+        self.host.current(self.epoch) && !self.admission.is_fenced()
             && current_foreground_identity() == Some(self.native.identity)
             && json_utility::native_host_current(
                 &self.visibility,
@@ -115,6 +222,7 @@ impl OperationLease {
 }
 
 struct Editor {
+    _modal: ModalLease,
     focus: FocusHandle,
     name: Entity<InputState>,
     args: Entity<TextareaState>,
@@ -145,23 +253,29 @@ pub(super) fn open(
     native: NativeWindow,
     visibility: RootVisibility,
     admission: Arc<RestartAdmission>,
+    host: Host,
     focus: FocusHandle,
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) {
+    if window.has_active_dialog(cx) || !window.is_window_active() { return; }
+    let Some(modal) = host.begin() else { return; };
     let revision = visibility.request_revision.load(Ordering::Acquire);
     let origin = Origin {
         native,
         visibility,
         admission,
         revision,
+        host,
+        epoch: modal.epoch,
     };
-    if window.has_active_dialog(cx) || !window.is_window_active() || !origin.current() {
+    if !origin.current() {
         return;
     }
     let name = cx.new(|cx| InputState::new(window, cx));
     let args = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 12));
     let view = cx.new(|cx| Editor {
+        _modal: modal,
         focus: cx.focus_handle(),
         name,
         args,
@@ -360,20 +474,25 @@ impl Editor {
         };
         self.advance();
         let lease = self.lease.clone();
-        let ticket = mutating.then(|| lease.issue());
+        let ticket = lease.issue();
         self.pending = true;
         self.error = None;
         let origin = self.origin.clone();
+        let work = origin.host.worker();
         let host = window.window_handle();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
+            let _work = work;
             match operation {
-                Operation::Load => shell::load_shell_cmd_snapshot(shell::SHELL_CMDS_FILE),
+                Operation::Load => {
+                    anyhow::ensure!(lease.current(ticket) && origin.current(), "The shell command editor is no longer active.");
+                    shell::load_shell_cmd_snapshot(shell::SHELL_CMDS_FILE)
+                }
                 Operation::Apply(baseline, replacement) => shell::apply_shell_cmd_edit_checked(
                     shell::SHELL_CMDS_FILE,
                     baseline.as_ref(),
                     replacement,
-                    || ticket.is_some_and(|ticket| lease.current(ticket)) && origin.current(),
+                    || lease.current(ticket) && origin.current(),
                 ),
             }
         });

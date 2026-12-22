@@ -147,3 +147,7 @@ P0.14 adds exact Recycle membership through the checked writer. Transitions reti
 ## System Enabled membership
 
 P0.14 adds checked System membership for direct Search. Transitions retire pending SystemSearch authority while preserving other system action owners. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)
+
+## Shell Enabled membership
+
+P0.14 controls the exact installed Shell provider through the checked writer. The editor modal and worker drain block transitions while live. Admission and settlement retire old authority and re-enable requires a fresh editor. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)

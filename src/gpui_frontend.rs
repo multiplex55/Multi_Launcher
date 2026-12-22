@@ -3236,6 +3236,7 @@ struct RootWindow {
     plugin_membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
     plugin_membership_startup_safe: bool,
     plugin_membership_uncertain: bool,
+    shell_editor: shell_commands::Host,
     command_help: CommandHelpState,
     command_help_filter: Entity<InputState>,
     quick_help: QuickHelpState,
@@ -13334,6 +13335,8 @@ impl RootWindow {
                     self.recycle_direct_current(&query, action)
                 } else if provider == "system" {
                     self.system_direct_current(&query, action).is_some()
+                } else if provider == "shell" {
+                    self.shell_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {
@@ -15266,7 +15269,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "shell") {
-            if shell_commands::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            if self.shell_direct_current(&query, &result.action)
                 && !self.restart_admission.is_fenced()
                 && !window.has_active_dialog(cx)
                 && !window.has_active_prompt()
@@ -15274,7 +15277,7 @@ impl RootWindow {
                 && let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity))
             {
                 self.claim_search_command_epoch();
-                shell_commands::open(native, self.root_visibility.clone(), self.restart_admission.clone(), self.query.focus_handle(cx), window, cx);
+                shell_commands::open(native, self.root_visibility.clone(), self.restart_admission.clone(), self.shell_editor.clone(), self.query.focus_handle(cx), window, cx);
             }
             return;
         }
@@ -24335,6 +24338,7 @@ pub(crate) fn run_foundation_window(
                 plugin_membership_pending: None,
                 plugin_membership_startup_safe: initial_plugin_dirs.as_ref().is_none_or(Vec::is_empty),
                 plugin_membership_uncertain: false,
+                shell_editor: shell_commands::Host::default(),
                 command_help: command_help_for_root,
                 command_help_filter,
                 quick_help: QuickHelpState::default(),

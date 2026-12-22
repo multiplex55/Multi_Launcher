@@ -41,11 +41,15 @@ impl CommandBus {
         let Ok(command @ Command::System(super::SystemCommand::Shutdown | super::SystemCommand::Reboot | super::SystemCommand::Lock | super::SystemCommand::Logoff)) = super::parse_action(action) else {
             return Err(CommandError::new("system", "Invalid checked System action"));
         };
-        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter | ActivationSource::Dashboard)
             || !crate::plugins::system::SystemPlugin.search("sys").contains(action) {
             return Err(CommandError::new("system", "Invalid checked System action"));
         }
         let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: preferences.clear_query_after_run && source != ActivationSource::Dashboard,
+            ..preferences
+        };
         handle_checked_headless_effect(preferences, &invocation, result)
     }
     pub fn complete_checked_process_kill(
@@ -860,6 +864,22 @@ mod tests {
         let mut forged = action.clone();
         forged.label.push('!');
         assert!(CommandBus.complete_checked_system_action(&forged, ActivationSource::Click, preferences, Ok(())).is_err());
+    }
+    #[::core::prelude::v1::test]
+    fn dashboard_system_records_only_success_and_preserves_query() {
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy, VisibilityPolicy};
+        use crate::plugin::Plugin;
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        for action in crate::plugins::system::SystemPlugin.search("sys") {
+            let outcome = CommandBus.complete_checked_system_action(&action, ActivationSource::Dashboard, preferences, Ok(())).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.query, QueryPolicy::Keep);
+            assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+            assert!(CommandBus.complete_checked_system_action(&action, ActivationSource::Dashboard, preferences, Err(anyhow::anyhow!("fixture"))).is_err());
+            let mut forged = action;
+            forged.desc.push('!');
+            assert!(CommandBus.complete_checked_system_action(&forged, ActivationSource::Dashboard, preferences, Ok(())).is_err());
+        }
     }
     #[test]
     fn data_folder_checked_completion_preserves_stock_policies() {

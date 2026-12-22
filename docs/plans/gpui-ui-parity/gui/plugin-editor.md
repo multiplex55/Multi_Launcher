@@ -69,3 +69,7 @@ The checked writer controls the exact installed Recycle provider. Transitions re
 ## System Enabled membership
 
 The checked writer controls direct System Search membership and retires pending SystemSearch authority across transitions. Other system action owners remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)
+
+## Shell Enabled membership
+
+The checked writer controls the exact installed Shell provider. A live editor or draining worker blocks membership changes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)

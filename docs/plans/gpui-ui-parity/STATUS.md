@@ -790,3 +790,7 @@ Window List uses checked exact-identity Switch through the shared native owner. 
 ## G23 Window Close and Notes Graph
 
 Window List Close now uses the shared checked WM_CLOSE post for the exact current native window. No process termination or native close was exercised. Notes Graph shares the watched note snapshot and graph engine, retaining surviving layout physics across source and display-limit changes. Exact unique note links use checked Dashboard opening. Focused Nextest passed 665/665. Native PID 28184 remains present. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#window-close-and-notes-graph)
+
+## Shell membership and System Actions
+
+P0.14 Shell Enabled uses the checked writer and retains the exact editor modal and worker drain lease. G23 System Actions uses per-slot stock settings and checked one-shot typed effects. Successful settlement retains the launcher query and records history. Verification passed 707/707 with fake effects. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#shell-membership-and-system-actions)

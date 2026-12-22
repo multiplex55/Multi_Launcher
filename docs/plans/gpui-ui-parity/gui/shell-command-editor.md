@@ -11,3 +11,5 @@ Select `enter_inserts_newline`, `shift_enter_inserts_newline`, `opening_error_an
 Save and GPUI remain pending.
 
 The checked preset editor supports browse, Add, Edit and confirmed Remove with asynchronous ownership. [Verification](../VALIDATION_LOG.md#shell-presets-and-wezterm-settings)
+
+Shell Enabled transitions retire prior editor authority. The exact modal and worker drain lease prevent membership changes while work remains live. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)

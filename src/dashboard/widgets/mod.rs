@@ -91,6 +91,7 @@ pub use scratchpad::{ScratchpadWidget, ScratchpadConfig, ScratchpadBaseline, scr
 pub use snippets_favorites::{SnippetsFavoritesConfig, SnippetsFavoritesWidget};
 pub use stopwatch::{StopwatchConfig, StopwatchWidget};
 pub use system_actions::SystemWidget;
+pub use system_actions::SystemConfig;
 pub use system_controls::SystemControlsWidget;
 pub use system_controls::SystemControlsConfig;
 pub use system_status::{SystemStatusConfig, SystemStatusWidget};

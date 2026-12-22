@@ -237,3 +237,7 @@ Dashboard Brightness uses the shared inventory and pane queue with cancellation 
 ## All-monitor Brightness and Diagnostics
 
 System Controls Brightness uses the shared all-target helper with cancellation, partial and unknown outcomes, and readback. Stale Manual state requires refresh. Diagnostics uses retained counts and measured GPUI card construction. FPS and presentation frame timing remain unavailable. Focused verification passed with fake hardware effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#all-monitor-brightness-and-dashboard-diagnostics)
+
+## System Actions
+
+The stock System Actions card retains per-slot settings and uses checked typed immediate one-shot effects. Successful settlement preserves the launcher query and records history even when inactive. Focused verification passed with fake effects. Native system actions, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#shell-membership-and-system-actions)

@@ -499,6 +499,15 @@ pub enum SystemControlsProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum SystemActionsProperty {
+    Interval(f32),
+    Mode(super::widgets::RefreshMode),
+    Throttle(f32),
+    ManualOnly(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum NowPlayingProperty {
     Play(bool),
     Pause(bool),
@@ -1617,6 +1626,51 @@ impl DashboardDraft {
                 raw.insert("manual_refresh_only".into(), to_raw_value(&value)?);
             }
             SystemControlsProperty::Reset => {
+                for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only"] {
+                    raw.remove(key);
+                }
+            }
+        }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_system_actions_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: SystemActionsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "system", "System Actions slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        if !matches!(property, SystemActionsProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: super::widgets::SystemConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        match property {
+            SystemActionsProperty::Interval(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh every 1 to 300 seconds.");
+                raw.insert("refresh_interval_secs".into(), to_raw_value(&value)?);
+            }
+            SystemActionsProperty::Mode(value) => {
+                raw.insert("refresh_mode".into(), to_raw_value(&value)?);
+                raw.insert("manual_refresh_only".into(), to_raw_value(&(value == super::widgets::RefreshMode::Manual))?);
+            }
+            SystemActionsProperty::Throttle(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Minimum interval must be 1 to 300 seconds.");
+                raw.insert("refresh_throttle_secs".into(), to_raw_value(&value)?);
+            }
+            SystemActionsProperty::ManualOnly(value) => {
+                raw.insert("manual_refresh_only".into(), to_raw_value(&value)?);
+            }
+            SystemActionsProperty::Reset => {
                 for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only"] {
                     raw.remove(key);
                 }
@@ -3648,6 +3702,37 @@ mod tests {
         assert_eq!(draft.slots()[1].slot.id.as_deref(), Some("slot-1"));
         assert_eq!(draft.slots()[1].slot.settings, serde_json::json!({"keep": 7}));
         assert!(draft.slots()[0].slot.id.is_none());
+        draft.save(|| true).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn system_actions_refresh_edits_preserve_opaque_and_siblings() {
+        use super::SystemActionsProperty as Prop;
+        use crate::dashboard::widgets::{RefreshMode, SystemConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"system","row":0,"col":0,"settings":{"show_cpu":"opaque","custom":[1,2]}},
+            {"widget":"system_status","row":1,"col":0,"settings":null}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let expected = draft.slots()[0].slot.clone();
+        let default: SystemConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(default.refresh_interval_secs, 30.0);
+        assert!(draft.set_system_actions_property(token, &expected, Prop::Interval(f32::NAN)).is_err());
+        assert!(draft.set_system_actions_property(token, &expected, Prop::Throttle(301.0)).is_err());
+        assert!(draft.set_system_actions_property(token, &expected, Prop::Mode(RefreshMode::Throttled)).unwrap());
+        assert!(draft.set_system_actions_property(token, &expected, Prop::Reset).is_err());
+        for property in [Prop::Interval(2.5), Prop::Throttle(8.0), Prop::ManualOnly(true)] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_system_actions_property(token, &expected, property).unwrap());
+        }
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_system_actions_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"show_cpu":"opaque","custom":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
         draft.save(|| true).unwrap();
     }
 
