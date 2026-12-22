@@ -51,6 +51,61 @@ pub(super) struct Owner {
     pending: Option<SearchRequest>,
 }
 
+/// A terminal publication from the shared discovery worker, independent of Search.
+pub(super) struct DashboardProjection {
+    catalog: Arc<WindowSwitchCatalog>,
+    generation: u64,
+    pub(super) rows: Vec<WindowOperationRow>,
+    births: HashMap<usize, u64>,
+    epoch: Arc<AtomicU64>,
+    revision: u64,
+}
+
+impl DashboardProjection {
+    pub(super) fn resolve(catalog: Arc<WindowSwitchCatalog>, epoch: Arc<AtomicU64>, revision: u64,
+        current: impl Fn() -> bool) -> Result<Self, &'static str> {
+        let (generation, rows) = catalog.resolve_operations_if_current("win", &current)?;
+        let rows: Vec<WindowOperationRow> = rows.into_iter().filter(|row| row.identity.native.pid != std::process::id()).collect();
+        let births = rows.iter().filter(|row| row.operation == WindowOperation::Switch).filter_map(|row| {
+            let native = row.identity.native;
+            let birth = multi_launcher::window_catalog::process_creation_filetime(native.pid)?;
+            (multi_launcher::window_catalog::current_switch_identity(native.hwnd).as_ref() == Some(&row.identity))
+                .then_some((native.hwnd, birth))
+        }).collect();
+        let projection = Self { catalog, generation, rows, births, epoch, revision };
+        if !current() || !projection.current() { return Err("Window snapshot changed"); }
+        Ok(projection)
+    }
+
+    pub(super) fn current(&self) -> bool {
+        dashboard_epoch_current(&self.epoch, self.revision)
+            && self.generation != 0 && self.catalog.window_catalog().generation() == self.generation
+    }
+
+    pub(super) fn switch_row(&self, row: &WindowOperationRow) -> bool {
+        self.current() && self.births.contains_key(&row.identity.native.hwnd) && dashboard_switch_row(&self.rows, row)
+    }
+
+    pub(super) fn birth_current(&self, row: &WindowOperationRow) -> bool {
+        self.switch_row(row) && dashboard_birth_matches(self.births.get(&row.identity.native.hwnd).copied(),
+            multi_launcher::window_catalog::process_creation_filetime(row.identity.native.pid))
+    }
+}
+
+fn dashboard_epoch_current(epoch: &AtomicU64, revision: u64) -> bool {
+    epoch.load(Ordering::Acquire) == revision
+}
+
+fn dashboard_birth_matches(expected: Option<u64>, observed: Option<u64>) -> bool {
+    expected.is_some_and(|birth| birth != 0 && observed == Some(birth))
+}
+
+fn dashboard_switch_row(rows: &[WindowOperationRow], row: &WindowOperationRow) -> bool {
+    row.operation == WindowOperation::Switch && row_matches_action(row, &row.action)
+        && rows.iter().filter(|candidate| candidate.action == row.action).count() == 1
+        && rows.iter().any(|candidate| candidate == row)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SearchRequest {
     query: String,
@@ -75,6 +130,7 @@ impl SearchRequest {
 }
 
 impl Owner {
+    pub(super) fn dashboard_epoch(&self) -> Arc<AtomicU64> { self.epoch.clone() }
     pub(super) fn quick_tool_request(&self, query: &str, generation: u64) -> Option<SearchRequest> {
         self.pending.as_ref().filter(|request| request.query == query && request.provisional == generation
             && Arc::ptr_eq(&request.owner, &self.epoch) && request.epoch == self.epoch.load(Ordering::Acquire)).cloned()
@@ -226,6 +282,7 @@ impl RootWindow {
 
     pub(super) fn retire_window_search_membership(&mut self) {
         self.window_search.retire_membership();
+        self.retire_dashboard_windows();
         self.retire_dashboard_window_quick_tool();
     }
 
@@ -472,6 +529,34 @@ mod tests {
     use super::{SnapshotPlugin, action_is_operation, enabled, publication_current, query_is_windows, row_matches_action};
     use multi_launcher::actions::Action;
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn dashboard_switch_requires_exact_unique_native_row() {
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let descriptor = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None };
+        let identity = WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+            descriptor: WindowTargetIdentity::from_descriptor(&descriptor) };
+        let row = WindowOperationRow { operation: WindowOperation::Switch,
+            action: Action { label: "Switch to Editor".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None },
+            identity, published_title: "Editor".into() };
+        assert!(super::dashboard_switch_row(std::slice::from_ref(&row), &row));
+        assert!(!super::dashboard_switch_row(&[row.clone(), row.clone()], &row));
+        let mut reused = row.clone();
+        reused.identity.native.tid = 9;
+        assert!(!super::dashboard_switch_row(std::slice::from_ref(&row), &reused));
+        let mut close = row.clone();
+        close.operation = WindowOperation::Close;
+        assert!(!super::dashboard_switch_row(std::slice::from_ref(&close), &close));
+        assert!(super::dashboard_birth_matches(Some(123), Some(123)));
+        assert!(!super::dashboard_birth_matches(Some(123), Some(124)));
+        assert!(!super::dashboard_birth_matches(None, None));
+        assert!(!super::dashboard_birth_matches(Some(123), None));
+        let epoch = std::sync::atomic::AtomicU64::new(4);
+        assert!(super::dashboard_epoch_current(&epoch, 4));
+        epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(!super::dashboard_epoch_current(&epoch, 4));
+    }
 
     #[test]
     fn dashboard_quick_tool_window_publication_consumes_exact_request_and_only_switch_zero() {

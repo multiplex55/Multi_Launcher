@@ -206,7 +206,7 @@ impl RootWindow {
                         root.present_radial_todo(entry, current, window, cx),
                     super::radial_runtime::todo_query::Selection::Link(link) => match link.radial_destination() {
                         super::todo_links::Destination::Note(note) =>
-                            root.open_radial_saved_note(note.slug.clone(), link.radial_note_version(), current, None, window, cx),
+                            root.open_radial_saved_note(note.slug.clone(), link.radial_note_version(), current, false, None, window, cx),
                         super::todo_links::Destination::Set(query) => {
                             let Some(permit) = root.restart_admission.admit() else { return; };
                             let command = QueryCommand::Set { query: query.clone(), argument: None };
@@ -461,7 +461,8 @@ impl RootWindow {
                 self.start_radial_saved_macro(document, id, keyboard_target, current, window, cx);
             }
             Some(SavedDestination::Note { slug, version }) => {
-                self.open_radial_saved_note(slug, version, current, note_history, window, cx);
+                anyhow::ensure!(self.notes_search_enabled(), "The Notes provider is disabled.");
+                self.open_radial_saved_note(slug, version, current, true, note_history, window, cx);
             }
             None => {
                 anyhow::bail!("The radial saved target changed.");

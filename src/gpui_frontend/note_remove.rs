@@ -83,6 +83,14 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.active
+    }
+
+    pub(super) fn retire_membership(&mut self) {
+        self.revoke();
+    }
+
     fn revoke(&mut self) {
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
@@ -448,7 +456,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.note_remove.active
+        if !self.notes_membership_enabled() || self.note_remove.active
             || self.external_launch.operation_pending()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -523,7 +531,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.note_remove.active || self.external_launch.operation_pending()
+        if !self.notes_search_enabled() || self.note_remove.active || self.external_launch.operation_pending()
             || window.has_active_dialog(cx)
             || !view.upgrade().is_some_and(|view| {
                 view.read(cx).browse_removal_source_is_current(&receipt, window, cx)

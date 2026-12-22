@@ -15,3 +15,7 @@ The dedicated GPUI Notes section supports checked saves for Display images as li
 The checked Outline controls apply sidebar enablement and maximum depth to retained editors. The default-open setting affects future opens. Disabling the sidebar clears the Outline session while preserving the note draft and Find. An untouched legacy maximum depth remains intact. A change must be a whole number from 1 to 6. Settings Search routes a disabled default-open target to its enable control. [Outline settings evidence](../VALIDATION_LOG.md#p009-live-note-outline-settings)
 
 **Open externally** sits in Legacy note options. A checked save changes only the singular Note plugin preference and updates the toolbar in retained and future editors. An absent preference displays WezTerm without writing a default. Malformed options keep their original JSON and make the control and indexed search result unavailable with the stock explanation. The fixed universal editor actions remain independent. [External editor settings evidence](../VALIDATION_LOG.md#p009-live-note-external-editor-preference)
+
+### Notes Enabled
+
+The checked membership control uses the installed Notes identity. Live or busy note surfaces and dirty or busy Notes settings prevent conflicting changes. Omni inclusion remains independently configured. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)

@@ -72,3 +72,7 @@ Note Graph is an independent attached floating workspace. Same normalized reques
 ## Distinct Notes Recent card checkpoint
 
 Notes Recent uses the shared watched note projection with stock count, snippet and tag flags. Exact slot and unique note receipts authorize checked panel opening with stock HistoryPolicy::Skip. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#browser-tabs-membership-and-distinct-notes-recent)
+
+## Notes membership checkpoint
+
+P0.09/P0.14 fences Notes Search and radial activation during checked membership changes. Live or busy editors, Quick Notes and graph surfaces, pending operations and dirty Notes settings prevent conflicting changes. Retained drafts and shared watched notes remain intact. Omni inclusion remains independent after settlement. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)

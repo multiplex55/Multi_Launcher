@@ -119,3 +119,7 @@ P0.14 adds File Search to the checked membership writer. Live, rehosting and dir
 ## Diff membership checkpoint
 
 P0.14 adds the exact installed Diff provider to checked membership persistence. Live or busy Diff surfaces block changes. The opener and radial projection honor effective membership while retained Activity navigation keeps its workspace receipt. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## Notes Enabled membership checkpoint
+
+P0.14 adds exact Notes membership through the checked writer. Live or busy note surfaces, pending operations and dirty or busy Notes settings block conflicting transitions. Stale open and removal authority is retired while the shared watcher and Omni inclusion remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)

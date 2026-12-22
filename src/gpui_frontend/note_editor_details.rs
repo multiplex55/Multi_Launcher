@@ -308,6 +308,10 @@ impl<T> Default for WriteQueue<T> {
 }
 
 impl<T> WriteQueue<T> {
+    pub(super) fn pending(&self) -> bool {
+        self.active.is_some() || !self.waiting.is_empty()
+    }
+
     fn push(&mut self, visible: bool, origin: T) {
         self.serial = self.serial.wrapping_add(1);
         self.waiting.push_back(WriteRequest {

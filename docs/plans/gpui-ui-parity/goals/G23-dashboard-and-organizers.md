@@ -197,3 +197,7 @@ The Processes widget retains stock grouping, limits and refresh configuration us
 ## Dashboard Process Kill
 
 The Processes widget binds Kill to the exact current projected process birth and shared checked native owner. Successful settlement records shared history. Focused tests use fake effects. Native termination and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## Window List checked Switch
+
+Window List retains stock grouping and display configuration. Switch checks the exact current row and native identity through the shared activation owner. Close remains disabled pending its separate checked path. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)

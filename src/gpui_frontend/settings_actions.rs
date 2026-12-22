@@ -510,6 +510,15 @@ pub(super) struct ActionsSettings {
     clipboard_focus: FocusHandle,
 }
 impl ActionsSettings {
+    pub(super) fn notes_membership_blocked(&self) -> bool {
+        self.busy() || self.baseline.as_ref().zip(self.draft.as_ref()).is_some_and(|(base, draft)| {
+            resolve_outline_depth(&base.note_outline_depth, &draft.note_outline_depth).is_err()
+                || !same_note_number::<usize>(&base.note_more_limit, &draft.note_more_limit)
+                || !same_note_number::<f32>(&base.note_panel_width, &draft.note_panel_width)
+                || !same_note_number::<f32>(&base.note_panel_height, &draft.note_panel_height)
+                || base.changes(draft).iter().any(|change| is_note_field(change.field))
+        })
+    }
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
         host: settings_editor::SettingsHostOwner,

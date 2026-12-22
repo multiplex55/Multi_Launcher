@@ -732,3 +732,9 @@ Network Enabled uses the exact retained provider and checked membership writer. 
 P0.14 Diff membership fences the opener and radial publication while retaining historical Activity folder navigation through its workspace receipt. Live or busy Diff surfaces block membership changes.
 
 G23 Dashboard Process Kill uses exact process birth and checked native owner gates, with shared successful history settlement. No native termination was exercised. Focused verification passed 957/957. Native PID28184 still holds the stable executable. Native and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## P0.09/P0.14 Notes membership and G23 Window List
+
+Notes Enabled uses the exact installed provider and checked membership CAS. Live or busy note surfaces, pending opens and writes, and dirty or busy Notes settings block changes. Transition fencing retires stale open and removal authority while retaining drafts, the shared watcher and independent Omni inclusion.
+
+Window List uses checked exact-identity Switch through the shared native owner. Close remains disabled pending its separate checked action path. Focused default-stack Nextest passed 847/847 after correcting two existing egui test fixtures. Native PID 28184 still holds the stable executable. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#notes-membership-and-window-list)

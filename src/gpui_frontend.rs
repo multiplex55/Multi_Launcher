@@ -13369,7 +13369,7 @@ impl RootWindow {
                 } else if provider == "MultiManager" {
                     multi_manager::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "notes" {
-                    notes_provider_row_is_current(
+                    self.notes_membership_enabled() && notes_provider_row_is_current(
                         &self.search_catalog.providers,
                         &query,
                         action,
@@ -15594,7 +15594,7 @@ impl RootWindow {
         if let LauncherResultOrigin::Note { version, note } = &result.origin {
             let effective = multi_launcher::common::query::split_action_filters(&query).0;
             if search_providers::note_relationship_query(&effective)
-                && (!self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
+                && (!self.notes_membership_enabled()
                     || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
                     || !self.search_catalog.providers.note_source(&effective, &result.action)
                         .is_some_and(|(current, source)| current == *version && Arc::ptr_eq(&source, note)))
@@ -15829,7 +15829,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::CachedCommand) && result.action.action == "note:unused_assets" {
-            if cached_unused_note_assets_current(
+            if self.notes_search_enabled() && cached_unused_note_assets_current(
                 &self.search_catalog.commands, &result.action,
                 self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) && let Some(native) = self.native_window {
@@ -15838,6 +15838,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notes") {
+            if !self.notes_search_enabled() { return; }
             if quick_notes::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_quick_notes(window, cx);
             } else if note_graph::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
@@ -16557,11 +16558,7 @@ impl RootWindow {
             && Arc::ptr_eq(&source.host_authority, &self.quick_notes_host_authority)
             && self.quick_notes_host_authority.current(&source.host, source.host.window)
             && self.search_catalog.note_settings.templates_enabled
-            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
-            && multi_launcher::settings::provider_search_capability_enabled(
-                self.enabled_capabilities.as_ref(),
-                "notes",
-            )
+            && self.notes_search_enabled()
             && !self.restart_admission.is_fenced()
             && !window.has_active_dialog(cx)
             && self.gesture_query_destination_available(window, cx)

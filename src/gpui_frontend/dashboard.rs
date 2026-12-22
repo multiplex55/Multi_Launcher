@@ -25,6 +25,8 @@ mod notes_tags;
 mod notes_recent;
 mod process_list;
 pub(super) use process_list::Origin as DashboardProcessOrigin;
+mod window_list;
+pub(super) use window_list::Origin as DashboardWindowOrigin;
 mod scratchpad;
 mod tempfiles;
 mod weather;
@@ -113,6 +115,7 @@ pub(super) enum Widget {
     NotesRecent { config: NotesRecentConfig, valid: bool },
     Scratchpad { config: multi_launcher::dashboard::widgets::ScratchpadConfig, valid: bool },
     Processes { config: multi_launcher::dashboard::widgets::ProcessesConfig, valid: bool },
+    Windows { config: multi_launcher::dashboard::widgets::WindowsConfig, valid: bool },
     NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
     RecentCommands(RecentCommandsConfig),
     CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
@@ -169,6 +172,7 @@ pub(super) struct UiState {
     recent_notes: Option<RecentNotesSnapshot>,
     scratchpad: scratchpad::State,
     processes: process_list::State,
+    windows: window_list::State,
     todo: todo::UiState,
     context_links: context_links::UiState,
     notes_tags: notes_tags::UiState,
@@ -428,6 +432,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::Processes { config: config.unwrap_or_default(), valid }
+                }
+                "windows" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::Windows { config: config.unwrap_or_default(), valid }
                 }
                 "command_history" => Widget::CommandHistory(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -1064,15 +1073,18 @@ impl RootWindow {
     }
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
-        self.invalidate_dashboard_actions_inner(false);
+        self.invalidate_dashboard_actions_inner(false, false);
     }
 
     pub(super) fn invalidate_dashboard_actions_on_deactivation(&mut self) {
         let preserve_process_handoff = self.external_launch.dashboard_process_handoff_current();
-        self.invalidate_dashboard_actions_inner(preserve_process_handoff);
+        let preserve_window_handoff = self.external_launch.dashboard_window_handoff_current();
+        self.invalidate_dashboard_actions_inner(preserve_process_handoff, preserve_window_handoff);
     }
 
-    fn invalidate_dashboard_actions_inner(&mut self, preserve_process_handoff: bool) {
+    fn invalidate_dashboard_actions_inner(&mut self, preserve_process_handoff: bool, preserve_window_handoff: bool) {
+        if preserve_window_handoff { self.dashboard_ui.windows.revoke_paint(); }
+        else { self.dashboard_ui.windows.revoke(); }
         if preserve_process_handoff {
             self.dashboard_ui.processes.revoke_paint();
         } else {
@@ -1194,6 +1206,7 @@ impl RootWindow {
                             root.drive_dashboard_system(&snapshot, visible);
                             root.drive_dashboard_volume(&snapshot, visible, cx);
                             root.drive_dashboard_processes(false, cx);
+                            root.drive_dashboard_windows(false, cx);
                         }
                         let keep = root.root_visibility.visible.load(Ordering::Acquire)
                             && root.dashboard_body_owned(cx)
@@ -1207,6 +1220,7 @@ impl RootWindow {
                                              || command_history::enabled(&snapshot)
                                              || calendar::enabled(&snapshot)
                                              || (process_list::enabled(&snapshot) && root.dashboard_processes_enabled())
+                                             || (window_list::enabled(&snapshot) && root.window_search_membership_enabled())
                                              || root.dashboard_ui.system_status.heartbeat(
                                                  &snapshot.slots, snapshot.generation, true, std::time::Instant::now()).is_some()
                                              || root.dashboard_ui.volume.needs_tick() || root.dashboard_ui.pinned_results.needs_tick()))
@@ -1242,6 +1256,7 @@ impl RootWindow {
         let body_owned = self.dashboard_body_owned(cx);
         if !body_owned || !self.root_visibility.visible.load(Ordering::Acquire) {
             self.dashboard_ui.processes.revoke();
+            self.dashboard_ui.windows.revoke();
             if self.root_visibility.visible.load(Ordering::Acquire) {
                 self.dashboard_ui.scratchpad.revoke_dashboard_copy();
             } else {
@@ -1293,6 +1308,7 @@ impl RootWindow {
         };
         self.prepare_dashboard_scratchpad(&snapshot, window, cx);
         self.drive_dashboard_processes(false, cx);
+        self.drive_dashboard_windows(false, cx);
         let has_timers = snapshot
             .slots
             .iter()
@@ -1546,6 +1562,13 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_process_list_tile(slot, config, *valid, generation, epoch, revision, cx)));
+                    self.dashboard_tick(cx);
+                }
+                Widget::Windows { config, valid } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_window_list_tile(slot, config, *valid, generation, epoch, revision, cx)));
                     self.dashboard_tick(cx);
                 }
                 Widget::Weather(config) => {

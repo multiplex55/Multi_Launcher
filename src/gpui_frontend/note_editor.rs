@@ -1204,9 +1204,33 @@ pub(super) struct Owner {
     next_window_id: u64,
     next_mount_generation: u64,
     details_writes: details::DetailsWrites,
+    open_flights: Arc<AtomicU64>,
+}
+
+struct NoteOpenFlight(Arc<AtomicU64>);
+
+impl Drop for NoteOpenFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Owner {
+    fn begin_open_flight(&self) -> NoteOpenFlight {
+        self.open_flights.fetch_add(1, Ordering::AcqRel);
+        NoteOpenFlight(self.open_flights.clone())
+    }
+
+    pub(super) fn blocks_membership_change(&self, cx: &App) -> bool {
+        self.open_flights.load(Ordering::Acquire) != 0
+            || self.details_writes.pending()
+            || self.save_reservations.lock().map_or(true, |entries| entries.values().any(|entry| entry.save.is_some()))
+            || self.editors.values().any(|editor| {
+                let editor = editor.read(cx);
+                editor.open || editor.transition_pending || editor.pending || editor.decision.is_some()
+                    || editor.blocks_close(cx)
+            })
+    }
     pub(super) fn refresh_preview_todos(&self, feed: &backlinks::TodoFeed, cx: &mut App) {
         if self.editors.is_empty() { return; }
         let latest = backlinks::PreviewTodos::capture(feed);
@@ -5102,6 +5126,44 @@ impl Render for NoteEditor {
 }
 
 impl RootWindow {
+    pub(super) fn notes_membership_pending(&self) -> bool {
+        self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
+    }
+
+    pub(super) fn notes_membership_enabled(&self) -> bool {
+        self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
+            && !self.notes_membership_pending()
+    }
+
+    pub(super) fn notes_search_enabled(&self) -> bool {
+        self.notes_membership_enabled()
+            && multi_launcher::settings::provider_search_capability_enabled(
+                self.enabled_capabilities.as_ref(), "notes",
+            )
+    }
+
+    pub(super) fn notes_membership_blocked(&self, cx: &App) -> bool {
+        self.note_editors.blocks_membership_change(cx)
+            || !self.note_retiring_windows.is_empty()
+            || !self.note_editors.print_preview_windows(cx).is_empty()
+            || !self.note_editors.note_form_windows(cx).is_empty()
+            || self.quick_notes_popup.is_some() || !self.quick_notes_retiring.is_empty()
+            || self.quick_notes_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.open || view.rehosting() || view.blocks_close(cx)
+            })
+            || self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).open)
+            || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).notes_membership_blocked())
+            || self.note_remove.blocks_membership_change() || self.note_reload.is_pending()
+    }
+
+    pub(super) fn retire_notes_membership(&mut self) {
+        self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
+        self.note_remove.retire_membership();
+        if let Some(gate) = &self.note_reload.effect_gate {
+            super::invalidate_queued_note_reload(gate);
+        }
+    }
     fn native_note_parent_current(&self, parent: &NativeNoteParent, cx: &App, foreground: bool) -> bool {
         match parent {
             NativeNoteParent::QuickNotes(source) => {
@@ -6981,6 +7043,7 @@ impl RootWindow {
         cx.notify();
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
+        if self.notes_membership_pending() { return false; }
         if let OpenOrigin::Search { query, action, .. } = origin {
             let effective = multi_launcher::common::query::split_action_filters(query).0;
             if super::search_providers::note_mentions_query(&effective)
@@ -7029,13 +7092,7 @@ impl RootWindow {
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
             | OpenOrigin::QuickNative { .. } => {
-                self.enabled_plugins
-                    .as_ref()
-                    .is_none_or(|enabled| enabled.contains("notes"))
-                    && multi_launcher::settings::provider_search_capability_enabled(
-                        self.enabled_capabilities.as_ref(),
-                        "notes",
-                    )
+                self.notes_search_enabled()
             }
         }
     }
@@ -7044,8 +7101,7 @@ impl RootWindow {
         let effective = multi_launcher::common::query::split_action_filters(&query).0;
         if !action.action.starts_with("note:new:")
             || (template.is_some() && !self.search_catalog.note_settings.templates_enabled)
-            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("notes"))
-            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+            || !self.notes_search_enabled()
             || self.search_catalog.providers.note_new_source(&effective, &action) != Some(version)
             || self.restart_admission.is_fenced() || !window.is_window_active() || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
@@ -7062,6 +7118,7 @@ impl RootWindow {
         let focus_guard = cx.on_blur(&focus, window, move |_, _, _| { blur.store(false, Ordering::Release); });
         let active = lease.clone();
         let activation_guard = cx.observe_window_activation(window, move |_, window, _| { if !window.is_window_active() { active.store(false, Ordering::Release); } });
+        let flight = self.note_editors.begin_open_flight();
         let open_epoch = self.note_open_epoch.clone();
         let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let worker_epoch = open_epoch.clone(); let worker_lease = lease.clone();
@@ -7077,6 +7134,7 @@ impl RootWindow {
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let _flight = flight;
             let (_permit, result) = task.await;
             let _guards = (focus_guard, activation_guard);
             let _ = host.update(cx, |_, window, app| { let _ = root.update(app, |root, cx| {
@@ -7087,8 +7145,7 @@ impl RootWindow {
                     || current_foreground_identity() != Some(native.identity)
                     || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
                     || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                    || root.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("notes"))
-                    || !multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notes")
+                    || !root.notes_search_enabled()
                     || root.query.read(cx).value().as_str() != query
                     || root.search_catalog.providers.note_new_source(&effective, &action) != Some(version)
                     || root.launcher_results.resolve_result(generation, index, &query).is_none_or(|row| row.action != action || row.origin != LauncherResultOrigin::NoteNew { version }) { return; }
@@ -7108,7 +7165,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !source.foreground_current(self, window, cx) {
+        if self.notes_membership_pending() || !source.foreground_current(self, window, cx) {
             return;
         }
         let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else {
@@ -7119,6 +7176,7 @@ impl RootWindow {
         };
         let expected = source.note().clone();
         let version = source.note_version();
+        let flight = self.note_editors.begin_open_flight();
         let open_epoch = self.note_open_epoch.clone();
         let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let worker_epoch = open_epoch.clone();
@@ -7143,6 +7201,7 @@ impl RootWindow {
         });
         let root = cx.weak_entity();
         cx.spawn(async move |_, cx| {
+            let _flight = flight;
             let _permit = permit;
             let resolved = task.await;
             let checked = source.host().update(cx, |_, source_window, app| {
@@ -7238,6 +7297,7 @@ impl RootWindow {
         if !source.focus.contains(&focus, window) {
             return;
         }
+        let flight = self.note_editors.begin_open_flight();
         let open_epoch = self.note_open_epoch.clone();
         let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
         source.open_attempt = attempt;
@@ -7264,6 +7324,7 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         let worker_source = source.clone();
         cx.spawn(async move |_, cx| {
+            let _flight = flight;
             let result = task.await;
             let checked_note = source.window.update(cx, |_, parent_window, app| {
                 if parent_window.has_active_dialog(app) {
@@ -7357,10 +7418,12 @@ impl RootWindow {
     /// Open the exact note observed by a radial frame without creating a search row.
     pub(in crate::gpui_frontend) fn open_radial_saved_note(
         &mut self, slug: String, version: u64, current: Arc<dyn Fn() -> bool + Send + Sync>,
+        requires_notes: bool,
         history: Option<super::radial_saved_actions::NoteHistory>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if !current() || self.restart_admission.is_fenced() || !window.is_window_active()
+        if self.notes_membership_pending() || !current() || (requires_notes && !self.notes_search_enabled())
+            || self.restart_admission.is_fenced() || !window.is_window_active()
             || window.has_active_dialog(cx) || window.has_active_prompt()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
         let Ok((observed, notes)) = note::note_cache_snapshot_with_version() else { return; };
@@ -7369,6 +7432,7 @@ impl RootWindow {
         if checked_native_window(window) != Ok(Some(native)) || current_foreground_identity() != Some(native.identity) { return; }
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let Some(permit) = self.restart_admission.admit() else { return; };
+        let flight = self.note_editors.begin_open_flight();
         let epoch = self.note_open_epoch.clone();
         let attempt = epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let visibility = self.root_visibility.clone();
@@ -7377,6 +7441,7 @@ impl RootWindow {
         let lost = blurred.clone();
         let blur = cx.on_blur(&focus, window, move |_, _, _| lost.set(true));
         cx.spawn_in(window, async move |root, cx| {
+            let _flight = flight;
             let worker = expected.clone();
             let worker_epoch = epoch.clone();
             let worker_current = current.clone();
@@ -7389,7 +7454,8 @@ impl RootWindow {
                 })
             }).await;
             let _ = root.update_in(cx, |root, window, cx| {
-                if blurred.get() || !current() || !open_attempt_current(&epoch, attempt)
+                if blurred.get() || !current() || root.notes_membership_pending() || (requires_notes && !root.notes_search_enabled())
+                    || !open_attempt_current(&epoch, attempt)
                     || note::note_version() != version || root.restart_admission.is_fenced()
                     || root.native_window != Some(native) || !focus.is_focused(window)
                     || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
@@ -7454,6 +7520,7 @@ impl RootWindow {
         let Some(focus) = window.focused(cx) else {
             return;
         };
+        let flight = self.note_editors.begin_open_flight();
         let open_epoch = self.note_open_epoch.clone();
         let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let worker_epoch = open_epoch.clone();
@@ -7478,6 +7545,7 @@ impl RootWindow {
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let _flight = flight;
             let Some(result) = task.await else { return; };
             let _ = host.update(cx, |_, window, cx| {
                 let _ = root.update(cx, |root, cx| {
@@ -8435,6 +8503,19 @@ mod tests {
         );
         let changed = Destination::resolved(&newer, CheckedNewNote::Draft(newer.draft().clone()));
         assert!(!same_destination(&first, &changed));
+    }
+
+    #[test]
+    fn notes_membership_waits_for_every_open_flight() {
+        use std::sync::atomic::Ordering;
+        let owner = super::Owner::default();
+        let first = owner.begin_open_flight();
+        let second = owner.begin_open_flight();
+        assert_eq!(owner.open_flights.load(Ordering::Acquire), 2);
+        drop(first);
+        assert_eq!(owner.open_flights.load(Ordering::Acquire), 1);
+        drop(second);
+        assert_eq!(owner.open_flights.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -3625,7 +3625,7 @@ impl RootWindow {
     }
 
     pub(super) fn open_quick_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced()
+        if self.notes_membership_pending() || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)

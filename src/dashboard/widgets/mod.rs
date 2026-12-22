@@ -98,7 +98,7 @@ pub use todo::{TodoSort, TodoStatusFilter, TodoWidget, TodoWidgetConfig, todo_qu
 pub use todo_focus::{TodoFocusConfig, TodoFocusStatusFilter, TodoFocusWidget, parse_todo_focus_tags};
 pub use volume::{ProcessVolumeObservation, VolumeConfig, VolumeWidget, read_process_volumes};
 pub use weather_site::{WeatherSiteConfig, WeatherSiteWidget};
-pub use window_list::WindowsWidget;
+pub use window_list::{WindowsConfig, WindowsWidget};
 pub use windows_overview::WindowsOverviewWidget;
 
 #[derive(Debug, Clone)]

@@ -1248,7 +1248,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced()
+        if self.notes_membership_pending() || self.restart_admission.is_fenced()
             || !window.is_window_active()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()

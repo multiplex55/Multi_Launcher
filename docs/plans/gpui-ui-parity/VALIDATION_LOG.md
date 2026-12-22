@@ -6441,3 +6441,15 @@ Scratchpad uses exact storage-path and file-baseline CAS, a retained text draft 
 Run `6f33f44c-7ebf-4e6a-99ab-f83ee5a9a97f` built in 14m39s and passed 957/957, with 11191 skipped. Tests took 62.026s, exit 0. Log `gpui-diff-membership-process-kill-verification.log`.
 
 Diff opener membership uses checked settings persistence and preserves retained Activity folder navigation through the existing workspace receipt. Generic saved and pinned Diff routes remain unsupported. Dashboard Process Kill binds exact process birth and current authority through the shared native gate and records history on successful settlement. No native termination was exercised. Native PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+## Notes membership and Window List
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(note_editor) | test(note_remove) | test(quick_notes) | test(note_graph) | test(window_search) | test(window_switch) | test(window_list) | test(dashboard) | test(external_launch) | test(radial_saved_actions)'`
+
+Initial run `e371f06d-2c3e-48c0-9756-7922f1790668` built in 14m17s and passed 845/847, with 11307 skipped. Tests took 60.176s, exit 100. The two egui launcher Quick Notes focus tests aborted with stack overflow 0xc00000fd. The same pair had previously passed a 16 MiB diagnostic. Independent review cleared the bounded correction to use the existing boxed fixture helper in those two tests. Workspace behavior and assertions were unchanged. Log `gpui-notes-membership-window-list-verification.log`.
+
+Final default-stack run `96a7e981-ff83-40fa-8636-6ef63bd392df` built in 5m04s and passed 847/847, with 11307 skipped. Tests took 62.173s, exit 0. Log `gpui-notes-membership-window-list-reverification.log`.
+
+Notes Enabled uses exact provider identity, implicit-all review and checked membership persistence. Live editors, Quick Notes, graph, pending opens, removals and writes, and dirty or busy Notes settings prevent conflicting changes. Admission and settlement retire old open and removal authority. Shared cached notes and watchers remain available to Omni under its independent include-notes setting. Existing Dashboard and Todo owners retain their checked routes after settlement.
+
+Window List Switch binds the current widget row and exact native window identity through shared checked activation. Close remains disabled pending a separate checked action path. Stable executable PID 28184 remains present. Native, visual and formal acceptance remain pending.

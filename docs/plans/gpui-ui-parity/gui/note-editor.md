@@ -60,3 +60,7 @@ Checked Details links and Alias mutations use retained drafts and the shared own
 Find now highlights and reveals exact visible rendered ranges in later ordinary paragraphs and task continuations. Hosted tests cover repeated Unicode text and CRLF in Render and Split. Folded source-only matches retain their existing behavior. Paired native visual replay remains open. [Verification](../VALIDATION_LOG.md#batch-rename-hosting-and-note-find)
 
 Task labels with an empty wiki target retain their visible alias and use the checked wiki resolver. Focused projection coverage includes repeated Unicode labels and exact source ranges. Native interaction and visual comparison remain pending. [Verification](../VALIDATION_LOG.md#pinned-bookmarks-and-task-label-verification)
+
+### Membership transition
+
+Open editors, pending opens and writes, and native retirement block Notes membership changes. Transition retirement fences stale opens without discarding retained drafts. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)

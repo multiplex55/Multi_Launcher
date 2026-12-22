@@ -76615,7 +76615,7 @@ mod tests {
         let screen_size = egui::vec2(1600.0, 1200.0);
         for jump_mode in [false, true] {
             let ctx = egui::Context::default();
-            let (_workspace, mut app) = launcher_show_focus_test_app(&ctx, "passive quick notes");
+            let (_workspace, mut app) = boxed_focus_app(&ctx, "passive quick notes");
             app.set_jump_mode_enabled(jump_mode);
             app.notes_dialog.open();
             let notes_layer = crate::gui::jump_mode::ui::notes_dialog_layer_id();
@@ -76832,7 +76832,7 @@ mod tests {
     #[test]
     fn launcher_show_owner_overlapping_quick_notes_cancel_without_revival() {
         let ctx = egui::Context::default();
-        let (_workspace, mut app) = launcher_show_focus_test_app(&ctx, "overlap guard");
+        let (_workspace, mut app) = boxed_focus_app(&ctx, "overlap guard");
         let screen_size = egui::vec2(500.0, 300.0);
         app.notes_dialog.open();
         app.request_launcher_state(Some(true), Some(true));
