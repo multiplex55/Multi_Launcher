@@ -157,3 +157,7 @@ Dashboard Quick Tools accepts the exact in-flight Omni app-catalog completion re
 ## Asynchronous Window Switch Quick Tools
 
 Dashboard Quick Tools awaits the exact Window Search provisional request and accepts only the current terminal rank-zero Switch row through canonical checked activation. Adjacent generation, current owner and exact source receipts protect one-shot execution. Close and unsupported first results remain manual, and stale receipts or matching programmatic echoes cannot repeat activation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)
+
+## Asynchronous typed File Search Quick Tools
+
+Dashboard Quick Tools accepts the exact single-flight File Search probe, adjacent terminal generation and typed rank-zero Start or SetMode receipt through canonical activation. Exact source admission and matching programmatic echo handling protect one-shot activation. Unsupported results remain manual. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)

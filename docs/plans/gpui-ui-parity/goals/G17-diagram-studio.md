@@ -105,3 +105,7 @@ Individual and multiselection resize and rotate use shared expanded-selection an
 ## Mermaid Viewer hosting checkpoint
 
 Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and document. Exact parent and child mounts, exclusive host ownership, existing attached and native focus, staged dock focus and guarded retirement, geometry and quit protect the retained viewer. Parent rehosting remains restricted while the child is active. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)
+
+## Visual Viewer checkpoint
+
+Visual Viewer projects the typed committed shared scene using the parent asset cache. Independent read-only Fit, zoom and pan capture retain the same-document camera, while exact host and revision checks and stale retirement protect the viewer. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)

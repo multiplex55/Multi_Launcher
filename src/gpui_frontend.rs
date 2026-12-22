@@ -11645,7 +11645,7 @@ impl RootWindow {
         if let Some(view) = &self.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         self.snippets_search.wake.close();
         self.retire_window_search();
-        self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
+        self.file_search_popup_intent.store(false, Ordering::Release); self.retire_file_search_probe();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
@@ -13100,7 +13100,7 @@ impl RootWindow {
         self.calculator_search.pending = None;
         self.calculator_search.retire_history();
         self.retire_window_search();
-        self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
+        self.file_search_popup_intent.store(false, Ordering::Release); self.retire_file_search_probe();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
@@ -19171,7 +19171,7 @@ impl RootWindow {
         if let Some(view) = &self.mkmacro { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.retire_window_search();
-        self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
+        self.file_search_popup_intent.store(false, Ordering::Release); self.retire_file_search_probe();
         self.tempfile_search.retire();
         self.tempfile_clear.retire();
         self.recycle_clean.retire();
@@ -25053,7 +25053,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.retire_file_search_probe(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
@@ -25094,7 +25094,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                            root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.retire_file_search_probe(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                             root.search_catalog.providers.browser_tabs.retire();
                             root.search_catalog.providers.network.retire();
                             root.search_catalog.providers.layout.retire();
@@ -27010,7 +27010,7 @@ pub(crate) fn run_foundation_window(
                                     root.retire_context_favorite();
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
-                                    root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                                    root.retire_window_search(); root.file_search_popup_intent.store(false, Ordering::Release); root.retire_file_search_probe(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                     root.search_catalog.providers.browser_tabs.retire();
                                     root.search_catalog.providers.network.retire();
                                     root.search_catalog.providers.layout.retire();
@@ -27022,7 +27022,7 @@ pub(crate) fn run_foundation_window(
                         } else {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.retire_window_search();
-                                root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
+                                root.file_search_popup_intent.store(false, Ordering::Release); root.retire_file_search_probe(); root.tempfile_search.retire(); root.tempfile_clear.retire(); root.recycle_clean.retire();
                                 root.search_catalog.providers.browser_tabs.retire();
                                 root.search_catalog.providers.network.retire();
                                 root.search_catalog.providers.layout.retire();

@@ -170,6 +170,7 @@ pub(super) struct UiState {
     pending_quick_tool_calculator: Option<quick_tools::PendingCalculator>,
     pending_quick_tool_omni: Option<quick_tools::PendingOmni>,
     pending_quick_tool_window: Option<quick_tools::PendingWindow>,
+    pending_quick_tool_file: Option<quick_tools::PendingFile>,
 }
 
 struct RecentNotesSnapshot {

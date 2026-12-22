@@ -115,7 +115,10 @@ pub(in crate::gpui_frontend) struct PendingOmni {
     basis: OmniBasis,
 }
 
-pub(in crate::gpui_frontend) struct PendingWindow {
+pub(in crate::gpui_frontend) type PendingWindow = PendingSearch<window_search::SearchRequest>;
+pub(in crate::gpui_frontend) type PendingFile = PendingSearch<file_search::ProbeIdentity>;
+
+pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     submission: Submission,
     painted: Arc<Snapshot>,
     source: Arc<Source>,
@@ -128,7 +131,7 @@ pub(in crate::gpui_frontend) struct PendingWindow {
     focus: FocusHandle,
     focus_live: Arc<AtomicBool>,
     _focus_guard: Subscription,
-    owner: window_search::SearchRequest,
+    owner: Owner,
     configuration: radial_runtime::query::QueryConfigurationWitness,
     enabled: Option<HashSet<String>>,
     capabilities: Option<HashMap<String, Vec<String>>>,
@@ -136,15 +139,42 @@ pub(in crate::gpui_frontend) struct PendingWindow {
     index_generation: Option<u64>,
     ranking: (bool, f32, f32),
     associations: (u64, u64),
+    file_settings: Option<multi_launcher::file_search::settings::FileSearchSettings>,
 }
 
-impl PendingWindow {
+impl<Owner: PartialEq> PendingSearch<Owner> {
     fn configuration_current(&self, root: &RootWindow) -> bool {
         self.configuration.current() && self.enabled == root.enabled_plugins && self.capabilities == root.enabled_capabilities
             && self.canonical_revision == root.search_catalog.canonical_revision && self.index_generation == root.search_catalog.index_generation
             && self.ranking == (root.search_catalog.match_exact, root.search_catalog.fuzzy_weight, root.search_catalog.usage_weight)
             && self.associations == OmniBasis::association_stamp(&root.search_catalog.providers.association_watch)
+            && self.file_settings.as_ref().is_none_or(|settings| settings == &root.file_search_settings)
             && root.plugin_membership_pending.is_none()
+    }
+
+    fn accept_publication(&mut self, root: &RootWindow, owner: &Owner, query: &str, provisional: u64,
+        terminal: u64, provisional_unselected: bool, cx: &App) -> bool {
+        if !provisional_unselected || &self.owner != owner
+            || !adjacent_publication_matches(query, provisional, &self.submission.query, self.submission.generation, terminal)
+            || self.submission.dashboard_epoch != root.dashboard_epoch || self.submission.command_epoch != root.search_command_epoch
+            || root.launcher_results.query != query || root.launcher_results.selected.is_some()
+            || root.query.read(cx).value().as_str() != query || !self.focus_live.load(Ordering::Acquire)
+            || !self.configuration_current(root) { return false; }
+        self.submission.generation = terminal;
+        true
+    }
+
+    fn delivery_current(&self, root: &RootWindow, window: &mut Window, cx: &mut Context<RootWindow>) -> bool {
+        let query = &self.submission.query;
+        root.launcher_results.generation == self.submission.generation && root.launcher_results.selected.is_none()
+            && root.launcher_results.query.as_str() == query.as_str() && root.query.read(cx).value().as_str() == query.as_str()
+            && self.submission.dashboard_epoch == root.dashboard_epoch && self.submission.command_epoch == root.search_command_epoch
+            && self.configuration_current(root) && self.focus_live.load(Ordering::Acquire) && self.focus.is_focused(window)
+            && root.quick_tool_host_current(self.native, self.revision, window, cx)
+            && Arc::ptr_eq(&root.dashboard_source, &self.source)
+            && root.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, self.painted.as_ref())
+                && matching_tool(snapshot, self.painted.generation, &self.slot, self.index, self.occurrence, &self.action))
+            && root.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
     }
 }
 
@@ -321,6 +351,11 @@ impl RootWindow {
         self.dashboard_ui.pending_quick_tool_calculator = None;
         self.dashboard_ui.pending_quick_tool_omni = None;
         self.dashboard_ui.pending_quick_tool_window = None;
+        self.dashboard_ui.pending_quick_tool_file = None;
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_file_quick_tool(&mut self) {
+        self.dashboard_ui.pending_quick_tool_file = None;
     }
 
     pub(in crate::gpui_frontend) fn retire_dashboard_window_quick_tool(&mut self) {
@@ -334,13 +369,8 @@ impl RootWindow {
             if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() { echo.adopt_adjacent_publication(query, provisional, terminal); }
         }
         let mut request = self.dashboard_ui.pending_quick_tool_window.take()?;
-        if !provisional_unselected || request.owner != owner || !owner.matches_publication(query, provisional, epoch, terminal)
-            || request.submission.query != query || request.submission.generation != provisional
-            || request.submission.dashboard_epoch != self.dashboard_epoch || request.submission.command_epoch != self.search_command_epoch
-            || self.launcher_results.query != query || self.launcher_results.selected.is_some()
-            || self.query.read(cx).value().as_str() != query || !request.focus_live.load(Ordering::Acquire)
-            || !request.configuration_current(self) { return None; }
-        request.submission.generation = terminal;
+        if !owner.matches_publication(query, provisional, epoch, terminal)
+            || !request.accept_publication(self, &owner, query, provisional, terminal, provisional_unselected, cx) { return None; }
         Some(request)
     }
 
@@ -348,18 +378,38 @@ impl RootWindow {
         window: &mut Window, cx: &mut Context<Self>) {
         let query = &request.submission.query;
         let generation = request.submission.generation;
-        if self.launcher_results.generation != generation || self.launcher_results.selected.is_some()
-            || self.launcher_results.query.as_str() != query.as_str() || self.query.read(cx).value().as_str() != query.as_str()
-            || request.submission.dashboard_epoch != self.dashboard_epoch || request.submission.command_epoch != self.search_command_epoch
-            || !request.configuration_current(self) || !request.focus_live.load(Ordering::Acquire) || !request.focus.is_focused(window)
-            || !self.quick_tool_host_current(request.native, request.revision, window, cx)
-            || !Arc::ptr_eq(&self.dashboard_source, &request.source)
-            || !self.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, request.painted.as_ref())
-                && matching_tool(snapshot, request.painted.generation, &request.slot, request.index, request.occurrence, &request.action))
-            || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
-        { return; }
+        if !request.delivery_current(self, window, cx) { return; }
         let Some(first) = self.launcher_results.resolve_result(generation, 0, query) else { return; };
         if !self.window_search.quick_tool_switch_current(&request.owner, generation, query, &first) {
+            self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
+            cx.notify();
+            return;
+        }
+        if !request.configuration_current(self) { return; }
+        self.activate_launcher_result(generation, 0, ActivationSource::Dashboard,
+            LauncherResultActivationOrigin::DashboardQuickTool, window, cx);
+    }
+
+    pub(in crate::gpui_frontend) fn claim_quick_tool_file_publication(&mut self,
+        owner: file_search::ProbeIdentity, query: &str, provisional: u64, provisional_unselected: bool, cx: &App) -> Option<PendingFile> {
+        let terminal = self.launcher_results.generation;
+        if owner.matches_publication(query, provisional, terminal) {
+            if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() { echo.adopt_adjacent_publication(query, provisional, terminal); }
+        }
+        let mut request = self.dashboard_ui.pending_quick_tool_file.take()?;
+        if !owner.matches_publication(query, provisional, terminal)
+            || !request.accept_publication(self, &owner, query, provisional, terminal, provisional_unselected, cx) { return None; }
+        Some(request)
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_quick_tool_file_publication(&mut self, request: PendingFile,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !request.delivery_current(self, window, cx) { return; }
+        let query = &request.submission.query;
+        let generation = request.submission.generation;
+        let Some(first) = self.launcher_results.resolve_result(generation, 0, query) else { return; };
+        if self.file_search_probe.quick_tool_receipt(&request.owner, generation, query, &first,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.restart_admission.is_fenced()).is_none() {
             self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
             cx.notify();
             return;
@@ -477,6 +527,26 @@ impl RootWindow {
             && !self.invocation.turn().is_some_and(|turn| !turn.current() || turn.pending() || turn.help_pending())
     }
 
+    fn pending_typed_quick_tool<Owner>(&self, submission: Submission, owner: Owner, painted: &Arc<Snapshot>,
+        slot: &SlotIdentity, index: usize, occurrence: usize, action: &Action, native: NativeWindow,
+        revision: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<PendingSearch<Owner>> {
+        let focus = self.query.focus_handle(cx);
+        if !focus.is_focused(window) { return None; }
+        let focus_live = Arc::new(AtomicBool::new(true));
+        let lease = focus_live.clone();
+        let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
+        Some(PendingSearch {
+            submission, painted: painted.clone(), source: self.dashboard_source.clone(), slot: slot.clone(), index, occurrence,
+            action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard, owner,
+            configuration: radial_runtime::query::QueryConfigurationWitness::capture(self),
+            enabled: self.enabled_plugins.clone(), capabilities: self.enabled_capabilities.clone(),
+            canonical_revision: self.search_catalog.canonical_revision, index_generation: self.search_catalog.index_generation,
+            ranking: (self.search_catalog.match_exact, self.search_catalog.fuzzy_weight, self.search_catalog.usage_weight),
+            associations: OmniBasis::association_stamp(&self.search_catalog.providers.association_watch),
+            file_settings: None,
+        })
+    }
+
     pub(super) fn submit_dashboard_quick_tool(
         &mut self, painted: &Arc<Snapshot>, slot: &SlotIdentity, index: usize, occurrence: usize,
         action: &Action, epoch: u64, revision: u64, window: &mut Window, cx: &mut Context<Self>,
@@ -525,19 +595,17 @@ impl RootWindow {
         if !terminal && !omni_search::is_omni_query(&actual)
             && let Some(owner) = self.window_search.quick_tool_request(&actual, submission.generation)
         {
-            let focus = self.query.focus_handle(cx);
-            if !focus.is_focused(window) { return; }
-            let focus_live = Arc::new(AtomicBool::new(true));
-            let lease = focus_live.clone();
-            let guard = cx.on_blur(&focus, window, move |_, _, _| lease.store(false, Ordering::Release));
-            self.dashboard_ui.pending_quick_tool_window = Some(PendingWindow {
-                submission, painted: painted.clone(), source: self.dashboard_source.clone(), slot: slot.clone(), index, occurrence,
-                action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard, owner,
-                configuration: radial_runtime::query::QueryConfigurationWitness::capture(self),
-                enabled: self.enabled_plugins.clone(), capabilities: self.enabled_capabilities.clone(),
-                canonical_revision: self.search_catalog.canonical_revision, index_generation: self.search_catalog.index_generation,
-                ranking: (self.search_catalog.match_exact, self.search_catalog.fuzzy_weight, self.search_catalog.usage_weight),
-                associations: OmniBasis::association_stamp(&self.search_catalog.providers.association_watch),
+            self.dashboard_ui.pending_quick_tool_window = self.pending_typed_quick_tool(submission, owner, painted, slot, index, occurrence, action, native, revision, window, cx);
+            cx.notify();
+            return;
+        }
+        if !terminal && !omni_search::is_omni_query(&actual)
+            && let Some(owner) = self.file_search_probe.quick_tool_request(&actual, submission.generation)
+        {
+            let pending = self.pending_typed_quick_tool(submission, owner, painted, slot, index, occurrence, action, native, revision, window, cx);
+            self.dashboard_ui.pending_quick_tool_file = pending.map(|mut request| {
+                request.file_settings = Some(self.file_search_settings.clone());
+                request
             });
             cx.notify();
             return;
@@ -718,6 +786,20 @@ mod tests {
         let mut echo = Some(echo);
         assert!(SearchEcho::consume(&mut echo, "win editor", 32));
         assert!(!SearchEcho::consume(&mut echo, "win editor", 32));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_file_echo_tracks_only_exact_adjacent_terminal_publication() {
+        let mut echo = SearchEcho { query: "fs content witness".into(), generation: 31 };
+        echo.adopt_adjacent_publication("fs content other", 31, 32);
+        echo.adopt_adjacent_publication("fs content witness", 30, 31);
+        echo.adopt_adjacent_publication("fs content witness", 31, 33);
+        assert_eq!(echo.generation, 31);
+        echo.adopt_adjacent_publication("fs content witness", 31, 32);
+        assert_eq!(echo.generation, 32);
+        let mut echo = Some(echo);
+        assert!(SearchEcho::consume(&mut echo, "fs content witness", 32));
+        assert!(!SearchEcho::consume(&mut echo, "fs content witness", 32));
     }
 
     #[::core::prelude::v1::test]

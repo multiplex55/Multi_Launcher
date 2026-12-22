@@ -3051,12 +3051,36 @@ struct ProbeRequest {
     caps: Option<HashMap<String, Vec<String>>>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ProbeIdentity {
+    query: String,
+    provisional: u64,
+    revision: u64,
+    owner: Arc<()>,
+}
+
+impl PartialEq for ProbeIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query && self.provisional == other.provisional && self.revision == other.revision
+            && Arc::ptr_eq(&self.owner, &other.owner)
+    }
+}
+impl Eq for ProbeIdentity {}
+
+impl ProbeIdentity {
+    pub(super) fn matches_publication(&self, query: &str, provisional: u64, terminal: u64) -> bool {
+        self.query == query && self.provisional == provisional && terminal == provisional.wrapping_add(1).max(1)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProbeOwner {
-    active: bool,
+    active: Option<ProbeIdentity>,
     pending: Option<ProbeRequest>,
     receipt: Option<ScopedReceipt>,
     revision: u64,
+    identity: Arc<()>,
+    published: Option<ProbeIdentity>,
 }
 
 impl ScopedReceipt {
@@ -3064,6 +3088,17 @@ impl ScopedReceipt {
 
     pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
         self.query == query && self.action == *action && typed_action_matches(query, action)
+    }
+
+    fn typed_intent_matches(&self) -> bool {
+        use multi_launcher::commands::FileSearchCommand;
+        match (&self.intent, parse_action(&self.action)) {
+            (TypedIntent::Mode(kind), Ok(Command::FileSearch(FileSearchCommand::SetMode(payload)))) => *kind == payload.search_kind(),
+            (TypedIntent::Start { draft, canonical_root }, Ok(Command::FileSearch(FileSearchCommand::Start(payload)))) =>
+                draft.kind == payload.search_kind() && draft.root == payload.root_path()
+                    && draft.search_text == payload.text && draft.root.is_some() == canonical_root.is_some(),
+            _ => false,
+        }
     }
 
     pub(super) fn with_radial_authority(mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
@@ -3104,10 +3139,43 @@ pub(super) fn project_radial_typed_search(query: &str) -> Option<ScopedReceipt> 
 }
 
 impl ProbeOwner {
+    fn identity_for(&self, request: &ProbeRequest) -> ProbeIdentity {
+        ProbeIdentity { query: request.query.clone(), provisional: request.generation,
+            revision: request.revision, owner: self.identity.clone() }
+    }
+
+    fn identity_current(&self, identity: &ProbeIdentity) -> bool {
+        identity.revision == self.revision && Arc::ptr_eq(&identity.owner, &self.identity)
+    }
+
+    fn finish_active(&mut self, identity: &ProbeIdentity) -> bool {
+        if self.active.as_ref() != Some(identity) { return false; }
+        self.active = None;
+        true
+    }
+
+    pub(super) fn quick_tool_request(&self, query: &str, generation: u64) -> Option<ProbeIdentity> {
+        self.pending.as_ref().map(|request| self.identity_for(request)).into_iter()
+            .chain(self.active.iter().cloned()).find(|request| self.identity_current(request)
+                && request.query == query && request.provisional == generation)
+    }
+
+    pub(super) fn quick_tool_receipt(&self, request: &ProbeIdentity, generation: u64, query: &str,
+        first: &LauncherSearchResult, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>, fenced: bool) -> Option<ScopedReceipt> {
+        if !self.identity_current(request) || self.published.as_ref() != Some(request)
+            || !request.matches_publication(query, request.provisional, generation)
+            || !matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "file_search")
+            || !matches!(parse_action(&first.action), Ok(Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))))
+        { return None; }
+        self.receipt(generation, query, &first.action, plugins, caps, fenced)
+            .filter(|receipt| receipt.typed_intent_matches() && receipt.matches(query, &first.action))
+    }
+
     pub(super) fn retire(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.pending = None;
         self.receipt = None;
+        self.published = None;
     }
 
     pub(super) fn receipt(&self, generation: u64, query: &str, action: &Action,
@@ -3363,10 +3431,11 @@ impl RootWindow {
     }
 
     fn launch_file_search_probe(&mut self, cx: &mut Context<Self>) {
-        if self.file_search_probe.active { return; }
-        if self.restart_admission.is_fenced() { self.file_search_probe.retire(); return; }
+        if self.file_search_probe.active.is_some() { return; }
+        if self.restart_admission.is_fenced() { self.retire_file_search_probe(); return; }
         let Some(request) = self.file_search_probe.pending.take() else { return; };
-        self.file_search_probe.active = true;
+        let identity = self.file_search_probe.identity_for(&request);
+        self.file_search_probe.active = Some(identity.clone());
         let query = request.query.clone();
         let plugins = request.enabled.clone();
         let caps = request.caps.clone();
@@ -3384,9 +3453,9 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = task.await;
-            let _ = root.update(cx, |root, cx| {
-                root.file_search_probe.active = false;
-                let current = root.file_search_probe.revision == request.revision
+            let accepted = root.update(cx, |root, cx| {
+                if !root.file_search_probe.finish_active(&identity) { return None; }
+                let current = root.file_search_probe.identity_current(&identity)
                     && root.launcher_results.generation == request.generation
                     && root.launcher_results.query == request.query
                     && root.query.read(cx).value().as_str() == request.query
@@ -3394,8 +3463,10 @@ impl RootWindow {
                     && root.root_visibility.visible.load(Ordering::Acquire)
                     && !root.restart_admission.is_fenced()
                     && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref());
+                let mut claimed = None;
                 if current {
                     if let Some((action, intent)) = result {
+                        let provisional_unselected = root.launcher_results.selected.is_none();
                         let mut rows = request.other;
                         let names: Vec<_> = root.search_catalog.providers.plugins().map(|p| p.name().to_owned()).collect();
                         let position = names.iter().position(|name| name == "file_search").unwrap_or(names.len());
@@ -3403,14 +3474,32 @@ impl RootWindow {
                         rows.insert(index, ("file_search".into(), action.clone()));
                         root.publish_launcher_provider_results(request.query.clone(), rows, false, cx);
                         root.file_search_probe.receipt = Some(ScopedReceipt {
-                            query: request.query, action, generation: root.launcher_results.generation, intent, radial_current: None,
+                            query: request.query.clone(), action, generation: root.launcher_results.generation, intent, radial_current: None,
                         });
+                        root.file_search_probe.published = Some(identity.clone());
+                        claimed = root.claim_quick_tool_file_publication(identity.clone(), &request.query, request.generation, provisional_unselected, cx);
                         cx.notify();
-                    }
+                    } else { root.retire_dashboard_file_quick_tool(); }
                 }
                 root.launch_file_search_probe(cx);
+                claimed
             });
+            if let Ok(Some(request)) = accepted {
+                if let Some(root) = root.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_quick_tool_file_publication(request, window, cx);
+                        });
+                    }
+                }
+            }
         }).detach();
+    }
+
+    pub(super) fn retire_file_search_probe(&mut self) {
+        self.file_search_probe.retire();
+        self.retire_dashboard_file_quick_tool();
     }
 
     pub(super) fn open_typed_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
@@ -3794,5 +3883,82 @@ mod typed_tests {
         assert_ne!(owner.revision, previous);
         assert!(owner.receipt.is_none());
         assert!(owner.pending.is_none());
+    }
+
+    #[test]
+    fn dashboard_quick_tool_file_probe_owns_active_and_queued_identity_once() {
+        let mut owner = ProbeOwner::default();
+        let make = |query: &str, generation, revision| ProbeRequest { query: query.into(), generation, revision,
+            other: Vec::new(), enabled: None, caps: None };
+        owner.pending = Some(make("fs file first", 5, owner.revision));
+        let first = owner.quick_tool_request("fs file first", 5).unwrap();
+        owner.active = Some(first.clone());
+        owner.pending = None;
+        assert_eq!(owner.quick_tool_request("fs file first", 5), Some(first.clone()));
+        owner.retire();
+        assert!(owner.quick_tool_request("fs file first", 5).is_none());
+        owner.pending = Some(make("fs content second", 6, owner.revision));
+        let second = owner.quick_tool_request("fs content second", 6).unwrap();
+        assert_ne!(first, second);
+        assert!(!owner.finish_active(&second));
+        assert!(owner.finish_active(&first));
+        assert!(!owner.finish_active(&first));
+        assert_eq!(owner.quick_tool_request("fs content second", 6), Some(second.clone()));
+        owner.active = Some(second.clone());
+        owner.pending = None;
+        assert!(owner.finish_active(&second));
+        assert!(owner.quick_tool_request("fs content second", 6).is_none());
+        assert!(second.matches_publication("fs content second", 6, 7));
+        assert!(!second.matches_publication("fs content second", 6, 8));
+        let another = ProbeOwner::default();
+        let forged = another.identity_for(&make("fs content second", 6, owner.revision));
+        assert_ne!(forged, second);
+    }
+
+    #[test]
+    fn dashboard_quick_tool_file_requires_exact_typed_first_and_canonical_receipt() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let directory = tempfile::tempdir().unwrap();
+        let scoped_query = format!("fs file \"owned fixture\" \"{}\"", directory.path().display());
+        for query in ["fs content", "fs content owned-fixture-term", scoped_query.as_str()] {
+            let mut owner = ProbeOwner::default();
+            let provisional = ProbeRequest { query: query.into(), generation: 9, revision: owner.revision,
+                other: Vec::new(), enabled: None, caps: None };
+            let identity = owner.identity_for(&provisional);
+            let mut receipt = super::project_radial_typed_search(query).unwrap();
+            if query == scoped_query.as_str() {
+                assert!(matches!(&receipt.intent, TypedIntent::Start { canonical_root: Some(root), .. }
+                    if Some(root.clone()) == super::checked_directory_identity(directory.path())));
+            }
+            receipt.generation = 10;
+            let mut first = LauncherSearchResult { action: receipt.action().clone(), origin: LauncherResultOrigin::Provider("file_search".into()), display_label: None, hide_description: false };
+            owner.receipt = Some(receipt);
+            owner.published = Some(identity.clone());
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_some());
+            assert!(owner.quick_tool_receipt(&identity, 11, query, &first, None, None, false).is_none());
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, Some(&HashSet::new()), None, false).is_none());
+            let original_intent = owner.receipt.as_ref().unwrap().intent.clone();
+            owner.receipt.as_mut().unwrap().intent = match &original_intent {
+                TypedIntent::Mode(_) => TypedIntent::Mode(SearchKind::Filename),
+                TypedIntent::Start { .. } => TypedIntent::Mode(SearchKind::Content),
+            };
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_none());
+            owner.receipt.as_mut().unwrap().intent = original_intent;
+            let supported = first.clone();
+            first.origin = LauncherResultOrigin::Saved;
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_none());
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.into(), vec![first.clone(), supported], Default::default(), 10);
+            let ranked = results.resolve_result(results.generation, 0, query).unwrap();
+            assert!(matches!(ranked.origin, LauncherResultOrigin::Saved));
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &ranked, None, None, false).is_none());
+            results.replace(query.into(), Vec::new(), Default::default(), 10);
+            assert!(results.resolve_result(results.generation, 0, query).is_none());
+            first.origin = LauncherResultOrigin::Provider("file_search".into());
+            first.action.label.push('!');
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_none());
+            owner.retire();
+            assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_none());
+        }
     }
 }

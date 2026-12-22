@@ -1,13 +1,26 @@
-//! Attached Mermaid viewer. Studio remains the sole document and preview owner.
+//! Retained read-only viewer. Studio remains the sole document and asset owner.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity};
 use utility_mount::{MountOwner, MountReceipt};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ViewerDocument {
+    Mermaid(RenderKey),
+    Visual { document: RenderDocumentIdentity, revision: u64 },
+}
+
+impl ViewerDocument {
+    fn identity(&self) -> &RenderDocumentIdentity {
+        match self { Self::Mermaid(key) => &key.document, Self::Visual { document, .. } => document }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::gpui_frontend) struct Receipt {
     child: MountReceipt,
     parent: MountReceipt,
-    document: RenderKey,
+    document: ViewerDocument,
 }
 
 impl Receipt {
@@ -20,7 +33,7 @@ impl Receipt {
     }
 }
 
-fn transfer_document_current(expected: Option<&RenderKey>, receipt: &Receipt) -> bool {
+fn transfer_document_current(expected: Option<&ViewerDocument>, receipt: &Receipt) -> bool {
     expected == Some(&receipt.document)
 }
 
@@ -30,6 +43,16 @@ fn render_root_viewer(rehosting: bool, attached_to_parent: bool, mounted_on_root
 
 fn staged_root_dock_current(source_popout: Option<bool>, parent_current: bool, document_current: bool, registered: bool) -> bool {
     source_popout == Some(true) && parent_current && document_current && registered
+}
+
+fn visual_pan_center(center: multi_launcher::diagram::ScenePoint, delta: (f64, f64), zoom: f64) -> Option<multi_launcher::diagram::ScenePoint> {
+    if !zoom.is_finite() || zoom <= 0. || !delta.0.is_finite() || !delta.1.is_finite() { return None; }
+    Some(multi_launcher::diagram::ScenePoint { x: center.x - delta.0 / zoom, y: center.y - delta.1 / zoom })
+}
+
+fn visual_fit((w, h): (f32, f32), (width, height): (f64, f64)) -> f64 {
+    if ![w, h].iter().all(|v| v.is_finite()) || ![width, height].iter().all(|v| v.is_finite()) { return 1.; }
+    ((f64::from(w) - 48.) / width.max(1.)).min((f64::from(h) - 48.) / height.max(1.)).clamp(0.025, 8.)
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -65,6 +88,18 @@ impl Camera {
     }
 }
 
+struct VisualPan {
+    start: gpui::Point<Pixels>,
+    center: multi_launcher::diagram::ScenePoint,
+    zoom: f64,
+    capture: Rc<Cell<bool>>,
+    _activation: Option<Subscription>,
+}
+
+fn captured_pan_current(pan: Option<&VisualPan>, capture: &Rc<Cell<bool>>, receipt: &Receipt, live: &Receipt, host: WindowId, live_host: WindowId) -> bool {
+    host == live_host && receipt.matches(live) && pan.is_some_and(|pan| Rc::ptr_eq(&pan.capture, capture))
+}
+
 pub(in crate::gpui_frontend) struct Viewer {
     parent: WeakEntity<DiagramStudio>,
     root: WeakEntity<RootWindow>,
@@ -75,7 +110,7 @@ pub(in crate::gpui_frontend) struct Viewer {
     rehosting: bool,
     transfer_source: Option<hash_dock::Gesture>,
     transfer_host: Option<(AnyWindowHandle, bool)>,
-    transfer_document: Option<RenderKey>,
+    transfer_document: Option<ViewerDocument>,
     open: bool,
     notice: Option<String>,
     key: FloatingWindowKey,
@@ -86,21 +121,35 @@ pub(in crate::gpui_frontend) struct Viewer {
     camera: Camera,
     viewport: (f32, f32),
     frame: Option<preview::Frame>,
+    visual: Option<visual_canvas::VisualViewerSnapshot>,
+    visual_center: Option<multi_launcher::diagram::ScenePoint>,
+    pan: Option<VisualPan>,
     status: String,
     locked: bool,
 }
 
-fn document_key(studio: &DiagramStudio) -> Option<RenderKey> {
-    let session = studio.document.as_ref()?.session()?;
-    Some(RenderKey::new(
-        studio.identity.clone(),
-        session.revision(),
-        RenderOptions::default(),
-    ))
+fn document_key(studio: &DiagramStudio) -> Option<ViewerDocument> {
+    let document = studio.document.as_ref()?;
+    if let Some(revision) = document.visual_revision() {
+        Some(ViewerDocument::Visual { document: studio.identity.clone(), revision })
+    } else {
+        let session = document.session()?;
+        Some(ViewerDocument::Mermaid(RenderKey::new(studio.identity.clone(), session.revision(), RenderOptions::default())))
+    }
+}
+
+fn source_current(studio: &DiagramStudio, cx: &App) -> bool {
+    studio.document.as_ref().is_some_and(|document| {
+        document.visual_revision().is_some() || document.session()
+            .is_some_and(|session| session.draft() == studio.source.read(cx).value().as_str())
+    })
 }
 
 impl DiagramStudio {
     pub(super) fn publish_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.is_some() && self.document.as_ref().and_then(DiagramDocumentController::visual_revision).is_some() {
+            self.hydrate_visual_assets(cx);
+        }
         if let Some(child) = self.viewer.clone()
             && !child.update(cx, |viewer, cx| viewer.publish(self, cx))
         {
@@ -165,26 +214,20 @@ impl DiagramStudio {
                             return;
                         };
                         let studio = parent.read(cx);
-                        let source_current = studio.mounted(window.window_handle().window_id(), studio.popout)
+                        let source_host_current = studio.mounted(window.window_handle().window_id(), studio.popout)
                             && window.is_window_active() && !window.has_active_prompt()
                             && checked_native_window(window).ok().flatten() == studio.native
                             && studio.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
                             && if studio.popout {
                                 root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == studio.host.window_id() && popup.native == studio.native)
                             } else { root.diagram_input_allowed(FLOATING_KEY, window, cx) };
-                        if !source_current || !studio.mount.matches(&mount)
+                        if !source_host_current || !studio.mount.matches(&mount)
                             || studio.busy()
                             || studio.pending()
                             || document_key(studio) != document
                             || studio.viewer.as_ref().map(Entity::entity_id) != current
                             || studio.source.read(cx).has_active_composition()
-                            || !studio
-                                .document
-                                .as_ref()
-                                .and_then(DiagramDocumentController::session)
-                                .is_some_and(|session| {
-                                    session.draft() == studio.source.read(cx).value().as_str()
-                                })
+                            || !source_current(studio, cx)
                         {
                             return;
                         }
@@ -199,6 +242,7 @@ impl DiagramStudio {
                             let Some(child) = parent.update(cx, |studio, cx| {
                                 let child = Viewer::open(studio, VIEWER_KEY, cx)?;
                                 studio.viewer = Some(child.clone());
+                                studio.publish_viewer(cx);
                                 cx.notify();
                                 Some(child)
                             }) else {
@@ -576,6 +620,39 @@ impl RootWindow {
 }
 
 impl Viewer {
+    fn visual_center(&self) -> multi_launcher::diagram::ScenePoint {
+        self.visual_center.or_else(|| self.visual.as_ref()?.bounds().map(|bounds| multi_launcher::diagram::ScenePoint {
+            x: (bounds.min.x + bounds.max.x) / 2., y: (bounds.min.y + bounds.max.y) / 2.,
+        })).unwrap_or_default()
+    }
+
+    fn visual_zoom(&self) -> f64 {
+        match self.camera {
+            Camera::Manual(zoom) => f64::from(zoom),
+            Camera::Fit => self.visual.as_ref().and_then(|visual| visual.bounds()).map_or(1., |bounds| {
+                visual_fit(self.viewport, (bounds.width(), bounds.height()))
+            }),
+        }
+    }
+
+    fn step_camera(&self, zoom: f32, factor: f32) -> Camera {
+        Camera::step(zoom, factor)
+    }
+
+    fn move_visual_pan(&mut self, position: gpui::Point<Pixels>, pressed: Option<MouseButton>, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.matches(&self.receipt) { return; }
+        let Some(pan) = self.pan.as_ref() else { return; };
+        if pressed != Some(MouseButton::Left) || self.visual.is_none() || !self.input_current(receipt, window, cx) {
+            self.pan = None;
+            cx.notify();
+            return;
+        }
+        let (start, center, zoom) = (pan.start, pan.center, pan.zoom);
+        self.visual_center = visual_pan_center(center, (f64::from((position.x - start.x).as_f32()), f64::from((position.y - start.y).as_f32())), zoom);
+        if self.visual_center.is_some() { self.camera = Camera::Manual(zoom as f32); }
+        cx.notify();
+    }
+
     pub(super) fn transfer_pending(&self) -> bool { self.rehosting }
     fn transfer_parent_current(&self, cx: &App) -> bool {
         self.parent.upgrade().is_some_and(|parent| self.accepts(&self.receipt, parent.read(cx), cx))
@@ -596,6 +673,7 @@ impl Viewer {
         });
         self.host = host;
         self.native = native;
+        self.pan = None;
         self.receipt.child = self.owner.attach();
         cx.notify();
     }
@@ -654,6 +732,9 @@ impl Viewer {
             camera: Camera::Fit,
             viewport: (0., 0.),
             frame: None,
+            visual: None,
+            visual_center: None,
+            pan: None,
             status: String::new(),
             locked: false,
         };
@@ -662,6 +743,12 @@ impl Viewer {
     }
 
     fn copy_preview(&mut self, studio: &DiagramStudio) {
+        self.visual = studio.visual_viewer_snapshot();
+        if let Some(visual) = &self.visual {
+            self.frame = None;
+            self.status = visual.error().map_or_else(|| "Read-only visual document preview".into(), str::to_owned);
+            return;
+        }
         let preview = &studio.preview;
         let shown = preview.frame();
         self.frame = shown.map(|(frame, _)| preview::Frame {
@@ -702,8 +789,12 @@ impl Viewer {
         }
         self.locked = studio.busy() || studio.pending();
         if let Some(key) = document_key(studio) {
-            if key.document != self.receipt.document.document {
+            if std::mem::discriminant(&key) != std::mem::discriminant(&self.receipt.document) { return false; }
+            if key != self.receipt.document { self.pan = None; }
+            if key.identity() != self.receipt.document.identity() {
                 self.camera = Camera::Fit;
+                self.visual_center = None;
+                self.pan = None;
             }
             self.receipt.document = key;
             self.copy_preview(studio);
@@ -741,11 +832,7 @@ impl Viewer {
             && !studio.pending()
             && !studio.admission.is_fenced()
             && document_key(studio).as_ref() == Some(&receipt.document)
-            && studio
-                .document
-                .as_ref()
-                .and_then(DiagramDocumentController::session)
-                .is_some_and(|session| session.draft() == studio.source.read(cx).value().as_str())
+            && source_current(studio, cx)
     }
 
     fn input_current(
@@ -798,6 +885,8 @@ impl Viewer {
         self.owner.retire();
         self.open = false;
         self.frame = None;
+        self.visual = None;
+        self.pan = None;
         cx.notify();
     }
 
@@ -900,6 +989,7 @@ impl utility_host::HostedUtility for Viewer {
     fn set_popout(&mut self, value: bool) { self.popout = value; }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
+        if value { self.pan = None; }
         if !value {
             self.transfer_source = None;
             self.transfer_host = None;
@@ -918,6 +1008,7 @@ impl utility_host::HostedUtility for Viewer {
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { Viewer::focus(self, window, cx); }
     fn shutdown(&mut self, cx: &mut Context<Self>) { self.retire(cx); }
+    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; cx.notify(); }
     fn close_blocked(&self, _: &App) -> bool { self.rehosting }
     fn allow_native_close_in_window(&mut self, id: WindowId, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.rehosting || !self.mounted(id, true) || self.native != native || window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
@@ -936,7 +1027,7 @@ impl utility_host::HostedUtility for Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let zoom = self.camera.zoom(self.viewport, self.frame.as_ref());
+        let zoom = if self.visual.is_some() { self.visual_zoom() as f32 } else { self.camera.zoom(self.viewport, self.frame.as_ref()) };
         let button = |id: &'static str, label: &'static str, camera: Option<Camera>| {
             let receipt = self.receipt();
             Button::new(id)
@@ -948,6 +1039,8 @@ impl Render for Viewer {
                     }
                     if let Some(camera) = camera {
                         view.camera = camera;
+                        if camera == Camera::Fit { view.visual_center = None; }
+                        view.pan = None;
                         cx.notify();
                     } else {
                         let root = view.root.clone();
@@ -975,13 +1068,13 @@ impl Render for Viewer {
             .child(button(
                 "diagram-viewer-minus",
                 "−",
-                Some(Camera::step(zoom, 1. / 1.2)),
+                Some(self.step_camera(zoom, 1. / 1.2)),
             ))
             .child(Label::new(format!("{:.0}%", zoom * 100.)))
             .child(button(
                 "diagram-viewer-plus",
                 "+",
-                Some(Camera::step(zoom, 1.2)),
+                Some(self.step_camera(zoom, 1.2)),
             ))
             .child(button("diagram-viewer-fit", "Fit", Some(Camera::Fit)))
             .child(button(
@@ -994,6 +1087,12 @@ impl Render for Viewer {
         let receipt = self.receipt();
         let viewport = self.viewport;
         let host = self.host.window_id();
+        let visual = self.visual.clone();
+        let visual_center = self.visual_center();
+        let capture = self.pan.as_ref().map(|pan| pan.capture.clone()).unwrap_or_else(|| Rc::new(Cell::new(false)));
+        let paint_capture = capture.clone();
+        let paint_owner = owner.clone();
+        let paint_receipt = receipt.clone();
         let measure = canvas(
             move |bounds, window, app| {
                 let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
@@ -1010,7 +1109,43 @@ impl Render for Viewer {
                     });
                 }
             },
-            |_, _, _, _| {},
+            move |bounds, _, window, app| {
+                if let Some(visual) = &visual {
+                    visual.paint(bounds, visual_center, f64::from(zoom), window, app);
+                    let owner = paint_owner.clone();
+                    let receipt = paint_receipt.clone();
+                    let capture = paint_capture.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = owner.update(cx, |view, cx| {
+                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) {
+                                    view.move_visual_pan(event.position, event.pressed_button, &receipt, window, cx);
+                                }
+                            });
+                        }
+                    });
+                    let owner = paint_owner.clone();
+                    let receipt = paint_receipt.clone();
+                    let capture = paint_capture.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                            let _ = owner.update(cx, |view, cx| {
+                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
+                            });
+                        }
+                    });
+                    let owner = paint_owner.clone();
+                    let receipt = paint_receipt.clone();
+                    let capture = paint_capture.clone();
+                    window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = owner.update(cx, |view, cx| {
+                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
+                            });
+                        }
+                    });
+                }
+            },
         )
         .absolute()
         .size_full();
@@ -1024,6 +1159,39 @@ impl Render for Viewer {
             .items_center()
             .justify_center()
             .child(measure)
+            .on_mouse_down(MouseButton::Left, cx.listener({
+                let receipt = self.receipt();
+                move |view, event: &MouseDownEvent, window, cx| {
+                    if view.visual.is_some() && !capture.get() && view.input_current(&receipt, window, cx) {
+                        if view.pan.is_some() { return; }
+                        capture.set(true);
+                        let watch = capture.clone();
+                        let mount = receipt.clone();
+                        let host = view.host.window_id();
+                        let activation = cx.observe_window_activation(window, move |view, window, cx| {
+                            if !window.is_window_active() && captured_pan_current(view.pan.as_ref(), &watch, &mount, &view.receipt, host, view.host.window_id()) {
+                                view.pan = None;
+                                cx.notify();
+                            }
+                        });
+                        view.pan = Some(VisualPan { start: event.position, center: view.visual_center(), zoom: view.visual_zoom(),
+                            capture: capture.clone(), _activation: Some(activation) });
+                    }
+                }
+            }))
+            .on_scroll(cx.listener({
+                let receipt = self.receipt();
+                move |view, event: &gpui::ScrollEvent, window, cx| {
+                    if view.visual.is_some() && view.input_current(&receipt, window, cx) {
+                        let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
+                        let zoom = (view.visual_zoom() * f64::from((delta * 0.001).exp())).clamp(0.025, 8.);
+                        view.camera = Camera::Manual(zoom as f32);
+                        view.pan = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .when_some(self.frame.as_ref(), |pane, frame| {
                 pane.child(
                     gpui::img(frame.image.clone())
@@ -1048,7 +1216,7 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Camera, MountOwner, Receipt, RenderDocumentIdentity, RenderKey, RenderOptions};
+    use super::{Camera, MountOwner, Receipt, RenderDocumentIdentity, RenderKey, RenderOptions, ViewerDocument};
     use super::{FLOATING_KEY, VIEWER_KEY};
     use crate::gpui_frontend::floating_workspace::{FloatingWorkspace, MountIdentity};
 
@@ -1074,13 +1242,84 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn visual_receipts_bind_kind_identity_and_revision() {
+        let owner = MountOwner::default();
+        let parent = MountOwner::default();
+        let identity = RenderDocumentIdentity::fresh();
+        let receipt = Receipt {
+            child: owner.attach(), parent: parent.attach(),
+            document: ViewerDocument::Visual { document: identity.clone(), revision: 7 },
+        };
+        let mut live = receipt.clone();
+        assert!(receipt.matches(&live));
+        live.document = ViewerDocument::Visual { document: identity.clone(), revision: 8 };
+        assert!(!receipt.matches(&live));
+        assert!(!super::transfer_document_current(Some(&receipt.document), &live));
+        live.document = ViewerDocument::Visual { document: RenderDocumentIdentity::fresh(), revision: 7 };
+        assert!(!receipt.matches(&live));
+        live.document = ViewerDocument::Mermaid(RenderKey::new(identity, 7, RenderOptions::default()));
+        assert!(!receipt.matches(&live));
+        parent.retire();
+        assert!(!receipt.matches(&receipt));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_pan_preserves_world_scale_and_rejects_invalid_zoom() {
+        let center = multi_launcher::diagram::ScenePoint { x: 20., y: -10. };
+        assert_eq!(super::visual_pan_center(center, (10., -20.), 0.5),
+            Some(multi_launcher::diagram::ScenePoint { x: 0., y: 30. }));
+        assert!(super::visual_pan_center(center, (1., 1.), 0.).is_none());
+        assert!(super::visual_pan_center(center, (f64::NAN, 1.), 1.).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_fit_uses_stock_inset_and_zoom_bounds() {
+        assert_eq!(super::visual_fit((548., 408.), (1000., 720.)), 0.5);
+        assert_eq!(super::visual_fit((20., 20.), (1000., 1000.)), 0.025);
+        assert_eq!(super::visual_fit((100., 100.), (0., 0.)), 8.);
+        assert_eq!(super::visual_fit((f32::NAN, 100.), (10., 10.)), 1.);
+        assert_eq!(Camera::step(0.025, 1. / 1.2), Camera::Manual(0.025));
+        assert_eq!(Camera::step(8., 1.2), Camera::Manual(8.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn pan_capture_retires_on_fast_release_exit_or_deactivation_without_touching_replacement() {
+        use std::{cell::Cell, rc::Rc};
+        use super::gpui::px;
+        use crate::gpui_frontend::WindowId;
+        let child = MountOwner::default();
+        let parent = MountOwner::default();
+        let receipt = Receipt { child: child.attach(), parent: parent.attach(),
+            document: ViewerDocument::Visual { document: RenderDocumentIdentity::fresh(), revision: 1 } };
+        let capture = Rc::new(Cell::new(false));
+        let host = WindowId::from(4);
+        assert!(!capture.replace(true));
+        let mut pan = Some(super::VisualPan { start: super::gpui::point(px(0.), px(0.)),
+            center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., capture: capture.clone(), _activation: None });
+        assert!(super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
+        assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, WindowId::from(5)));
+        // All three cancellation paths retire the live capture, even before repaint.
+        for _ in ["release", "exit", "deactivation"] {
+            pan = None;
+            assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
+            let replacement = Rc::new(Cell::new(true));
+            pan = Some(super::VisualPan { start: super::gpui::point(px(0.), px(0.)),
+                center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., capture: replacement, _activation: None });
+            assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
+        }
+        let mut newer = receipt.clone();
+        newer.document = ViewerDocument::Visual { document: RenderDocumentIdentity::fresh(), revision: 2 };
+        assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &newer, host, host));
+    }
+
+    #[::core::prelude::v1::test]
     fn viewer_transfer_keeps_camera_and_rejects_changed_publication() {
         let child = MountOwner::default();
         let parent = MountOwner::default();
         let original = Receipt {
             child: child.attach(),
             parent: parent.attach(),
-            document: RenderKey::new(RenderDocumentIdentity::fresh(), 4, RenderOptions::default()),
+            document: ViewerDocument::Mermaid(RenderKey::new(RenderDocumentIdentity::fresh(), 4, RenderOptions::default())),
         };
         let camera = Camera::Manual(1.75);
         let expected = original.document.clone();
@@ -1089,7 +1328,7 @@ mod tests {
         assert!(!original.matches(&destination));
         assert!(super::transfer_document_current(Some(&expected), &destination));
         assert_eq!(camera.zoom((100., 100.), None), 1.75);
-        destination.document.accepted_revision += 1;
+        if let ViewerDocument::Mermaid(key) = &mut destination.document { key.accepted_revision += 1; }
         assert!(!super::transfer_document_current(Some(&expected), &destination));
         assert!(!super::transfer_document_current(None, &destination));
         parent.retire();
@@ -1142,6 +1381,7 @@ mod tests {
         assert_eq!(Camera::fit((960., 720.), (960., 720.)), 1.);
         assert_eq!(Camera::step(8., 1.2), Camera::Manual(8.));
         assert_eq!(Camera::step(0.025, 1. / 1.2), Camera::Manual(0.025));
+        assert_eq!(Camera::fit((1., 1.), (1000., 1000.)), 0.025);
     }
 
     #[test]
@@ -1151,14 +1391,14 @@ mod tests {
         let original = Receipt {
             child: owner.attach(),
             parent: parent.attach(),
-            document: RenderKey::new(RenderDocumentIdentity::fresh(), 1, RenderOptions::default()),
+            document: ViewerDocument::Mermaid(RenderKey::new(RenderDocumentIdentity::fresh(), 1, RenderOptions::default())),
         };
         assert!(original.matches(&original));
         let mut live = original.clone();
-        live.document.accepted_revision += 1;
+        if let ViewerDocument::Mermaid(key) = &mut live.document { key.accepted_revision += 1; }
         assert!(!original.matches(&live));
         live = original.clone();
-        live.document.document = RenderDocumentIdentity::fresh();
+        if let ViewerDocument::Mermaid(key) = &mut live.document { key.document = RenderDocumentIdentity::fresh(); }
         assert!(!original.matches(&live));
         live = original.clone();
         live.child = MountOwner::default().attach();

@@ -105,7 +105,7 @@ impl DiagramStudio {
         self.visual.assets.failed.clear();
     }
 
-    pub(super) fn hydrate_visual_assets(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::gpui_frontend::diagram_studio) fn hydrate_visual_assets(&mut self, cx: &mut Context<Self>) {
         let Some(document) = self.document.as_ref() else { return; };
         let Some(revision) = document.visual_revision() else { return; };
         let Some(scene) = document.visual_scene() else { return; };
@@ -158,6 +158,7 @@ impl DiagramStudio {
                         Err(error) => { studio.visual.assets.failed.insert(id); studio.message = Some(error); }
                     }
                 }
+                studio.publish_viewer(cx);
                 cx.notify();
             });
         }).detach();
@@ -220,6 +221,7 @@ impl DiagramStudio {
                         Ok(None) => {}
                     }
                 }
+                studio.publish_viewer(cx);
                 cx.notify();
             });
         }).detach();

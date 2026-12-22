@@ -13,6 +13,43 @@ use multi_launcher::diagram::{
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
 
+/// Committed projection and exact parent-owned image keys for a read-only viewer.
+#[derive(Clone)]
+pub(super) struct VisualViewerSnapshot {
+    projection: Result<Arc<VisualSceneProjection>, String>,
+    images: assets::Images,
+}
+
+impl VisualViewerSnapshot {
+    pub(super) fn bounds(&self) -> Option<SceneRect> {
+        self.projection.as_ref().ok()?.bounds
+    }
+
+    pub(super) fn error(&self) -> Option<&str> {
+        self.projection.as_ref().err().map(String::as_str)
+    }
+
+    pub(super) fn paint(&self, bounds: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f64, window: &mut Window, app: &mut App) {
+        if let Ok(projection) = &self.projection {
+            paint_projection(projection, &BTreeSet::new(), &self.images, bounds, mapping(bounds, center, zoom), window, app);
+        }
+    }
+}
+
+impl DiagramStudio {
+    pub(super) fn visual_viewer_snapshot(&self) -> Option<VisualViewerSnapshot> {
+        let scene = self.document.as_ref()?.visual_scene()?;
+        let projection = project_visual_scene(scene).map(Arc::new).map_err(|error| error.to_string());
+        let images = projection.as_ref().ok().into_iter().flat_map(|projection| projection.items.iter())
+            .filter_map(|item| {
+                let asset = item.image_asset.as_ref()?;
+                let key = assets::image_key(asset.id(), item.transform, item.style.opacity);
+                Some((key.clone(), self.visual.assets.images.get(&key)?.clone()))
+            }).collect();
+        Some(VisualViewerSnapshot { projection, images })
+    }
+}
+
 pub(super) struct CanvasState {
     selected: BTreeSet<VisualObjectId>,
     primary: Option<VisualObjectId>,
@@ -281,7 +318,7 @@ impl CanvasState {
     }
 }
 
-fn mapping(bounds: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f64) -> CanvasMapping {
+pub(super) fn mapping(bounds: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f64) -> CanvasMapping {
     let rect = SceneRect {
         min: ScenePoint { x: bounds.origin.x.as_f32() as f64, y: bounds.origin.y.as_f32() as f64 },
         max: ScenePoint {
@@ -421,59 +458,7 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, target:
     let handles = visual_canvas_selection_handles(scene, &projection, selected, projection.items.len(), map);
     let target_point = target.and_then(|target| scene.objects.iter().find(|object| object.id == target.object_id)
         .and_then(|object| multi_launcher::diagram::visual_connector_attachment(&projection, object, target.anchor)));
-    let at = |p: ScenePoint| {
-        let screen = map.world_to_screen(p);
-        gpui::point(px(screen.x as f32), px(screen.y as f32))
-    };
-    let color = |c: multi_launcher::diagram::VisualColor, opacity: f64| {
-        let alpha = (f64::from(c.alpha) * opacity).clamp(0.0, 255.0) as u8;
-        gpui::rgba(u32::from_be_bytes([c.red, c.green, c.blue, alpha]))
-    };
-    for item in projection.items {
-        let mut image_painted = false;
-        if let Some(asset) = item.image_asset.as_ref() {
-            if let Some(image) = images.get(&assets::image_key(asset.id(), item.transform, item.style.opacity)) {
-                let transform = item.transform;
-                let (width, height) = assets::image_extent(transform);
-                let min = at(ScenePoint { x: transform.x - width / 2.0, y: transform.y - height / 2.0 });
-                let max = at(ScenePoint { x: transform.x + width / 2.0, y: transform.y + height / 2.0 });
-                image_painted = window.paint_image(bounds, gpui::Bounds::from_corners(min, max), gpui::Corners::default(), image.clone(), 0, false).is_ok();
-            }
-        }
-        if !image_painted && item.outline.len() >= 3 {
-            let mut fill = gpui::PathBuilder::fill();
-            fill.move_to(at(item.outline[0]));
-            for p in &item.outline[1..] { fill.line_to(at(*p)); }
-            fill.close();
-            if let Ok(path) = fill.build() { window.paint_path(path, color(item.style.fill, item.style.opacity)); }
-        }
-        for outline in std::iter::once(&item.outline).chain(item.details.iter()).chain(item.open_paths.iter()) {
-            if outline.len() < 2 { continue; }
-            let mut stroke = gpui::PathBuilder::stroke(px(if selected.contains(&item.object_id) { 2.0 } else { item.style.border_width.max(0.5) as f32 }));
-            stroke.move_to(at(outline[0]));
-            for p in &outline[1..] { stroke.line_to(at(*p)); }
-            if std::ptr::eq(outline, &item.outline) { stroke.close(); }
-            if let Ok(path) = stroke.build() {
-                let stroke_color = if selected.contains(&item.object_id) { gpui::rgba(0x2675d8ff) } else { color(item.style.border, item.style.opacity) };
-                window.paint_path(path, stroke_color);
-            }
-        }
-        if let Some(text) = item.text {
-            let frame = item.text_transform.unwrap_or(item.transform);
-            let x = frame.x - frame.width / 2.0;
-            let y = frame.y - text.height / 2.0;
-            for (index, line) in text.lines.iter().enumerate() {
-                let size = px((item.style.font_size * map.zoom).max(1.0) as f32);
-                let run = gpui::TextRun {
-                    len: line.text.len(), font: gpui::font(item.style.font_family.clone()),
-                    color: color(item.style.border, item.style.opacity).into(),
-                    background_color: None, underline: None, strikethrough: None,
-                };
-                let shaped = window.text_system().shape_line(line.text.clone().into(), size, &[run], None);
-                let _ = shaped.paint(at(ScenePoint { x, y: y + index as f64 * text.line_height }), size, gpui::TextAlign::Left, None, window, app);
-            }
-        }
-    }
+    paint_projection(&projection, selected, images, bounds, map, window, app);
     for handle in handles {
         let center = map.world_to_screen(handle.center);
         if let CanvasHandleKind::ConnectorEndpoint { end, .. } = handle.kind {
@@ -513,12 +498,69 @@ fn paint_scene(scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, target:
             px(1.0), gpui::rgb(0x2675d8), gpui::BorderStyle::Solid));
     }
     if let Some(point) = target_point {
-            let center = map.world_to_screen(point);
-            let rect = gpui::Bounds::from_corners(
-                gpui::point(px(center.x as f32 - 9.0), px(center.y as f32 - 9.0)),
-                gpui::point(px(center.x as f32 + 9.0), px(center.y as f32 + 9.0)),
-            );
-            window.paint_quad(gpui::quad(rect, px(9.0), gpui::transparent_black(), px(2.0), gpui::rgb(0x269155), gpui::BorderStyle::Solid));
+        let center = map.world_to_screen(point);
+        let rect = gpui::Bounds::from_corners(
+            gpui::point(px(center.x as f32 - 9.0), px(center.y as f32 - 9.0)),
+            gpui::point(px(center.x as f32 + 9.0), px(center.y as f32 + 9.0)),
+        );
+        window.paint_quad(gpui::quad(rect, px(9.0), gpui::transparent_black(), px(2.0), gpui::rgb(0x269155), gpui::BorderStyle::Solid));
+    }
+}
+
+fn paint_projection(projection: &VisualSceneProjection, selected: &BTreeSet<VisualObjectId>, images: &assets::Images, bounds: gpui::Bounds<Pixels>, map: CanvasMapping, window: &mut Window, app: &mut App) {
+    window.paint_quad(gpui::fill(bounds, gpui::rgb(0xffffff)));
+    let at = |p: ScenePoint| {
+        let screen = map.world_to_screen(p);
+        gpui::point(px(screen.x as f32), px(screen.y as f32))
+    };
+    let color = |c: multi_launcher::diagram::VisualColor, opacity: f64| {
+        let alpha = (f64::from(c.alpha) * opacity).clamp(0.0, 255.0) as u8;
+        gpui::rgba(u32::from_be_bytes([c.red, c.green, c.blue, alpha]))
+    };
+    for item in &projection.items {
+        let mut image_painted = false;
+        if let Some(asset) = item.image_asset.as_ref() {
+            if let Some(image) = images.get(&assets::image_key(asset.id(), item.transform, item.style.opacity)) {
+                let transform = item.transform;
+                let (width, height) = assets::image_extent(transform);
+                let min = at(ScenePoint { x: transform.x - width / 2.0, y: transform.y - height / 2.0 });
+                let max = at(ScenePoint { x: transform.x + width / 2.0, y: transform.y + height / 2.0 });
+                image_painted = window.paint_image(bounds, gpui::Bounds::from_corners(min, max), gpui::Corners::default(), image.clone(), 0, false).is_ok();
+            }
+        }
+        if !image_painted && item.outline.len() >= 3 {
+            let mut fill = gpui::PathBuilder::fill();
+            fill.move_to(at(item.outline[0]));
+            for p in &item.outline[1..] { fill.line_to(at(*p)); }
+            fill.close();
+            if let Ok(path) = fill.build() { window.paint_path(path, color(item.style.fill, item.style.opacity)); }
+        }
+        for outline in std::iter::once(&item.outline).chain(item.details.iter()).chain(item.open_paths.iter()) {
+            if outline.len() < 2 { continue; }
+            let mut stroke = gpui::PathBuilder::stroke(px(if selected.contains(&item.object_id) { 2.0 } else { item.style.border_width.max(0.5) as f32 }));
+            stroke.move_to(at(outline[0]));
+            for p in &outline[1..] { stroke.line_to(at(*p)); }
+            if std::ptr::eq(outline, &item.outline) { stroke.close(); }
+            if let Ok(path) = stroke.build() {
+                let stroke_color = if selected.contains(&item.object_id) { gpui::rgba(0x2675d8ff) } else { color(item.style.border, item.style.opacity) };
+                window.paint_path(path, stroke_color);
+            }
+        }
+        if let Some(text) = item.text.as_ref() {
+            let frame = item.text_transform.unwrap_or(item.transform);
+            let x = frame.x - frame.width / 2.0;
+            let y = frame.y - text.height / 2.0;
+            for (index, line) in text.lines.iter().enumerate() {
+                let size = px((item.style.font_size * map.zoom).max(1.0) as f32);
+                let run = gpui::TextRun {
+                    len: line.text.len(), font: gpui::font(item.style.font_family.clone()),
+                    color: color(item.style.border, item.style.opacity).into(),
+                    background_color: None, underline: None, strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(line.text.clone().into(), size, &[run], None);
+                let _ = shaped.paint(at(ScenePoint { x, y: y + index as f64 * text.line_height }), size, gpui::TextAlign::Left, None, window, app);
+            }
+        }
     }
 }
 
@@ -573,6 +615,7 @@ impl DiagramStudio {
                 }
             }
         }
+        self.publish_viewer(cx);
         cx.notify();
     }
 
@@ -657,7 +700,7 @@ impl DiagramStudio {
                 }))))
     }
 
-    fn visual_apply(&mut self, operations: &[VisualOperation]) {
+    fn visual_apply(&mut self, operations: &[VisualOperation], cx: &mut Context<Self>) {
         self.visual.cancel_drag();
         if let Some(document) = self.document.as_mut() {
             match document.apply_visual_transaction(operations) {
@@ -672,6 +715,7 @@ impl DiagramStudio {
                 Err(error) => self.message = Some(error.to_string()),
             }
         }
+        self.publish_viewer(cx);
     }
 
     pub(super) fn open_visual_properties(&mut self, id: VisualObjectId, window: &mut Window, cx: &mut Context<Self>) {
@@ -765,18 +809,18 @@ impl DiagramStudio {
             _ => {}
         }
         let _ = window;
-        self.visual_apply(&[VisualOperation::ReplaceObject(object)]);
+        self.visual_apply(&[VisualOperation::ReplaceObject(object)], cx);
         cx.notify();
     }
 
-    fn visual_connect_selected(&mut self, selection: &BTreeSet<VisualObjectId>) {
+    fn visual_connect_selected(&mut self, selection: &BTreeSet<VisualObjectId>, cx: &mut Context<Self>) {
         let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
         if let Some(draft) = connector_draft(scene, selection) {
-            self.visual_apply(&[VisualOperation::AddObject(draft)]);
+            self.visual_apply(&[VisualOperation::AddObject(draft)], cx);
         }
     }
 
-    fn visual_group_selected(&mut self, selection: &BTreeSet<VisualObjectId>) {
+    fn visual_group_selected(&mut self, selection: &BTreeSet<VisualObjectId>, cx: &mut Context<Self>) {
         let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
         let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, selection) else { return; };
         if membership.roots.len() < 2 || membership.roots.contains(&TITLE_OBJECT_ID) || membership.roots.len() != selection.len() { return; }
@@ -791,7 +835,7 @@ impl DiagramStudio {
             style: VisualStyle { fill: VisualColor::rgba(84, 130, 176, 48), ..VisualStyle::default() },
             kind: VisualObjectKind::Container { label: "Group".into() },
         };
-        self.visual_apply(&[VisualOperation::Group { frame, members: membership.roots }]);
+        self.visual_apply(&[VisualOperation::Group { frame, members: membership.roots }], cx);
     }
 
     fn visual_current(&self, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -818,6 +862,7 @@ impl DiagramStudio {
             }
             Err(error) => self.message = Some(error.to_string()),
         }
+        self.publish_viewer(cx);
         cx.notify();
     }
 
@@ -1044,7 +1089,7 @@ impl DiagramStudio {
                     let current = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
                         .and_then(|scene| layer_intent(scene, &selection, primary, action));
                     if let Some(intent) = intent.filter(|intent| Some(*intent) == current) {
-                        studio.visual_apply(&[intent.operation()]);
+                        studio.visual_apply(&[intent.operation()], cx);
                         cx.notify();
                     }
                 })));
@@ -1078,7 +1123,7 @@ impl DiagramStudio {
                         if document.visual_scene().is_some_and(|scene| request.current(
                             scene, &studio.visual.selected, studio.visual.primary, document.visual_revision(),
                         )) {
-                            studio.visual_apply(&[request.intent.clone().operation()]);
+                            studio.visual_apply(&[request.intent.clone().operation()], cx);
                             cx.notify();
                         }
                     })));
@@ -1101,21 +1146,21 @@ impl DiagramStudio {
                         || studio.visual.selected != selection { return; }
                     if !studio.settle_visual_properties(cx) { return; }
                     match action {
-                        0 => studio.visual_connect_selected(&selection),
-                        1 => studio.visual_group_selected(&selection),
+                        0 => studio.visual_connect_selected(&selection, cx),
+                        1 => studio.visual_group_selected(&selection, cx),
                         2 => {
                             if let Some(id) = selection.first().copied() {
                                 let is_frame = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
                                     .and_then(|scene| scene.objects.iter().find(|object| object.id == id))
                                     .is_some_and(|object| matches!(object.kind, VisualObjectKind::Container { .. } | VisualObjectKind::Swimlane { .. }));
-                                if is_frame { studio.visual_apply(&[VisualOperation::Ungroup(id)]); }
+                                if is_frame { studio.visual_apply(&[VisualOperation::Ungroup(id)], cx); }
                             }
                         }
                         3 => { if let Some(id) = selection.first().copied() { studio.open_visual_properties(id, window, cx); } }
                         4 => {
                             let ids: Vec<_> = selection.iter().copied().filter(|id| *id != TITLE_OBJECT_ID).collect();
                             if !ids.is_empty() {
-                                studio.visual_apply(&[VisualOperation::DeleteSelection(ids)]);
+                                studio.visual_apply(&[VisualOperation::DeleteSelection(ids)], cx);
                                 studio.visual.selected.clear();
                                 studio.visual.primary = None;
                             }
@@ -1176,6 +1221,17 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn viewer_projection_uses_committed_scene_without_selection_handles() {
+        let (document, _) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let projection = project_visual_scene(scene).unwrap();
+        let snapshot = VisualViewerSnapshot { projection: Ok(Arc::new(projection.clone())), images: Default::default() };
+        assert_eq!(snapshot.bounds(), projection.bounds);
+        assert_eq!(snapshot.projection.as_ref().unwrap().as_ref(), &projection);
+        assert!(snapshot.error().is_none());
+    }
 
     fn route_test_document() -> (DiagramDocumentController, VisualObjectId) {
         let mut document = DiagramDocumentController::new();

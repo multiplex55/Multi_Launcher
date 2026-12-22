@@ -14,3 +14,7 @@ Paired Windows replay covers the attached GPUI and egui paths for initial Fit, i
 ## Mermaid Viewer native hosting checkpoint
 
 The Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and document. Exact parent and child mounts, exclusive host ownership, focus including staged dock delivery, guarded retirement, geometry and quit protect the retained viewer. Parent rehosting remains restricted while the child is active. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)
+
+## Visual Viewer checkpoint
+
+Visual Viewer projects the typed committed shared scene using the parent asset cache. Independent read-only Fit, zoom and pan capture retain the same-document camera. Exact host and revision checks and stale retirement protect the viewer. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)

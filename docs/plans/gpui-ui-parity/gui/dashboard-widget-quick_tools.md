@@ -25,3 +25,7 @@ Quick Tools accepts the exact in-flight Omni app-catalog completion with expecte
 ## Asynchronous Window Switch ExecuteFirst
 
 Quick Tools awaits the exact Window Search provisional request. The terminal owner, adjacent result generation and exact rank-zero Switch row authorize canonical window activation once. Close and unsupported first results remain available for manual Search, with stale receipts and matching programmatic echoes unable to repeat activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-viewer-hosting-and-asynchronous-window-switch-quick-tools)
+
+## Asynchronous typed File Search ExecuteFirst
+
+Quick Tools awaits the exact single-flight File Search probe and adjacent terminal result generation. Only the rank-zero current typed Start or SetMode receipt authorizes canonical activation. Source admission is one-shot and matching programmatic echoes cannot repeat it. Unsupported results remain available for manual Search. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)

@@ -876,7 +876,7 @@ impl Render for DiagramStudio {
                         cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
                     ),
             )
-            .when(is_mermaid, |row| {
+            .when(is_mermaid || visual_document.is_some(), |row| {
                 row.child(self.viewer_button(locked, cx))
             })
             .child(
