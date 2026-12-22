@@ -13,3 +13,7 @@ Native and GPUI remain pending.
 ## System Controls first slice
 
 Brightness and power plan are read-only. Master level and mute use the shared checked action lane. Configuration editing and remaining effects remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
+## Power plan and refresh
+
+Checked power plan selection validates the exact GUID, active plan and readback, including legacy alias handling. Typed stock refresh controls retain their configuration. Brightness effect remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)

@@ -6517,3 +6517,13 @@ Scoped run `df52eda5-29b5-4025-bc9c-65931cdebd15` built in 1.68s and passed 626/
 SysInfo Enabled uses exact installed identity and checked membership persistence. Admission and settlement clear direct aggregate projections and retire the exact CPU List mount and sampling ticket. The aggregate worker and independent Dashboard System Status cache remain retained.
 
 System Controls supplies read-only brightness and power plan display and checked master level and mute through the shared lane. Configuration editor and remaining effects are pending. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.
+
+## Recycle membership and System Controls power plan
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(recycle_clean) | test(recycle_bin) | test(external_launch) | test(dashboard) | test(system_controls) | test(power_plan) | test(powercfg) | test(checked_editor) | test(gpui_frontend::volume::)'`
+
+Run `3794f30d-3ece-466c-b693-961ac19e1333` built in 22m20s and passed 658/658, with 11544 skipped. Tests took 40.874s, exit 0. Log `gpui-recycle-membership-system-power-plan-verification.log`.
+
+Recycle Enabled uses exact installed identity and checked membership persistence. Admission and settlement retire direct Search review and worker authority. Dashboard Clean retains its independent canonical action, exact origin, confirmation and one-shot guard. Shared read-only statistics remain retained.
+
+System Controls adds checked power plan selection with exact GUID, active-plan validation and readback, including legacy alias handling. Typed stock refresh controls retain their configuration. The brightness effect remains pending. No native effect was exercised. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.

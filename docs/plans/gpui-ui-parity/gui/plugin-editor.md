@@ -61,3 +61,7 @@ The exact installed Media provider uses checked membership persistence. Transiti
 ## SysInfo Enabled membership
 
 The checked writer controls the exact installed SysInfo provider. Transitions retire direct Search and CPU List authority without replacing the aggregate worker. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
+## Recycle Enabled membership
+
+The checked writer controls the exact installed Recycle provider. Transitions retire direct Search authority while Dashboard Clean remains independently guarded. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)

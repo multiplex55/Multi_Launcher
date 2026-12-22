@@ -82,6 +82,15 @@ impl Owner {
     pub(super) fn retire_dashboard(&mut self) {
         if self.dashboard { self.retire(); }
     }
+
+    pub(super) fn retire_search(&mut self) {
+        if !self.dashboard { self.retire(); }
+    }
+}
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<multi_launcher::settings::PluginMembershipTarget>) -> bool {
+    pending != Some(multi_launcher::settings::PluginMembershipTarget::Recycle)
+        && enabled.is_none_or(|set| set.contains("recycle"))
 }
 
 pub(super) fn current_provider(
@@ -202,19 +211,15 @@ impl Delivery {
         window: &mut Window,
         cx: &mut Context<RootWindow>,
     ) -> bool {
-        let enabled = plugin_editor::effective_membership(
-            root.enabled_plugins.as_ref(),
-            root.plugin_membership_pending,
-        );
         let origin_current = match self {
             Self::Search(search) => !root.dashboard_body_owned(cx)
                 && root.require_confirm_destructive == search.require_confirmation
                 && exact_result(&root.launcher_results, search.generation, search.index, &search.query, &request.action)
-                && current_provider(&search.query, &request.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+                && root.recycle_direct_current(&search.query, &request.action),
             Self::Dashboard { origin, require_confirmation, .. } =>
                 root.require_confirm_destructive == *require_confirmation
                 && origin.scope_current(root, window, cx)
-                && current_provider("rec", &request.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+                && current_provider("rec", &request.action, None, None),
         };
         window.is_window_active()
             && !window.has_active_dialog(cx)
@@ -231,17 +236,13 @@ fn dashboard_matches(source: ActivationSource, query_current: bool, origin_curre
 
 impl Request {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
-        let enabled = plugin_editor::effective_membership(
-            root.enabled_plugins.as_ref(),
-            root.plugin_membership_pending,
-        );
         let origin_current = match &self.origin {
             RequestOrigin::Search { generation, index, epoch } => !root.dashboard_body_owned(cx)
                 && root.search_command_epoch == *epoch
                 && exact_result(&root.launcher_results, *generation, *index, &self.query, &self.action)
-                && current_provider(&self.query, &self.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+                && root.recycle_direct_current(&self.query, &self.action),
             RequestOrigin::Dashboard(origin) => origin.scope_current(root, window, cx)
-                && current_provider("rec", &self.action, enabled.as_deref(), root.enabled_capabilities.as_ref()),
+                && current_provider("rec", &self.action, None, None),
         };
         root.root_window
             .is_some_and(|host| host.window_id() == window.window_handle().window_id())
@@ -264,6 +265,11 @@ impl Request {
 }
 
 impl RootWindow {
+    pub(super) fn recycle_direct_current(&self, query: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
     pub(super) fn start_recycle_clean(
         &mut self,
         generation: u64,
@@ -556,6 +562,38 @@ mod tests {
         RestartAdmission, RootVisibility, WindowId, current_provider, exact_result,
         explicit_activation, external_launch, parse_installed_search_invocation,
     };
+
+    #[::core::prelude::v1::test]
+    fn recycle_membership_retires_search_without_revoking_dashboard() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let canonical = HashSet::from(["recycle".to_owned(), "sysinfo".to_owned()]);
+        assert!(super::membership_enabled(Some(&canonical), None));
+        assert!(!super::membership_enabled(Some(&canonical), Some(PluginMembershipTarget::Recycle)));
+        assert!(super::membership_enabled(Some(&canonical), Some(PluginMembershipTarget::SysInfo)));
+        assert!(!super::membership_enabled(Some(&HashSet::new()), None));
+        let action = RecyclePlugin.search("rec").pop().unwrap();
+        assert!(current_provider("rec", &action, None, None));
+
+        let mut owner = Owner::default();
+        let serial = owner.begin();
+        assert!(owner.reviewing(serial));
+        owner.retire_search();
+        assert!(!owner.approve(serial));
+        assert!(owner.dismiss(serial));
+        let (catalog, gate) = owner.bind_effect();
+        owner.retire_search();
+        assert!(!catalog.load(Ordering::Acquire));
+        assert!(!gate.claim(|| true));
+        let (_, fresh) = owner.bind_effect();
+        assert!(fresh.claim(|| true));
+
+        let (dashboard_catalog, dashboard_gate) = owner.bind_effect();
+        owner.dashboard = true;
+        owner.retire_search();
+        assert!(dashboard_catalog.load(Ordering::Acquire));
+        assert!(dashboard_gate.claim(|| true));
+        assert!(!dashboard_gate.claim(|| true));
+    }
 
     #[::core::prelude::v1::test]
     fn dashboard_clean_requires_exact_live_origin_and_one_shot_gate() {

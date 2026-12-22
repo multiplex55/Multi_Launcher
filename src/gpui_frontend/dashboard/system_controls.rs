@@ -25,8 +25,14 @@ pub(super) fn volume_config(config: &SystemControlsConfig) -> VolumeConfig {
 pub(super) fn plan_label(plans: &Result<Vec<PowerPlan>, String>) -> String {
     match plans {
         Err(error) => format!("Power plans unavailable: {error}"),
-        Ok(plans) => plans.iter().find(|plan| plan.active).or_else(|| plans.first())
-            .map(|plan| plan.name.clone()).unwrap_or_else(|| "No power plans available.".into()),
+        Ok(plans) if plans.is_empty() => "No power plans available.".into(),
+        Ok(plans) => {
+            let mut active = plans.iter().filter(|plan| plan.active);
+            match (active.next(), active.next()) {
+                (Some(plan), None) => plan.name.clone(),
+                _ => "Active power plan unavailable.".into(),
+            }
+        }
     }
 }
 
@@ -37,7 +43,7 @@ mod tests {
     fn active_plan_and_errors_are_distinct() {
         let plan = |name: &str, active| PowerPlan { guid: name.into(), name: name.into(), active };
         assert_eq!(plan_label(&Ok(vec![plan("first", false), plan("active", true)])), "active");
-        assert_eq!(plan_label(&Ok(vec![plan("first", false)])), "first");
+        assert_eq!(plan_label(&Ok(vec![plan("first", false)])), "Active power plan unavailable.");
         assert_eq!(plan_label(&Ok(vec![])), "No power plans available.");
         assert_eq!(plan_label(&Err("failed".into())), "Power plans unavailable: failed");
     }

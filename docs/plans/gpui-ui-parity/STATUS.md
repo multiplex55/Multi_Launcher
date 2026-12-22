@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Recycle membership and System Controls power plan
+
+P0.14 Recycle Enabled retires direct Search review and worker authority across transitions. Dashboard Clean remains independently checked.
+
+G23 System Controls adds checked power plan selection and stock refresh configuration. Brightness effect remains pending. Focused verification passed 658/658. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)
+
 ## SysInfo membership and System Controls
 
 P0.14 SysInfo Enabled retires direct aggregate projections and exact CPU List mounts while retaining the aggregate worker and independent Dashboard System Status cache.

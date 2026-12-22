@@ -139,3 +139,7 @@ P0.14 adds exact Media membership through the checked writer. Direct Search auth
 ## SysInfo Enabled membership
 
 P0.14 adds exact SysInfo membership through the checked writer. Transitions retire direct aggregate projections and CPU List mounts while retaining the shared worker. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
+## Recycle Enabled membership
+
+P0.14 adds exact Recycle membership through the checked writer. Transitions retire direct Search review and worker authority while Dashboard Clean remains independently guarded. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)

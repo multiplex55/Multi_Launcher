@@ -490,6 +490,15 @@ pub enum SystemStatusProperty {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum SystemControlsProperty {
+    Interval(f32),
+    Mode(super::widgets::RefreshMode),
+    Throttle(f32),
+    ManualOnly(bool),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum NowPlayingProperty {
     Play(bool),
     Pause(bool),
@@ -1568,6 +1577,51 @@ impl DashboardDraft {
             }
         };
         if let Some((key, value)) = change { raw.insert(key.into(), to_raw_value(&value)?); }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_system_controls_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: SystemControlsProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "system_controls", "System Controls slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        if !matches!(property, SystemControlsProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: super::widgets::SystemControlsConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        match property {
+            SystemControlsProperty::Interval(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Refresh every 1 to 300 seconds.");
+                raw.insert("refresh_interval_secs".into(), to_raw_value(&value)?);
+            }
+            SystemControlsProperty::Mode(value) => {
+                raw.insert("refresh_mode".into(), to_raw_value(&value)?);
+                raw.insert("manual_refresh_only".into(), to_raw_value(&(value == super::widgets::RefreshMode::Manual))?);
+            }
+            SystemControlsProperty::Throttle(value) => {
+                anyhow::ensure!((1.0..=300.0).contains(&value), "Minimum interval must be 1 to 300 seconds.");
+                raw.insert("refresh_throttle_secs".into(), to_raw_value(&value)?);
+            }
+            SystemControlsProperty::ManualOnly(value) => {
+                raw.insert("manual_refresh_only".into(), to_raw_value(&value)?);
+            }
+            SystemControlsProperty::Reset => {
+                for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only"] {
+                    raw.remove(key);
+                }
+            }
+        }
         let updated = to_raw_value(&raw)?;
         let settings = serde_json::from_str(updated.get())?;
         if slot.slot.settings == settings { return Ok(false); }
@@ -3270,6 +3324,37 @@ mod tests {
         assert!(draft.set_plugin_home_property(token, &expected, Prop::Reset).unwrap());
         assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
         assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
+    }
+
+    #[::core::prelude::v1::test]
+    fn system_controls_refresh_edits_preserve_opaque_and_siblings() {
+        use super::SystemControlsProperty as Prop;
+        use crate::dashboard::widgets::{RefreshMode, SystemControlsConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"system_controls","row":0,"col":0,"settings":{"show_cpu":"opaque","custom":[1,2]}},
+            {"widget":"system_status","row":1,"col":0,"settings":null}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        let expected = draft.slots()[0].slot.clone();
+        let default: SystemControlsConfig = serde_json::from_value(expected.settings.clone()).unwrap();
+        assert_eq!(default.refresh_interval_secs, 5.0);
+        assert!(draft.set_system_controls_property(token, &expected, Prop::Interval(f32::NAN)).is_err());
+        assert!(draft.set_system_controls_property(token, &expected, Prop::Throttle(301.0)).is_err());
+        assert!(draft.set_system_controls_property(token, &expected, Prop::Mode(RefreshMode::Throttled)).unwrap());
+        assert!(draft.set_system_controls_property(token, &expected, Prop::Reset).is_err());
+        for property in [Prop::Interval(2.5), Prop::Throttle(8.0), Prop::ManualOnly(true)] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_system_controls_property(token, &expected, property).unwrap());
+        }
+        let expected = draft.slots()[0].slot.clone();
+        assert!(draft.set_system_controls_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"show_cpu":"opaque","custom":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
+        draft.save(|| true).unwrap();
     }
 
     #[test]

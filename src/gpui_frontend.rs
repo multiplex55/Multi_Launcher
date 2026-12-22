@@ -13088,6 +13088,7 @@ impl RootWindow {
             self.search_catalog.providers.browser_tabs.project(&query, effective.as_deref(), self.enabled_capabilities.as_ref());
         }
         if self.launcher_results.query != query {
+            self.recycle_clean.retire_dashboard();
             if let Some(view) = &self.multi_manager_view { view.update(cx, |view, _| view.revoke_restore()); }
             self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -13114,7 +13115,7 @@ impl RootWindow {
         self.file_search_popup_intent.store(false, Ordering::Release); self.retire_file_search_probe();
         self.retire_tempfile_search();
         self.tempfile_clear.retire();
-        self.recycle_clean.retire();
+        self.recycle_clean.retire_search();
         if self.start_virtual_desktop_search(&query, scroll_to_search, cx) {
             return false;
         }
@@ -13224,7 +13225,8 @@ impl RootWindow {
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
         self.tempfile_clear.retire();
-        self.recycle_clean.retire();
+        if self.launcher_results.query != query { self.recycle_clean.retire_dashboard(); }
+        self.recycle_clean.retire_search();
         let (todo_actions, todo_entries): (Vec<_>, HashMap<_, _>) = self
             .project_todo_edit_rows(&query)
             .into_iter()
@@ -13328,6 +13330,8 @@ impl RootWindow {
                     self.media_direct_current(&query, action)
                 } else if provider == "sysinfo" {
                     self.sysinfo_direct_current(&query, action)
+                } else if provider == "recycle" {
+                    self.recycle_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {

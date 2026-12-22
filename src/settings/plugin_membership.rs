@@ -84,6 +84,7 @@ pub enum PluginMembershipTarget {
     Calendar,
     Media,
     SysInfo,
+    Recycle,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -114,6 +115,7 @@ impl PluginMembershipTarget {
             Self::Calendar => <crate::plugins::calendar::CalendarPlugin as BuiltinIdentity>::ID,
             Self::Media => <crate::plugins::media::MediaPlugin as BuiltinIdentity>::ID,
             Self::SysInfo => <crate::plugins::sysinfo::SysInfoPlugin as BuiltinIdentity>::ID,
+            Self::Recycle => <crate::plugins::recycle::RecyclePlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -139,6 +141,7 @@ impl PluginMembershipTarget {
         else if id == Self::Calendar.id() { Some(Self::Calendar) }
         else if id == Self::Media.id() { Some(Self::Media) }
         else if id == Self::SysInfo.id() { Some(Self::SysInfo) }
+        else if id == Self::Recycle.id() { Some(Self::Recycle) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -494,6 +497,7 @@ mod tests {
             (PluginMembershipTarget::Calendar, "calendar"),
             (PluginMembershipTarget::Media, "media"),
             (PluginMembershipTarget::SysInfo, "sysinfo"),
+            (PluginMembershipTarget::Recycle, "recycle"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

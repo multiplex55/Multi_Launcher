@@ -225,3 +225,7 @@ Plugin Home supports typed Query Set command payloads through checked Dashboard 
 ## System Controls first slice
 
 System Controls displays brightness and power plan read-only and provides checked master level and mute through the shared lane. Configuration editing and remaining effects are pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
+## System Controls power plan and refresh
+
+System Controls adds checked power plan selection with GUID, active-plan validation and readback, including legacy aliases. Typed stock refresh settings are retained. Brightness effect remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)

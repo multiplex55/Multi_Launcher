@@ -453,6 +453,20 @@ impl RootWindow {
             let brightness = data.brightness.map(|value| format!("{value}%")).unwrap_or_else(|| "Brightness unavailable.".into());
             tile = tile.child(Label::new(format!("Brightness · {brightness}")))
                 .child(Label::new(format!("Power plan · {}", system_controls::plan_label(&data.plans))));
+            if let Ok(plans) = &data.plans {
+                for (index, plan) in plans.iter().enumerate() {
+                    let selectable = multi_launcher::actions::system::power_plan_request(plans, &plan.guid).is_ok();
+                    let basis = plans.clone();
+                    let plan_id = plan.guid.clone();
+                    let target = id.clone();
+                    tile = tile.child(Button::new(SharedString::from(format!("{widget_id}-plan-{index}"))).small()
+                        .label(if plan.active { format!("✓ {}", plan.name) } else { plan.name.clone() })
+                        .disabled(!enabled || card.editing() || !selectable)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            root.set_dashboard_power_plan(&target, generation, epoch, revision, &basis, &plan_id, window, cx);
+                        })));
+                }
+            }
         }
         if let Some(error) = &card.error { tile = tile.child(Label::new(error.clone())); }
         if let Some(master) = &card.master {
@@ -472,7 +486,72 @@ impl RootWindow {
                 })));
             if desired.is_none() { tile = tile.child(Label::new("Mute status unavailable.")); }
         }
-        tile.child(Label::new("Brightness and power plan changes are unavailable here.")).into_any_element()
+        tile.child(Label::new("Brightness changes are unavailable here.")).into_any_element()
+    }
+
+    fn set_dashboard_power_plan(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64,
+        plans: &[multi_launcher::actions::system::PowerPlan], guid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.dashboard_action_current(generation, id, epoch, revision, window, cx)
+            || self.dashboard_ui.volume.write_flight.is_some()
+            || self.dashboard_ui.volume.slots.values().any(|card| card.busy) { return; }
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some(card) = self.dashboard_ui.volume.slots.get_mut(id) else { return; };
+        if !card.controls || card.editing() || !card.lease.load(Ordering::Acquire)
+            || !card.controls_data.as_ref().is_some_and(|data| data.plans.as_ref().is_ok_and(|live| live == plans)) { return; }
+        let Ok(request) = multi_launcher::actions::system::power_plan_request(plans, guid) else { return; };
+        card.busy = true;
+        let lease = card.lease.clone();
+        let operation = Arc::new(AtomicBool::new(true));
+        let blur = operation.clone();
+        let inactive = operation.clone();
+        card.guard = Some(Subscription::join(cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release)),
+            cx.observe_window_activation(window, move |_, window, _| { if !window.is_window_active() { inactive.store(false, Ordering::Release); } })));
+        let flight = Arc::new(());
+        self.dashboard_ui.volume.write_flight = Some(flight.clone());
+        let source = self.dashboard_source.clone();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let command_epoch = self.search_command_epoch_signal.clone();
+        let expected_epoch = command_epoch.load(Ordering::Acquire);
+        let target = id.clone();
+        let completed = target.clone();
+        let completed_lease = lease.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            multi_launcher::actions::system::set_power_plan_checked(&request, || operation.swap(false, Ordering::AcqRel)
+                && lease.load(Ordering::Acquire) && !admission.is_fenced()
+                && command_epoch.load(Ordering::Acquire) == expected_epoch
+                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity)
+                && source.claim(|snapshot| audio_slot(snapshot, generation, &target, true)))
+        });
+        cx.spawn(async move |root, cx| {
+            let outcome = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if !root.dashboard_ui.volume.finish_write(&flight, &completed, &completed_lease) {
+                    root.dashboard_tick(cx); cx.notify(); return;
+                }
+                let Some(card) = root.dashboard_ui.volume.slots.get_mut(&completed) else { return; };
+                match outcome {
+                    Ok(plans) => {
+                        if let Some(data) = &mut card.controls_data { data.plans = Ok(plans); }
+                        card.error = None;
+                    }
+                    Err(error) => {
+                        card.error = Some(error);
+                        card.lease.store(false, Ordering::Release);
+                        card.pending = true;
+                    }
+                }
+                root.retire_other_audio_bases(&completed);
+                root.dashboard_tick(cx);
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn set_dashboard_volume(&mut self, id: &SlotIdentity, generation: u64, epoch: u64, revision: u64, master: &MasterSnapshot, percent: u8, absolute: bool, window: &mut Window, cx: &mut Context<Self>) {

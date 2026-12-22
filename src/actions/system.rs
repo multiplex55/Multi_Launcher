@@ -253,9 +253,25 @@ pub fn get_power_plans() -> Result<Vec<PowerPlan>, String> {
 pub fn set_power_plan(guid: &str) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        use std::process::Command;
-
-        Command::new("powercfg").arg("/S").arg(guid).status()?;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let mut child = Command::new("powercfg").arg("/S").arg(guid)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    anyhow::ensure!(status.success(), "powercfg returned {status}");
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("Power plan change could not be verified: {result:?}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -266,7 +282,54 @@ pub fn set_power_plan(guid: &str) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(target_os = "windows")]
+fn valid_power_guid(guid: &str) -> bool {
+    guid.len() == 36 && guid.bytes().enumerate().all(|(index, byte)|
+        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() })
+}
+
+fn unique_power_plans(plans: &[PowerPlan]) -> bool {
+    plans.iter().filter(|plan| plan.active).count() == 1 && plans.iter().enumerate().all(|(index, plan)|
+        valid_power_guid(&plan.guid) && !plans[..index].iter().any(|other| other.guid.eq_ignore_ascii_case(&plan.guid)))
+}
+
+#[derive(Clone)]
+pub struct PowerPlanRequest {
+    expected: Vec<PowerPlan>,
+    target: String,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub fn power_plan_request(plans: &[PowerPlan], guid: &str) -> Result<PowerPlanRequest, String> {
+    if !unique_power_plans(plans) || !plans.iter().any(|plan| plan.guid.eq_ignore_ascii_case(guid) && !plan.active) {
+        return Err("Power plan selection is unavailable or ambiguous.".into());
+    }
+    Ok(PowerPlanRequest { expected: plans.to_vec(), target: guid.to_owned(),
+        claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+}
+
+fn set_power_plan_with(request: &PowerPlanRequest, claim: impl FnOnce() -> bool,
+    read: impl Fn() -> Result<Vec<PowerPlan>, String>, set: impl FnOnce(&str) -> Result<(), String>)
+    -> Result<Vec<PowerPlan>, String> {
+    use std::sync::atomic::Ordering;
+    if request.claimed.swap(true, Ordering::AcqRel) { return Err("Power plan request already handled.".into()); }
+    let current = read()?;
+    if current != request.expected || !unique_power_plans(&current) {
+        return Err("Power plans changed. Refresh before selecting a plan.".into());
+    }
+    if !claim() { return Err("Power plan change cancelled.".into()); }
+    set(&request.target).map_err(|error| format!("Power plan change failed or could not be verified: {error}"))?;
+    let observed = read().map_err(|error| format!("Power plan change was sent, but readback failed: {error}"))?;
+    if !unique_power_plans(&observed) || !observed.iter().any(|plan| plan.active && plan.guid.eq_ignore_ascii_case(&request.target)) {
+        return Err("Power plan change was sent, but the active plan could not be verified.".into());
+    }
+    Ok(observed)
+}
+
+pub fn set_power_plan_checked(request: &PowerPlanRequest, claim: impl FnOnce() -> bool) -> Result<Vec<PowerPlan>, String> {
+    set_power_plan_with(request, claim, get_power_plans, |guid| set_power_plan(guid).map_err(|error| error.to_string()))
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
     let mut plans = Vec::new();
     for line in output.lines() {
@@ -282,15 +345,15 @@ fn parse_powercfg_list(output: &str) -> Vec<PowerPlan> {
             continue;
         }
         let name = if let Some(start) = details.find('(') {
-            if let Some(end) = details[start + 1..].find(')') {
-                details[start + 1..start + 1 + end].trim()
+            if let Some(end) = details.rfind(')').filter(|end| *end > start) {
+                details[start + 1..end].trim()
             } else {
                 details
             }
         } else {
             details
         };
-        let active = details.contains('*');
+        let active = details == "*" || details.rsplit_once(')').is_some_and(|(_, suffix)| suffix.trim() == "*");
         plans.push(PowerPlan {
             guid: guid.to_string(),
             name: name.to_string(),
@@ -506,6 +569,68 @@ pub fn browser_tab_switch(runtime_id: &[i32]) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use super::{PowerPlan, power_plan_request, set_power_plan_with};
+
+    fn plans() -> Vec<PowerPlan> {
+        vec![
+            PowerPlan { guid: "11111111-1111-1111-1111-111111111111".into(), name: "Balanced".into(), active: true },
+            PowerPlan { guid: "22222222-2222-2222-2222-222222222222".into(), name: "Performance".into(), active: false },
+        ]
+    }
+
+    #[::core::prelude::v1::test]
+    fn power_plan_requires_unique_guid_and_exact_current_inventory() {
+        let original = plans();
+        let mut duplicate = original.clone();
+        duplicate[1].guid = duplicate[0].guid.clone();
+        assert!(power_plan_request(&duplicate, &duplicate[1].guid).is_err());
+        assert!(power_plan_request(&original, "invalid").is_err());
+        assert!(power_plan_request(&original, "balanced").is_err());
+        assert!(power_plan_request(&original, "SCHEME_BALANCED").is_err());
+        assert!(power_plan_request(&original, &original[0].guid).is_err());
+        let request = power_plan_request(&original, &original[1].guid).unwrap();
+        let mut changed = original.clone();
+        changed[0].active = false;
+        changed[1].active = true;
+        assert!(set_power_plan_with(&request, || panic!("stale claim"), || Ok(changed.clone()), |_| panic!("stale write")).is_err());
+        assert!(set_power_plan_with(&request, || true, || Ok(original.clone()), |_| panic!("replay")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn powercfg_active_marker_is_outside_the_name() {
+        let parsed = super::parse_powercfg_list(
+            "Power Scheme GUID: 11111111-1111-1111-1111-111111111111  (Star * plan)\n\
+             Power Scheme GUID: 22222222-2222-2222-2222-222222222222  (Active (custom)) *\n\
+             Power Scheme GUID: 33333333-3333-3333-3333-333333333333  (Ends in *)");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "Star * plan");
+        assert!(!parsed[0].active);
+        assert_eq!(parsed[1].name, "Active (custom)");
+        assert!(parsed[1].active);
+        assert!(!parsed[2].active);
+    }
+
+    #[::core::prelude::v1::test]
+    fn power_plan_claim_status_and_readback_are_checked() {
+        let original = plans();
+        let state = RefCell::new(original.clone());
+        let writes = Cell::new(0);
+        let request = power_plan_request(&original, &original[1].guid).unwrap();
+        let observed = set_power_plan_with(&request, || true, || Ok(state.borrow().clone()), |guid| {
+            writes.set(writes.get() + 1);
+            for plan in state.borrow_mut().iter_mut() { plan.active = plan.guid == guid; }
+            Ok(())
+        }).unwrap();
+        assert!(observed[1].active);
+        assert_eq!(writes.get(), 1);
+        let cancelled = power_plan_request(&original, &original[1].guid).unwrap();
+        assert!(set_power_plan_with(&cancelled, || false, || Ok(original.clone()), |_| panic!("cancelled")).is_err());
+        let failed = power_plan_request(&original, &original[1].guid).unwrap();
+        assert!(set_power_plan_with(&failed, || true, || Ok(original.clone()), |_| Err("exit failure".into())).unwrap_err().contains("failed"));
+        let unknown = power_plan_request(&original, &original[1].guid).unwrap();
+        assert!(set_power_plan_with(&unknown, || true, || Ok(original.clone()), |_| Ok(())).unwrap_err().contains("could not be verified"));
+    }
     #[cfg(target_os = "windows")]
     use super::*;
 

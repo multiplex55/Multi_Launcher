@@ -17,3 +17,7 @@ The widget reads shared cache statistics with per-slot refresh scheduling and ex
 ### GPUI checked Clean
 
 Clean requires exact current slot confirmation and one-shot effect admission. Cancellation and stale receipts prevent dispatch. Fake effects passed focused verification. Real Windows cleanup and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-clean-and-now-playing)
+
+## Independent Clean membership
+
+Recycle Enabled controls direct Search authority. Dashboard Clean retains its independent exact origin and confirmation guard. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)
