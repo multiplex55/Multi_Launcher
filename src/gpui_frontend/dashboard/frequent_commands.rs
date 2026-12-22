@@ -624,8 +624,11 @@ mod tests {
 
     #[test]
     fn frequent_document_never_uses_a_later_duplicate_or_unsupported_target() {
+        let wire = r"C:\Docs\a.txt";
+        let usage = HashMap::from([(wire.into(), 1)]);
+        let rows = project(1, &usage, &[action(wire, Some("arguments")), action(wire, None)]);
+        assert_eq!(saved_document_for_row(&rows[0]).unwrap().args.as_deref(), Some("arguments"));
         for (wire, args) in [
-            (r"C:\Docs\a.txt", Some("arguments")),
             (r"C:\Docs\a.exe", None),
             (r"\\server\share\a.txt", None),
             ("fav:document.txt", None),

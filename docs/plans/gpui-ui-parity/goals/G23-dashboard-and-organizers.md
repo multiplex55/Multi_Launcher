@@ -169,3 +169,7 @@ Dashboard Quick Tools accepts the exact single-flight complete Temporary File sc
 ## Terminal Process Switch Quick Tools
 
 Dashboard Quick Tools accepts only the current rank-zero checked Process Switch from an exact fresh, complete installed projection with known identities. Canonical native activation revalidates PID birth and uses the existing history path. Unknown or ambiguous candidates, Kill, unsupported first results and cold or refreshing sources remain manual. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)
+
+## Favorite Snippets checkpoint
+
+Favorite Snippets retains stock filtering, configured count, order and exact duplicate occurrence. The checked supported actions are named Snippet Run with a current exact alias, literal Clipboard SetText and manual Query Set for stock snippet-query rows, without action arguments. The source and host guard checked activation. Unsupported actions remain displayed and disabled. Wider action parity, native and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)

@@ -56,6 +56,24 @@ fn checked_provider_copy_with(
     copy(text, &current).map_err(anyhow::Error::msg)
 }
 
+fn provider_copy_surface_current(provider: &str, dashboard: bool, ordinary: impl FnOnce() -> bool) -> bool {
+    if provider == "dashboard_favorite" { dashboard } else { !dashboard && ordinary() }
+}
+
+#[cfg(test)]
+mod provider_copy_surface_tests {
+    use super::provider_copy_surface_current;
+
+    #[test]
+    fn favorite_copy_requires_dashboard_and_ordinary_copy_requires_search() {
+        assert!(provider_copy_surface_current("dashboard_favorite", true, || panic!("search gate")));
+        assert!(!provider_copy_surface_current("dashboard_favorite", false, || true));
+        assert!(!provider_copy_surface_current("timestamp", true, || panic!("search gate")));
+        assert!(!provider_copy_surface_current("timestamp", false, || false));
+        assert!(provider_copy_surface_current("timestamp", false, || true));
+    }
+}
+
 pub(super) fn saved_external(action: &Action) -> Option<ExternalCommand> {
     ordinary_external(&multi_launcher::commands::parse_action(action).ok()?).cloned()
 }
@@ -944,7 +962,7 @@ pub(super) enum RunCommand {
     SnippetRun {
         radial: bool,
         entry: multi_launcher::plugins::snippets::SnippetEntry,
-        dashboard: Option<super::dashboard::ClipboardSnippetOrigin>,
+        dashboard: Option<super::dashboard::DashboardSnippetOrigin>,
         path: std::path::PathBuf,
         history_query: String,
         timestamp: chrono::DateTime<chrono::FixedOffset>,
@@ -1146,6 +1164,7 @@ impl Request {
         let from_dashboard_card = match &self.command {
             RunCommand::DashboardTimer { operation, .. } => return Some(operation.query()),
             RunCommand::DashboardClipboardCopy { .. } => return Some("cb list"),
+            RunCommand::CheckedProviderCopy { provider: "dashboard_favorite", .. } => return Some("fav"),
             RunCommand::SnippetRun { dashboard: Some(_), history_query, .. } => return Some(history_query),
             RunCommand::HistoryReplay { receipt, dashboard: Some(_), .. } => return Some(&receipt.entry.query),
             RunCommand::DashboardDocument { origin, .. } => return origin.query_override(),
@@ -2088,12 +2107,15 @@ fn execute_request(
                 }, effect,
             )
         }
-        RunCommand::CheckedProviderCopy { text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => {
+        RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
             let current = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                 && authority();
-            let effect = checked_provider_copy_with(&request.action, request.source, text, current, |text, current| {
+            let source = if *provider == "dashboard_favorite" && request.source == ActivationSource::Dashboard {
+                ActivationSource::Click
+            } else { request.source };
+            let effect = checked_provider_copy_with(&request.action, source, text, current, |text, current| {
                 let entered = AtomicBool::new(false);
                 let claim = || {
                     if !current() { return false; }
@@ -3036,6 +3058,51 @@ impl RootWindow {
         }, query, source, None, window, cx);
     }
 
+    pub(super) fn start_dashboard_favorite_copy(
+        &mut self, action: Action, text: String, origin: super::dashboard::FavoriteSnippetOrigin,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.pending.is_some()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !origin.action_current(&action)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let signal = self.favorite_effect_settings_epoch.clone();
+        let epoch = signal.load(Ordering::Acquire);
+        let authority: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || origin.layout_current());
+        let guard = OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native, admission: self.restart_admission.clone(),
+        };
+        let query = self.query.read(cx).value().to_string();
+        let lease = guard.lease.clone();
+        let gate = guard.effect_gate.clone();
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "dashboard_favorite", text, authority, guard, generation: epoch,
+            generation_signal: signal.clone(), input_epoch: epoch, input_epoch_signal: signal,
+        }, query, ActivationSource::Dashboard, None, window, cx);
+        if let Some(focus) = window.focused(cx) {
+            let blur_lease = lease.clone();
+            let blur_gate = gate.clone();
+            let blur = cx.on_blur(&focus, window, move |_, _, _| {
+                blur_gate.revoke_pending();
+                blur_lease.store(false, Ordering::Release);
+            });
+            let inactive = cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    gate.revoke_pending();
+                    lease.store(false, Ordering::Release);
+                }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut() {
+                pending.focus_guard = Some(gpui_kit::Subscription::join(blur, inactive));
+            }
+        }
+    }
+
     pub(super) fn start_media_search(
         &mut self,
         action: Action,
@@ -3252,8 +3319,11 @@ impl RootWindow {
     fn bind_dashboard_snippet_query(
         &mut self, ticket: u64, request: &Request, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        let RunCommand::SnippetRun { dashboard: Some(_), lease, .. } = &request.command else { return; };
-        let lease = lease.clone();
+        let lease = match &request.command {
+            RunCommand::SnippetRun { dashboard: Some(_), lease, .. } => lease.clone(),
+            RunCommand::CheckedProviderCopy { provider: "dashboard_favorite", guard, .. } => guard.lease.clone(),
+            _ => return,
+        };
         let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
             if matches!(event, InputEvent::Change) {
                 lease.store(false, Ordering::Release);
@@ -3536,7 +3606,7 @@ impl RootWindow {
         action: Action,
         entry: multi_launcher::plugins::snippets::SnippetEntry,
         snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
-        origin: super::dashboard::ClipboardSnippetOrigin,
+        origin: super::dashboard::DashboardSnippetOrigin,
         query_override: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3553,7 +3623,7 @@ impl RootWindow {
         query: String,
         history_query: String,
         source: ActivationSource,
-        dashboard: Option<super::dashboard::ClipboardSnippetOrigin>,
+        dashboard: Option<super::dashboard::DashboardSnippetOrigin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4440,8 +4510,8 @@ impl RootWindow {
                                         && generation_signal.load(Ordering::Acquire) == *generation
                                         && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                                        && !root.dashboard_body_owned(cx)
-                                        && root.checked_provider_copy_current(provider, &request.query, &request.action, *generation, cx)
+                                        && provider_copy_surface_current(provider, root.dashboard_body_owned(cx), ||
+                                            root.checked_provider_copy_current(provider, &request.query, &request.action, *generation, cx))
                                         && authority()
                                 }
                                 RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
@@ -4842,8 +4912,8 @@ impl RootWindow {
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                 && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                && !self.dashboard_body_owned(cx)
-                && self.checked_provider_copy_current(provider, &receipt.request.query, &receipt.request.action, *generation, cx)
+                && provider_copy_surface_current(provider, self.dashboard_body_owned(cx), ||
+                    self.checked_provider_copy_current(provider, &receipt.request.query, &receipt.request.action, *generation, cx))
                 && authority(),
             RunCommand::KeysSearch { target, guard, generation, generation_signal, input_epoch, input_epoch_signal } =>
                 (guard.current() || (guard.effect_gate.is_entered() && guard.receipt_current() && target.is_foreground()))
@@ -4986,7 +5056,7 @@ impl RootWindow {
             _ if frequent_audit_failed => None,
             Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
             _ if receipt.result.outcome.is_err()
-                && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. }) => None,
+                && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. } | RunCommand::CheckedProviderCopy { provider: "dashboard_favorite", .. }) => None,
             _ => receipt.request.dashboard_query_override(),
         };
         if let Some(query) = query_to_apply {

@@ -19,3 +19,7 @@ Session volume uses the shared checked audio lane. [Verification](../VALIDATION_
 ## Terminal Process Switch Quick Tools checkpoint
 
 The shared Process cache now supplies an exact fresh idle snapshot witness to the Dashboard Quick Tools rank-zero Switch admission. Complete routed candidates require known identities, with canonical PID birth revalidation and history. Ordinary Process Search retains its previous snapshot refresh behavior. Kill and cold or refreshing Quick Tools queries remain manual. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)
+
+## Processes membership checkpoint
+
+Pending and disabled Processes membership fence the current Search projection, wake and Quick Tools, with retirement at admission and settlement. Re-enabling retains the existing runtime and cannot revive the previous process birth and epoch authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)

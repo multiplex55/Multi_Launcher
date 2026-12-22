@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
     ClipboardSnippetsConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
-    TempfilesConfig, WeatherSiteConfig, SystemStatusConfig, project_recent_notes,
+    TempfilesConfig, WeatherSiteConfig, SystemStatusConfig, SnippetsFavoritesConfig, project_recent_notes,
     recent_note_modified_ts,
 };
 use multi_launcher::plugins::note::{self, Note};
@@ -37,12 +37,14 @@ pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
 pub(super) use frequent_commands::SavedOrigin as FrequentSavedOrigin;
 mod clipboard_snippets;
+mod snippets_favorites;
+pub(super) use snippets_favorites::Origin as FavoriteSnippetOrigin;
+pub(super) use clipboard_snippets::DashboardOrigin as DashboardSnippetOrigin;
 mod clipboard_history;
 mod system_snapshot;
 mod gesture_health;
 mod volume;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
-pub(super) use clipboard_snippets::Origin as ClipboardSnippetOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use pinned_commands::{DocumentOrigin, SavedPinOrigin};
 pub(super) use tempfiles::Origin as TempfilesOrigin;
@@ -95,6 +97,7 @@ pub(super) enum Widget {
     BrowserTabs(multi_launcher::dashboard::widgets::BrowserTabsConfig),
     ClipboardRecent { count: usize, valid: bool },
     ClipboardSnippets(ClipboardSnippetsConfig),
+    SnippetsFavorites { config: SnippetsFavoritesConfig, valid: bool },
     SystemStatus(SystemStatusConfig),
     GestureHealth,
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
@@ -313,7 +316,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -328,6 +331,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             }
             (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
             (Widget::ClipboardRecent { count, valid: false }, Widget::ClipboardRecent { count: old, .. }) => *count = *old,
+            (Widget::SnippetsFavorites { config, valid: false }, Widget::SnippetsFavorites { config: old, .. }) => *config = old.clone(),
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
                 retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
@@ -356,6 +360,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "clipboard_snippets" => Widget::ClipboardSnippets(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "snippets_favorites" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::SnippetsFavorites { config: config.unwrap_or_default(), valid }
+                }
                 "system_status" => Widget::SystemStatus(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
@@ -592,7 +601,9 @@ impl Source {
                     let has_pins = slots.iter().any(|slot| {
                         matches!(&slot.widget, Widget::PinnedCommands(config) if !config.action_ids.is_empty())
                     });
-                    let needs_favorites = has_pins || pinned_choices_subscribers.load(Ordering::Acquire) > 0;
+                    let needs_favorites = has_pins || slots.iter().any(|slot| dashboard_enabled
+                        && matches!(&slot.widget, Widget::SnippetsFavorites { config, .. } if config.count > 0))
+                        || pinned_choices_subscribers.load(Ordering::Acquire) > 0;
                     if needs_favorites && favorite_watcher.is_none() {
                         let callback_active = active.clone();
                         let callback_sender = sender.clone();
@@ -1277,7 +1288,7 @@ impl RootWindow {
             let framed_card = matches!(
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
-                    | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
+                    | Widget::ClipboardSnippets(_) | Widget::SnippetsFavorites { .. } | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
                     | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_) | Widget::ContextLinks
             );
             let card_heading = framed_card.then(|| match &slot.identity {
@@ -1463,6 +1474,13 @@ impl RootWindow {
                             jump.clone(), cx,
                         ));
                     card = card.child(viewport);
+                }
+                Widget::SnippetsFavorites { config, .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_snippets_favorites_tile(slot, config, generation, epoch, revision,
+                            snapshot.pinned_favorites.as_ref(), snapshot.pinned_favorites_stamp, cx)));
                 }
                 Widget::FrequentCommands(config) => {
                     live_slots.insert(slot.identity.clone());

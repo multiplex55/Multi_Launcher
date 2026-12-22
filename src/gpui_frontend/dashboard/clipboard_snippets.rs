@@ -6,6 +6,28 @@ use multi_launcher::dashboard::widgets::{
 use multi_launcher::plugins::snippets::{SnippetEntry, SnippetSearchOwner, SnippetSearchSnapshot};
 
 #[derive(Clone)]
+pub(in crate::gpui_frontend) enum DashboardOrigin {
+    Clipboard(Origin),
+    Favorite(super::FavoriteSnippetOrigin),
+}
+
+impl DashboardOrigin {
+    pub(in crate::gpui_frontend) fn host_revision_current(&self, revision: u64) -> bool {
+        match self {
+            Self::Clipboard(origin) => origin.host_revision_current(revision),
+            Self::Favorite(origin) => origin.host_revision_current(revision),
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
+        match self {
+            Self::Clipboard(origin) => origin.layout_current(),
+            Self::Favorite(origin) => origin.layout_current(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::gpui_frontend) struct Origin {
     source: Arc<Source>,
     slot: SlotIdentity,
@@ -109,7 +131,7 @@ impl RootWindow {
         let Some(entry) = exact_entry(&snapshot.entries, origin.index).cloned() else { return; };
         let invocation = snippet_widget_action(&entry);
         let Some(query_override) = invocation.query_override else { return; };
-        self.start_dashboard_snippet_run(invocation.action, entry, snapshot, origin, query_override, window, cx);
+        self.start_dashboard_snippet_run(invocation.action, entry, snapshot, DashboardOrigin::Clipboard(origin), query_override, window, cx);
     }
 }
 

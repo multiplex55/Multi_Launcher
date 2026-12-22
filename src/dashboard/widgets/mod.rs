@@ -87,7 +87,7 @@ pub use recycle_bin::RecycleBinWidget;
 pub use registry::{WidgetDescriptor, WidgetFactory, WidgetMetadata, WidgetRegistry};
 pub use render::{RefreshMode, TimedCache};
 pub use scratchpad::ScratchpadWidget;
-pub use snippets_favorites::SnippetsFavoritesWidget;
+pub use snippets_favorites::{SnippetsFavoritesConfig, SnippetsFavoritesWidget};
 pub use stopwatch::{StopwatchConfig, StopwatchWidget};
 pub use system_actions::SystemWidget;
 pub use system_controls::SystemControlsWidget;

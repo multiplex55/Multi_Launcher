@@ -384,4 +384,42 @@ mod tests {
         owner.retire();
         assert!(!owner.quick_tool_switch_current(&issued, query, &row, None, None));
     }
+
+    #[::core::prelude::v1::test]
+    fn process_membership_pending_disable_and_reenable_retires_previous_birth_and_wake_authority() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let owner = Owner::default();
+        let query = "pss fixture";
+        let action = Action { label: "Switch to fixture.exe".into(), desc: "PID 42".into(), action: "process:switch:42".into(), args: None };
+        let row = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Provider("processes".into()), display_label: None, hide_description: false };
+        let birth = ProcessIdentity::from_snapshot(42, 123).unwrap();
+        let canonical = HashSet::from(["processes".to_owned(), "sysinfo".to_owned(), "custom".to_owned()]);
+        let install = |identity| *owner.projected.lock().unwrap() = Some(Projection { query: query.into(), rows: vec![(action.clone(), Some(identity))], snapshot: Some(SnapshotWitness::Fixture(Arc::new(AtomicBool::new(true)))) });
+        install(birth);
+        let ordinary = owner.identity(query, &action, Some(&canonical), None).unwrap();
+        let quick = owner.quick_tool_switch(query, &row, Some(&canonical), None).unwrap();
+        assert!(owner.accepts_wake(&owner.shutdown.signal, query, Some(&canonical), None));
+        owner.retire(); // Admission fences the installed owner before membership is persisted.
+        let pending = plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::Processes)).unwrap();
+        assert!(pending.contains("sysinfo") && pending.contains("custom") && !pending.contains("processes"));
+        assert!(!ordinary.live() && !quick.authority.live());
+        assert!(!owner.accepts_wake(&owner.shutdown.signal, query, Some(pending.as_ref()), None));
+        assert!(owner.identity(query, &action, Some(pending.as_ref()), None).is_none());
+        assert!(owner.quick_tool_switch(query, &row, Some(pending.as_ref()), None).is_none());
+        owner.retire(); // Settled disable reuses the same retained provider.
+        let disabled = pending.into_owned();
+        install(birth);
+        assert!(!owner.accepts_wake(&owner.shutdown.signal, query, Some(&disabled), None));
+        assert!(owner.identity(query, &action, Some(&disabled), None).is_none());
+        assert!(owner.quick_tool_switch(query, &row, Some(&disabled), None).is_none());
+        owner.retire(); // Re-enable admission and acknowledgement never revive the old epoch.
+        assert!(owner.identity(query, &action, Some(&canonical), None).is_none());
+        owner.retire();
+        install(ProcessIdentity::from_snapshot(42, 456).unwrap());
+        assert!(owner.accepts_wake(&owner.shutdown.signal, query, Some(&canonical), None));
+        let fresh = owner.quick_tool_switch(query, &row, Some(&canonical), None).unwrap();
+        assert!(fresh.authority.live());
+        assert_ne!(fresh.authority.identity(), ordinary.identity());
+        assert!(!ordinary.live() && !owner.quick_tool_switch_current(&quick, query, &row, Some(&canonical), None));
+    }
 }

@@ -96,3 +96,7 @@ G24-C adds scoped Recalculate on each query persistence and Settings navigation.
 ## Virtual Desktop Move Active and Follow
 
 Stock Move Active and Follow search rows bind a stable desktop GUID and the exact captured prior foreground HWND, PID, TID and process birth to the accepted visibility revision. The guarded service evaluates command authority once before movement and validates follow separately. Missing, stale and replaced sources reject effects. Source review and focused verification passed. Native movement, follow and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)
+
+## Processes Enabled membership checkpoint
+
+Processes Enabled uses the exact installed provider identity and checked membership writer. Pending and disabled membership exclude Search, wakes and Quick Tools. Admission and settlement retirement revoke prior process birth and epoch authority. Re-enabling retains the shared runtime and refreshes the query. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)

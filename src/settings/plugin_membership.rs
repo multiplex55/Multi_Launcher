@@ -72,6 +72,7 @@ pub enum PluginMembershipTarget {
     Bookmarks,
     Folders,
     VirtualDesktop,
+    Processes,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -90,6 +91,7 @@ impl PluginMembershipTarget {
             Self::Bookmarks => <crate::plugins::bookmarks::BookmarksPlugin as BuiltinIdentity>::ID,
             Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
             Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
+            Self::Processes => <crate::plugins::processes::ProcessesPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -103,6 +105,7 @@ impl PluginMembershipTarget {
         else if id == Self::Bookmarks.id() { Some(Self::Bookmarks) }
         else if id == Self::Folders.id() { Some(Self::Folders) }
         else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
+        else if id == Self::Processes.id() { Some(Self::Processes) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -446,6 +449,7 @@ mod tests {
             (PluginMembershipTarget::MultiManager, "MultiManager"),
             (PluginMembershipTarget::MouseGestures, "mouse_gestures"),
             (PluginMembershipTarget::VirtualDesktop, "virtual_desktop"),
+            (PluginMembershipTarget::Processes, "processes"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -482,6 +486,35 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("123456789012345678901"));
         assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get("todo"), Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn process_membership_preserves_exact_ids_and_distinguishes_cancel_from_uncertain_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["processes","Processes","process","custom","sysinfo"],"enabled_capabilities":{"processes":["search"],"sysinfo":[]},"opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(PluginMembershipTarget::from_id("processes"), Some(PluginMembershipTarget::Processes));
+        assert!(PluginMembershipTarget::from_id("Processes").is_none());
+        assert!(PluginMembershipTarget::from_id("process").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin: PluginMembershipTarget::Processes, enabled: false, reviewed_all_to_explicit: false };
+        let token = SettingsBooleanSaveToken::new(17);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &baseline, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let result = save_inner(&path, &baseline, request, None, || true, |_| Err(std::io::Error::other("readback unavailable")));
+        assert!(matches!(result, Err(PluginMembershipError::CommittedUnverified(_))));
+        let disabled = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(disabled.enabled, Some(HashSet::from(["Processes".into(), "process".into(), "custom".into(), "sysinfo".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(enabled.snapshot.enabled, baseline.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        let caps = settings.enabled_capabilities.unwrap();
+        assert_eq!(caps.get("processes"), Some(&vec!["search".to_owned()]));
+        assert_eq!(caps.get("sysinfo"), Some(&Vec::new()));
     }
 
     #[test]

@@ -91,3 +91,7 @@ P0.14 uses retained owner and watcher authority for checked membership. Authorin
 ## Cold Theme Settings checkpoint
 
 The checked Theme launcher route follows the remembered Settings popup preference. A typed cold destination retains exact source, entry, focus and visibility authority through the existing Settings transfer, with Theme reveal on the acknowledged native destination and guarded attached rollback. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)
+
+## Processes Enabled membership checkpoint
+
+P0.14 adds the exact retained Processes provider to the checked membership writer, including implicit-all review and CAS persistence. Pending exclusion and retirement revoke process authority, and re-enabling reuses the shared runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)

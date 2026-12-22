@@ -785,6 +785,7 @@ impl PluginEditorView {
             if provider_busy {
                 return Err("Close the provider editor and wait for its operations before changing membership.".to_owned());
             }
+            root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
             if plugin == PluginMembershipTarget::Snippets {
                 root.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
                 root.snippets_search.membership_epoch.fetch_add(1, Ordering::AcqRel);
@@ -903,12 +904,12 @@ impl PluginEditorView {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
                     if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); }
-                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
+                    let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
                     cx.notify(); return;
                 }
                 let (receiver, token) = match workers.begin_plugin_membership_save(settings_path.clone(), (*baseline).clone(), request, current) {
                     Ok(value) => value,
-                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let expected_membership = desired.clone();
                 let expected_dirs = baseline.plugin_dirs.clone();
@@ -1143,6 +1144,7 @@ impl PluginEditorView {
             let receiver = root
                 .settings_save_workers
                 .begin_plugin_capability_save(root.settings_path.clone(), request)?;
+            root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
             if name == "processes" {
                 root.search_catalog.providers.processes.retire();
             }
@@ -1312,6 +1314,9 @@ impl PluginEditorView {
                         root.external_launch.retire_provider_copy();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
+                    if root.enabled_capabilities != map {
+                        root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
                     root.enabled_capabilities = map;
                     root.revoke_data_health(cx);
                     root.sync_playback_shortcut_scope();
@@ -1898,7 +1903,7 @@ mod tests {
 
     #[test]
     fn membership_edit_admits_only_supported_installed_ids() {
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "snippets", "clipboard_modify"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "snippets", "clipboard_modify", "processes"] {
             assert_eq!(editable_membership(name).unwrap().id(), name);
         }
         assert!(editable_membership("uninstalled_plugin").is_none());
@@ -1909,7 +1914,7 @@ mod tests {
     fn disabled_membership_does_not_remove_installed_editor_rows() {
         let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
         let disabled = std::collections::HashSet::<String>::new();
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "processes"] {
             assert!(!disabled.contains(name));
             assert!(providers.plugins().any(|provider| provider.name() == name));
             assert!(editable_membership(name).is_some());
@@ -2008,14 +2013,33 @@ mod tests {
     #[test]
     fn pending_stateful_membership_hides_only_its_provider() {
         use multi_launcher::settings::PluginMembershipTarget;
-        let canonical = HashSet::from(["todo".to_owned(), "snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "mouse_gestures".to_owned(), "custom".to_owned()]);
-        for plugin in [PluginMembershipTarget::Todo, PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager, PluginMembershipTarget::MouseGestures] {
+        let canonical = HashSet::from(["todo".to_owned(), "snippets".to_owned(), "clipboard_modify".to_owned(), "MultiManager".to_owned(), "mouse_gestures".to_owned(), "processes".to_owned(), "custom".to_owned()]);
+        for plugin in [PluginMembershipTarget::Todo, PluginMembershipTarget::Snippets, PluginMembershipTarget::ClipboardModify, PluginMembershipTarget::MultiManager, PluginMembershipTarget::MouseGestures, PluginMembershipTarget::Processes] {
             let pending = effective_membership(Some(&canonical), Some(plugin)).unwrap();
             assert!(!pending.contains(plugin.id()));
             assert!(pending.contains("custom"));
             assert_eq!(pending.len(), canonical.len() - 1);
             assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
         }
+    }
+
+    #[test]
+    fn processes_enabled_control_remains_installed_and_pending_fences_exact_identity() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let rows = providers.plugins().filter(|provider| provider.name() == "processes" && provider.capabilities().contains(&"search")).count();
+        assert_eq!(rows, 1);
+        assert_eq!(editable_membership("processes"), Some(PluginMembershipTarget::Processes));
+        assert!(editable_membership("Processes").is_none());
+        let mut installed: HashSet<String> = multi_launcher::plugin::builtin_plugin_ids().iter().map(|id| (*id).to_owned()).collect();
+        assert!(installed.remove("processes"));
+        let pending = effective_membership(None, Some(PluginMembershipTarget::Processes)).unwrap();
+        assert_eq!(pending.as_ref(), &installed);
+        assert!(pending.contains("sysinfo"));
+        let canonical = HashSet::from(["processes".to_owned(), "sysinfo".to_owned(), "custom".to_owned()]);
+        let pending = effective_membership(Some(&canonical), Some(PluginMembershipTarget::Processes)).unwrap();
+        assert_eq!(pending.as_ref(), &HashSet::from(["sysinfo".to_owned(), "custom".to_owned()]));
+        assert_eq!(effective_membership(Some(&canonical), None).unwrap().as_ref(), &canonical);
     }
 
     #[test]

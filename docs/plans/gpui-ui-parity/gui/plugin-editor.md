@@ -25,3 +25,7 @@ Hash Generator now supports checked Enabled membership alongside its independent
 GPUI now opens the retained Plugin Editor in an independent floating attachment. Windows replay covered menu entry, Filter input, checked membership, moving and resizing alongside Hash, repeated open, exact Close focus and shared keyboard resize. [Floating attachment evidence](../evidence/visual/plugin-editor/README.md#gpui-floating-plugin-settings)
 
 GPUI Plugin Settings supports checked native Pop Out and Dock with retained filter text, caret, undo, membership and presentation. Windows verified native Reload and Save while the launcher stayed hidden, exact Dock return, retained native Close/reopen and ordinary and restart retirement. The matched stock form provides the reference for the native geometry and core controls. [Native Plugin Settings evidence](../evidence/visual/plugin-editor/README.md#gpui-native-plugin-settings)
+
+## Processes Enabled membership checkpoint
+
+Processes Enabled uses the exact retained installed provider identity, implicit-all review and checked membership CAS. Pending exclusion and admission and settlement retirement revoke Process Search and effect authority. Re-enabling retains the shared runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
