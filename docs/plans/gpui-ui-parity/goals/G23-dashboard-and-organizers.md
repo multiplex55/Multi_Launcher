@@ -173,3 +173,7 @@ Dashboard Quick Tools accepts only the current rank-zero checked Process Switch 
 ## Favorite Snippets checkpoint
 
 Favorite Snippets retains stock filtering, configured count, order and exact duplicate occurrence. The checked supported actions are named Snippet Run with a current exact alias, literal Clipboard SetText and manual Query Set for stock snippet-query rows, without action arguments. The source and host guard checked activation. Unsupported actions remain displayed and disabled. Wider action parity, native and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
+
+## Gesture Cheat Sheet and Recent cards checkpoint
+
+Gesture Cheat Sheet and Recent use stock ordering, configured count, filtering, token formatting and enabled binding indexing. Checked row activation targets the exact retained gesture or binding editor destination, under current source, layout and host receipts. Ambiguous or stale rows are refused. Cheat Sheet toggle remains pending. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)

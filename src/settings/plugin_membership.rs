@@ -73,6 +73,7 @@ pub enum PluginMembershipTarget {
     Folders,
     VirtualDesktop,
     Processes,
+    Calculator,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -92,6 +93,7 @@ impl PluginMembershipTarget {
             Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
             Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
             Self::Processes => <crate::plugins::processes::ProcessesPlugin as BuiltinIdentity>::ID,
+            Self::Calculator => <crate::plugins_builtin::CalculatorPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -106,6 +108,7 @@ impl PluginMembershipTarget {
         else if id == Self::Folders.id() { Some(Self::Folders) }
         else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
         else if id == Self::Processes.id() { Some(Self::Processes) }
+        else if id == Self::Calculator.id() { Some(Self::Calculator) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -450,6 +453,7 @@ mod tests {
             (PluginMembershipTarget::MouseGestures, "mouse_gestures"),
             (PluginMembershipTarget::VirtualDesktop, "virtual_desktop"),
             (PluginMembershipTarget::Processes, "processes"),
+            (PluginMembershipTarget::Calculator, "calculator"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -515,6 +519,34 @@ mod tests {
         let caps = settings.enabled_capabilities.unwrap();
         assert_eq!(caps.get("processes"), Some(&vec!["search".to_owned()]));
         assert_eq!(caps.get("sysinfo"), Some(&Vec::new()));
+    }
+
+    #[test]
+    fn calculator_membership_preserves_dropcalc_settings_and_distinguishes_uncertain_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["calculator","Calculator","dropcalc","custom"],"plugin_settings":{"calculator":{"save_on_enter":false,"opaque":123456789012345678901}},"enabled_capabilities":{"calculator":["search"],"dropcalc":["search"]}}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(PluginMembershipTarget::from_id("calculator"), Some(PluginMembershipTarget::Calculator));
+        assert!(PluginMembershipTarget::from_id("Calculator").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin: PluginMembershipTarget::Calculator, enabled: false, reviewed_all_to_explicit: false };
+        let token = SettingsBooleanSaveToken::new(18);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &baseline, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let result = save_inner(&path, &baseline, request, None, || true, |_| Err(std::io::Error::other("readback unavailable")));
+        assert!(matches!(result, Err(PluginMembershipError::CommittedUnverified(_))));
+        let disabled = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(disabled.enabled, Some(HashSet::from(["Calculator".into(), "dropcalc".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(enabled.snapshot.enabled, baseline.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        let caps = settings.enabled_capabilities.unwrap();
+        assert_eq!(caps.get("calculator"), Some(&vec!["search".to_owned()]));
+        assert_eq!(caps.get("dropcalc"), Some(&vec!["search".to_owned()]));
     }
 
     #[test]

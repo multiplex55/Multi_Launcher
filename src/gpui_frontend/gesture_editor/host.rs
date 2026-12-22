@@ -339,6 +339,10 @@ impl GestureEditor {
             request.target_popup != target_popout || !request.mount.matches(&self.mount)
                 || !request.origin.current(root, cx, false)
         }) { self.pending_add_open = None; }
+        if self.pending_focus_open.as_ref().is_none_or(|request| {
+            request.target_popup != target_popout || !request.mount.matches(&self.mount)
+                || !request.origin.current(root, cx, false)
+        }) { self.revoke_dashboard_focus(); }
         let Some(source_native) = self.host_native else {
             return false;
         };
@@ -445,6 +449,8 @@ impl GestureEditor {
             && self.rehosting
             && self.pending_add_open.as_ref().is_none_or(|request| !request.target_popup
                 || request.origin.current(root, cx, false))
+            && self.pending_focus_open.as_ref().is_none_or(|request| !request.target_popup
+                || request.origin.current(root, cx, false))
             && !self.operation_active()
             && self.dock_or_popout_candidate(active)
             && !source.popout
@@ -468,6 +474,8 @@ impl GestureEditor {
         let source = &active.source;
         self.rehosting
             && self.pending_add_open.as_ref().is_none_or(|request| !request.target_popup
+                || request.origin.current(root, cx, true))
+            && self.pending_focus_open.as_ref().is_none_or(|request| !request.target_popup
                 || request.origin.current(root, cx, true))
             && !self.operation_active()
             && active.target_popout
@@ -631,11 +639,19 @@ impl GestureEditor {
         let add = self.pending_add_open.take().filter(|request| request.target_popup
             && add_transfer_source_matches(&request.mount, source, request.native, active.source.native, target_popout)
             && !self.dirty(cx) && request.origin.current(root, cx, true));
+        let focus = self.pending_focus_open.take().filter(|request| request.target_popup
+            && add_transfer_source_matches(&request.mount, source, request.native, active.source.native, target_popout)
+            && !self.dirty(cx) && request.origin.current(root, cx, true));
         self.apply_prepared(cx)?;
         if let Some(mut request) = add {
             request.mount = self.mount.clone();
             request.native = native;
             self.pending_add_open = Some(request);
+        }
+        if let Some(mut request) = focus {
+            request.mount = self.mount.clone();
+            request.native = native;
+            self.pending_focus_open = Some(request);
         }
         Ok(())
     }
@@ -682,6 +698,7 @@ impl GestureEditor {
         self.transition = None;
         self.lost_host = None;
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         if !self.host_popout {
             let root = self.root.clone();
             let receipt = restored.clone();
@@ -733,6 +750,7 @@ impl GestureEditor {
         }) {
             self.transition = None;
             self.pending_add_open = None;
+            self.revoke_dashboard_focus();
         }
     }
 
@@ -864,6 +882,7 @@ impl GestureEditor {
     pub(in crate::gpui_frontend) fn shutdown_host(&mut self) {
         self.open = false;
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         self.recording = None;
         self.recording_preview = None;
         self.initial_snapshot_pending = false;
@@ -884,6 +903,7 @@ impl GestureEditor {
         self.revoke_enabled_operation();
         self.cancel_recording(cx);
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         if let Some(child) = self.binding_child.take() {
             child.update(cx, |child, cx| child.discard_host(cx));
         }

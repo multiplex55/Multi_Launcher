@@ -95,3 +95,7 @@ The checked Theme launcher route follows the remembered Settings popup preferenc
 ## Processes Enabled membership checkpoint
 
 P0.14 adds the exact retained Processes provider to the checked membership writer, including implicit-all review and CAS persistence. Pending exclusion and retirement revoke process authority, and re-enabling reuses the shared runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
+
+## Calculator Enabled membership checkpoint
+
+P0.14 Calculator Enabled uses the exact retained provider identity, implicit-all review and checked membership CAS. Admission and settlement fence queued work, history authority and Quick Tools while the one active lane drains. A previously accepted history append completes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)

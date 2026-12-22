@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(super) fn enabled(slot: &Slot) -> bool {
     matches!(&slot.widget, Widget::ClipboardSnippets(config) if config.show_system)
-        || matches!(&slot.widget, Widget::SystemStatus(_) | Widget::GestureHealth)
+        || matches!(&slot.widget, Widget::SystemStatus(_) | Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. })
 }
 
 #[derive(Default)]
@@ -80,7 +80,7 @@ impl Worker {
         let gesture_requests = bridge.gesture_requests.load(Ordering::Acquire);
         let gesture_forced = self.gesture_requests != gesture_requests && dashboard_enabled && rendered;
         self.gesture_requests = gesture_requests;
-        let gestures: HashSet<_> = slots.iter().filter(|slot| matches!(slot.widget, Widget::GestureHealth))
+        let gestures: HashSet<_> = slots.iter().filter(|slot| matches!(slot.widget, Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }))
             .map(|slot| slot.identity.clone()).collect();
         self.gesture_sampled.retain(|id| gestures.contains(id));
         let new_gestures = dashboard_enabled && rendered && !gestures.is_subset(&self.gesture_sampled);

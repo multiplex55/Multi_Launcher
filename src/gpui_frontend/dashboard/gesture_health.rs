@@ -48,7 +48,7 @@ impl Schedule {
     }
 
     pub(super) fn drive(&mut self, slots: &[Slot], generation: u64, visible: bool, now: Instant) -> bool {
-        if !visible || !slots.iter().any(|slot| matches!(slot.widget, Widget::GestureHealth)) {
+        if !visible || !slots.iter().any(|slot| matches!(slot.widget, Widget::GestureHealth | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. })) {
             self.clear();
             return false;
         }

@@ -29,3 +29,7 @@ GPUI Plugin Settings supports checked native Pop Out and Dock with retained filt
 ## Processes Enabled membership checkpoint
 
 Processes Enabled uses the exact retained installed provider identity, implicit-all review and checked membership CAS. Pending exclusion and admission and settlement retirement revoke Process Search and effect authority. Re-enabling retains the shared runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
+
+## Calculator Enabled membership checkpoint
+
+Calculator Enabled uses the exact retained provider and checked membership writer. Initial, queued and terminal Search obey effective membership. Queued/history/Quick Tools authority retires while the one active lane drains, including any previously accepted history append. Calculation Pad and DropCalc remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)

@@ -68,3 +68,7 @@ The validation survey verified `gui::calculation_pad_dialog::tests::studio_usabi
 ## Exit and continuation
 
 The main pad, reference surface, all four companions, specialized settings, and assigned host modes have complete evidence. Numerical/domain outputs and document compatibility remain unchanged. A pending companion prevents full G15 acceptance; split its work into recorded follow-on packets instead of reducing scope. Continue G16 and the larger program, with cross-tool integration and final performance checks retained for G25–G26.
+
+## Calculator membership checkpoint
+
+Calculator Enabled is checked independently of the retained Calculation Pad workspace and DropCalc. Initial, queued and terminal Search obey effective membership. Retirement clears stale queued, history and Quick Tools authority while an already accepted history append drains the existing worker lane. Re-enable uses a fresh membership revision. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)

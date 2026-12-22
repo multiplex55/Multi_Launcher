@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::dashboard::config::{DashboardConfig, OverflowMode};
 use multi_launcher::dashboard::widgets::{
     ClipboardSnippetsConfig, FrequentCommandsConfig, NoteOpenMode, PinnedCommandsConfig, QuickToolsWidget, RecentCommandsConfig, RecentNoteRow, RecentNotesConfig,
-    TempfilesConfig, WeatherSiteConfig, SystemStatusConfig, SnippetsFavoritesConfig, project_recent_notes,
+    TempfilesConfig, WeatherSiteConfig, SystemStatusConfig, SnippetsFavoritesConfig, GestureCheatSheetConfig, GestureRecentConfig, project_recent_notes,
     recent_note_modified_ts,
 };
 use multi_launcher::plugins::note::{self, Note};
@@ -43,6 +43,8 @@ pub(super) use clipboard_snippets::DashboardOrigin as DashboardSnippetOrigin;
 mod clipboard_history;
 mod system_snapshot;
 mod gesture_health;
+mod gesture_cards;
+pub(super) use gesture_cards::FocusTarget as DashboardGestureFocusTarget;
 mod volume;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
@@ -100,6 +102,8 @@ pub(super) enum Widget {
     SnippetsFavorites { config: SnippetsFavoritesConfig, valid: bool },
     SystemStatus(SystemStatusConfig),
     GestureHealth,
+    GestureCheatSheet { config: GestureCheatSheetConfig, valid: bool },
+    GestureRecent { config: GestureRecentConfig, valid: bool },
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
     RecentNotes(RecentNotesConfig),
     NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
@@ -316,7 +320,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -332,6 +336,8 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::Timers(config), Widget::Timers(old)) => *config = old.clone(),
             (Widget::ClipboardRecent { count, valid: false }, Widget::ClipboardRecent { count: old, .. }) => *count = *old,
             (Widget::SnippetsFavorites { config, valid: false }, Widget::SnippetsFavorites { config: old, .. }) => *config = old.clone(),
+            (Widget::GestureCheatSheet { config, valid: false }, Widget::GestureCheatSheet { config: old, .. }) => *config = old.clone(),
+            (Widget::GestureRecent { config, valid: false }, Widget::GestureRecent { config: old, .. }) => *config = old.clone(),
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
                 retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
@@ -369,6 +375,16 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "gesture_health" => Widget::GestureHealth,
+                "gesture_cheat_sheet" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::GestureCheatSheet { config: config.unwrap_or_default(), valid }
+                }
+                "gesture_recent" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::GestureRecent { config: config.unwrap_or_default(), valid }
+                }
                 "volume" => Widget::Volume(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
                 "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
                 "notes_tags" => Widget::NotesTags(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
@@ -1290,6 +1306,7 @@ impl RootWindow {
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::SnippetsFavorites { .. } | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
                     | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_) | Widget::ContextLinks
+                    | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }
             );
             let card_heading = framed_card.then(|| match &slot.identity {
                 SlotIdentity::Id { id, .. } => id.clone(),
@@ -1392,6 +1409,12 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_volume_tile(slot, generation, epoch, revision, window, cx)));
+                }
+                Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_gesture_cards_tile(slot, generation, epoch, revision, system_snapshot.as_deref(), cx)));
                 }
                 Widget::GestureHealth => {
                     live_slots.insert(slot.identity.clone());

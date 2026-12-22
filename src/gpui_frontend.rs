@@ -13188,8 +13188,7 @@ impl RootWindow {
             return false;
         }
         let calculator_enabled = calculator_search::eligible_query(&query)
-            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("calculator"))
-            && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "calculator");
+            && calculator_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref());
         if calculator_enabled {
             let layout = self.search_catalog.resolve_result_layout(&query, self.enabled_plugins.as_ref());
             self.launcher_results.replace(query.clone(), Vec::new(), layout, self.search_catalog.page_jump);
@@ -13202,10 +13201,7 @@ impl RootWindow {
             let insert_at = raw_provider_actions.iter().position(|(name, _)| {
                 names.iter().position(|candidate| candidate == name).is_some_and(|index| index > calculator_index)
             }).unwrap_or(raw_provider_actions.len());
-            self.calculator_search.pending = Some(calculator_search::PendingSearch {
-                query, generation: self.launcher_results.generation,
-                other_rows: raw_provider_actions, insert_at,
-            });
+            self.calculator_search.enqueue(query, self.launcher_results.generation, raw_provider_actions, insert_at);
             self.start_pending_calculator_search(cx);
             return false;
         }
@@ -15925,6 +15921,8 @@ impl RootWindow {
                 return;
             }
             if name == "calculator" {
+                let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                if !calculator_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) { return; }
                 if let Some(history) = self.calculator_search.history_result(
                     self.launcher_results.generation, &query, &result.action,
                 ) {

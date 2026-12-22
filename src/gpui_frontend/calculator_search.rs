@@ -6,10 +6,21 @@ use multi_launcher::commands::{ActivationSource, CalculatorCommand, Command, par
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::calc_history::{CALC_HISTORY_FILE, MAX_ENTRIES, append_entry};
 use multi_launcher::plugins_builtin::CalculatorPlugin;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const SEARCH_PENDING_STATUS: &str = "Wait for the Calculator search to finish.";
 
+pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    plugins.is_none_or(|enabled| enabled.contains("calculator"))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, "calculator")
+}
+
 impl RootWindow {
+    pub(super) fn retire_calculator_membership(&mut self) {
+        self.calculator_search.retire_membership();
+        self.retire_dashboard_pending_quick_tool();
+    }
+
     pub(super) fn start_pending_calculator_search(&mut self, cx: &mut Context<Self>) {
         if self.calculator_search.active {
             return;
@@ -17,31 +28,28 @@ impl RootWindow {
         let Some(pending) = self.calculator_search.pending.take() else {
             return;
         };
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if !self.calculator_search.pending_current(&pending) || !publication_is_current(pending.generation,
+            self.launcher_results.generation, &pending.query, &self.launcher_results.query, self.query.read(cx).value().as_str(),
+            enabled(effective.as_deref(), self.enabled_capabilities.as_ref()), self.restart_admission.is_fenced()) { return; }
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
-        self.calculator_search.active = true;
-        self.calculator_search.active_request = Some((pending.generation, pending.query.clone()));
+        let Some(issued) = self.calculator_search.begin(&pending) else { return; };
         let query = pending.query.clone();
         let settings = self.search_catalog.calculator_settings.clone();
-        let enabled = self.enabled_plugins.clone();
+        let worker_enabled = effective.map(|membership| membership.into_owned());
         let caps = self.enabled_capabilities.clone();
         let task = cx.background_executor().spawn(async move {
-            let output = run_search(&query, settings, enabled, caps);
+            let output = run_search(&query, settings, worker_enabled, caps);
             (output, permit)
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let (output, permit) = task.await;
             let accepted = owner.update(cx, |root, cx| {
-                let gate_enabled = root
-                    .enabled_plugins
-                    .as_ref()
-                    .is_none_or(|enabled| enabled.contains("calculator"))
-                    && multi_launcher::settings::provider_search_capability_enabled(
-                        root.enabled_capabilities.as_ref(),
-                        "calculator",
-                    );
+                let effective = super::plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+                let gate_enabled = enabled(effective.as_deref(), root.enabled_capabilities.as_ref());
                 let current = publication_is_current(
                     pending.generation,
                     root.launcher_results.generation,
@@ -50,7 +58,7 @@ impl RootWindow {
                     root.query.read(cx).value().as_str(),
                     gate_enabled,
                     root.restart_admission.is_fenced(),
-                );
+                ) && root.calculator_search.active_current(&issued);
                 let live = configured_calculator(root.search_catalog.calculator_settings.as_ref());
                 let Some(output) = output.admit(current, live.save_on_enter()) else {
                     root.quick_tool_calculator_publication(&pending.query, pending.generation, false);
@@ -81,14 +89,15 @@ impl RootWindow {
                     let host = cx.update(|app| root.read(app).root_window);
                     if let Some(host) = host {
                         let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
-                            root.deliver_dashboard_calculator_quick_tool(generation, window, cx);
+                            if root.calculator_search.active_current(&issued) {
+                                root.deliver_dashboard_calculator_quick_tool(generation, window, cx);
+                            }
                         });
                     }
                 }
             }
             let _ = owner.update(cx, |root, cx| {
-                root.calculator_search.active = false;
-                root.calculator_search.active_request = None;
+                if !root.calculator_search.finish(&issued) { return; }
                 if root.restart_status.as_deref() == Some(SEARCH_PENDING_STATUS) {
                     root.restart_status = None;
                 }
@@ -104,15 +113,56 @@ impl RootWindow {
 #[derive(Default)]
 pub(super) struct SearchOwner {
     pub active: bool,
-    active_request: Option<(u64, String)>,
+    active_request: Option<SearchRequest>,
     pub pending: Option<PendingSearch>,
     history: Option<HistoryReceipt>,
+    membership_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchRequest {
+    generation: u64,
+    query: String,
+    membership_revision: u64,
 }
 
 impl SearchOwner {
     pub(super) fn owns_request(&self, query: &str, generation: u64) -> bool {
-        self.active_request.as_ref().is_some_and(|(issued, text)| *issued == generation && text == query)
-            || self.pending.as_ref().is_some_and(|pending| pending.generation == generation && pending.query == query)
+        self.active_request.as_ref().is_some_and(|issued| self.active_current(issued) && issued.generation == generation && issued.query == query)
+            || self.pending.as_ref().is_some_and(|pending| self.pending_current(pending) && pending.generation == generation && pending.query == query)
+    }
+
+    pub(super) fn enqueue(&mut self, query: String, generation: u64, other_rows: Vec<(String, Action)>, insert_at: usize) {
+        self.pending = Some(PendingSearch { query, generation, other_rows, insert_at, membership_revision: self.membership_revision });
+    }
+
+    pub(super) fn retire_membership(&mut self) {
+        self.membership_revision = self.membership_revision.wrapping_add(1);
+        self.pending = None;
+        self.retire_history();
+        // An admitted evaluation or accepted history append owns the active
+        // lane until its completion; no replacement worker can overtake it.
+    }
+
+    fn pending_current(&self, pending: &PendingSearch) -> bool { pending.membership_revision == self.membership_revision }
+
+    fn begin(&mut self, pending: &PendingSearch) -> Option<SearchRequest> {
+        if self.active || !self.pending_current(pending) { return None; }
+        let issued = SearchRequest { generation: pending.generation, query: pending.query.clone(), membership_revision: pending.membership_revision };
+        self.active = true;
+        self.active_request = Some(issued.clone());
+        Some(issued)
+    }
+
+    fn active_current(&self, issued: &SearchRequest) -> bool {
+        self.active && issued.membership_revision == self.membership_revision && self.active_request.as_ref() == Some(issued)
+    }
+
+    fn finish(&mut self, issued: &SearchRequest) -> bool {
+        if self.active_request.as_ref() != Some(issued) { return false; }
+        self.active = false;
+        self.active_request = None;
+        true
     }
 }
 
@@ -120,15 +170,66 @@ impl SearchOwner {
 #[test]
 fn quick_tool_calculator_request_ownership_is_exact_for_pending_and_active_lanes() {
     let mut owner = SearchOwner::default();
-    owner.pending = Some(PendingSearch { query: "= 2+2".into(), generation: 9, other_rows: Vec::new(), insert_at: 0 });
+    owner.enqueue("= 2+2".into(), 9, Vec::new(), 0);
     assert!(owner.owns_request("= 2+2", 9));
     assert!(!owner.owns_request("= 2+2", 8));
     assert!(!owner.owns_request("= 3+1", 9));
-    owner.pending = None;
-    owner.active_request = Some((9, "= 2+2".into()));
+    let pending = owner.pending.take().unwrap();
+    let issued = owner.begin(&pending).unwrap();
     assert!(owner.owns_request("= 2+2", 9));
-    owner.active_request = None;
+    assert!(owner.finish(&issued));
     assert!(!owner.owns_request("= 2+2", 9));
+}
+
+#[cfg(test)]
+#[test]
+fn calculator_membership_retires_active_and_queued_authority_but_drains_accepted_append() {
+    use multi_launcher::settings::PluginMembershipTarget;
+    let canonical = HashSet::from(["calculator".to_owned(), "dropcalc".to_owned(), "custom".to_owned()]);
+    let pending_membership = super::plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::Calculator)).unwrap();
+    assert!(!enabled(Some(pending_membership.as_ref()), None));
+    assert!(pending_membership.contains("dropcalc") && pending_membership.contains("custom"));
+    let disabled = pending_membership.into_owned();
+    let mut owner = SearchOwner::default();
+    owner.enqueue("= 2+2".into(), 9, Vec::new(), 0);
+    let active = owner.pending.take().unwrap();
+    let issued = owner.begin(&active).unwrap();
+    let entry = HistoryEntry { expr: "2+2".into(), result: "4".into() };
+    let accepted = SearchOutput { rows: Vec::new(), history: None, save_on_enter: false, append: Some(entry.clone()) }
+        .admit(owner.active_current(&issued), false).unwrap();
+    owner.history = Some(HistoryReceipt { generation: 10, entries: vec![entry.clone()] });
+    owner.enqueue("= list".into(), 11, Vec::new(), 0);
+    assert!(owner.owns_request("= list", 11));
+    owner.retire_membership(); // Admission invalidates unclaimed output and next queued work.
+    assert!(owner.active && owner.pending.is_none() && owner.history.is_none());
+    assert!(!owner.active_current(&issued));
+    assert!(!owner.owns_request("= 2+2", 9));
+    assert!(!owner.owns_request("= list", 11));
+    assert!(SearchOutput { rows: Vec::new(), history: None, save_on_enter: false, append: Some(entry.clone()) }
+        .admit(owner.active_current(&issued), false).is_none());
+    assert!(!enabled(Some(&disabled), None));
+    owner.retire_membership(); // Settled disable leaves the admitted lane running.
+    assert!(owner.active);
+    let mut written = Vec::new();
+    written.extend(accepted.append); // Only previously accepted output may append while fenced.
+    assert_eq!(written, [entry]);
+    owner.retire_membership(); // Re-enable admission and settlement permit a new request, never the old one.
+    owner.retire_membership();
+    assert!(enabled(Some(&canonical), None));
+    owner.enqueue("= 2+2".into(), 12, Vec::new(), 0);
+    let fresh = owner.pending.take().unwrap();
+    assert!(owner.begin(&fresh).is_none()); // Cannot overtake the accepted append's lane.
+    assert!(owner.finish(&issued));
+    assert!(!owner.finish(&issued));
+    assert!(owner.begin(&active).is_none());
+    let current = owner.begin(&fresh).unwrap();
+    assert!(owner.active_current(&current));
+    assert!(!owner.active_current(&issued));
+    assert!(owner.owns_request("= 2+2", 12));
+    owner.retire_membership(); // Known cancellation also requires a newly issued result.
+    assert!(owner.active && !owner.active_current(&current));
+    assert!(owner.finish(&current));
+    assert!(!owner.active);
 }
 
 pub(super) struct PendingSearch {
@@ -136,6 +237,7 @@ pub(super) struct PendingSearch {
     pub generation: u64,
     pub other_rows: Vec<(String, Action)>,
     pub insert_at: usize,
+    membership_revision: u64,
 }
 
 pub(super) fn publication_is_current(
@@ -751,8 +853,7 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.action, "calc:history:1");
-        let owner = SearchOwner { active: false, active_request: None, pending: None,
-            history: Some(HistoryReceipt { generation: 9, entries }) };
+        let owner = SearchOwner { history: Some(HistoryReceipt { generation: 9, entries }), ..Default::default() };
         let result = owner.history_result(9, "id:calc:history:1 = list", &rows[0].1).unwrap();
         assert_eq!(result.index, 1);
         assert_eq!(result.entry.expr, "second");

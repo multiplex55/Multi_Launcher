@@ -142,6 +142,15 @@ fn dashboard_add_epoch_current(expected: u64, actual: u64, popup: bool) -> bool 
     actual == expected || (popup && actual == expected.wrapping_add(1))
 }
 
+fn dashboard_focus_editor_ready(open: bool, available: bool) -> bool {
+    !open || available
+}
+
+fn claim_dashboard_focus(authority: Option<&Arc<AtomicBool>>, request: &Arc<AtomicBool>) -> bool {
+    authority.is_some_and(|current| Arc::ptr_eq(current, request))
+        && request.swap(false, Ordering::AcqRel)
+}
+
 fn add_transfer_source_matches(
     issued: &utility_mount::MountReceipt, source: &utility_mount::MountReceipt,
     issued_native: NativeWindow, source_native: NativeWindow, target_popup: bool,
@@ -174,6 +183,16 @@ struct AddOpenRequest {
     origin: DashboardAddOrigin,
     target_popup: bool,
     claimed: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct FocusOpenRequest {
+    mount: utility_mount::MountReceipt,
+    native: NativeWindow,
+    origin: DashboardAddOrigin,
+    target: dashboard::DashboardGestureFocusTarget,
+    target_popup: bool,
+    claim: Arc<AtomicBool>,
 }
 
 impl GestureOperationReceipt {
@@ -272,6 +291,8 @@ pub(super) struct GestureEditor {
     selected_execute: Option<usize>,
     pending_bind_open: bool,
     pending_add_open: Option<AddOpenRequest>,
+    pending_focus_open: Option<FocusOpenRequest>,
+    focus_authority: Option<Arc<AtomicBool>>,
     binding_child: Option<Entity<bind_action::BindAction>>,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
@@ -436,7 +457,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Execute binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Local path or HTTP(S) URL")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, pending_add_open: None, pending_focus_open: None, focus_authority: None, binding_child: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -464,6 +485,7 @@ impl GestureEditor {
 
     fn attach_fresh_mount(&mut self) {
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         self.mount = self.mount_owner.attach();
         self.effect_authority = Arc::new(AtomicBool::new(true));
         self.collapsed = false;
@@ -549,6 +571,7 @@ impl GestureEditor {
         let focus_return = self.return_focus.take();
         self.open = false;
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         self.recording_preview = None;
         self.mount_owner.retire();
         self.status = None;
@@ -617,6 +640,7 @@ impl GestureEditor {
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.revoke_dashboard_focus();
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned() else { return; };
         self.revoke_token_copy();
         self.recording_preview = None;
@@ -891,11 +915,13 @@ impl GestureEditor {
 
     pub(super) fn request_bind_open(&mut self, bind: bool, cx: &mut Context<Self>) {
         self.pending_add_open = None;
+        self.revoke_dashboard_focus();
         self.pending_bind_open = bind && self.binding_child.is_none();
         cx.notify();
     }
 
     pub(super) fn request_add_open(&mut self, window: &Window, origin: DashboardAddOrigin, target_popup: bool, cx: &mut Context<Self>) {
+        self.revoke_dashboard_focus();
         self.pending_add_open = (|| {
             let native = checked_native_window(window).ok().flatten()?;
             Some(AddOpenRequest { mount: self.mount.clone(), native, origin, target_popup,
@@ -908,6 +934,64 @@ impl GestureEditor {
         self.open && !self.rehosting && !self.busy && !self.dirty(cx)
             && self.pending_add_open.is_none() && self.binding_child.is_none() && self.recording.is_none()
             && !self.recovery_pending() && self.pending_projection.is_none() && !self.pending_bind_open
+    }
+
+    pub(super) fn dashboard_focus_target_available(&self, cx: &App) -> bool {
+        self.dashboard_add_target_available(cx) && self.pending_focus_open.is_none()
+    }
+
+    pub(super) fn request_dashboard_focus(&mut self, window: &Window, origin: DashboardAddOrigin,
+        target: dashboard::DashboardGestureFocusTarget, target_popup: bool, cx: &mut Context<Self>) {
+        self.revoke_dashboard_focus();
+        self.pending_focus_open = (|| {
+            let native = checked_native_window(window).ok().flatten()?;
+            let claim = Arc::new(AtomicBool::new(true));
+            self.focus_authority = Some(claim.clone());
+            Some(FocusOpenRequest { mount: self.mount.clone(), native, origin, target, target_popup, claim })
+        })();
+        cx.notify();
+    }
+
+    fn revoke_dashboard_focus(&mut self) {
+        self.pending_focus_open = None;
+        if let Some(claim) = self.focus_authority.take() { claim.store(false, Ordering::Release); }
+    }
+
+    pub(super) fn request_native_dashboard_focus(&mut self, origin: DashboardAddOrigin,
+        target: dashboard::DashboardGestureFocusTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.host_popout || !self.dashboard_focus_target_available(cx) || !self.current(window, cx)
+            || !self.token_ui_unblocked(window, cx)
+            || !self.root.upgrade().is_some_and(|root| origin.current(root.read(cx), cx, true)) { return; }
+        self.request_dashboard_focus(window, origin, target, true, cx);
+    }
+
+    fn deliver_dashboard_focus(&mut self, request: FocusOpenRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if !request.mount.is_current() || !request.mount.matches(&self.mount)
+            || !self.owns_floating_focus(window, cx)
+            || request.target_popup != self.host_popout
+            || checked_native_window(window).ok().flatten() != Some(request.native)
+            || !self.current(window, cx) || !self.token_ui_unblocked(window, cx)
+            || self.busy || self.dirty(cx) || self.binding_child.is_some() || self.recording.is_some()
+            || self.pending_projection.is_some() || self.recovery_pending() || self.pending_bind_open
+            || !self.root.upgrade().is_some_and(|root| request.origin.current(root.read(cx), cx, self.host_popout))
+        { return; }
+        let Some(snapshot) = self.snapshot.as_ref().filter(|s| self.owner.editor_snapshot_is_current(s)) else { return; };
+        let Some(index) = request.target.resolve(&snapshot.database) else { return; };
+        if !claim_dashboard_focus(self.focus_authority.as_ref(), &request.claim) { return; }
+        self.focus_authority = None;
+        let binding = request.target.binding;
+        self.select(index, window, cx);
+        if let Some(binding) = binding {
+            let row = &request.target.gesture;
+            // Stock focuses the gesture for every binding kind. The two editable
+            // sections can additionally select their exact binding.
+            if editable_query(&row.bindings[binding]) { self.selected_query = Some(binding); }
+            if editable_executable(&row.bindings[binding]) { self.selected_execute = Some(binding); }
+            self.pending_projection = Some(RowProjection::Selection);
+            self.project_pending_row(window, cx);
+        }
+        self.focus_host(window, cx);
+        cx.notify();
     }
 
     pub(super) fn request_native_dashboard_add(&mut self, origin: DashboardAddOrigin, window: &mut Window, cx: &mut Context<Self>) {
@@ -1297,6 +1381,17 @@ impl Render for GestureEditor {
         }
         panel = panel.child(self.recorder_pointer_capture(cx));
         self.observe_focus(window, cx);
+        if !self.busy && self.snapshot.is_some() && window.is_window_active()
+            && self.pending_focus_open.as_ref().is_some_and(|request| request.target_popup == self.host_popout)
+            && let Some(request) = self.pending_focus_open.take() {
+            let weak = cx.weak_entity();
+            let mount = self.mount.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) { view.deliver_dashboard_focus(request, window, cx); }
+                });
+            });
+        }
         if !self.busy && window.is_window_active()
             && self.pending_add_open.as_ref().is_some_and(|request| request.target_popup == self.host_popout)
             && let Some(request) = self.pending_add_open.take() {
@@ -2432,6 +2527,34 @@ impl RootWindow {
         true
     }
 
+    pub(super) fn dashboard_gesture_focus_available(&self, cx: &App) -> bool {
+        self.dashboard_gesture_add_available(cx)
+            && self.gesture_editor.as_ref().is_none_or(|view| {
+                let view = view.read(cx);
+                dashboard_focus_editor_ready(view.open, view.dashboard_focus_target_available(cx))
+            })
+    }
+
+    pub(super) fn open_dashboard_gesture_focus(&mut self, origin: DashboardAddOrigin,
+        target: dashboard::DashboardGestureFocusTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dashboard_gesture_focus_available(cx) || !origin.current(self, cx, false) { return; }
+        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open && view.read(cx).host_popout) {
+            self.raise_gesture_popup_with_focus(origin, target, window, cx);
+            return;
+        }
+        let cold = self.gesture_editor.as_ref().is_none_or(|view| !view.read(cx).open);
+        let target_popup = cold && UtilityToolKey::parse(host::KEY).ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        self.open_gesture_editor(false, window, cx);
+        if let Some(view) = self.gesture_editor.clone() {
+            view.update(cx, |view, cx| {
+                if view.open && !view.rehosting && !view.host_popout {
+                    view.request_dashboard_focus(window, origin, target, target_popup, cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn open_dashboard_gesture_add(&mut self, origin: DashboardAddOrigin, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dashboard_gesture_add_available(cx) || !origin.current(self, cx, false) {
             return;
@@ -2526,6 +2649,9 @@ impl RootWindow {
                         } else {
                             if view.pending_add_open.as_ref().is_some_and(|request| request.target_popup) {
                                 view.pending_add_open = None;
+                            }
+                            if view.pending_focus_open.as_ref().is_some_and(|request| request.target_popup) {
+                                view.revoke_dashboard_focus();
                             }
                             view.start_initial_snapshot(receipt, window, cx);
                         }
@@ -2648,6 +2774,25 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_focus_claim_rejects_replacement_revocation_and_reuse() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let old = Arc::new(AtomicBool::new(true));
+        let current = Arc::new(AtomicBool::new(true));
+        assert!(!super::claim_dashboard_focus(Some(&current), &old));
+        current.store(false, Ordering::Release);
+        assert!(!super::claim_dashboard_focus(Some(&current), &current));
+        let fresh = Arc::new(AtomicBool::new(true));
+        assert!(super::claim_dashboard_focus(Some(&fresh), &fresh));
+        assert!(!super::claim_dashboard_focus(Some(&fresh), &fresh));
+    }
+    #[test]
+    fn dashboard_focus_can_reopen_a_clean_retained_editor() {
+        // The common Add gate separately rejects dirty, busy and child-owned editors.
+        assert!(super::dashboard_focus_editor_ready(false, false));
+        assert!(!super::dashboard_focus_editor_ready(true, false));
+        assert!(super::dashboard_focus_editor_ready(true, true));
+    }
     #[::core::prelude::v1::test]
     fn token_interchange_uses_exact_stored_row_and_preserves_invalid_input_for_validation() {
         use multi_launcher::mouse_gestures::{db::GestureEntry, engine::DirMode};
