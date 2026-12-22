@@ -27,6 +27,17 @@ mod runtime;
 use runtime::Delivery;
 pub(super) use runtime::Lifetime;
 
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct DashboardReceipt {
+    pub(in crate::gpui_frontend) generation: u64,
+    pub(in crate::gpui_frontend) targets: Vec<(super::dashboard::SlotIdentity, Arc<std::sync::atomic::AtomicBool>)>,
+}
+impl DashboardReceipt {
+    fn current(&self) -> bool {
+        self.targets.iter().any(|(_, lease)| lease.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Brightness;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 382.,
@@ -1105,6 +1116,17 @@ pub(super) struct Host {
     subscription: Option<Subscription>,
     pub(super) view: Option<Entity<BrightnessPanel>>,
     notice: Option<String>,
+    dashboard_active: bool,
+    queued_pane: Option<QueuedPaneRefresh>,
+    inventory_cache: Option<(std::time::Instant, MonitorInventory)>,
+}
+
+struct QueuedPaneRefresh {
+    receipt: BrightnessActionReceipt,
+    focus: FocusHandle,
+    current: Arc<std::sync::atomic::AtomicBool>,
+    _guard: Subscription,
+    permit: EffectPermit,
 }
 
 impl Host {
@@ -1116,6 +1138,9 @@ impl Host {
             subscription: None,
             view: None,
             notice: None,
+            dashboard_active: false,
+            queued_pane: None,
+            inventory_cache: None,
         }
     }
     pub(super) fn active(&self) -> bool {
@@ -1125,7 +1150,33 @@ impl Host {
         self.owner.retire();
         self.subscription = None;
         self.view = None;
+        self.dashboard_active = false;
+        self.queued_pane = None;
+        self.inventory_cache = None;
         self.lifetime.request_shutdown();
+    }
+    fn retire_pane(&mut self) {
+        self.owner.retire();
+        self.lifetime.cancel_pane();
+        self.subscription = None;
+        self.view = None;
+        self.queued_pane = None;
+        if !self.dashboard_active { self.lifetime.request_shutdown(); }
+    }
+    pub(in crate::gpui_frontend) fn set_dashboard_active(&mut self, active: bool) {
+        if self.dashboard_active && !active { self.lifetime.cancel_dashboard(); }
+        self.dashboard_active = active;
+        if !active && self.view.is_none() { self.lifetime.request_shutdown(); }
+    }
+    pub(in crate::gpui_frontend) fn dashboard_start(&self) { self.lifetime.start(); }
+    pub(in crate::gpui_frontend) fn dashboard_refresh(&mut self, request: DashboardReceipt, permit: EffectPermit) -> Result<(), String> {
+        self.inventory_cache = None;
+        self.lifetime.submit_dashboard(request, permit)
+    }
+    pub(in crate::gpui_frontend) fn dashboard_idle(&self) -> bool { self.queued_pane.is_none() && self.lifetime.idle() }
+    pub(in crate::gpui_frontend) fn recent_inventory(&self) -> Option<MonitorInventory> {
+        self.inventory_cache.as_ref().filter(|(at, _)| self.dashboard_idle() && at.elapsed() < Duration::from_secs(1))
+            .map(|(_, inventory)| inventory.clone())
     }
 }
 
@@ -1137,6 +1188,12 @@ impl Drop for Host {
 }
 
 impl PendingRequest {
+    fn queueable_refresh(&self) -> Option<BrightnessActionReceipt> {
+        match self {
+            Self::Refresh(receipt) if receipt.mount.is_current() => Some(receipt.clone()),
+            _ => None,
+        }
+    }
     fn is_current(&self) -> bool {
         self.receipt().mount.is_current()
             && match self {
@@ -1193,7 +1250,7 @@ impl PendingRequest {
 }
 
 impl RootWindow {
-    fn ensure_brightness_driver(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::gpui_frontend) fn ensure_brightness_driver(&mut self, cx: &mut Context<Self>) {
         if self.brightness.driver.is_some() {
             return;
         }
@@ -1218,6 +1275,8 @@ impl RootWindow {
                         let Some(root) = root.upgrade() else { break };
                         let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
                             root.accept_brightness(result, window, cx);
+                            root.resume_queued_brightness(window, cx);
+                            root.dashboard_tick(cx);
                         });
                     }
                 }
@@ -1237,7 +1296,7 @@ impl RootWindow {
         {
             return;
         }
-        let ready = self.brightness.lifetime.start();
+        let ready = self.brightness.lifetime.start() || self.brightness.lifetime.ready();
         let notice = self.brightness.notice.take();
         view.update(cx, |panel, cx| {
             panel.waiting = !ready;
@@ -1321,7 +1380,32 @@ impl RootWindow {
             && let Some(request) = request
             && let Some(permit) = self.restart_admission.admit()
         {
-            self.brightness.lifetime.submit(request, permit)
+            self.brightness.inventory_cache = None;
+            if self.brightness.lifetime.idle() {
+                self.brightness.lifetime.submit(request, permit)
+            } else if self.brightness.lifetime.ready() && self.brightness.queued_pane.is_none()
+                && let Some(refresh_receipt) = request.queueable_refresh()
+                && let Some(focus) = window.focused(cx)
+                && window.is_window_active() && panel.owns_focus(window, cx)
+                && self.floating_workspace.focused_window() == Some(KEY)
+                && self.floating_workspace_host_is_current()
+                && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                && self.external_owner_is_current(Some(&focus), window, cx)
+            {
+                let current = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let blur = current.clone();
+                let inactive = current.clone();
+                let guard = Subscription::join(
+                    cx.on_blur(&focus, window, move |_, _, _| blur.store(false, std::sync::atomic::Ordering::Release)),
+                    cx.observe_window_activation(window, move |_, window, _| {
+                        if !window.is_window_active() { inactive.store(false, std::sync::atomic::Ordering::Release); }
+                    }),
+                );
+                self.brightness.queued_pane = Some(QueuedPaneRefresh {
+                    receipt: refresh_receipt, focus, current, _guard: guard, permit,
+                });
+                Ok(())
+            } else { Err("The monitor service is busy. Refresh and try again.".into()) }
         } else {
             Err(
                 "The monitor request is no longer available. Refresh monitors and try again."
@@ -1333,6 +1417,36 @@ impl RootWindow {
         }
     }
 
+    fn resume_queued_brightness(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.brightness.lifetime.idle() { return; }
+        if let Some(QueuedPaneRefresh { receipt, focus, current: lease, _guard, permit }) = self.brightness.queued_pane.take() {
+            let Some(view) = self.brightness.view.clone() else { return; };
+            let panel = view.read(cx);
+            let current = lease.load(std::sync::atomic::Ordering::Acquire) && panel.accepts(&receipt)
+                && matches!(panel.pending.as_ref(), Some(PendingRequest::Refresh(saved)) if saved.matches(&receipt))
+                && receipt.host == window.window_handle().window_id()
+                && self.root_window.is_some_and(|host| host.window_id() == receipt.host)
+                && panel.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+                && self.floating_workspace.focused_window() == Some(KEY)
+                && self.floating_workspace_host_is_current()
+                && window.is_window_active() && focus.is_focused(window) && panel.owns_focus(window, cx)
+                && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                && self.external_owner_is_current(Some(&focus), window, cx)
+                && !self.restart_admission.is_fenced()
+                && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("brightness"))
+                && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "brightness")
+                && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "brightness");
+            if !current {
+                view.update(cx, |panel, cx| { panel.reject(&receipt, "The queued refresh is no longer current. Refresh monitors again.", cx); });
+                return;
+            }
+            self.brightness.inventory_cache = None;
+            if let Err(error) = self.brightness.lifetime.submit(PendingRequest::Refresh(receipt.clone()), permit) {
+                view.update(cx, |panel, cx| { panel.reject(&receipt, error, cx); });
+            }
+        }
+    }
+
     fn accept_brightness(
         &mut self,
         delivery: Delivery,
@@ -1340,7 +1454,32 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         use multi_launcher::brightness_service::BrightnessCompletion;
+        match &delivery {
+            Delivery::Completed(_, BrightnessCompletion::Refreshed(Ok(inventory)), _)
+            | Delivery::DashboardCompleted(_, BrightnessCompletion::Refreshed(Ok(inventory)), _) => {
+                self.brightness.inventory_cache = Some((std::time::Instant::now(), inventory.clone()));
+            }
+            Delivery::Completed(PendingRequest::Set { .. }, _, _) | Delivery::Retired(_) => {
+                self.brightness.inventory_cache = None;
+            }
+            _ => {}
+        }
         match delivery {
+            Delivery::DashboardCompleted(receipt, result, _permit) => {
+                // Refresh advances the service generation. Rebind an idle pane
+                // to the same inventory so its old targets cannot be reused.
+                if let multi_launcher::brightness_service::BrightnessCompletion::Refreshed(Ok(inventory)) = &result
+                    && let Some(view) = &self.brightness.view
+                    && !view.read(cx).is_busy()
+                {
+                    view.update(cx, |panel, cx| {
+                        panel.accept_inventory(inventory.clone());
+                        panel.advance_revision();
+                        cx.notify();
+                    });
+                }
+                self.accept_dashboard_brightness(receipt, result, cx);
+            }
             Delivery::Retired(notice) => {
                 if let Some(notice) = notice {
                     tracing::warn!(%notice,"Brightness session cleanup");
@@ -1480,7 +1619,7 @@ impl RootWindow {
         {
             return false;
         }
-        self.brightness.retire();
+        self.brightness.retire_pane();
         self.floating_workspace.unmount(KEY);
         self.focus_focused_floating_window(window, cx);
         cx.notify();
@@ -1677,7 +1816,7 @@ fn unavailable_message(reason: &MonitorUnavailable) -> String {
     }
 }
 
-fn failure_message(failure: &BrightnessFailure) -> String {
+pub(in crate::gpui_frontend) fn failure_message(failure: &BrightnessFailure) -> String {
     match failure.kind {
         BrightnessFailureKind::Unsupported => {
             "The monitor does not support brightness control.".into()

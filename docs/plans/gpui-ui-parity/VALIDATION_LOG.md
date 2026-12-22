@@ -6527,3 +6527,15 @@ Run `3794f30d-3ece-466c-b693-961ac19e1333` built in 22m20s and passed 658/658, w
 Recycle Enabled uses exact installed identity and checked membership persistence. Admission and settlement retire direct Search review and worker authority. Dashboard Clean retains its independent canonical action, exact origin, confirmation and one-shot guard. Shared read-only statistics remain retained.
 
 System Controls adds checked power plan selection with exact GUID, active-plan validation and readback, including legacy alias handling. Typed stock refresh controls retain their configuration. The brightness effect remains pending. No native effect was exercised. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.
+
+## System membership and shared Dashboard Brightness
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(system_search) | test(external_launch) | test(brightness) | test(dashboard) | test(system_controls) | test(gpui_frontend::volume::)'`
+
+Initial compilation exited 101 with E0624 at brightness.rs:1279 because dashboard_tick was private. The method visibility was narrowed to pub(super). No tests ran in this attempt. Log `gpui-system-membership-shared-brightness-verification.log`.
+
+Final run `455839cc-76d7-4bb3-862a-7db9cef3e9e2` built in 14m30s and passed 685/685, with 11523 skipped. Tests took 42.213s, exit 0. Log `gpui-system-membership-shared-brightness-reverification.log`.
+
+System Enabled uses the exact installed identity and checked membership writer. Direct Search publication, activation and receipt checks respect effective membership. Admission and settlement revoke pending SystemSearch authority. Other system action owners remain independent.
+
+Dashboard Brightness uses the shared inventory and pane queue with cancellation for read-only display. All-target Brightness Set remains pending. No native system effects were exercised. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.

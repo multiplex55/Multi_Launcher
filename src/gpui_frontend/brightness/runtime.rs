@@ -8,6 +8,8 @@ use multi_launcher::brightness_service::{
 trait Service {
     type Ticket;
     fn submit(&self, request: &PendingRequest) -> Result<Self::Ticket, BrightnessFailure>;
+    fn refresh(&self) -> Result<Self::Ticket, BrightnessFailure>;
+    fn cancel(ticket: &Self::Ticket);
     fn receive(ticket: &Self::Ticket) -> Option<BrightnessCompletion>;
     fn request_shutdown(&self);
     fn try_join(&mut self) -> Result<Option<BrightnessShutdownReport>, BrightnessFailure>;
@@ -16,6 +18,8 @@ trait Service {
 
 impl Service for BrightnessService {
     type Ticket = BrightnessRequestTicket;
+    fn refresh(&self) -> Result<Self::Ticket, BrightnessFailure> { BrightnessService::refresh(self) }
+    fn cancel(ticket: &Self::Ticket) { ticket.cancel(); }
     fn submit(&self, request: &PendingRequest) -> Result<Self::Ticket, BrightnessFailure> {
         match request {
             PendingRequest::Refresh(_) => self.refresh(),
@@ -39,15 +43,21 @@ impl Service for BrightnessService {
 }
 
 struct Pending<T> {
-    request: PendingRequest,
+    request: OwnedRequest,
     ticket: T,
     _permit: EffectPermit,
+}
+
+enum OwnedRequest {
+    Pane(PendingRequest),
+    Dashboard(DashboardReceipt),
 }
 
 pub(super) enum Delivery {
     Waiting,
     JoinAgain,
     Completed(PendingRequest, BrightnessCompletion, EffectPermit),
+    DashboardCompleted(DashboardReceipt, BrightnessCompletion, EffectPermit),
     Retired(Option<String>),
 }
 
@@ -75,11 +85,27 @@ impl<S: Service> Run<S> {
             .submit(&request)
             .map_err(|failure| failure_message(&failure))?;
         self.pending = Some(Pending {
-            request,
+            request: OwnedRequest::Pane(request),
             ticket,
             _permit: permit,
         });
         Ok(())
+    }
+
+    fn submit_dashboard(&mut self, request: DashboardReceipt, permit: EffectPermit) -> Result<(), String> {
+        if self.retiring || self.pending.is_some() || !request.current() {
+            return Err("The dashboard monitor request is no longer current.".into());
+        }
+        let ticket = self.service.refresh().map_err(|failure| failure_message(&failure))?;
+        self.pending = Some(Pending { request: OwnedRequest::Dashboard(request), ticket, _permit: permit });
+        Ok(())
+    }
+
+    fn cancel(&self, dashboard: bool) {
+        if let Some(pending) = &self.pending
+            && matches!(&pending.request, OwnedRequest::Dashboard(_)) == dashboard {
+            S::cancel(&pending.ticket);
+        }
     }
 
     fn close(&mut self) {
@@ -103,7 +129,10 @@ impl<S: Service> Run<S> {
         let Some(pending) = self.pending.take() else {
             return Delivery::Waiting;
         };
-        Delivery::Completed(pending.request, completion, pending._permit)
+        match pending.request {
+            OwnedRequest::Pane(request) => Delivery::Completed(request, completion, pending._permit),
+            OwnedRequest::Dashboard(request) => Delivery::DashboardCompleted(request, completion, pending._permit),
+        }
     }
 
     // Cancel revokes the mount, not the fact that a native Set may already
@@ -132,7 +161,7 @@ impl<S: Service> Run<S> {
                 {
                     messages.push(failure_message(&error))
                 }
-                None if matches!(pending.request, PendingRequest::Set { .. }) => messages.push(
+                None if matches!(pending.request, OwnedRequest::Pane(PendingRequest::Set { .. })) => messages.push(
                     "The previous Set outcome is unknown. Check the current monitor level.".into(),
                 ),
                 _ => {}
@@ -164,6 +193,22 @@ pub(in crate::gpui_frontend) struct Lifetime {
 }
 
 impl Lifetime {
+    pub(super) fn cancel_pane(&self) {
+        if let Some(run) = self.slot.borrow().as_ref() { run.cancel(false); }
+    }
+    pub(super) fn cancel_dashboard(&self) {
+        if let Some(run) = self.slot.borrow().as_ref() { run.cancel(true); }
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.slot.borrow().as_ref().is_some_and(|run| !run.retiring)
+    }
+    pub(super) fn idle(&self) -> bool {
+        self.slot.borrow().as_ref().is_some_and(|run| !run.retiring && run.pending.is_none())
+    }
+    pub(super) fn submit_dashboard(&self, request: DashboardReceipt, permit: EffectPermit) -> Result<(), String> {
+        self.slot.borrow_mut().as_mut().ok_or("The monitor service is not ready.")?
+            .submit_dashboard(request, permit)
+    }
     pub(super) fn active(&self) -> bool {
         self.slot.borrow().is_some()
     }
@@ -254,11 +299,21 @@ mod tests {
         stops: Cell<usize>,
         terminal: bool,
         joined: bool,
+        fail_submit: bool,
     }
 
     impl Service for Fake {
         type Ticket = Rc<RefCell<Option<BrightnessCompletion>>>;
+        fn refresh(&self) -> Result<Self::Ticket, BrightnessFailure> {
+            self.calls.borrow_mut().push(None);
+            Ok(self.reply.clone())
+        }
+        fn cancel(ticket: &Self::Ticket) { ticket.replace(Some(BrightnessCompletion::Cancelled)); }
         fn submit(&self, request: &PendingRequest) -> Result<Self::Ticket, BrightnessFailure> {
+            if self.fail_submit {
+                return Err(BrightnessFailure { kind: BrightnessFailureKind::ServiceShutdown,
+                    operation: None, native_code: None, process_cleanup: None, set_disposition: None, set_cause: None });
+            }
             self.calls.borrow_mut().push(match request {
                 PendingRequest::Refresh(_) => None,
                 PendingRequest::Set {
@@ -435,6 +490,57 @@ mod tests {
         run.service.joined = true;
         assert!(matches!(run.poll(), Delivery::Retired(None)));
         assert_eq!(*run.service.calls.borrow(), vec![None]);
+        assert_eq!(admission.pending_effects(), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn shared_lane_cancels_only_its_owner_and_drains_before_reuse() {
+        use super::super::DashboardReceipt;
+        use crate::gpui_frontend::dashboard::SlotIdentity;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let admission = Arc::new(RestartAdmission::default());
+        let lease = Arc::new(AtomicBool::new(true));
+        let request = DashboardReceipt { generation: 9, targets: vec![(
+            SlotIdentity::Id { id: "controls".into(), widget: "system_controls".into(), occurrence: 0 }, lease.clone()
+        )] };
+        let mut run = Run::new(Fake::default());
+        run.submit_dashboard(request.clone(), admission.admit().unwrap()).unwrap();
+        run.cancel(false);
+        assert!(matches!(run.poll(), Delivery::Waiting));
+        assert!(run.submit_dashboard(request.clone(), admission.admit().unwrap()).is_err());
+        lease.store(false, Ordering::Release);
+        run.cancel(true);
+        let Delivery::DashboardCompleted(_, BrightnessCompletion::Cancelled, permit) = run.poll() else {
+            panic!("missing dashboard cancellation")
+        };
+        drop(permit);
+        assert!(run.submit_dashboard(request, admission.admit().unwrap()).is_err());
+        assert_eq!(admission.pending_effects(), 0);
+
+        let owner = MountOwner::default();
+        let (receipt, _) = fixture(&owner);
+        run.submit(PendingRequest::Refresh(receipt), admission.admit().unwrap()).unwrap();
+        run.cancel(true);
+        assert!(matches!(run.poll(), Delivery::Waiting));
+        run.cancel(false);
+        assert!(matches!(run.poll(), Delivery::Completed(_, BrightnessCompletion::Cancelled, _)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_current_refresh_can_queue_and_failed_submission_releases_permit() {
+        let owner = MountOwner::default();
+        let (receipt, target) = fixture(&owner);
+        let refresh = PendingRequest::Refresh(receipt.clone());
+        assert!(refresh.queueable_refresh().is_some());
+        assert!(set(&receipt, &target).queueable_refresh().is_none());
+        let admission = Arc::new(RestartAdmission::default());
+        let mut run = Run::new(Fake { fail_submit: true, ..Default::default() });
+        assert!(run.submit(refresh.clone(), admission.admit().unwrap()).is_err());
+        assert!(run.pending.is_none());
+        assert_eq!(admission.pending_effects(), 0);
+        owner.retire();
+        assert!(refresh.queueable_refresh().is_none());
+        assert!(run.submit(refresh, admission.admit().unwrap()).is_err());
         assert_eq!(admission.pending_effects(), 0);
     }
 }

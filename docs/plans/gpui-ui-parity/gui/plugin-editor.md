@@ -65,3 +65,7 @@ The checked writer controls the exact installed SysInfo provider. Transitions re
 ## Recycle Enabled membership
 
 The checked writer controls the exact installed Recycle provider. Transitions retire direct Search authority while Dashboard Clean remains independently guarded. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)
+
+## System Enabled membership
+
+The checked writer controls direct System Search membership and retires pending SystemSearch authority across transitions. Other system action owners remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)

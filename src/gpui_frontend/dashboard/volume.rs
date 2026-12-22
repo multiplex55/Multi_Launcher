@@ -16,6 +16,7 @@ pub(super) struct State {
     // A write may already have entered the native API when its card is
     // retired. Keep the lane occupied until that exact worker settles.
     write_flight: Option<Arc<()>>,
+    brightness: system_controls::BrightnessState,
 }
 
 struct Card {
@@ -115,12 +116,15 @@ fn wait(config: &VolumeConfig, last: Option<Instant>, pending: bool, now: Instan
     Some(due.saturating_sub(now.saturating_duration_since(last)))
 }
 
-fn due(config: &VolumeConfig, last: Option<Instant>, pending: bool, now: Instant) -> bool {
+pub(super) fn due(config: &VolumeConfig, last: Option<Instant>, pending: bool, now: Instant) -> bool {
     wait(config, last, pending, now).is_some_and(|delay| delay.is_zero())
 }
 
 impl State {
-    pub(super) fn clear(&mut self) { self.generation = None; self.slots.clear(); }
+    pub(super) fn clear(&mut self) { self.generation = None; self.slots.clear(); self.brightness.clear(); }
+    pub(super) fn clear_brightness(&mut self) { self.brightness.clear(); }
+    pub(super) fn brightness(&self) -> &system_controls::BrightnessState { &self.brightness }
+    pub(super) fn brightness_mut(&mut self) -> &mut system_controls::BrightnessState { &mut self.brightness }
     fn revoke_effects(&mut self) {
         // A blocked render may repeat. Only revoke an outstanding effect;
         // ordinary cached observations need not be reloaded on each frame.
@@ -168,7 +172,7 @@ fn process_labels(processes: &Result<SessionScan, String>) -> Vec<String> {
     }
 }
 
-fn audio_slot(snapshot: &Snapshot, generation: u64, id: &SlotIdentity, controls: bool) -> bool {
+pub(super) fn audio_slot(snapshot: &Snapshot, generation: u64, id: &SlotIdentity, controls: bool) -> bool {
     snapshot.generation == generation && snapshot.slots.iter().any(|slot| slot.identity == *id &&
         if controls { matches!(slot.widget, Widget::SystemControls { valid: true, .. }) }
         else { matches!(slot.widget, Widget::Volume(_)) })
@@ -201,6 +205,11 @@ impl RootWindow {
     }
 
     pub(super) fn drive_dashboard_volume(&mut self, snapshot: &Snapshot, visible: bool, cx: &mut Context<Self>) {
+        if self.dashboard_ui.volume.generation != Some(snapshot.generation) {
+            self.dashboard_ui.volume.clear();
+            self.dashboard_ui.volume.generation = Some(snapshot.generation);
+        }
+        self.drive_dashboard_brightness(snapshot, visible, cx);
         let enabled = self.dashboard_volume_enabled();
         let state = &mut self.dashboard_ui.volume;
         if !visible { state.clear(); return; }
@@ -443,15 +452,17 @@ impl RootWindow {
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if window.has_active_dialog(cx) || !root.dashboard_action_current(generation, &refresh_id, epoch, revision, window, cx) { return; }
                     if let Some(card) = root.dashboard_ui.volume.slots.get_mut(&refresh_id) { card.pending = true; }
+                    root.dashboard_ui.volume.brightness_mut().request(&refresh_id);
                     if let Some(snapshot) = root.dashboard_source.snapshot() { root.drive_dashboard_volume(&snapshot, true, cx); }
                     root.dashboard_tick(cx);
                     cx.notify();
                 })));
         let Some(card) = card else { return tile.child(Label::new("System controls unavailable.")).into_any_element(); };
         let enabled = !card.busy && card.lease.load(Ordering::Acquire);
+        let brightness = self.dashboard_ui.volume.brightness().display(&id);
+        tile = tile.child(Label::new(format!("Brightness · {brightness}")));
         if let Some(data) = &card.controls_data {
-            let brightness = data.brightness.map(|value| format!("{value}%")).unwrap_or_else(|| "Brightness unavailable.".into());
-            tile = tile.child(Label::new(format!("Brightness · {brightness}")))
+            tile = tile
                 .child(Label::new(format!("Power plan · {}", system_controls::plan_label(&data.plans))));
             if let Ok(plans) = &data.plans {
                 for (index, plan) in plans.iter().enumerate() {

@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## System membership and shared Dashboard Brightness
+
+P0.14 System Enabled controls direct System Search and retires its pending effect authority. Other system action owners remain independent.
+
+G23 adds shared Brightness inventory and pane queue cancellation for read-only display. All-target Brightness Set remains pending. Focused verification passed 685/685 after a visibility correction. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)
+
 ## Recycle membership and System Controls power plan
 
 P0.14 Recycle Enabled retires direct Search review and worker authority across transitions. Dashboard Clean remains independently checked.

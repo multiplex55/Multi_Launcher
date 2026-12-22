@@ -122,6 +122,20 @@ pub struct MonitorInventory {
 }
 
 impl MonitorInventory {
+    /// A complete inventory has one exact, current target for each physical
+    /// identity in the helper's ordered topology.
+    pub fn has_complete_unique_targets(&self) -> bool {
+        if !self.topology_complete || self.topology.is_empty() { return false; }
+        let mut ids = HashSet::new();
+        let mut identities = HashSet::new();
+        let targets: Vec<_> = self.targets().collect();
+        targets.len() == self.topology.len() && targets.iter().zip(&self.topology).all(|(target, identity)|
+            target.session == self.session && target.generation == self.generation
+                && target.identity == *identity && ids.insert(target.id) && identities.insert(identity))
+            && self.entries.iter().filter(|entry| entry.target.is_some()).all(|entry|
+                entry.target.as_ref().is_some_and(|target| entry.id == Some(target.id) && entry.identity.as_ref() == Some(&target.identity)))
+    }
+
     pub fn targets(&self) -> impl Iterator<Item = &MonitorTarget> {
         self.entries
             .iter()
@@ -305,6 +319,7 @@ pub enum BrightnessCompletion {
 pub struct BrightnessRequestTicket {
     id: BrightnessRequestId,
     receiver: mpsc::Receiver<BrightnessCompletion>,
+    mailbox: Arc<Mailbox>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +334,22 @@ impl BrightnessRequestTicket {
 
     pub fn try_recv(&self) -> Option<BrightnessCompletion> {
         self.receiver.try_recv().ok()
+    }
+
+    /// Cancel only this request, leaving other owners of the service intact.
+    pub fn cancel(&self) {
+        let mut state = self.mailbox.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.active_request == Some(self.id) {
+            if let Some(active) = &state.active_cancel { active.cancel(); }
+        }
+        let pending = if state.pending.as_ref().is_some_and(|request| request.id == self.id) {
+            state.pending.take()
+        } else { None };
+        drop(state);
+        if let Some(pending) = pending {
+            let _ = pending.reply.send(BrightnessCompletion::Cancelled);
+            (self.mailbox.wake)();
+        }
     }
 }
 
@@ -890,6 +921,7 @@ enum Message {
 struct MailboxState {
     pending: Option<QueuedRequest>,
     active_cancel: Option<BrightnessCancellation>,
+    active_request: Option<BrightnessRequestId>,
     shutting_down: bool,
     shutdown_terminal_published: bool,
     shutdown_failure: Option<BrightnessFailure>,
@@ -997,7 +1029,7 @@ impl BrightnessService {
         if superseded.is_some() {
             (self.mailbox.wake)();
         }
-        Ok(BrightnessRequestTicket { id, receiver })
+        Ok(BrightnessRequestTicket { id, receiver, mailbox: self.mailbox.clone() })
     }
 
     /// Stops accepting requests, cancels the active operation, and cancels
@@ -1151,7 +1183,7 @@ fn service_worker(
             } else {
                 let request = state.pending.take();
                 if let Some(queued) = request.as_ref() {
-                    let _ = queued.id;
+                    state.active_request = Some(queued.id);
                     state.active_cancel = Some(BrightnessCancellation::new());
                 }
                 request.map(|queued| {
@@ -1447,6 +1479,7 @@ fn publish_completion(
     }
     let _ = reply.send(completion);
     state.active_cancel = None;
+    state.active_request = None;
     mailbox.ready.notify_all();
     drop(state);
     (mailbox.wake)();

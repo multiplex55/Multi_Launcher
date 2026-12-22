@@ -143,3 +143,7 @@ P0.14 adds exact SysInfo membership through the checked writer. Transitions reti
 ## Recycle Enabled membership
 
 P0.14 adds exact Recycle membership through the checked writer. Transitions retire direct Search review and worker authority while Dashboard Clean remains independently guarded. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)
+
+## System Enabled membership
+
+P0.14 adds checked System membership for direct Search. Transitions retire pending SystemSearch authority while preserving other system action owners. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)

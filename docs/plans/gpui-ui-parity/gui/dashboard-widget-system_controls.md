@@ -17,3 +17,7 @@ Brightness and power plan are read-only. Master level and mute use the shared ch
 ## Power plan and refresh
 
 Checked power plan selection validates the exact GUID, active plan and readback, including legacy alias handling. Typed stock refresh controls retain their configuration. Brightness effect remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-membership-and-system-controls-power-plan)
+
+## Shared Brightness read-only
+
+Brightness uses the shared inventory and pane queue with cancellation for read-only display. All-target Brightness Set remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#system-membership-and-shared-dashboard-brightness)

@@ -1194,6 +1194,7 @@ impl RootWindow {
         self.dashboard_ui.system_status.clear();
         self.dashboard_ui.recycle_bin.clear();
         self.dashboard_ui.gesture_health.clear();
+        self.retire_dashboard_brightness();
         self.dashboard_ui.volume.clear();
         self.dashboard_source.system_snapshot.visibility(false, &self.dashboard_source.sender);
     }
@@ -1286,7 +1287,7 @@ impl RootWindow {
             std::time::Instant::now(), &self.dashboard_source.system_snapshot, &self.dashboard_source.sender);
     }
 
-    fn dashboard_tick(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dashboard_tick(&mut self, cx: &mut Context<Self>) {
         if self.dashboard_ticking {
             return;
         }
@@ -1365,6 +1366,7 @@ impl RootWindow {
                 self.dashboard_ui.scratchpad.revoke_copy();
             }
             self.retire_clipboard_scrollbar_drags();
+            self.retire_dashboard_brightness();
             self.dashboard_ui.volume.clear();
             self.dashboard_ui.system_status.clear();
             self.dashboard_ui.recycle_bin.clear();

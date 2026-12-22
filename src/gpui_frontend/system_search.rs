@@ -1,6 +1,23 @@
 //! Exact stock System search actions. Effects require a fresh caller-owned guard.
 use super::*;
 use multi_launcher::{commands::SystemCommand, plugin::Plugin, plugins::system::SystemPlugin};
+use multi_launcher::settings::PluginMembershipTarget;
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::System)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::System.id()))
+}
+
+impl RootWindow {
+    pub(super) fn system_membership_enabled(&self) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+    }
+
+    pub(super) fn system_direct_current(&self, query: &str, action: &Action) -> Option<SystemCommand> {
+        if !self.system_membership_enabled() { return None; }
+        current_row(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 
 pub(super) fn visibility_pending(visibility: &RootVisibility) -> bool {
     #[cfg(windows)]
@@ -60,6 +77,22 @@ pub(super) fn execute(command: &SystemCommand, current: impl FnOnce() -> bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn system_membership_fences_only_direct_search() {
+        let canonical = HashSet::from(["system".to_owned(), "sysinfo".to_owned()]);
+        assert!(membership_enabled(Some(&canonical), None));
+        assert!(!membership_enabled(Some(&canonical), Some(PluginMembershipTarget::System)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::System)));
+        assert!(membership_enabled(Some(&canonical), Some(PluginMembershipTarget::SysInfo)));
+        assert!(!membership_enabled(Some(&HashSet::new()), None));
+        let effective = plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::System)).unwrap();
+        let rows = Provider.search("sys");
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert!(current_row("sys", &row, Some(effective.as_ref()), None).is_none());
+            assert!(current_row("sys", &row, Some(&canonical), None).is_some());
+        }
+    }
     #[::core::prelude::v1::test]
     fn exact_stock_and_guarded_effects() {
         let rows = Provider.search("sys");

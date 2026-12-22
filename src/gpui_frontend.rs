@@ -13332,6 +13332,8 @@ impl RootWindow {
                     self.sysinfo_direct_current(&query, action)
                 } else if provider == "recycle" {
                     self.recycle_direct_current(&query, action)
+                } else if provider == "system" {
+                    self.system_direct_current(&query, action).is_some()
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {
@@ -15221,7 +15223,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "system") {
-            if let Some(command) = system_search::current_activation(origin, source, &query, &result,
+            if self.system_membership_enabled() && let Some(command) = system_search::current_activation(origin, source, &query, &result,
                 self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 #[cfg(windows)]
                 self.start_checked_system(result.action, command, query, source, window, cx);
