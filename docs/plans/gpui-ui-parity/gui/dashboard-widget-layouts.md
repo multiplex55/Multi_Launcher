@@ -15,3 +15,5 @@ Named Save/Load and dry run use checked reviewed snapshots. Remove, List and Edi
 List, Remove and Edit use checked snapshots and storage authority. [Verification](../VALIDATION_LOG.md#keys-search-and-layout-management)
 
 The card shares the current Layouts read and health owners and checks the exact snapshot version and path for Restore admission. Focused verification passed without native restore. Configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+Rename, duplicate, update and revert use checked captured bytes and shared flight ownership. Drafts and IME ownership are retained. Focused verification passed. Delete, import/export, autosave, Dry Run and Edit remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)

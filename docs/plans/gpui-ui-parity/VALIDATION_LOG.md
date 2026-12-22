@@ -6571,3 +6571,11 @@ Initial compile-only run exited 101 with E0716 in the Task Manager test. The emp
 Final run `ccf8f4c3-027e-4673-91ff-e5fe475ef0f2` built in 17m53s and passed 905/905, with 11330 skipped. Tests took 57.814s, exit 0. Log `gpui-task-manager-membership-layouts-reverification.log`.
 
 Task Manager membership gates direct Search and retires old launch authority while retaining exact foreground handoff. Layouts shares the read and health owners and checks the exact snapshot version, path and Restore admission. No native restore was performed. Configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## IP membership and Layouts CRUD
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(ip_search) | test(external_launch) | test(layouts_storage) | test(layout_preview) | test(dashboard::layouts) | test(dashboard) | test(checked_editor)'`
+
+Run `7ebdd029-e8a6-4fc1-920e-8a35c757a34f` built in 21m45s and passed 696/696, with 11546 skipped. Tests took 43.402s, exit 0. Log `gpui-ip-membership-layouts-crud-verification.log`.
+
+Direct IP membership retires exact request and row epochs while retaining the shared cache and admitted sample drain. No actual network or clipboard action was performed. Layouts uses exact captured bytes, checked compare-and-swap and shared flight ownership for rename, duplicate, update and revert. Drafts and IME ownership are retained. Delete, import/export, autosave, Dry Run and Edit remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

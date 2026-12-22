@@ -3245,6 +3245,7 @@ impl RootWindow {
         self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != provider)
             && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(provider))
             && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), provider)
+            && (provider != "ip" || self.ip_direct_current(query, action))
             && self.query.read(cx).value().as_str() == query
             && self.launcher_results.query == query
             && self.launcher_results.generation == generation

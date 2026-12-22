@@ -77,3 +77,7 @@ The checked writer controls the exact installed Shell provider. A live editor or
 ## Task Manager Enabled membership
 
 The checked writer controls the exact installed Task Manager provider. Transitions retire stale direct Search authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+## IP Enabled membership
+
+The checked writer controls the exact installed IP provider. Transitions retire stale request and copy authority while retaining the shared cache. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)

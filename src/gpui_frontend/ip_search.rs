@@ -271,6 +271,17 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn ip_authority(&self, query: &str, action: &Action) -> Option<Authority> {
+        let enabled = plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+        );
+        self.search_catalog.providers.ip.authority(query, action, enabled.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn ip_direct_current(&self, query: &str, action: &Action) -> bool {
+        self.ip_authority(query, action).is_some()
+    }
+
     fn ip_visible(&self) -> bool {
         !self.restart_admission.is_fenced()
             && json_utility::native_host_current(
@@ -489,6 +500,35 @@ mod tests {
         assert!(!second.live());
         assert!(!owner.publish(&request, source.sample("ip")));
         assert!(owner.search("ip").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn membership_transition_retires_samples_and_copy_before_fresh_same_query() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let source = Arc::new(CountingSource(AtomicU64::new(0)));
+        let owner = Owner::with_source(Arc::new(HashWakeSignal::default()), source.clone());
+        let canonical = HashSet::from(["ip".to_owned(), "system".to_owned()]);
+        let pending = plugin_editor::effective_membership(Some(&canonical), Some(PluginMembershipTarget::Ip)).unwrap();
+        assert!(!eligible("ip", Some(pending.as_ref()), None));
+        assert!(pending.contains("system"));
+        owner.admit("ip", 1, None);
+        let old = owner.request("ip").unwrap();
+        let first = row("192.0.2.1");
+        assert!(owner.publish(&old, vec![first.clone()]));
+        let authority = owner.authority("ip", &first, Some(&canonical), None).unwrap();
+        owner.retire();
+        assert!(!authority.live());
+        assert!(owner.authority("ip", &first, Some(pending.as_ref()), None).is_none());
+        let epoch = owner.shutdown.request_epoch.clone();
+        assert!(sample_if_current(&old, &epoch, || true, source.as_ref()).is_none());
+        assert_eq!(source.0.load(Ordering::Relaxed), 0);
+        owner.admit("ip", 1, None);
+        let fresh = owner.request("ip").unwrap();
+        assert_ne!(old.epoch, fresh.epoch);
+        assert!(!owner.publish(&old, vec![first.clone()]));
+        assert!(owner.publish(&fresh, vec![first.clone()]));
+        assert!(!authority.live());
+        assert!(owner.authority("ip", &first, Some(&canonical), None).unwrap().live());
     }
 
     #[::core::prelude::v1::test]

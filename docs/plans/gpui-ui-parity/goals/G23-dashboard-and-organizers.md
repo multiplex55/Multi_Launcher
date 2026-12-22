@@ -245,3 +245,7 @@ The stock System Actions card retains per-slot settings and uses checked typed i
 ## Layouts Restore
 
 The Layouts card shares the read and health owners and checks the exact snapshot version and path before Restore admission. Focused verification passed without native restore. Configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+## Layouts CRUD
+
+The Layouts card uses exact captured bytes and checked shared-flight writes for rename, duplicate, update and revert. Retained drafts preserve IME ownership. Focused verification passed. Delete, import/export, autosave, Dry Run and Edit remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)

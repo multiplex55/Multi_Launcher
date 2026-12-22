@@ -798,3 +798,7 @@ P0.14 Shell Enabled uses the checked writer and retains the exact editor modal a
 ## Task Manager membership and Layouts Restore
 
 P0.14 Task Manager Enabled fences direct Search and retires old launch authority across transitions. G23 Layouts uses shared read, health and checked Restore admission. Focused verification passed 905/905. Layout configuration and metadata, Dry Run, Edit, rename, import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+## IP membership and Layouts CRUD
+
+P0.14 IP Enabled fences direct sampling and copy authority across transitions while retaining the shared cache. G23 Layouts adds checked rename, duplicate, update and revert with retained drafts. Focused verification passed 696/696. Delete, import/export, autosave, Dry Run, Edit and native checks remain pending. Native PID28184 remains active. Visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#ip-membership-and-layouts-crud)

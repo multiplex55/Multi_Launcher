@@ -155,3 +155,7 @@ P0.14 controls the exact installed Shell provider through the checked writer. Th
 ## Task Manager Enabled membership
 
 P0.14 adds checked membership for the exact installed Task Manager provider. Transitions retire direct launch authority and preserve the shared external pending guard. Re-enable requires a fresh Search result. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+## IP Enabled membership
+
+P0.14 controls the exact installed IP provider through the checked writer. Transitions retire direct request and row epochs while retaining the shared cache. Re-enable requires fresh authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#ip-membership-and-layouts-crud)
