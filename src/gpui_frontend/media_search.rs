@@ -7,7 +7,20 @@ use multi_launcher::{
     commands::{ActivationSource, Command, CommandBus, CommandError, CommandInvocation, CommandOutcome,
         LauncherRunPreferences, MediaCommand, parse_action},
     plugins::media::MediaPlugin,
+    settings::PluginMembershipTarget,
 };
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::Media)
+        && enabled.is_none_or(|enabled| enabled.contains(PluginMembershipTarget::Media.id()))
+}
+
+impl super::RootWindow {
+    pub(super) fn media_direct_current(&self, query: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && provider_is_current(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 
 pub(super) fn dashboard_query(command: MediaCommand) -> &'static str {
     match command {
@@ -88,6 +101,20 @@ mod tests {
 
     fn preferences() -> LauncherRunPreferences {
         LauncherRunPreferences { clear_query_after_run: true, hide_after_run: false, refocus: true }
+    }
+
+    #[::core::prelude::v1::test]
+    fn media_membership_fences_only_direct_search() {
+        let canonical = HashSet::from(["media".to_owned(), "omni_search".to_owned(), "notes".to_owned()]);
+        let action = dashboard_action(MediaCommand::Play);
+        assert!(membership_enabled(Some(&canonical), None));
+        assert!(!membership_enabled(Some(&canonical), Some(PluginMembershipTarget::Media)));
+        assert!(membership_enabled(Some(&canonical), Some(PluginMembershipTarget::Notes)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::Media)));
+        assert!(!membership_enabled(Some(&HashSet::new()), None));
+        assert!(membership_enabled(Some(&canonical), None));
+        assert!(provider_is_current("media play", &action, Some(&canonical), None));
+        assert!(execute_dashboard_checked(MediaCommand::Play, &action, |_| Ok(())).is_ok());
     }
 
     #[test]

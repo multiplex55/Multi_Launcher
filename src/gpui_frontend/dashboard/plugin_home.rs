@@ -1,0 +1,159 @@
+//! Plugin Home command shortcuts use the installed command metadata index.
+use super::*;
+use multi_launcher::dashboard::widgets::{PluginHomeConfig, PluginHomeMode};
+use multi_launcher::launcher::command_help::CommandHelpProvider;
+
+fn provider<'a>(
+    config: &PluginHomeConfig, providers: &'a [CommandHelpProvider], enabled: Option<&HashSet<String>>,
+) -> Result<&'a CommandHelpProvider, String> {
+    let order = multi_launcher::plugin::builtin_plugin_ids();
+    let selected = match config.plugin.as_deref() {
+        Some(name) => providers.iter().find(|provider| provider.name == name),
+        None => providers.iter().min_by_key(|provider|
+            order.iter().position(|id| *id == provider.name).unwrap_or(usize::MAX)),
+    }.ok_or_else(|| config.plugin.as_ref().map_or_else(
+        || "No plugins available.".to_owned(), |name| format!("Plugin '{name}' not found.")))?;
+    if enabled.is_some_and(|enabled| !enabled.contains(&selected.name)) {
+        return Err(format!("Plugin '{}' is disabled.", selected.name));
+    }
+    Ok(selected)
+}
+
+fn commands(provider: &CommandHelpProvider, limit: usize) -> &[Action] {
+    &provider.commands[..provider.commands.len().min(limit.max(1))]
+}
+
+fn command_current(provider: &CommandHelpProvider, limit: usize, index: usize, action: &Action) -> bool {
+    commands(provider, limit).get(index) == Some(action)
+}
+
+fn query_outcome(action: &Action) -> Option<CommandOutcome> {
+    if !matches!(parse_action(action), Ok(Command::Query(QueryCommand::Set { .. }))) { return None; }
+    let installed = parse_installed_search_invocation(action.clone(), ActivationSource::Dashboard).ok()?;
+    let InstalledSearchRoute::QuerySet(outcome) = installed.route else { return None; };
+    query_set_outcome_text(&outcome)?;
+    Some(outcome)
+}
+
+#[derive(Clone)]
+struct Origin {
+    slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
+    provider: String, index: usize, action: Action,
+}
+
+impl Origin {
+    fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        if !root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx) {
+            return false;
+        }
+        let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+        root.dashboard_source.claim(|snapshot| {
+            snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
+                let Widget::PluginHome { config, valid: true } = &slot.widget else { return false; };
+                slot.identity == self.slot && config.mode == PluginHomeMode::Commands
+                    && provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
+                        provider.name == self.provider && command_current(provider, config.limit, self.index, &self.action))
+            })
+        })
+    }
+}
+
+impl RootWindow {
+    pub(super) fn dashboard_plugin_home_tile(&self, slot: &Slot, config: &PluginHomeConfig, valid: bool,
+        generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
+        let mut tile = div().flex().flex_col().gap_1();
+        if !valid { return tile.child(Label::new("Invalid Plugin Home settings.")).into_any_element(); }
+        let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        let selected = match provider(config, &self.search_catalog.command_help_providers, enabled.as_deref()) {
+            Ok(selected) => selected,
+            Err(error) => return tile.child(Label::new(error)).into_any_element(),
+        };
+        if config.mode == PluginHomeMode::Search {
+            return tile.child(Label::new("Plugin search preview is unavailable.")).into_any_element();
+        }
+        let rows = commands(selected, config.limit);
+        if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
+        for (index, action) in rows.iter().enumerate() {
+            let supported = query_outcome(action).is_some();
+            let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
+                provider: selected.name.clone(), index, action: action.clone() };
+            tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
+                .small().label(action.label.clone()).tab_stop(true).disabled(!supported)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if window.has_active_dialog(cx) || window.has_active_prompt()
+                        || root.root_menu_or_dialog_open(&window.context_stack())
+                        || !origin.current(root, window, cx) { return; }
+                    let Some(outcome) = query_outcome(&origin.action) else { return; };
+                    let Some(permit) = root.restart_admission.admit() else { return; };
+                    if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
+                        root.launcher_search_error = Some(error);
+                        cx.notify();
+                    }
+                })));
+            if !supported { tile = tile.child(Label::new("This command is unavailable in Plugin Home.")); }
+        }
+        tile.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, labels: &[&str]) -> CommandHelpProvider {
+        CommandHelpProvider { name: name.into(), description: String::new(), capabilities: Vec::new(),
+            commands: labels.iter().map(|label| Action { label: (*label).into(), desc: name.into(),
+                action: format!("query:{label}"), args: None }).collect() }
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_is_exact_and_limits_preserve_provider_command_order() {
+        let providers = [entry("z", &["z"]), entry("a", &["second", "first", "third"])];
+        let mut config = PluginHomeConfig { plugin: Some("a".into()), limit: 2, ..Default::default() };
+        let selected = provider(&config, &providers, None).unwrap();
+        assert_eq!(commands(selected, config.limit).iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+        assert_eq!(commands(selected, 0).len(), 1);
+        config.plugin = Some("A".into());
+        assert!(provider(&config, &providers, None).is_err());
+        config.plugin = Some("a".into());
+        assert!(provider(&config, &providers, Some(&HashSet::new())).is_err());
+        config.plugin = None;
+        assert!(provider(&config, &[], None).is_err());
+        assert!(provider(&config, &providers, None).is_ok());
+    }
+
+    #[::core::prelude::v1::test]
+    fn stock_wire_defaults_and_query_set_are_preserved() {
+        let config: PluginHomeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.mode, PluginHomeMode::Commands);
+        assert_eq!(config.limit, 5);
+        let action = Action { label: "Different label".into(), desc: "System".into(),
+            action: "query:sys ".into(), args: None };
+        let outcome = query_outcome(&action).unwrap();
+        assert_eq!(query_set_outcome_text(&outcome), Some("sys "));
+        let search: PluginHomeConfig = serde_json::from_str(r#"{"mode":"search","query_seed":" x "}"#).unwrap();
+        assert_eq!(search.mode, PluginHomeMode::Search);
+        assert_eq!(search.query_seed.as_deref(), Some(" x "));
+    }
+
+    #[::core::prelude::v1::test]
+    fn query_payload_and_arguments_are_preserved_and_nonquery_is_disabled() {
+        let mut action = Action { label: "Unrelated label".into(), desc: "Notes".into(),
+            action: "query:note links  ".into(), args: Some(r#"{"query":"  exact  "}"#.into()) };
+        assert_eq!(query_outcome(&action).as_ref().and_then(query_set_outcome_text), Some("note links   exact  "));
+        action.action = "queryexec:sys".into();
+        assert!(query_outcome(&action).is_none());
+        action.action = "hotfolder:open".into();
+        assert!(query_outcome(&action).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn duplicate_and_replaced_commands_require_the_exact_painted_position() {
+        let mut selected = entry("a", &["same", "same", "other"]);
+        let action = selected.commands[1].clone();
+        assert!(command_current(&selected, 2, 1, &action));
+        assert!(!command_current(&selected, 1, 1, &action));
+        selected.commands.swap(1, 2);
+        assert!(!command_current(&selected, 2, 1, &action));
+    }
+}

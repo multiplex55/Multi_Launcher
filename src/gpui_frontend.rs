@@ -13323,6 +13323,8 @@ impl RootWindow {
                         || todo_links.iter().any(|row| &row.action == action)
                 } else if provider == "calendar" {
                     self.calendar_direct_current(&query, action)
+                } else if provider == "media" {
+                    self.media_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {
@@ -15268,7 +15270,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "media") {
-            if media_search::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            if self.media_direct_current(&query, &result.action) {
                 self.start_media_search(result.action, query, source, window, cx);
             }
             return;

@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-plugin_home`. The `PluginHomeWidget::settings_ui` cal
 Select `cold_render_boundary_returns_before_blocked_provider`, `new_plugin_epoch_replaces_blocked_executor_and_suppresses_old_result` and `explicit_retry_allows_same_source_to_run_again`. Use an inert mock provider.
 
 Native and GPUI remain pending.
+
+## Commands checkpoint
+
+Typed Query Set payloads use checked Dashboard delivery. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)

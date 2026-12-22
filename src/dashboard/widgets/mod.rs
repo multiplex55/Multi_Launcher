@@ -74,7 +74,7 @@ pub use notes_tags::{NotesTagsConfig, NotesTagsWidget, project_notes_tags};
 pub use now_playing::{NowPlayingConfig, NowPlayingWidget};
 pub use pinned_commands::{PinnedCommandsConfig, PinnedCommandsWidget, PinnedLayout, pinned_settings_choices, resolve_pinned_action};
 pub use pinned_query_results::{ClickBehavior, PinnedQueryResultsConfig, PinnedQueryResultsWidget};
-pub use plugin_home::PluginHomeWidget;
+pub use plugin_home::{PluginHomeConfig, PluginHomeMode, PluginHomeWidget};
 pub use process_list::{ProcessesConfig, ProcessesWidget};
 pub use query_list::{QueryListConfig, QueryListWidget};
 pub use quick_tools::{QuickToolEntry, QuickToolsConfig, QuickToolsWidget, effective_columns};

@@ -53,3 +53,7 @@ The checked File Search Enabled control refuses changes while its utility or set
 ## Diff membership
 
 The checked Diff Enabled control refuses changes while the workspace or its operations remain active. Effective membership gates the opener and radial publication. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## Media Enabled membership checkpoint
+
+The exact installed Media provider uses checked membership persistence. Transitions retire direct Search authority while Dashboard Now Playing remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)

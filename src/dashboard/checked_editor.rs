@@ -498,6 +498,15 @@ pub enum NowPlayingProperty {
     Reset,
 }
 
+#[derive(Clone, Debug)]
+pub enum PluginHomeProperty {
+    Plugin(Option<String>),
+    Mode(super::widgets::PluginHomeMode),
+    QuerySeed(Option<String>),
+    Limit(usize),
+    Reset,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ClipboardRecentProperty {
     Materialize,
@@ -1480,6 +1489,47 @@ impl DashboardDraft {
             ScratchpadProperty::Path(value) => Some(("storage_path", to_raw_value(&(!value.trim().is_empty()).then_some(value))?)),
             ScratchpadProperty::Reset => {
                 for key in ["refresh_interval_secs", "refresh_mode", "refresh_throttle_secs", "manual_refresh_only", "debounce_secs", "storage_path"] { raw.remove(key); }
+                None
+            }
+        };
+        if let Some((key, value)) = change { raw.insert(key.into(), value); }
+        let updated = to_raw_value(&raw)?;
+        let settings = serde_json::from_str(updated.get())?;
+        if slot.slot.settings == settings { return Ok(false); }
+        slot.slot.settings = settings;
+        slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+        self.slots_changed = true;
+        Ok(true)
+    }
+
+    pub fn set_plugin_home_property(
+        &mut self, token: SlotToken, expected: &SlotConfig, property: PluginHomeProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self.slots.iter_mut().find(|slot| slot.token == token && &slot.slot == expected)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(slot.slot.widget == "plugin_home", "Plugin Home slot changed");
+        let mut raw = match slot.raw.get("settings", 6) {
+            None => RawObject::new(),
+            Some(value) if value.get().trim() == "null" => RawObject::new(),
+            Some(value) => match unique_object(value.get().as_bytes()) {
+                Ok(raw) => raw,
+                Err(_) if matches!(property, PluginHomeProperty::Reset) => RawObject::new(),
+                Err(error) => return Err(error),
+            },
+        };
+        if !matches!(property, PluginHomeProperty::Reset) && !slot.slot.settings.is_null() {
+            let _: super::widgets::PluginHomeConfig = serde_json::from_value(slot.slot.settings.clone())?;
+        }
+        let change = match property {
+            PluginHomeProperty::Plugin(value) => Some(("plugin", to_raw_value(&value)?)),
+            PluginHomeProperty::Mode(value) => Some(("mode", to_raw_value(&value)?)),
+            PluginHomeProperty::QuerySeed(value) => Some(("query_seed", to_raw_value(&value)?)),
+            PluginHomeProperty::Limit(value) => {
+                anyhow::ensure!((1..=25).contains(&value), "Plugin result limit must be between 1 and 25");
+                Some(("limit", to_raw_value(&value)?))
+            }
+            PluginHomeProperty::Reset => {
+                for key in ["plugin", "mode", "query_seed", "limit"] { raw.remove(key); }
                 None
             }
         };
@@ -3190,6 +3240,34 @@ mod tests {
         let expected = draft.slots()[0].slot.clone();
         assert_eq!(expected.settings["opaque"], serde_json::json!([1,2]));
         assert!(draft.set_now_playing_property(token, &expected, Prop::Reset).unwrap());
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
+        assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
+    }
+
+    #[::core::prelude::v1::test]
+    fn plugin_home_edits_preserve_unknown_and_reject_stale_or_invalid_changes() {
+        use super::PluginHomeProperty as Prop;
+        use crate::dashboard::widgets::PluginHomeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[
+            {"widget":"plugin_home","row":0,"col":0,"settings":{"opaque":[1,2]}},
+            {"widget":"plugin_home","row":1,"col":0,"settings":{"plugin":"other"}}
+        ]}"#).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let expected = draft.slots()[0].slot.clone();
+        let sibling = draft.slots()[1].raw.raw().unwrap();
+        assert!(draft.set_plugin_home_property(token, &expected, Prop::Limit(0)).is_err());
+        assert!(draft.set_plugin_home_property(token, &expected, Prop::Plugin(Some("Exact".into()))).unwrap());
+        assert!(draft.set_plugin_home_property(token, &expected, Prop::Mode(PluginHomeMode::Search)).is_err());
+        for property in [Prop::Mode(PluginHomeMode::Search), Prop::QuerySeed(Some(" seed ".into())), Prop::Limit(7)] {
+            let expected = draft.slots()[0].slot.clone();
+            assert!(draft.set_plugin_home_property(token, &expected, property).unwrap());
+        }
+        let expected = draft.slots()[0].slot.clone();
+        assert_eq!(expected.settings["query_seed"], " seed ");
+        assert!(draft.set_plugin_home_property(token, &expected, Prop::Reset).unwrap());
         assert_eq!(draft.slots()[0].slot.settings, serde_json::json!({"opaque":[1,2]}));
         assert_eq!(draft.slots()[1].raw.raw().unwrap().get(), sibling.get());
     }

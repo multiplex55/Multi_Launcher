@@ -131,3 +131,7 @@ P0.06/P0.14 adds checked Omni Search membership. Dirty or busy Omni settings blo
 ## Calendar Enabled membership checkpoint
 
 P0.14 adds checked Calendar membership. Active presentations, native retirement, editors and pending work block changes. The direct membership epoch fences stale Search, pinned and radial receipts. Independent Omni, Dashboard and Date Studio ownership remains intact. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+
+## Media Enabled membership checkpoint
+
+P0.14 adds exact Media membership through the checked writer. Direct Search authority retires across transitions and re-enable requires fresh receipts. Dashboard Now Playing remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)

@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Media membership and Plugin Home Commands
+
+P0.14 Media Enabled uses the checked membership writer and retires direct Search authority on transitions. Dashboard Now Playing remains independent. Radial Media publication retains its existing unsupported boundary.
+
+G23 Plugin Home supports typed Query Set payloads only. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Focused verification passed 684/684. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#media-membership-and-plugin-home-commands)
+
 ## Recycle Clean and Now Playing
 
 G23 Recycle Clean uses exact typed Dashboard receipts, confirmation, cancellation and one-shot effect admission. Now Playing provides the four stock media controls and checked settings. Both retain the launcher query and record successful actions only.

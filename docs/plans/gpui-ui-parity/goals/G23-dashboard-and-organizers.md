@@ -217,3 +217,7 @@ Recycle Bin uses the shared read-only cache and exact refresh ticket with per-sl
 ## Recycle Clean and Now Playing
 
 Recycle Clean uses exact Dashboard confirmation and one-shot checked effect admission. Now Playing supplies the stock Play, Pause, Previous and Next controls and typed visibility settings. Successful actions record history while retaining the launcher query. Focused verification passed with fake effects. Native cleanup, media, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#recycle-clean-and-now-playing)
+
+## Plugin Home Commands
+
+Plugin Home supports typed Query Set command payloads through checked Dashboard delivery. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)

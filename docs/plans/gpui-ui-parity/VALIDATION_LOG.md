@@ -6491,3 +6491,13 @@ Final run `325cb774-d92c-4e10-bfea-368d2134f02d` built in 8m37s and passed 665/6
 Window List Close binds the current row and exact native identity to the shared checked WM_CLOSE posting path. Posting requests window closure and does not terminate the process. No real native close was exercised.
 
 Notes Graph uses the shared watched note snapshot and NoteGraphEngine with backlinks. Each slot retains its engine and surviving node physics across source rebuilds and display-limit changes. Visible animation uses one layout iteration per tick with a bounded frame budget. Exact unique note rows use checked Dashboard opening without history bookkeeping. Focused tests cover limits, duplicate slugs, stale receipts and retained physics. Stable executable PID 28184 remains present. Native, visual and formal acceptance remain pending.
+
+## Media membership and Plugin Home Commands
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(media_search) | test(external_launch) | test(radial_runtime) | test(now_playing) | test(plugin_home) | test(checked_editor) | test(dashboard)'`
+
+Run `96586ae9-08d8-4ea3-b428-b72752c538e8` built in 22m07s and passed 684/684, with 11504 skipped. Tests took 46.900s, exit 0. Log `gpui-media-membership-plugin-home-verification.log`.
+
+Media Enabled uses exact installed identity and checked membership persistence. Admission and settlement retire direct Search authority. Fresh Search receipts are required after re-enable. Dashboard Now Playing remains independent. Radial Media publication retains the prior unsupported boundary.
+
+Plugin Home Commands supports typed Query Set payloads only. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

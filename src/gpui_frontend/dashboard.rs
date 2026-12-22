@@ -50,6 +50,7 @@ pub(super) use clipboard_snippets::DashboardOrigin as DashboardSnippetOrigin;
 mod clipboard_history;
 mod system_snapshot;
 pub(super) mod recycle_bin;
+mod plugin_home;
 mod now_playing;
 pub(super) use now_playing::Origin as DashboardMediaOrigin;
 mod gesture_health;
@@ -112,6 +113,7 @@ pub(super) enum Widget {
     SnippetsFavorites { config: SnippetsFavoritesConfig, valid: bool },
     SystemStatus(SystemStatusConfig),
     RecycleBin { config: multi_launcher::dashboard::widgets::RecycleBinConfig, valid: bool },
+    PluginHome { config: multi_launcher::dashboard::widgets::PluginHomeConfig, valid: bool },
     NowPlaying { config: multi_launcher::dashboard::widgets::NowPlayingConfig, valid: bool },
     GestureHealth,
     GestureCheatSheet { config: GestureCheatSheetConfig, valid: bool },
@@ -360,13 +362,16 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. } | Widget::Windows { .. } | Widget::WindowsOverview { .. } | Widget::RecycleBin { .. } | Widget::NowPlaying { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. } | Widget::Windows { .. } | Widget::WindowsOverview { .. } | Widget::RecycleBin { .. } | Widget::NowPlaying { .. } | Widget::PluginHome { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
     for slot in next {
         let Some(previous) = reusable.remove(&runtime_key(&slot.identity)) else { continue; };
         match (&mut slot.widget, &previous.widget) {
+            (Widget::PluginHome { config, valid }, Widget::PluginHome { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
             (Widget::NowPlaying { config, valid }, Widget::NowPlaying { config: old, valid: old_valid }) if !*valid => {
                 *config = old.clone(); *valid = *old_valid;
             }
@@ -433,6 +438,13 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::RecycleBin { config: config.unwrap_or_default(), valid }
+                }
+                "plugin_home" => {
+                    let config = if slot.settings.is_null() {
+                        Ok(multi_launcher::dashboard::widgets::PluginHomeConfig::default())
+                    } else { serde_json::from_value(slot.settings.clone()) };
+                    let valid = config.is_ok();
+                    Widget::PluginHome { config: config.unwrap_or_default(), valid }
                 }
                 "now_playing" => {
                     let config = serde_json::from_value(slot.settings.clone());
@@ -1571,6 +1583,12 @@ impl RootWindow {
                         }));
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(system_snapshot::status_tile(config, system_snapshot.as_deref(), refresh.into_any_element())));
+                }
+                Widget::PluginHome { config, valid } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_plugin_home_tile(slot, config, *valid, generation, epoch, revision, cx)));
                 }
                 Widget::RecycleBin { config: _, valid } => {
                     live_slots.insert(slot.identity.clone());

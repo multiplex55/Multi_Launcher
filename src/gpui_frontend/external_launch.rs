@@ -3311,7 +3311,6 @@ impl RootWindow {
             || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
             || self.external_launch.pending.is_some()
             || window.has_active_prompt() || self.dashboard_body_owned(cx)
-            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "media")
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.media_search_result_current(&query, &action, self.launcher_results.generation, cx)
@@ -3335,14 +3334,13 @@ impl RootWindow {
     }
 
     fn media_search_result_current(&self, query: &str, action: &Action, generation: u64, cx: &Context<Self>) -> bool {
-        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "media")
-            && self.query.read(cx).value().as_str() == query
+        self.query.read(cx).value().as_str() == query
             && self.launcher_results.query == query
             && self.launcher_results.generation == generation
             && self.launcher_results.actions.iter().any(|row| {
                 row.origin == super::LauncherResultOrigin::Provider("media".into()) && &row.action == action
             })
-            && super::media_search::provider_is_current(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            && self.media_direct_current(query, action)
     }
 
     pub(super) fn start_keys_search(
@@ -5986,6 +5984,11 @@ mod tests {
         owner.retire_media();
         assert!(!lease.load(Ordering::Acquire));
         assert!(!gate.claim(|| true));
+        // Restoring membership cannot restore a receipt issued before retirement.
+        let fresh_gate = EffectGate::default();
+        assert!(!gate.claim(|| true));
+        assert!(fresh_gate.claim(|| true));
+        assert!(!fresh_gate.claim(|| true));
         let lease = Arc::new(AtomicBool::new(true));
         let gate = Arc::new(EffectGate::default());
         let pending = owner.pending.as_mut().unwrap();
