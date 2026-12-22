@@ -109,3 +109,7 @@ Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and 
 ## Visual Viewer checkpoint
 
 Visual Viewer projects the typed committed shared scene using the parent asset cache. Independent read-only Fit, zoom and pan capture retain the same-document camera, while exact host and revision checks and stale retirement protect the viewer. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)
+
+## Visual presets checkpoint
+
+Visual presets include primitive filtering, stable selected ID, first-survivor selection, stock 150 square grid and default layer, using the shared undo, persistence and projection owner. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)

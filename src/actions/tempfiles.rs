@@ -133,7 +133,8 @@ impl ListedTempFile {
             }
     }
 
-    pub(crate) fn is_search_open(&self) -> bool {
+    /// Prove this is the exact stock Search open row for the observed file.
+    pub fn is_search_open(&self) -> bool {
         matches!(self.operation, ListedOperation::Open) && self.action == crate::plugins::tempfile::list_action(&self.path)
     }
 
@@ -194,7 +195,7 @@ pub fn list_dashboard_checked_in(
     dir: &Path,
     current: impl Fn() -> bool,
 ) -> anyhow::Result<Vec<ListedDashboardTempFile>> {
-    let rows = scan_checked_in(dir, ListProjection::Dashboard, &current, false)?;
+    let rows = scan_checked_in(dir, ListProjection::Dashboard, &current, false)?.rows;
     let rows = rows
         .into_iter()
         .map(|mut open| {
@@ -257,31 +258,43 @@ pub(crate) fn dashboard_alias_for(path: &Path) -> Option<String> {
 /// Scan without creating a missing storage directory. The caller owns query
 /// generation and can revoke the scan between entries.
 pub fn list_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
+    Ok(list_checked_with_completeness(dir, query, current, false)?.rows)
+}
+
+/// The ordinary checked rows and whether any matching entry was uncertain.
+/// A consumer which must rank the complete candidate set can withhold an
+/// automatic effect while the ordinary best-effort rows remain available.
+pub struct CheckedList {
+    pub rows: Vec<ListedTempFile>,
+    pub complete: bool,
+}
+
+pub fn list_checked_with_evidence_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<CheckedList> {
     list_checked_with_completeness(dir, query, current, false)
 }
 
 /// A terminal search must distinguish an empty directory from entries that
 /// could not be inspected safely.
 pub fn list_complete_checked_in(dir: &Path, query: &str, current: impl Fn() -> bool) -> anyhow::Result<Vec<ListedTempFile>> {
-    list_checked_with_completeness(dir, query, current, true)
+    Ok(list_checked_with_completeness(dir, query, current, true)?.rows)
 }
 
-fn list_checked_with_completeness(dir: &Path, query: &str, current: impl Fn() -> bool, require_complete: bool) -> anyhow::Result<Vec<ListedTempFile>> {
+fn list_checked_with_completeness(dir: &Path, query: &str, current: impl Fn() -> bool, require_complete: bool) -> anyhow::Result<CheckedList> {
     let projection = if let Some(filter) = crate::plugins::tempfile::remove_filter(query) {
         ListProjection::SearchRemove(filter)
     } else if let Some((file, alias)) = crate::plugins::tempfile::alias_parts(query) {
         ListProjection::SearchAlias(file.to_owned(), alias.to_owned())
     } else if let Some(filter) = crate::plugins::tempfile::list_filter(query) {
         ListProjection::SearchList(filter)
-    } else { return Ok(Vec::new()); };
+    } else { return Ok(CheckedList { rows: Vec::new(), complete: true }); };
     scan_checked_in(dir, projection, &current, require_complete)
 }
 
-fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() -> bool, require_complete: bool) -> anyhow::Result<Vec<ListedTempFile>> {
+fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() -> bool, require_complete: bool) -> anyhow::Result<CheckedList> {
     anyhow::ensure!(current(), "Temp file search was superseded");
     let metadata = match std::fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(CheckedList { rows: Vec::new(), complete: true }),
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(metadata.file_type().is_dir() && !is_reparse(&metadata), "Temp file storage is not a regular directory");
@@ -298,9 +311,11 @@ fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() ->
     let scan_guard = open_storage_root(dir, false)?;
     anyhow::ensure!(file_identity(&scan_guard) == Some(root_identity), "Temp file storage changed during search");
     let mut rows = Vec::new();
+    let mut complete = true;
     macro_rules! uncertain_entry {
         () => {{
             anyhow::ensure!(!require_complete, "Could not verify a matching temporary file");
+            complete = false;
             continue;
         }};
     }
@@ -351,7 +366,7 @@ fn scan_checked_in(dir: &Path, projection: ListProjection, current: &dyn Fn() ->
     anyhow::ensure!(current(), "Temp file search was superseded");
     anyhow::ensure!(root_matches(dir, root_identity, &canonical), "Temp file storage changed during search");
     drop(scan_guard);
-    Ok(rows)
+    Ok(CheckedList { rows, complete })
 }
 
 fn open_storage_root(path: &Path, share_delete: bool) -> std::io::Result<std::fs::File> {
@@ -704,6 +719,8 @@ mod checked_creation_tests {
     fn complete_scan_distinguishes_clean_empty_from_disappearing_match() {
         let root = tempfile::tempdir().unwrap();
         assert!(list_complete_checked_in(root.path(), "tmp list", || true).unwrap().is_empty());
+        let empty = list_checked_with_evidence_in(root.path(), "tmp list", || true).unwrap();
+        assert!(empty.complete && empty.rows.is_empty());
         let path = root.path().join("matching.txt");
         std::fs::write(&path, "content").unwrap();
         let calls = std::cell::Cell::new(0);
@@ -721,6 +738,14 @@ mod checked_creation_tests {
             true
         });
         assert!(legacy.unwrap().is_empty());
+        std::fs::write(&path, "content").unwrap();
+        calls.set(0);
+        let evidence = list_checked_with_evidence_in(root.path(), "tmp list", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { std::fs::remove_file(&path).unwrap(); }
+            true
+        }).unwrap();
+        assert!(!evidence.complete && evidence.rows.is_empty());
     }
 
     #[test]

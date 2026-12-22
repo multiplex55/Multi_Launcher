@@ -8,8 +8,10 @@ use multi_launcher::diagram::{
     visual_canvas_connector_target_hit_test, visual_canvas_selection_bounds,
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
     VisualConnectorRoute, VisualColor, VisualOwnedLabel, VisualManualRoute, VisualRoutePoint, VisualSceneProjection,
+    VisualPresetDraft, VisualPresetId, MAX_VISUAL_PRESET_COMPONENTS,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
 
@@ -53,6 +55,7 @@ impl DiagramStudio {
 pub(super) struct CanvasState {
     selected: BTreeSet<VisualObjectId>,
     primary: Option<VisualObjectId>,
+    selected_preset: Option<VisualPresetId>,
     drag: Option<Drag>,
     center: ScenePoint,
     zoom: f64,
@@ -64,8 +67,52 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, selected_preset: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
+        }
+    }
+}
+
+fn selected_primitives(scene: &VisualScene, selection: &BTreeSet<VisualObjectId>) -> Vec<VisualObject> {
+    scene.objects.iter().filter(|object| selection.contains(&object.id) && matches!(object.kind, VisualObjectKind::Primitive { .. }))
+        .take(MAX_VISUAL_PRESET_COMPONENTS + 1).cloned().collect()
+}
+
+fn current_preset(scene: &VisualScene, selected: Option<VisualPresetId>) -> Option<VisualPresetId> {
+    selected.filter(|id| scene.presets.iter().any(|preset| preset.id == *id))
+        .or_else(|| scene.presets.first().map(|preset| preset.id))
+}
+
+fn preset_draft(scene: &VisualScene, selection: &BTreeSet<VisualObjectId>) -> Result<VisualPresetDraft, String> {
+    VisualPresetDraft::from_primitives(format!("Preset {}", scene.presets.len() + 1), &selected_primitives(scene, selection))
+        .map_err(|error| error.to_string())
+}
+
+fn preset_instance(scene: &VisualScene, id: VisualPresetId) -> Option<VisualObjectDraft> {
+    if !scene.presets.iter().any(|preset| preset.id == id) { return None; }
+    let index = scene.objects.len().saturating_sub(1);
+    Some(VisualObjectDraft {
+        layer_id: DEFAULT_LAYER_ID,
+        transform: VisualTransform { x: ((index % 4) as f64 - 1.5) * 190., y: (index / 4) as f64 * 130.,
+            width: 150., height: 150., rotation_degrees: 0. },
+        style: VisualStyle::default(), kind: VisualObjectKind::PresetInstance { preset_id: id },
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PresetAction { Create, Instance(VisualPresetId) }
+
+struct PresetRequest {
+    revision: u64,
+    selection: BTreeSet<VisualObjectId>,
+    action: PresetAction,
+}
+
+impl PresetRequest {
+    fn current(&self, scene: &VisualScene, revision: Option<u64>, selection: &BTreeSet<VisualObjectId>, preset: Option<VisualPresetId>) -> bool {
+        revision == Some(self.revision) && selection == &self.selection && match self.action {
+            PresetAction::Create => true,
+            PresetAction::Instance(id) => preset == Some(id) && scene.presets.iter().any(|p| p.id == id),
         }
     }
 }
@@ -706,6 +753,7 @@ impl DiagramStudio {
             match document.apply_visual_transaction(operations) {
                 Ok(outcome) => {
                     self.visual.properties = None;
+                    if let Some(preset) = outcome.created_presets.last().copied() { self.visual.selected_preset = Some(preset); }
                     if !outcome.created_objects.is_empty() {
                         self.visual.primary = outcome.created_objects.last().copied();
                         self.visual.selected = outcome.created_objects.into_iter().collect();
@@ -868,6 +916,9 @@ impl DiagramStudio {
 
     pub(super) fn visual_canvas_view(&mut self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         self.hydrate_visual_assets(cx);
+        if let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) {
+            self.visual.selected_preset = current_preset(scene, self.visual.selected_preset);
+        }
         let mount = self.mount.clone();
         let identity = self.identity.clone();
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
@@ -1068,6 +1119,78 @@ impl DiagramStudio {
         }
         let selection = self.visual.selected.clone();
         let primary = self.visual.primary;
+        let presets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .map(|scene| scene.presets.iter().map(|preset| (preset.id, preset.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
+        let selected_preset = self.visual.selected_preset;
+        let can_create_preset = self.document.as_ref().and_then(DiagramDocumentController::visual_scene).is_some_and(|scene| {
+            let count = selected_primitives(scene, &selection).len();
+            count > 0 && count <= MAX_VISUAL_PRESET_COMPONENTS
+        });
+        let preset_locked = locked || self.visual.properties.is_some() || self.visual.drag.is_some();
+        let create_mount = mount.clone();
+        let create_identity = identity.clone();
+        let create_request = revision.map(|revision| PresetRequest { revision, selection: selection.clone(), action: PresetAction::Create });
+        tools = tools.child(Button::new("diagram-visual-create-preset").label("Create preset from selection")
+            .disabled(preset_locked || !can_create_preset).on_click(cx.listener(move |studio, _, window, cx| {
+                if !studio.visual_current(&create_mount, &create_identity, revision, window, cx)
+                    || studio.visual.drag.is_some() || !studio.settle_visual_properties(cx) { return; }
+                let (Some(request), Some(document)) = (&create_request, studio.document.as_ref()) else { return; };
+                let Some(scene) = document.visual_scene() else { return; };
+                if !request.current(scene, document.visual_revision(), &studio.visual.selected, studio.visual.selected_preset) { return; }
+                match preset_draft(scene, &request.selection) {
+                    Ok(preset) => studio.visual_apply(&[VisualOperation::AddPreset(preset)], cx),
+                    Err(error) => studio.message = Some(error),
+                }
+                cx.notify();
+            })));
+        let owner = cx.weak_entity();
+        let menu_mount = mount.clone();
+        let menu_identity = identity.clone();
+        let preset_name = presets.iter().find(|(id, _)| Some(*id) == selected_preset).map_or_else(|| "No preset".to_owned(), |(_, name)| name.clone());
+        tools = tools.child(Button::new("diagram-visual-preset-select").label(format!("Preset: {preset_name}"))
+            .disabled(preset_locked || presets.is_empty()).dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in &presets {
+                    let id = *id;
+                    let owner = owner.clone();
+                    let mount = menu_mount.clone();
+                    let identity = menu_identity.clone();
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, app| {
+                        let owner = owner.clone();
+                        let mount = mount.clone();
+                        let identity = identity.clone();
+                        window.defer(app, move |window, app| {
+                            let _ = owner.update(app, |studio, cx| {
+                                if !studio.visual_current(&mount, &identity, revision, window, cx)
+                                    || studio.visual.selected_preset != selected_preset || studio.visual.drag.is_some()
+                                    || !studio.settle_visual_properties(cx) { return; }
+                                if studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                                    .is_some_and(|scene| scene.presets.iter().any(|preset| preset.id == id)) {
+                                    studio.visual.selected_preset = Some(id);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }));
+                }
+                menu
+            }));
+        let instance_mount = mount.clone();
+        let instance_identity = identity.clone();
+        let instance_request = revision.zip(selected_preset).map(|(revision, id)| PresetRequest {
+            revision, selection: selection.clone(), action: PresetAction::Instance(id),
+        });
+        tools = tools.child(Button::new("diagram-visual-add-preset").label("Add preset instance")
+            .disabled(preset_locked || selected_preset.is_none()).on_click(cx.listener(move |studio, _, window, cx| {
+                if !studio.visual_current(&instance_mount, &instance_identity, revision, window, cx)
+                    || studio.visual.drag.is_some() || !studio.settle_visual_properties(cx) { return; }
+                let (Some(request), Some(document)) = (&instance_request, studio.document.as_ref()) else { return; };
+                let Some(scene) = document.visual_scene() else { return; };
+                if !request.current(scene, document.visual_revision(), &studio.visual.selected, studio.visual.selected_preset) { return; }
+                let PresetAction::Instance(id) = request.action else { return; };
+                let Some(draft) = preset_instance(scene, id) else { return; };
+                studio.visual_apply(&[VisualOperation::AddObject(draft)], cx);
+                cx.notify();
+            })));
         for (label, action) in [
             ("Add layer", LayerAction::Add),
             ("Layer back", LayerAction::Back),
@@ -1221,6 +1344,60 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn presets_filter_selection_bind_identity_and_roundtrip_instances() {
+        let (mut document, connector) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let selection: BTreeSet<_> = scene.objects.iter().map(|object| object.id).collect();
+        let primitives = selected_primitives(scene, &selection);
+        assert_eq!(primitives.len(), 2);
+        assert!(primitives.iter().all(|object| object.id != connector));
+        let draft = preset_draft(scene, &selection).unwrap();
+        assert_eq!(draft.name, "Preset 1");
+        assert_eq!(draft.components.len(), 2);
+        let preset = document.apply_visual_transaction(&[VisualOperation::AddPreset(draft)]).unwrap().created_presets[0];
+        let revision = document.visual_revision().unwrap();
+        let scene = document.visual_scene().unwrap();
+        assert_eq!(current_preset(scene, None), Some(preset));
+        let request = PresetRequest { revision, selection: selection.clone(), action: PresetAction::Instance(preset) };
+        assert!(request.current(scene, Some(revision), &selection, Some(preset)));
+        assert!(!request.current(scene, Some(revision + 1), &selection, Some(preset)));
+        assert!(!request.current(scene, Some(revision), &BTreeSet::new(), Some(preset)));
+        assert!(!request.current(scene, Some(revision), &selection, None));
+        let instance = preset_instance(scene, preset).unwrap();
+        assert_eq!((instance.transform.width, instance.transform.height), (150., 150.));
+        assert_eq!(instance.layer_id, DEFAULT_LAYER_ID);
+        let id = document.apply_visual_transaction(&[VisualOperation::AddObject(instance)]).unwrap().created_objects[0];
+        let projected = project_visual_scene(document.visual_scene().unwrap()).unwrap();
+        assert_eq!(projected.items.iter().filter(|item| item.object_id == id && item.component_index.is_some()).count(), 2);
+        assert!(document.undo().unwrap());
+        assert!(document.undo().unwrap());
+        assert_eq!(current_preset(document.visual_scene().unwrap(), Some(preset)), None);
+        assert!(preset_instance(document.visual_scene().unwrap(), preset).is_none());
+        assert!(document.redo().unwrap());
+        assert!(document.redo().unwrap());
+        let scene = document.visual_scene().unwrap().clone();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("presets.mld");
+        document.save_as(&path).unwrap();
+        let mut reopened = DiagramDocumentController::new();
+        assert_eq!(reopened.request_open(path).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(reopened.visual_scene(), Some(&scene));
+        assert_eq!(current_preset(reopened.visual_scene().unwrap(), Some(preset)), Some(preset));
+    }
+
+    #[::core::prelude::v1::test]
+    fn preset_component_limit_and_missing_selection_are_rejected() {
+        let (document, _) = route_test_document();
+        let mut scene = document.visual_scene().unwrap().clone();
+        let primitive = scene.objects.iter().find(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).unwrap().clone();
+        let selection = BTreeSet::from([primitive.id]);
+        assert!(preset_draft(&scene, &BTreeSet::new()).is_err());
+        scene.objects.extend(std::iter::repeat_n(primitive, MAX_VISUAL_PRESET_COMPONENTS));
+        assert_eq!(selected_primitives(&scene, &selection).len(), MAX_VISUAL_PRESET_COMPONENTS + 1);
+        assert!(preset_draft(&scene, &selection).is_err());
+    }
 
     #[::core::prelude::v1::test]
     fn viewer_projection_uses_committed_scene_without_selection_handles() {

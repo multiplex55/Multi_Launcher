@@ -12,17 +12,71 @@ struct Request {
     caps: Option<HashMap<String, Vec<String>>>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SearchReceipt {
+    query: String,
+    provisional: u64,
+    revision: u64,
+    cancellation: Arc<AtomicU64>,
+    cancellation_revision: u64,
+}
+
+impl PartialEq for SearchReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query && self.provisional == other.provisional && self.revision == other.revision
+            && self.cancellation_revision == other.cancellation_revision && Arc::ptr_eq(&self.cancellation, &other.cancellation)
+    }
+}
+impl Eq for SearchReceipt {}
+
+impl SearchReceipt {
+    pub(super) fn matches_publication(&self, query: &str, provisional: u64, terminal: u64) -> bool {
+        self.query == query && self.provisional == provisional && terminal == provisional.wrapping_add(1).max(1)
+            && self.cancellation.load(Ordering::Acquire) == self.cancellation_revision
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Owner {
-    active: bool,
+    active: Option<SearchReceipt>,
     revision: u64,
     cancellation: Arc<AtomicU64>,
     pending: Option<Request>,
     projection: Option<(String, HashMap<String, Action>)>,
     published: Option<(String, u64, Vec<ListedTempFile>, Arc<AtomicBool>)>,
+    published_request: Option<SearchReceipt>,
+    published_complete: bool,
     diagnostic: Option<String>,
 }
 impl Owner {
+    fn identity_for(&self, request: &Request) -> SearchReceipt {
+        SearchReceipt { query: request.query.clone(), provisional: request.generation, revision: request.revision,
+            cancellation: self.cancellation.clone(), cancellation_revision: self.cancellation.load(Ordering::Acquire) }
+    }
+    fn identity_current(&self, receipt: &SearchReceipt) -> bool {
+        receipt.revision == self.revision && Arc::ptr_eq(&receipt.cancellation, &self.cancellation)
+            && receipt.cancellation_revision == self.cancellation.load(Ordering::Acquire)
+    }
+    fn finish_active(&mut self, receipt: &SearchReceipt) -> bool {
+        if self.active.as_ref() != Some(receipt) { return false; }
+        self.active = None;
+        true
+    }
+    pub(super) fn quick_tool_request(&self, query: &str, generation: u64) -> Option<SearchReceipt> {
+        if !list_query(query) { return None; }
+        self.pending.as_ref().map(|request| self.identity_for(request)).into_iter().chain(self.active.iter().cloned())
+            .find(|receipt| self.identity_current(receipt) && receipt.query == query && receipt.provisional == generation)
+    }
+    pub(super) fn quick_tool_open(&self, receipt: &SearchReceipt, generation: u64, query: &str, first: &LauncherSearchResult) -> bool {
+        if !self.published_complete || self.diagnostic.is_some() || !self.identity_current(receipt) || self.published_request.as_ref() != Some(receipt)
+            || !receipt.matches_publication(query, receipt.provisional, generation) || !list_query(query)
+            || !matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "tempfile")
+        { return false; }
+        let Some((raw, published, rows, authority)) = self.published.as_ref() else { return false; };
+        if raw != query || *published != generation || !authority.load(Ordering::Acquire) { return false; }
+        let mut matches = rows.iter().filter(|row| row.action == first.action);
+        matches.next().is_some_and(|row| row.is_search_open()) && matches.next().is_none()
+    }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn retire(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -30,6 +84,8 @@ impl Owner {
         self.pending = None;
         self.projection = None;
         self.diagnostic = None;
+        self.published_request = None;
+        self.published_complete = false;
         if let Some((_, _, _, authority)) = self.published.take() { authority.store(false, Ordering::Release); }
     }
     pub fn diagnostic(&self) -> Option<&String> { self.diagnostic.as_ref() }
@@ -261,38 +317,45 @@ impl RootWindow {
         self.launch_tempfile_search(cx);
     }
     fn launch_tempfile_search(&mut self, cx: &mut Context<Self>) {
-        if self.tempfile_search.active { return; }
-        if self.restart_admission.is_fenced() { self.tempfile_search.retire(); return; }
+        if self.tempfile_search.active.is_some() { return; }
+        if self.restart_admission.is_fenced() { self.retire_tempfile_search(); return; }
         let Some(request) = self.tempfile_search.pending.take() else { return; };
         let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
-        if !enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) { return; }
-        self.tempfile_search.active = true;
+        if !enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) {
+            self.retire_dashboard_tempfile_quick_tool();
+            return;
+        }
+        let identity = self.tempfile_search.identity_for(&request);
+        self.tempfile_search.active = Some(identity.clone());
         let query = request.query.clone();
         let plugin_set = request.enabled.clone();
         let caps = request.caps.clone();
-        let cancellation = self.tempfile_search.cancellation.clone();
-        let expected = cancellation.load(Ordering::Acquire);
+        let cancellation = identity.cancellation.clone();
+        let expected = identity.cancellation_revision;
         let task = cx.background_executor().spawn(async move {
             let (effective, _) = multi_launcher::common::query::split_action_filters(&query);
-            let rows = multi_launcher::actions::tempfiles::list_checked_in(&multi_launcher::plugins::tempfile::storage_dir(), &effective, || cancellation.load(Ordering::Acquire) == expected).map_err(|error| error.to_string())?;
+            let scan = multi_launcher::actions::tempfiles::list_checked_with_evidence_in(&multi_launcher::plugins::tempfile::storage_dir(), &effective, || cancellation.load(Ordering::Acquire) == expected).map_err(|error| error.to_string())?;
+            let rows = scan.rows;
             let routed = search_providers::search_routed([&Rows(&rows) as &dyn Plugin], &query, plugin_set.as_ref(), caps.as_ref());
             let accepted: HashSet<_> = routed.into_iter().filter(|(name, _)| name == "tempfile")
                 .map(|(_, action)| (action.label, action.desc, action.action, action.args)).collect();
-            Ok::<_, String>(rows.into_iter().filter(|row| accepted.contains(&(row.action.label.clone(), row.action.desc.clone(), row.action.action.clone(), row.action.args.clone()))).collect::<Vec<_>>())
+            Ok::<_, String>((rows.into_iter().filter(|row| accepted.contains(&(row.action.label.clone(), row.action.desc.clone(), row.action.action.clone(), row.action.args.clone()))).collect::<Vec<_>>(), scan.complete))
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let rows = task.await;
-            let _ = root.update(cx, |root, cx| {
-                root.tempfile_search.active = false;
-                let current = root.tempfile_search.revision == request.revision
+            let accepted = root.update(cx, |root, cx| {
+                if !root.tempfile_search.finish_active(&identity) { return None; }
+                let current = root.tempfile_search.identity_current(&identity)
                     && root.launcher_results.generation == request.generation && root.launcher_results.query == request.query
                     && root.query.read(cx).value().as_str() == request.query
                     && root.root_visibility.active.load(Ordering::Acquire) && root.root_visibility.visible.load(Ordering::Acquire)
                     && !root.restart_admission.is_fenced() && enabled(
                         super::plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending).as_deref(),
                         root.enabled_capabilities.as_ref());
-                if current { match rows { Ok(rows) => {
+                let mut claimed = None;
+                if current { match rows { Ok((rows, complete)) => {
+                    let provisional_unselected = root.launcher_results.selected.is_none();
                     root.tempfile_search.diagnostic = None;
                     let mut combined = request.other;
                     let names: Vec<_> = root.search_catalog.providers.plugins().map(|plugin| plugin.name().to_owned()).collect();
@@ -302,20 +365,126 @@ impl RootWindow {
                     root.tempfile_search.projection = Some((request.query.clone(), rows.iter().map(|row| (row.action.action.clone(), row.action.clone())).collect()));
                     root.publish_launcher_provider_results(request.query.clone(), combined, false, cx);
                     root.tempfile_search.projection = None;
-                    root.tempfile_search.published = Some((request.query, root.launcher_results.generation, rows, Arc::new(AtomicBool::new(true))));
+                    root.tempfile_search.published = Some((request.query.clone(), root.launcher_results.generation, rows, Arc::new(AtomicBool::new(true))));
+                    root.tempfile_search.published_request = Some(identity.clone());
+                    root.tempfile_search.published_complete = complete;
+                    claimed = root.claim_quick_tool_tempfile_publication(identity.clone(), &request.query, request.generation, provisional_unselected, cx);
                     cx.notify();
                 }, Err(error) => {
                     root.tempfile_search.diagnostic = Some(format!("Could not list temporary files: {error}"));
+                    root.retire_dashboard_tempfile_request(&identity);
                     cx.notify();
-                } } }
+                } } } else { root.retire_dashboard_tempfile_request(&identity); }
                 root.launch_tempfile_search(cx);
+                claimed
             });
+            if let Ok(Some(request)) = accepted {
+                if let Some(root) = root.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_quick_tool_tempfile_publication(request, window, cx);
+                        });
+                    }
+                }
+            }
         }).detach();
+    }
+
+    pub(super) fn retire_tempfile_search(&mut self) {
+        self.tempfile_search.retire();
+        self.retire_dashboard_tempfile_quick_tool();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_tempfile_active_and_pending_identity_is_one_shot_and_revocable() {
+        let mut owner = super::Owner::default();
+        let make = |query: &str, generation, revision| super::Request { query: query.into(), generation, revision,
+            other: Vec::new(), enabled: None, caps: None };
+        owner.pending = Some(make("tmp list first", 5, owner.revision));
+        let first = owner.quick_tool_request("tmp list first", 5).unwrap();
+        owner.active = Some(first.clone());
+        owner.pending = None;
+        assert_eq!(owner.quick_tool_request("tmp list first", 5), Some(first.clone()));
+        owner.retire();
+        assert!(!first.matches_publication("tmp list first", 5, 6));
+        assert!(owner.quick_tool_request("tmp list first", 5).is_none());
+        owner.pending = Some(make("tmp list second", 6, owner.revision));
+        let second = owner.quick_tool_request("tmp list second", 6).unwrap();
+        assert_ne!(first, second);
+        assert!(!owner.finish_active(&second));
+        assert!(owner.finish_active(&first));
+        assert!(!owner.finish_active(&first));
+        assert_eq!(owner.quick_tool_request("tmp list second", 6), Some(second.clone()));
+        owner.active = Some(second.clone());
+        owner.pending = None;
+        assert!(owner.finish_active(&second));
+        assert!(!owner.finish_active(&second));
+        assert!(second.matches_publication("tmp list second", 6, 7));
+        assert!(!second.matches_publication("tmp list second", 6, 8));
+        let other = super::Owner::default();
+        let forged = other.identity_for(&make("tmp list second", 6, owner.revision));
+        assert_ne!(forged, second);
+        for query in ["tmp rm second", "tmp alias second rename", "tmp clear", "tmp new other", "tmp open"] {
+            owner.pending = Some(make(query, 9, owner.revision));
+            assert!(owner.quick_tool_request(query, 9).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_tempfile_requires_unique_exact_first_listed_open() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owned.txt");
+        std::fs::write(&path, b"owned").unwrap();
+        let query = "tmp list owned";
+        let listed = multi_launcher::actions::tempfiles::list_checked_in(directory.path(), query, || true).unwrap().remove(0);
+        let mut owner = super::Owner::default();
+        let request = owner.identity_for(&super::Request { query: query.into(), generation: 9, revision: owner.revision,
+            other: Vec::new(), enabled: None, caps: None });
+        let first = LauncherSearchResult { action: listed.action.clone(), origin: LauncherResultOrigin::Provider("tempfile".into()), display_label: None, hide_description: false };
+        owner.diagnostic = Some("scan failed".into());
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        owner.diagnostic = None;
+        owner.published_request = Some(request.clone());
+        let authority = Arc::new(AtomicBool::new(true));
+        owner.published = Some((query.into(), 10, vec![listed.clone()], authority.clone()));
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        assert!(owner.receipt(10, query, &first.action).is_some());
+        owner.published_complete = true;
+        assert!(owner.quick_tool_open(&request, 10, query, &first));
+        owner.diagnostic = Some("scan failed".into());
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        owner.diagnostic = None;
+        assert!(!owner.quick_tool_open(&request, 11, query, &first));
+        assert!(!owner.quick_tool_open(&request, 10, "tmp list other", &first));
+        let mut unrelated = first.clone();
+        unrelated.origin = LauncherResultOrigin::Saved;
+        let mut results = LauncherSearchResults::default();
+        results.replace(query.into(), vec![unrelated, first.clone()], Default::default(), 10);
+        let ranked = results.resolve_result(results.generation, 0, query).unwrap();
+        assert!(!owner.quick_tool_open(&request, 10, query, &ranked));
+        results.replace(query.into(), Vec::new(), Default::default(), 10);
+        assert!(results.resolve_result(results.generation, 0, query).is_none());
+        let mut forged = first.clone();
+        forged.action.desc.push('!');
+        assert!(!owner.quick_tool_open(&request, 10, query, &forged));
+        owner.published.as_mut().unwrap().2.push(listed.clone());
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        let mut mutation = multi_launcher::actions::tempfiles::list_checked_in(directory.path(), "tmp rm owned", || true).unwrap().remove(0);
+        mutation.action = listed.action.clone();
+        owner.published.as_mut().unwrap().2 = vec![mutation];
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        owner.published.as_mut().unwrap().2 = vec![listed];
+        authority.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        owner.retire();
+        assert!(!owner.quick_tool_open(&request, 10, query, &first));
+        assert_eq!(std::fs::read(&path).unwrap(), b"owned");
+    }
     #[cfg(windows)]
     #[::core::prelude::v1::test]
     fn designer_tempfile_mutations_require_exact_unique_listing_and_live_effect() {

@@ -161,3 +161,7 @@ Dashboard Quick Tools awaits the exact Window Search provisional request and acc
 ## Asynchronous typed File Search Quick Tools
 
 Dashboard Quick Tools accepts the exact single-flight File Search probe, adjacent terminal generation and typed rank-zero Start or SetMode receipt through canonical activation. Exact source admission and matching programmatic echo handling protect one-shot activation. Unsupported results remain manual. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)
+
+## Asynchronous listed Temporary File Quick Tools
+
+Dashboard Quick Tools accepts the exact single-flight complete Temporary File scan and current rank-zero actual listed Open receipt through canonical checked native activation and history. Ordinary best-effort Search and strict Designer scanning are preserved. Stale source receipts and matching programmatic echoes cannot repeat activation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)

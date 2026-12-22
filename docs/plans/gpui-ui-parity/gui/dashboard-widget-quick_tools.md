@@ -29,3 +29,7 @@ Quick Tools awaits the exact Window Search provisional request. The terminal own
 ## Asynchronous typed File Search ExecuteFirst
 
 Quick Tools awaits the exact single-flight File Search probe and adjacent terminal result generation. Only the rank-zero current typed Start or SetMode receipt authorizes canonical activation. Source admission is one-shot and matching programmatic echoes cannot repeat it. Unsupported results remain available for manual Search. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-viewer-and-asynchronous-file-search-quick-tools)
+
+## Listed Temporary File Open ExecuteFirst
+
+Quick Tools accepts the exact single-flight complete Temporary File scan. Only the current rank-zero actual listed Open receipt authorizes canonical checked native activation and history. Incomplete scans remain available for ordinary manual Search, while strict Designer scanning is preserved. Source receipts and matching programmatic echoes protect one-shot activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)

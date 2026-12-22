@@ -6347,3 +6347,11 @@ Mermaid Viewer supports native Pop Out and Dock with retained camera, frame and 
 Initial compilation exited 101 with E0432, E0433 and E0618, corrected before retry. Initial log gpui-visual-viewer-file-tools-verification.log. Corrected retry 19c11027-64e7-47cb-a56e-759b8ca88848 passed 863/863, 11215 skipped. Build 3m37s, tests 69.129s, exit 0. Retry log gpui-visual-viewer-file-tools-verification-retry.log.
 
 Visual Viewer projects the typed committed shared scene and parent asset cache, with independent read-only stock Fit, zoom and pan capture, same-document camera retention, exact host and revision checks and stale retirement. Dashboard Quick Tools accepts the exact single-flight File Search probe owner, adjacent terminal generation and typed rank-zero Start or SetMode receipt through canonical launcher activation. Source admission is one-shot and matching programmatic echoes cannot duplicate activation. Unsupported first results remain manual. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Visual presets and listed Temporary File Quick Tools
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(quick_tools) | test(tempfile) | test(radial_runtime)'`
+
+Run 1032648e-da54-4e21-85e9-eba86e858fdf passed 406/406, 11677 skipped. Build 14m16s, tests 36.339s, exit 0. Log gpui-presets-tempfile-tools-verification.log.
+
+Visual presets include primitive filtering, stable selected ID, first-survivor selection, stock 150 square grid and default layer, using shared undo, persistence and projection. Dashboard Quick Tools accepts the exact single-flight complete Temporary File scan and current rank-zero actual listed Open receipt through canonical checked native activation and history. Ordinary best-effort Search remains available for an incomplete scan, and strict Designer scanning is preserved. Source receipts, adjacent result generation and matching programmatic echoes protect one-shot activation. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

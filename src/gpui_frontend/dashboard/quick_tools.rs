@@ -117,6 +117,7 @@ pub(in crate::gpui_frontend) struct PendingOmni {
 
 pub(in crate::gpui_frontend) type PendingWindow = PendingSearch<window_search::SearchRequest>;
 pub(in crate::gpui_frontend) type PendingFile = PendingSearch<file_search::ProbeIdentity>;
+pub(in crate::gpui_frontend) type PendingTempfile = PendingSearch<tempfile_search::SearchReceipt>;
 
 pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     submission: Submission,
@@ -352,6 +353,17 @@ impl RootWindow {
         self.dashboard_ui.pending_quick_tool_omni = None;
         self.dashboard_ui.pending_quick_tool_window = None;
         self.dashboard_ui.pending_quick_tool_file = None;
+        self.dashboard_ui.pending_quick_tool_tempfile = None;
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_tempfile_quick_tool(&mut self) {
+        self.dashboard_ui.pending_quick_tool_tempfile = None;
+    }
+
+    pub(in crate::gpui_frontend) fn retire_dashboard_tempfile_request(&mut self, owner: &tempfile_search::SearchReceipt) {
+        if self.dashboard_ui.pending_quick_tool_tempfile.as_ref().is_some_and(|request| &request.owner == owner) {
+            self.retire_dashboard_tempfile_quick_tool();
+        }
     }
 
     pub(in crate::gpui_frontend) fn retire_dashboard_file_quick_tool(&mut self) {
@@ -410,6 +422,35 @@ impl RootWindow {
         let Some(first) = self.launcher_results.resolve_result(generation, 0, query) else { return; };
         if self.file_search_probe.quick_tool_receipt(&request.owner, generation, query, &first,
             self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.restart_admission.is_fenced()).is_none() {
+            self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
+            cx.notify();
+            return;
+        }
+        if !request.configuration_current(self) { return; }
+        self.activate_launcher_result(generation, 0, ActivationSource::Dashboard,
+            LauncherResultActivationOrigin::DashboardQuickTool, window, cx);
+    }
+
+    pub(in crate::gpui_frontend) fn claim_quick_tool_tempfile_publication(&mut self,
+        owner: tempfile_search::SearchReceipt, query: &str, provisional: u64, provisional_unselected: bool, cx: &App) -> Option<PendingTempfile> {
+        let terminal = self.launcher_results.generation;
+        if owner.matches_publication(query, provisional, terminal) {
+            if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() { echo.adopt_adjacent_publication(query, provisional, terminal); }
+        }
+        let mut request = self.dashboard_ui.pending_quick_tool_tempfile.take()?;
+        if !owner.matches_publication(query, provisional, terminal)
+            || !request.accept_publication(self, &owner, query, provisional, terminal, provisional_unselected, cx) { return None; }
+        Some(request)
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_quick_tool_tempfile_publication(&mut self, request: PendingTempfile,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !request.delivery_current(self, window, cx) { return; }
+        let query = &request.submission.query;
+        let generation = request.submission.generation;
+        let Some(first) = self.launcher_results.resolve_result(generation, 0, query) else { return; };
+        if !tempfile_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || !self.tempfile_search.quick_tool_open(&request.owner, generation, query, &first) {
             self.launcher_search_error = Some("The first result doesn't support auto submit. Choose a result in Search.".into());
             cx.notify();
             return;
@@ -611,6 +652,13 @@ impl RootWindow {
             return;
         }
         if !terminal && !omni_search::is_omni_query(&actual)
+            && let Some(owner) = self.tempfile_search.quick_tool_request(&actual, submission.generation)
+        {
+            self.dashboard_ui.pending_quick_tool_tempfile = self.pending_typed_quick_tool(submission, owner, painted, slot, index, occurrence, action, native, revision, window, cx);
+            cx.notify();
+            return;
+        }
+        if !terminal && !omni_search::is_omni_query(&actual)
             && self.calculator_search.owns_request(&actual, submission.generation) {
             let focus = self.query.focus_handle(cx);
             if !focus.is_focused(window) { return; }
@@ -800,6 +848,20 @@ mod tests {
         let mut echo = Some(echo);
         assert!(SearchEcho::consume(&mut echo, "fs content witness", 32));
         assert!(!SearchEcho::consume(&mut echo, "fs content witness", 32));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_tempfile_echo_tracks_only_exact_adjacent_terminal_publication() {
+        let mut echo = SearchEcho { query: "tmp list witness".into(), generation: 31 };
+        echo.adopt_adjacent_publication("tmp list other", 31, 32);
+        echo.adopt_adjacent_publication("tmp list witness", 30, 31);
+        echo.adopt_adjacent_publication("tmp list witness", 31, 33);
+        assert_eq!(echo.generation, 31);
+        echo.adopt_adjacent_publication("tmp list witness", 31, 32);
+        assert_eq!(echo.generation, 32);
+        let mut echo = Some(echo);
+        assert!(SearchEcho::consume(&mut echo, "tmp list witness", 32));
+        assert!(!SearchEcho::consume(&mut echo, "tmp list witness", 32));
     }
 
     #[::core::prelude::v1::test]

@@ -44,3 +44,7 @@ Connector endpoint reconnect uses shared target hit testing and rotated anchors,
 ## Resize and rotate checkpoint
 
 Individual and multiselection resize and rotate use shared expanded-selection and pivot geometry, frozen capture and validated preview. Each completed operation commits one undoable transaction. Focused verification passed. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)
+
+## Visual presets checkpoint
+
+Visual presets include primitive filtering, stable selected ID, first-survivor selection, stock 150 square grid and default layer. The shared undo, persistence and projection owner protects preset application. Focused verification passed. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-presets-and-listed-temporary-file-quick-tools)
