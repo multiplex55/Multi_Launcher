@@ -116,3 +116,7 @@ File Search uses effective membership at query, native activation and radial bou
 ## Diff membership and Process Kill
 
 Diff membership protects live and busy workspaces and preserves historical Activity folder navigation. Dashboard Process Kill shares checked process birth, authority and successful history settlement. Native termination and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## SysInfo Enabled membership
+
+SysInfo transitions retire direct Search projections and exact CPU List mounts and tickets. The aggregate worker and independent Dashboard System Status cache remain retained. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)

@@ -17,6 +17,7 @@ impl fmt::Debug for EndpointId {
 pub struct MasterSnapshot {
     endpoint: EndpointId,
     percent: u8,
+    muted: Option<bool>,
 }
 
 impl MasterSnapshot {
@@ -24,6 +25,13 @@ impl MasterSnapshot {
 
     pub fn percent(&self) -> u8 {
         self.percent
+    }
+
+    pub fn muted(&self) -> Option<bool> { self.muted }
+
+    pub fn mute_request(&self, desired: bool) -> Result<MuteRequest, VolumeError> {
+        let expected = self.muted.ok_or_else(|| VolumeError::Unavailable("Mute status unavailable".into()))?;
+        Ok(MuteRequest { endpoint: self.endpoint.clone(), expected, desired, claimed: Arc::new(AtomicBool::new(false)) })
     }
 
     /// Bind a single explicit Set to the endpoint that supplied this draft.
@@ -66,6 +74,14 @@ pub struct MasterAck {
     pub observed: MasterSnapshot,
 }
 
+#[derive(Clone, Debug)]
+pub struct MuteRequest {
+    endpoint: EndpointId,
+    expected: bool,
+    desired: bool,
+    claimed: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VolumeError {
     Unsupported,
@@ -73,6 +89,8 @@ pub enum VolumeError {
     Unavailable(String),
     EndpointChanged,
     LevelChanged,
+    MuteChanged,
+    MuteNotApplied,
     Cancelled,
     AlreadyClaimed,
     WriteFailed(String),
@@ -89,6 +107,8 @@ impl fmt::Display for VolumeError {
                 f.write_str("The default playback device changed. Reload its volume.")
             }
             Self::LevelChanged => f.write_str("The output level changed. Reload before adjusting it."),
+            Self::MuteChanged => f.write_str("The mute status changed. Reload before adjusting it."),
+            Self::MuteNotApplied => f.write_str("The device did not report the requested mute status."),
             Self::Cancelled => f.write_str("The volume request was cancelled."),
             Self::AlreadyClaimed => f.write_str("This volume request was already handled."),
             Self::WriteFailed(reason) => write!(
@@ -132,12 +152,21 @@ pub fn set_checked(
     }
 }
 
+pub fn set_mute_checked(request: &MuteRequest, claim: impl FnOnce() -> bool) -> Result<MasterSnapshot, VolumeError> {
+    #[cfg(windows)]
+    { set_mute_with(request, claim, platform::resolve) }
+    #[cfg(not(windows))]
+    { let _ = (request, claim); Err(VolumeError::Unsupported) }
+}
+
 #[cfg(any(windows, test))]
 trait Endpoint {
     fn id(&self) -> &EndpointId;
     fn current_id(&self) -> Result<EndpointId, String>;
     fn read(&self) -> Result<f32, String>;
     fn write(&self, scalar: f32) -> Result<(), String>;
+    fn read_mute(&self) -> Result<bool, String> { Err("Mute status unavailable".into()) }
+    fn write_mute(&self, _: bool) -> Result<(), String> { Err("Mute unavailable".into()) }
 }
 
 #[cfg(any(windows, test))]
@@ -146,6 +175,8 @@ fn read_snapshot(endpoint: &impl Endpoint) -> Result<MasterSnapshot, VolumeError
     if !(0.0..=1.0).contains(&scalar) {
         return Err(VolumeError::Unavailable("Invalid device level".into()));
     }
+    let muted = endpoint.read_mute().ok();
+    // Both observations must belong to the still-current default endpoint.
     let current = endpoint.current_id().map_err(VolumeError::Unavailable)?;
     if &current != endpoint.id() {
         return Err(VolumeError::EndpointChanged);
@@ -153,7 +184,31 @@ fn read_snapshot(endpoint: &impl Endpoint) -> Result<MasterSnapshot, VolumeError
     Ok(MasterSnapshot {
         endpoint: current,
         percent: (scalar * 100.0).round() as u8,
+        muted,
     })
+}
+
+#[cfg(any(windows, test))]
+fn set_mute_with<E: Endpoint>(request: &MuteRequest, claim: impl FnOnce() -> bool,
+    resolve: impl FnOnce() -> Result<E, String>) -> Result<MasterSnapshot, VolumeError> {
+    if request.claimed.swap(true, Ordering::AcqRel) { return Err(VolumeError::AlreadyClaimed); }
+    let endpoint = resolve().map_err(VolumeError::Unavailable)?;
+    if endpoint.id() != &request.endpoint || endpoint.current_id().map_err(VolumeError::Unavailable)? != request.endpoint {
+        return Err(VolumeError::EndpointChanged);
+    }
+    let observed = read_snapshot(&endpoint)?;
+    if observed.muted() != Some(request.expected) { return Err(VolumeError::MuteChanged); }
+    if endpoint.current_id().map_err(VolumeError::Unavailable)? != request.endpoint {
+        return Err(VolumeError::EndpointChanged);
+    }
+    if !claim() { return Err(VolumeError::Cancelled); }
+    endpoint.write_mute(request.desired).map_err(VolumeError::WriteFailed)?;
+    let observed = read_snapshot(&endpoint).map_err(|error| VolumeError::ReadbackUnknown(error.to_string()))?;
+    match observed.muted() {
+        Some(value) if value == request.desired => Ok(observed),
+        Some(_) => Err(VolumeError::MuteNotApplied),
+        None => Err(VolumeError::ReadbackUnknown("Mute status unavailable".into())),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -296,6 +351,16 @@ mod platform {
             }
             .map_err(|e| e.to_string())
         }
+
+        fn read_mute(&self) -> Result<bool, String> {
+            // SAFETY: read from the retained playback endpoint.
+            unsafe { self.volume.GetMute() }.map(|value| value.as_bool()).map_err(|e| e.to_string())
+        }
+
+        fn write_mute(&self, muted: bool) -> Result<(), String> {
+            // SAFETY: write the explicit desired state to the retained endpoint.
+            unsafe { self.volume.SetMute(muted, std::ptr::null()) }.map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -303,6 +368,93 @@ mod platform {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    struct FakeMute<'a> {
+        id: EndpointId,
+        current: EndpointId,
+        mute: &'a Cell<Option<bool>>,
+        writes: &'a Cell<usize>,
+        accepts: bool,
+    }
+    impl Endpoint for FakeMute<'_> {
+        fn id(&self) -> &EndpointId { &self.id }
+        fn current_id(&self) -> Result<EndpointId, String> { Ok(self.current.clone()) }
+        fn read(&self) -> Result<f32, String> { Ok(0.5) }
+        fn write(&self, _: f32) -> Result<(), String> { panic!("unexpected level write") }
+        fn read_mute(&self) -> Result<bool, String> { self.mute.get().ok_or_else(|| "unknown".into()) }
+        fn write_mute(&self, value: bool) -> Result<(), String> {
+            self.writes.set(self.writes.get() + 1);
+            if self.accepts { self.mute.set(Some(value)); }
+            Ok(())
+        }
+    }
+
+    struct ReplacingDuringMuteRead<'a> {
+        changed: &'a Cell<bool>,
+        written: &'a Cell<bool>,
+        after_write: bool,
+        id: EndpointId,
+    }
+    impl Endpoint for ReplacingDuringMuteRead<'_> {
+        fn id(&self) -> &EndpointId { &self.id }
+        fn current_id(&self) -> Result<EndpointId, String> {
+            Ok(if self.changed.get() { EndpointId(Arc::from([0x42])) } else { self.id.clone() })
+        }
+        fn read(&self) -> Result<f32, String> { Ok(0.5) }
+        fn write(&self, _: f32) -> Result<(), String> { panic!("unexpected level write") }
+        fn read_mute(&self) -> Result<bool, String> {
+            if !self.after_write || self.written.get() { self.changed.set(true); }
+            Ok(self.written.get())
+        }
+        fn write_mute(&self, _: bool) -> Result<(), String> { self.written.set(true); Ok(()) }
+    }
+
+    #[::core::prelude::v1::test]
+    fn default_replacement_during_mute_read_is_rejected_before_and_after_write() {
+        let changed = Cell::new(false);
+        let written = Cell::new(false);
+        let device = |after_write| ReplacingDuringMuteRead {
+            changed: &changed, written: &written, after_write, id: EndpointId(Arc::from([0x41])),
+        };
+        assert_eq!(read_snapshot(&device(false)), Err(VolumeError::EndpointChanged));
+        changed.set(false);
+        let snapshot = read_snapshot(&device(true)).unwrap();
+        let request = snapshot.mute_request(true).unwrap();
+        let result = set_mute_with(&request, || true, || Ok(device(true)));
+        assert!(matches!(result, Err(VolumeError::ReadbackUnknown(_))));
+        assert!(written.get());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mute_checks_endpoint_old_state_claim_and_readback() {
+        let id = EndpointId(Arc::from([0x41]));
+        let mute = Cell::new(Some(false));
+        let writes = Cell::new(0);
+        let device = || FakeMute { id: id.clone(), current: id.clone(), mute: &mute, writes: &writes, accepts: true };
+        let snapshot = read_snapshot(&device()).unwrap();
+        let request = snapshot.mute_request(true).unwrap();
+        let replay = request.clone();
+        let ack = set_mute_with(&request, || true, || Ok(device())).unwrap();
+        assert_eq!(ack.muted(), Some(true));
+        assert_eq!(writes.get(), 1);
+        assert_eq!(set_mute_with(&replay, || panic!("replayed"), || Ok(device())), Err(VolumeError::AlreadyClaimed));
+        let stale = snapshot.mute_request(true).unwrap();
+        assert_eq!(set_mute_with(&stale, || panic!("stale state"), || Ok(device())), Err(VolumeError::MuteChanged));
+        mute.set(Some(false));
+        let replaced = snapshot.mute_request(true).unwrap();
+        assert_eq!(set_mute_with(&replaced, || panic!("replaced"), || {
+            let mut d = device(); d.current = EndpointId(Arc::from([0x42])); Ok(d)
+        }), Err(VolumeError::EndpointChanged));
+        let cancelled = snapshot.mute_request(true).unwrap();
+        assert_eq!(set_mute_with(&cancelled, || false, || Ok(device())), Err(VolumeError::Cancelled));
+        let ignored = snapshot.mute_request(true).unwrap();
+        assert_eq!(set_mute_with(&ignored, || true, || {
+            let mut d = device(); d.accepts = false; Ok(d)
+        }), Err(VolumeError::MuteNotApplied));
+        assert_eq!(writes.get(), 2);
+        mute.set(None);
+        assert!(read_snapshot(&device()).unwrap().mute_request(true).is_err());
+    }
 
     struct Fake<'a> {
         resolved: EndpointId,

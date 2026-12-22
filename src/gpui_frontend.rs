@@ -6805,6 +6805,7 @@ impl RootWindow {
     fn revoke_focus_bound_utility_operations(&mut self, cx: &mut Context<Self>) {
         self.revoke_dashboard_gesture_mutation();
         self.revoke_dashboard_scratchpad_copy();
+        self.revoke_dashboard_audio_effects();
         if let Some(view) = &self.note_graph_view {
             view.update(cx, |view, _| view.cancel_drag());
         }
@@ -13325,6 +13326,8 @@ impl RootWindow {
                     self.calendar_direct_current(&query, action)
                 } else if provider == "media" {
                     self.media_direct_current(&query, action)
+                } else if provider == "sysinfo" {
+                    self.sysinfo_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
                     gesture_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "snippets" {
@@ -15205,7 +15208,7 @@ impl RootWindow {
         // Aggregate percentages remain informational. Only the current typed
         // CPU List row may dispatch, never a generic or gesture command.
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "sysinfo") {
-            if let Some(count) = self.search_catalog.providers.sysinfo.cpu_list_activation(
+            if self.sysinfo_membership_enabled() && let Some(count) = self.search_catalog.providers.sysinfo.cpu_list_activation(
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {
                 self.claim_search_command_epoch();
@@ -19540,6 +19543,7 @@ impl Render for RootWindow {
         if command_blocked {
             self.revoke_dashboard_gesture_mutation();
             self.revoke_dashboard_scratchpad_copy();
+            self.revoke_dashboard_audio_effects();
             self.revoke_data_folder();
             self.volume.revoke_session_effects();
             if let Some(editor) = &self.gesture_editor

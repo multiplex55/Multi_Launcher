@@ -215,9 +215,7 @@ impl RootWindow {
                 self.native_window,
                 false,
             )
-            || self
-                .plugin_membership_pending
-                .is_some_and(|plugin| plugin.id() == "sysinfo")
+            || !self.sysinfo_membership_enabled()
             || !self.search_catalog.providers.sysinfo.available(
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
@@ -337,7 +335,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.floating_workspace_host_is_current()
+        if !self.sysinfo_membership_enabled()
+            || !self.search_catalog.providers.sysinfo.available(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            || !self.floating_workspace_host_is_current()
             || self
                 .root_window
                 .is_none_or(|host| host.window_id() != window.window_handle().window_id())

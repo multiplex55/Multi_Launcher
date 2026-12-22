@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## SysInfo membership and System Controls
+
+P0.14 SysInfo Enabled retires direct aggregate projections and exact CPU List mounts while retaining the aggregate worker and independent Dashboard System Status cache.
+
+G23 System Controls adds read-only brightness and power plan display and checked master level and mute through the shared lane. Remaining configuration and effects are pending. Scoped verification passed 626/626. The broad run also selected an unrelated native file-transfer test that failed its EA check. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#sysinfo-membership-and-system-controls)
+
 ## Media membership and Plugin Home Commands
 
 P0.14 Media Enabled uses the checked membership writer and retires direct Search authority on transitions. Dashboard Now Playing remains independent. Radial Media publication retains its existing unsupported boundary.

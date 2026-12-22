@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-system_controls`. The `SystemControlsWidget::settings
 Use settings-only or a fake system snapshot/action sink. Select `brightness_legacy_protocol_preserves_raw_integer_and_dialog` and `migrated_volume_power_and_todo_cases_use_owned_commands`.
 
 Native and GPUI remain pending.
+
+## System Controls first slice
+
+Brightness and power plan are read-only. Master level and mute use the shared checked action lane. Configuration editing and remaining effects remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)

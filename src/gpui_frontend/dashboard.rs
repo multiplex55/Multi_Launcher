@@ -57,6 +57,7 @@ mod gesture_health;
 mod gesture_cards;
 pub(super) use gesture_cards::FocusTarget as DashboardGestureFocusTarget;
 mod volume;
+mod system_controls;
 pub(super) use clipboard_history::CopyOrigin as ClipboardHistoryCopyOrigin;
 pub(super) use recent_commands::ReplayOrigin as RecentCommandOrigin;
 pub(super) use pinned_commands::{DocumentOrigin, SavedPinOrigin};
@@ -119,6 +120,7 @@ pub(super) enum Widget {
     GestureCheatSheet { config: GestureCheatSheetConfig, valid: bool },
     GestureRecent { config: GestureRecentConfig, valid: bool },
     Volume(multi_launcher::dashboard::widgets::VolumeConfig),
+    SystemControls { config: multi_launcher::dashboard::widgets::SystemControlsConfig, valid: bool },
     RecentNotes(RecentNotesConfig),
     NotesRecent { config: NotesRecentConfig, valid: bool },
     NotesGraph { config: multi_launcher::dashboard::widgets::NotesGraphConfig, valid: bool },
@@ -392,6 +394,9 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::NotesRecent { config, valid: false }, Widget::NotesRecent { config: old, .. }) => *config = old.clone(),
             (Widget::NotesGraph { config, valid: false }, Widget::NotesGraph { config: old, .. }) => *config = old.clone(),
             (Widget::Scratchpad { config, valid: false }, Widget::Scratchpad { config: old, .. }) => *config = old.clone(),
+            (Widget::SystemControls { config, valid }, Widget::SystemControls { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
             (Widget::Windows { config, valid }, Widget::Windows { config: old, valid: old_valid }) if !*valid => {
                 *config = old.clone(); *valid = *old_valid;
             }
@@ -463,6 +468,13 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     Widget::GestureRecent { config: config.unwrap_or_default(), valid }
                 }
                 "volume" => Widget::Volume(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
+                "system_controls" => {
+                    let config = if slot.settings.is_null() {
+                        Ok(multi_launcher::dashboard::widgets::SystemControlsConfig::default())
+                    } else { serde_json::from_value(slot.settings.clone()) };
+                    let valid = config.is_ok();
+                    Widget::SystemControls { config: config.unwrap_or_default(), valid }
+                }
                 "clipboard_recent" => clipboard_history::recent_widget(&slot.settings),
                 "notes_tags" => Widget::NotesTags(serde_json::from_value(slot.settings.clone()).unwrap_or_default()),
                 "recent_notes" => Widget::RecentNotes(
@@ -1601,6 +1613,12 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
                         .child(self.dashboard_now_playing_tile(slot, config, *valid, generation, epoch, revision, cx)));
+                }
+                Widget::SystemControls { valid, .. } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
+                        .child(self.dashboard_system_controls_tile(slot, *valid, generation, epoch, revision, window, cx)));
                 }
                 Widget::Volume(_) => {
                     live_slots.insert(slot.identity.clone());

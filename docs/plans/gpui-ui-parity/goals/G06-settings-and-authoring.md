@@ -135,3 +135,7 @@ P0.14 adds checked Calendar membership. Active presentations, native retirement,
 ## Media Enabled membership checkpoint
 
 P0.14 adds exact Media membership through the checked writer. Direct Search authority retires across transitions and re-enable requires fresh receipts. Dashboard Now Playing remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)
+
+## SysInfo Enabled membership
+
+P0.14 adds exact SysInfo membership through the checked writer. Transitions retire direct aggregate projections and CPU List mounts while retaining the shared worker. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)

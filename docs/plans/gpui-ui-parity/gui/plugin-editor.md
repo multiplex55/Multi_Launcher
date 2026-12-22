@@ -57,3 +57,7 @@ The checked Diff Enabled control refuses changes while the workspace or its oper
 ## Media Enabled membership checkpoint
 
 The exact installed Media provider uses checked membership persistence. Transitions retire direct Search authority while Dashboard Now Playing remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)
+
+## SysInfo Enabled membership
+
+The checked writer controls the exact installed SysInfo provider. Transitions retire direct Search and CPU List authority without replacing the aggregate worker. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)

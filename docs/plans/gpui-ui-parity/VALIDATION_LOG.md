@@ -6501,3 +6501,19 @@ Run `96586ae9-08d8-4ea3-b428-b72752c538e8` built in 22m07s and passed 684/684, w
 Media Enabled uses exact installed identity and checked membership persistence. Admission and settlement retire direct Search authority. Fresh Search receipts are required after re-enable. Dashboard Now Playing remains independent. Radial Media publication retains the prior unsupported boundary.
 
 Plugin Home Commands supports typed Query Set payloads only. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## SysInfo membership and System Controls
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(sysinfo_search) | test(cpu_list) | test(system_data) | test(dashboard) | test(system_controls) | test(master_volume) | test(volume)'`
+
+Run `2bdd078d-eec4-40fa-93fc-b2556af6e6ce` built in 19m35s and passed 636/637, with 11559 skipped. Tests took 44.014s, exit 100. Log `gpui-sysinfo-membership-system-controls-verification.log`.
+
+The substring filter `test(volume)` also selected `file_transfer::execute::tests::transfer_move_replace_native_same_volume_keeps_exact_incumbent_and_moves_source`. Its native EA check returned Unsupported. The check reports either a nonzero EA size or an incomplete query after successful status, and the observed error does not distinguish them. No file-transfer source changed. The cause remains unproven and the failed native scenario remains open.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(sysinfo_search) | test(cpu_list) | test(system_data) | test(dashboard) | test(system_controls) | test(master_volume) | test(session_volume) | test(gpui_frontend::volume::) | test(gpui_frontend::volume_host::)'`
+
+Scoped run `df52eda5-29b5-4025-bc9c-65931cdebd15` built in 1.68s and passed 626/626, with 11570 skipped. Tests took 37.729s, exit 0. Log `gpui-sysinfo-membership-system-controls-scoped-verification.log`.
+
+SysInfo Enabled uses exact installed identity and checked membership persistence. Admission and settlement clear direct aggregate projections and retire the exact CPU List mount and sampling ticket. The aggregate worker and independent Dashboard System Status cache remain retained.
+
+System Controls supplies read-only brightness and power plan display and checked master level and mute through the shared lane. Configuration editor and remaining effects are pending. Stable executable PID28184 remains present. Native, visual and formal acceptance remain pending.

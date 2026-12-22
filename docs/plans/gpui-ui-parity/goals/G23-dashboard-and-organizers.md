@@ -221,3 +221,7 @@ Recycle Clean uses exact Dashboard confirmation and one-shot checked effect admi
 ## Plugin Home Commands
 
 Plugin Home supports typed Query Set command payloads through checked Dashboard delivery. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)
+
+## System Controls first slice
+
+System Controls displays brightness and power plan read-only and provides checked master level and mute through the shared lane. Configuration editing and remaining effects are pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#sysinfo-membership-and-system-controls)

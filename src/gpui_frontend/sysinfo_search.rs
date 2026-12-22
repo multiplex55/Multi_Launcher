@@ -9,6 +9,7 @@ use multi_launcher::commands::{Command, SystemCommand, parse_action};
 use multi_launcher::common::query::{apply_action_filters, split_action_filters};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::sysinfo::{SysInfoPlugin, cpu_list_opener};
+use multi_launcher::settings::PluginMembershipTarget;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,11 @@ impl Drop for Owner {
     }
 }
 
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::SysInfo)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::SysInfo.id()))
+}
+
 fn eligible(
     query: &str,
     enabled: Option<&HashSet<String>>,
@@ -72,6 +78,13 @@ fn eligible(
 }
 
 impl Owner {
+    /// Drop published rows without replacing or stopping the aggregate worker.
+    pub(super) fn retire_projection(&self) {
+        if let Ok(mut projected) = self.projected.lock() {
+            *projected = None;
+        }
+    }
+
     pub(super) fn shutdown_handle(&self) -> Shutdown {
         self.shutdown.clone()
     }
@@ -215,8 +228,24 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn sysinfo_membership_enabled(&self) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+    }
+
+    pub(super) fn retire_sysinfo_membership(&mut self, cx: &mut Context<Self>) {
+        self.search_catalog.providers.sysinfo.retire_projection();
+        self.revoke_cpu_list(cx);
+    }
+
+    pub(super) fn sysinfo_direct_current(&self, query: &str, row: &Action) -> bool {
+        self.sysinfo_membership_enabled() && self.search_catalog.providers.sysinfo.current(
+            query, row, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+        )
+    }
+
     pub(super) fn project_sysinfo(&self, query: &str) -> bool {
-        cpu_list_opener(&split_action_filters(query).0).is_some() || self.resume_sysinfo(query)
+        self.sysinfo_membership_enabled()
+            && (cpu_list_opener(&split_action_filters(query).0).is_some() || self.resume_sysinfo(query))
     }
 
     fn sysinfo_visible(&self) -> bool {
@@ -289,6 +318,31 @@ mod tests {
         LauncherResultOrigin, provider_action_is_publishable, search_providers,
         tests::completion_catalog,
     };
+
+    #[::core::prelude::v1::test]
+    fn sysinfo_membership_retires_projection_without_replacing_worker() {
+        use super::{membership_enabled, PluginMembershipTarget};
+        use crate::gpui_frontend::plugin_editor::effective_membership;
+        let owner = Owner::default();
+        let signal = owner.shutdown.signal.clone();
+        let canonical = HashSet::from(["sysinfo".to_owned(), "volume".to_owned()]);
+        let row = Action { label: "CPU usage 12%".into(), desc: "SysInfo".into(),
+            action: "sysinfo:cpu".into(), args: None };
+        *owner.projected.lock().unwrap() = Some(("info".into(), vec![row.clone()]));
+        assert!(owner.current("info", &row, Some(&canonical), None));
+        assert!(!membership_enabled(Some(&canonical), Some(PluginMembershipTarget::SysInfo)));
+        assert!(membership_enabled(Some(&canonical), Some(PluginMembershipTarget::Media)));
+        let pending = effective_membership(Some(&canonical), Some(PluginMembershipTarget::SysInfo)).unwrap();
+        assert!(!owner.current("info", &row, Some(&pending), None));
+        assert!(!owner.accepts_wake(&signal, "info", Some(&pending), None));
+        let opener = multi_launcher::plugins::sysinfo::cpu_list_opener("info cpu list 2").unwrap();
+        assert!(!owner.current("info cpu list 2", &opener, Some(&pending), None));
+        owner.retire_projection();
+        assert!(!owner.current("info", &row, Some(&canonical), None));
+        assert!(owner.accepts_wake(&signal, "info", Some(&canonical), None));
+        *owner.projected.lock().unwrap() = Some(("info".into(), vec![row.clone()]));
+        assert!(owner.current("info", &row, Some(&canonical), None));
+    }
 
     #[test]
     fn sysinfo_wake_requires_current_instance_query_and_search_permission() {

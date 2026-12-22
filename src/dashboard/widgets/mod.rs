@@ -92,6 +92,7 @@ pub use snippets_favorites::{SnippetsFavoritesConfig, SnippetsFavoritesWidget};
 pub use stopwatch::{StopwatchConfig, StopwatchWidget};
 pub use system_actions::SystemWidget;
 pub use system_controls::SystemControlsWidget;
+pub use system_controls::SystemControlsConfig;
 pub use system_status::{SystemStatusConfig, SystemStatusWidget};
 pub use tempfiles::{TempfilesConfig, TempfilesWidget};
 pub use todo::{TodoSort, TodoStatusFilter, TodoWidget, TodoWidgetConfig, todo_query_suggestions};
