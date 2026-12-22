@@ -109,3 +109,7 @@ The Gesture Editor receives checked Dashboard Add in the attached host, existing
 ## Paste Sequences membership and Gesture Omni Launch
 
 Paste Sequences membership uses the existing checked route owner and settings rollback. Stock omitted controls are preserved. Gesture Omni Launch guards rank-zero App, Folder and Bookmark delivery through terminal settlement. Note, Todo, Calendar and other effects remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)
+
+## MkMacro membership and Gesture Omni Note and Calendar
+
+MkMacro membership uses checked macro-only route settlement and preserves the exact runtime owner. Ordinary macro routes wait during pending membership changes. Gesture Omni Note and Calendar use typed delivery with current terminal and rehost guards. Todo Done remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)

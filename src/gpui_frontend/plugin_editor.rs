@@ -783,6 +783,7 @@ impl PluginEditorView {
                     || root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::Shell => root.shell_editor.blocks_membership_change(),
                 PluginMembershipTarget::PasteSequences => false,
+                PluginMembershipTarget::MkMacro => root.mkmacro_membership_blocked(cx),
                 PluginMembershipTarget::NotificationInbox => root.inbox_membership_blocked(),
                 PluginMembershipTarget::Layout => root.layout_membership_blocked(),
                 PluginMembershipTarget::Diff => root.diff_membership_blocked(cx),
@@ -825,6 +826,9 @@ impl PluginEditorView {
             });
             let paste_edit = if plugin == PluginMembershipTarget::PasteSequences {
                 Some(root.reserve_paste_membership_edit(cx)?)
+            } else { None };
+            let macro_edit = if plugin == PluginMembershipTarget::MkMacro {
+                Some(root.reserve_mkmacro_membership(request.enabled, cx)?)
             } else { None };
             root.external_launch.retire_omni_before_effect();
             if plugin == PluginMembershipTarget::SysInfo {
@@ -898,9 +902,10 @@ impl PluginEditorView {
                 root.search_catalog.providers.association_membership_refresh(plugin),
                 hotfolder_reservation,
                 paste_edit,
+                macro_edit,
             ))
         });
-        let (permit, workers, settings_path, current, host, association_refresh, mut hotfolder_reservation, mut paste_edit) =
+        let (permit, workers, settings_path, current, host, association_refresh, mut hotfolder_reservation, mut paste_edit, mut macro_edit) =
             match start {
                 Ok(Ok(start)) => start,
                 Ok(Err(error)) => {
@@ -940,6 +945,7 @@ impl PluginEditorView {
                     || window.has_active_dialog(cx) || !root_current
                     || !current() {
                     drop(paste_edit.take());
+                    drop(macro_edit.take());
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
                     if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); }
@@ -948,9 +954,13 @@ impl PluginEditorView {
                 }
                 #[cfg(windows)]
                 let paste_work = paste_edit.as_ref().map(|edit| edit.work());
+                let macro_work = macro_edit.clone();
                 let save_baseline = (*baseline).clone();
                 let save_path = settings_path.clone();
                 let (receiver, token) = match workers.begin_plugin_membership_route_save::<paste_sequences::runtime::PasteMembershipPublication>(move |token| {
+                    if let Some(work) = macro_work {
+                        return (work.save(&save_path, &save_baseline, request, token, &*current), (None, None));
+                    }
                     #[cfg(windows)]
                     if let Some(work) = paste_work {
                         return work.save(&save_path, &save_baseline, request, token, &*current);
@@ -959,7 +969,7 @@ impl PluginEditorView {
                         std::path::Path::new(&save_path), &save_baseline, request, token, || current()), (None, None))
                 }) {
                     Ok(value) => value,
-                    Err(error) => { drop(paste_edit.take()); if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); } if plugin == PluginMembershipTarget::TaskManager { root.external_launch.retire_task_manager(); } if plugin == PluginMembershipTarget::Ip { root.search_catalog.providers.ip.retire(); } if plugin == PluginMembershipTarget::Timestamp { root.external_launch.retire_timestamp_copy(); } if plugin == PluginMembershipTarget::NotificationInbox { root.notification_inbox_retirements.retire_direct(); } if plugin == PluginMembershipTarget::Layout { root.search_catalog.providers.layout.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::PasteSequences { root.sync_playback_shortcut_scope(); } if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
+                    Err(error) => { drop(paste_edit.take()); drop(macro_edit.take()); if let Some(reservation) = hotfolder_reservation.take() { reservation.restore(); } view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None; view.status = Some(error); let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.radial_runtime.invalidate_query_configuration(); if plugin == PluginMembershipTarget::Processes { root.search_catalog.providers.processes.retire(); } if plugin == PluginMembershipTarget::Calculator { root.retire_calculator_membership(); } if plugin == PluginMembershipTarget::Windows { root.retire_window_search_membership(); } if plugin == PluginMembershipTarget::BrowserTabs { root.retire_browser_tabs_membership(); } if plugin == PluginMembershipTarget::Network { root.search_catalog.providers.network.retire_membership(); } if plugin == PluginMembershipTarget::FileSearch { root.retire_file_search_membership(); } if plugin == PluginMembershipTarget::Notes { root.retire_notes_membership(); } if plugin == PluginMembershipTarget::OmniSearch { root.retire_omni_membership(cx); } if plugin == PluginMembershipTarget::Media { root.external_launch.retire_media(); } if plugin == PluginMembershipTarget::SysInfo { root.retire_sysinfo_membership(cx); } if plugin == PluginMembershipTarget::Recycle { root.recycle_clean.retire_search(); } if plugin == PluginMembershipTarget::System { root.external_launch.retire_system_search(); root.retire_dashboard_system_actions(); } if plugin == PluginMembershipTarget::Shell { root.shell_editor.retire(); } if plugin == PluginMembershipTarget::TaskManager { root.external_launch.retire_task_manager(); } if plugin == PluginMembershipTarget::Ip { root.search_catalog.providers.ip.retire(); } if plugin == PluginMembershipTarget::Timestamp { root.external_launch.retire_timestamp_copy(); } if plugin == PluginMembershipTarget::NotificationInbox { root.notification_inbox_retirements.retire_direct(); } if plugin == PluginMembershipTarget::Layout { root.search_catalog.providers.layout.retire(); } root.plugin_membership_pending = None; if plugin == PluginMembershipTarget::PasteSequences { root.sync_playback_shortcut_scope(); } if plugin == PluginMembershipTarget::VirtualDesktop { root.reconcile_virtual_desktop_rules(cx); } if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); } root.configure_multi_manager_hotkeys(); root.renew_plugin_membership_projection(cx); #[cfg(windows)] { root.reconcile_mkmacro_hotkeys(cx); } } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } }); cx.notify(); return; }
                 };
                 let expected_membership = desired.clone();
                 let expected_dirs = baseline.plugin_dirs.clone();
@@ -986,6 +996,19 @@ impl PluginEditorView {
                     let (mut result, (installation, catalog)) = task.await;
                     workers.acknowledge_boolean_preference_save(token.id());
                     let _ = root.update(cx, |root, cx| {
+                        if let Some(edit) = macro_edit.take() {
+                            let confirmed = match &result {
+                                Ok(Ok(ack)) => ack.snapshot.enabled.as_ref() == Some(&desired)
+                                    && ack.snapshot.plugin_dirs == baseline.plugin_dirs,
+                                Ok(Err(PluginMembershipError::CommittedUnverified(_))) | Err(_) => false,
+                                Ok(Err(_)) => true,
+                            };
+                            let owner_current = root.plugin_editor.as_ref().is_some_and(|view| view.entity_id() == owner_id)
+                                && root.plugin_membership_pending == Some(plugin) && root.enabled_plugins == baseline.enabled
+                                && root.settings_path == settings_path;
+                            if !confirmed || !owner_current { edit.mark_uncertain(); }
+                            drop(edit);
+                        }
                         #[cfg(windows)]
                         if let Some(edit) = paste_edit.take() {
                             let catalog_current = if matches!(&result, Ok(Ok(_))) && plugin == PluginMembershipTarget::PasteSequences && request.enabled {

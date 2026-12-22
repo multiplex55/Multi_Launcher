@@ -34,3 +34,7 @@ The retained Gesture Editor accepts Dashboard Add in its attached host, existing
 ## Omni Launch
 
 Rank-zero App, Folder and Bookmark delivery uses guarded launch and terminal settlement. Note, Todo, Calendar and other effects remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)
+
+## Omni Note and Calendar
+
+Rank-zero Note and Calendar delivery uses typed receipts, current terminal settlement and rehost guards. Unsupported effects do not fall back to generic execution. Todo Done remains pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)

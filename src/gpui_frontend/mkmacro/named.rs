@@ -17,9 +17,25 @@ struct Publication {
 pub(in crate::gpui_frontend) struct StoreSource {
     store: Arc<once_cell::sync::OnceCell<Arc<MkMacroStore>>>,
     publication: Arc<Publication>,
+    preparations: Arc<std::sync::atomic::AtomicU64>,
+    membership_epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+struct Preparation(Arc<std::sync::atomic::AtomicU64>);
+impl Drop for Preparation {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
 
 impl StoreSource {
+    fn prepare_membership_work(&self) -> (Preparation, u64) {
+        self.preparations.fetch_add(1, Ordering::AcqRel);
+        (Preparation(self.preparations.clone()), self.membership_epoch.load(Ordering::Acquire))
+    }
+
+    pub(super) fn membership_busy(&self) -> bool { self.preparations.load(Ordering::Acquire) != 0 }
+    pub(super) fn retire_membership(&self) { self.membership_epoch.fetch_add(1, Ordering::AcqRel); }
+    fn membership_current(&self, epoch: u64) -> bool { self.membership_epoch.load(Ordering::Acquire) == epoch }
+
     pub(in crate::gpui_frontend) fn prepare_radial(
         &self, document: &multi_launcher::radial::dynamic::MacroDocumentSnapshot, id: u64,
     ) -> anyhow::Result<PreparedExplicitRun> {
@@ -141,6 +157,10 @@ pub(in crate::gpui_frontend) struct Provider {
 }
 
 impl Provider {
+    pub(in crate::gpui_frontend) fn retire_projection(&mut self) {
+        self.projection = None;
+    }
+
     pub(in crate::gpui_frontend) fn configure(&mut self, value: Option<&serde_json::Value>) {
         self.settings = value.cloned().and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
@@ -173,6 +193,8 @@ impl RootWindow {
         if !current() || !self.named_mkmacro_host_current(native, revision, &focus, window, cx) { return; }
         let Some(permit) = self.restart_admission.admit() else { return; };
         let lifetime = self.mkmacro_playback.lifetime.clone();
+        let source = lifetime.source.clone();
+        let (preparation, membership_epoch) = source.prepare_membership_work();
         let blurred = Rc::new(Cell::new(false));
         let lost = blurred.clone();
         let blur = cx.on_blur(&focus, window, move |_, _, _| lost.set(true));
@@ -186,7 +208,7 @@ impl RootWindow {
                 Ok::<_, anyhow::Error>(prepared)
             }).await;
             let _ = root.update_in(cx, |root, window, cx| {
-                if blurred.get() || !current() || !radial_macro_source_current(root.mkmacro_search_enabled(), &document,
+                if blurred.get() || !source.membership_current(membership_epoch) || !current() || !radial_macro_source_current(root.mkmacro_search_enabled(), &document,
                     root.mkmacro_playback.lifetime.source.snapshot())
                     || !root.named_mkmacro_host_current(native, revision, &focus, window, cx) { return; }
                 let result = prepared.and_then(|prepared| {
@@ -219,11 +241,13 @@ impl RootWindow {
             });
             drop(blur);
             drop(permit);
+            drop(preparation);
         }).detach();
     }
 
     pub(in crate::gpui_frontend) fn mkmacro_search_enabled(&self) -> bool {
         self.search_catalog.providers.mkmacro.settings.enabled
+            && !self.plugin_membership_uncertain
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == KEY)
             && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(KEY))
             && multi_launcher::settings::provider_search_capability_enabled(
@@ -260,6 +284,8 @@ impl RootWindow {
         let query = query.to_owned();
         let directory = self.app_data_root.path().to_path_buf();
         let source = self.mkmacro_playback.lifetime.source.clone();
+        let (preparation, membership_epoch) = source.prepare_membership_work();
+        let current_source = source.clone();
         cx.spawn(async move |root, cx| {
             let raw = query.clone();
             let loaded = cx.background_executor().spawn(async move {
@@ -268,6 +294,7 @@ impl RootWindow {
             }).await;
             let _ = root.update(cx, |root, cx| {
                 if root.launcher_results.generation != generation || root.launcher_results.query != query
+                    || !current_source.membership_current(membership_epoch)
                     || root.query.read(cx).value().as_str() != query || !root.mkmacro_search_enabled()
                     || root.restart_admission.is_fenced() { return; }
                 match loaded {
@@ -281,6 +308,7 @@ impl RootWindow {
                 cx.notify();
             });
             drop(permit);
+            drop(preparation);
         }).detach();
         true
     }
@@ -347,6 +375,8 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else { return; };
         self.launcher_search_error = None;
         let lifetime = self.mkmacro_playback.lifetime.clone();
+        let source = lifetime.source.clone();
+        let (preparation, membership_epoch) = source.prepare_membership_work();
         let blurred = Rc::new(Cell::new(false));
         let lost = blurred.clone();
         let blur = cx.on_blur(&focus, window, move |_, _, _| lost.set(true));
@@ -360,7 +390,7 @@ impl RootWindow {
                 Ok::<_, anyhow::Error>(prepared)
             }).await;
             let _ = root.update_in(cx, |root, window, cx| {
-                if blurred.get() || root.search_command_epoch != epoch
+                if blurred.get() || !source.membership_current(membership_epoch) || root.search_command_epoch != epoch
                     || root.query.read(cx).value().as_str() != query
                     || !projection.owns_row(&root.launcher_results, generation, index, &row)
                     || !root.search_catalog.providers.mkmacro.projection.as_ref()
@@ -404,6 +434,7 @@ impl RootWindow {
             });
             drop(blur);
             drop(permit);
+            drop(preparation);
         }).detach();
     }
 
@@ -442,6 +473,23 @@ impl Projection {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn membership_retirement_fences_preparation_until_it_drains() {
+        let source = super::StoreSource::default();
+        let (flight, epoch) = source.prepare_membership_work();
+        assert!(source.membership_busy());
+        assert!(source.membership_current(epoch));
+        source.retire_membership();
+        assert!(!source.membership_current(epoch));
+        drop(flight);
+        assert!(!source.membership_busy());
+        let (fresh, next) = source.prepare_membership_work();
+        assert!(source.membership_current(next));
+        assert_ne!(epoch, next);
+        drop(fresh);
+        assert!(!source.membership_busy());
+    }
+
     use super::*;
     use multi_launcher::mkmacro::{MKMACROS_FILE, MkKey, MkLauncherCommandPayload, MkMouseButton};
     use multi_launcher::plugin::Plugin;

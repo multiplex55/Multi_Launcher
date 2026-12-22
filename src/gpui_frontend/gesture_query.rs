@@ -143,9 +143,19 @@ enum FirstRoute {
         target: external_launch::OmniTarget,
         command: multi_launcher::commands::ExternalCommand,
     },
+    OmniNote {
+        version: u64, note: Arc<multi_launcher::plugins::note::Note>,
+        projection: Arc<super::omni_search::Projection>,
+    },
+    OmniCalendar {
+        command: multi_launcher::commands::CalendarCommand,
+        owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>,
+        snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>,
+        scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
+        projection: Arc<super::omni_search::Projection>,
+    },
 }
 
-#[cfg(windows)]
 #[derive(Clone)]
 pub(super) struct GestureOmniReceipt {
     pub request: Request,
@@ -160,17 +170,38 @@ pub(super) struct GestureOmniReceipt {
     pub query: String,
     pub action: Action,
     pub saved: Option<Arc<[Action]>>,
+    pub row: LauncherSearchResult,
+    pub revision: u64,
 }
 
-#[cfg(windows)]
 impl GestureOmniReceipt {
-    fn identity_current(&self) -> bool {
+    pub(super) fn identity_current(&self) -> bool {
         gesture_omni_identity_current(
             self.generation_signal.load(Ordering::Acquire) == self.generation,
             self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
             self.request.owner.is_current(&self.request.release),
             self.turn.pending(), self.turn.help_pending(),
-        ) && self.provider.launch_projection_current(&self.query, &self.action, &self.source, &self.projection)
+        ) && self.provider.gesture_projection_current(&self.query, &self.action, &self.source, &self.projection)
+    }
+
+    pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.identity_current() && !root.restart_admission.is_fenced()
+            && root.plugin_membership_pending.is_none() && root.omni_search_enabled()
+            && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true)
+            && !root.root_visibility.has_current_visibility_request()
+            && root.query.read(cx).value().as_str() == self.query
+            && root.launcher_results.resolve_result(self.generation, 0, &self.query).as_ref() == Some(&self.row)
+    }
+
+    pub(super) fn presentation_current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        self.root_current(root, cx)
+            && current_foreground_identity() == Some(self.request.root.identity)
+            && native_window_is_valid(self.request.root)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && !root.root_menu_or_dialog_open(&window.context_stack())
+            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
     }
 
     pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool {
@@ -185,9 +216,30 @@ impl GestureOmniReceipt {
     }
 }
 
-#[cfg(any(test, windows))]
+#[cfg(windows)]
+fn omni_child_receipt(
+    root: &RootWindow, request: Request, turn: invocation::Turn, generation: u64,
+    activation_epoch: u64, revision: u64, query: String, row: LauncherSearchResult,
+    source: multi_launcher::plugins::omni_search::OmniSource, projection: Arc<super::omni_search::Projection>,
+) -> GestureOmniReceipt {
+    GestureOmniReceipt {
+        request, turn, generation, activation_epoch, revision, query, action: row.action.clone(), row,
+        generation_signal: root.launcher_results.generation_signal.clone(),
+        activation_signal: root.search_command_epoch_signal.clone(),
+        provider: root.search_catalog.providers.omni.clone(), projection, source, saved: None,
+    }
+}
+
 fn gesture_omni_identity_current(generation: bool, activation: bool, release: bool, pending: bool, help_pending: bool) -> bool {
     generation && activation && release && !pending && !help_pending
+}
+
+#[cfg(any(test, windows))]
+fn gesture_calendar_command(action: &Action) -> Option<multi_launcher::commands::CalendarCommand> {
+    let Command::Calendar(command @ (multi_launcher::commands::CalendarCommand::Open { .. }
+        | multi_launcher::commands::CalendarCommand::Search { .. }
+        | multi_launcher::commands::CalendarCommand::Upcoming)) = parse_action(action).ok()? else { return None; };
+    Some(command)
 }
 
 #[cfg(windows)]
@@ -214,7 +266,7 @@ fn first_live_result(results: &LauncherSearchResults, terminal: bool, query: &st
         return None;
     }
     let row = results.resolve_result(results.generation, 0, query)?;
-    if matches!(&row.origin, LauncherResultOrigin::Omni(_)) { return None; }
+    if matches!(&row.origin, LauncherResultOrigin::Omni(_) | LauncherResultOrigin::OmniNote { .. }) { return None; }
     if parse_installed_search_invocation(row.action.clone(), ActivationSource::Gesture)
         .is_ok_and(|invocation| matches!(invocation.route, InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help))
     {
@@ -326,6 +378,18 @@ mod tests {
         assert!(!current(true, false, true, false, false));
         assert!(!current(true, true, true, true, false));
         assert!(!current(true, true, true, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_calendar_admits_only_navigation_commands() {
+        let action = |value: &str| Action { label: "Calendar".into(), desc: "Calendar".into(),
+            action: value.into(), args: None };
+        for value in ["calendar:open", "calendar:open:week", "calendar:search:project", "calendar:upcoming"] {
+            assert!(super::gesture_calendar_command(&action(value)).is_some(), "{value}");
+        }
+        for value in ["calendar:add:test", "calendar:snooze", "note:open:test", "query:calendar"] {
+            assert!(super::gesture_calendar_command(&action(value)).is_none(), "{value}");
+        }
     }
     use super::{
         LauncherSearchResults, admitted_query_outcome, committed_return_target, first_live_result, first_result_still_current,
@@ -605,7 +669,27 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if let LauncherResultOrigin::OmniNote { version, note } = &row.origin {
+                if self.plugin_membership_pending.is_some() || !self.omni_search_enabled()
+                    || !super::omni_search::notes_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                        self.search_catalog.providers.omni.settings().include_notes) { return None; }
+                let projection = self.search_catalog.providers.omni.terminal_projection(&execution.query)?;
+                if !self.search_catalog.providers.omni.gesture_projection_current(&execution.query, &row.action,
+                    &multi_launcher::plugins::omni_search::OmniSource::Note, &projection)
+                    || !projection.note_for(&row.action).is_some_and(|(v, n)| v == *version && n == *note) { return None; }
+                let route = FirstRoute::OmniNote { version: *version, note: note.clone(), projection };
+                return Some((row, route));
+            }
             if let LauncherResultOrigin::Omni(source) = &row.origin {
+                if *source == multi_launcher::plugins::omni_search::OmniSource::Calendar {
+                    if self.plugin_membership_pending.is_some() || !self.omni_search_enabled() { return None; }
+                    let projection = self.search_catalog.providers.omni.terminal_projection(&execution.query)?;
+                    if !self.search_catalog.providers.omni.gesture_projection_current(&execution.query, &row.action, source, &projection) { return None; }
+                    let command = gesture_calendar_command(&row.action)?;
+                    let (owner, snapshot, scope, revision) = projection.calendar_for(&row.action)?;
+                    let catalog = self.omni_search.current_authority()?;
+                    return Some((row, FirstRoute::OmniCalendar { command, owner, snapshot, scope, revision, catalog, projection }));
+                }
                 if self.plugin_membership_pending.is_some() || !self.omni_search_enabled() || !super::omni_search::supported_child(source, &row.action)
                     || !matches!(source, multi_launcher::plugins::omni_search::OmniSource::App { .. }
                         | multi_launcher::plugins::omni_search::OmniSource::Folder
@@ -673,6 +757,32 @@ impl RootWindow {
                     self.start_gesture_process_switch(row.action, authority, query, request, turn, window, cx);
                 }
             }
+            FirstRoute::OmniNote { version, note, projection } => {
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(omni_child_receipt(self, request, turn, generation, activation_epoch,
+                    accepted_revision, query, row, multi_launcher::plugins::omni_search::OmniSource::Note, projection));
+                if receipt.presentation_current(self, window, cx) {
+                    self.open_checked_note(note.as_ref().clone(), version, note_editor::OpenOrigin::GestureOmni { receipt }, window, cx);
+                }
+            }
+            FirstRoute::OmniCalendar { command, owner, snapshot, scope, revision, catalog, projection } => {
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(omni_child_receipt(self, request, turn, generation, activation_epoch,
+                    accepted_revision, query.clone(), row.clone(), multi_launcher::plugins::omni_search::OmniSource::Calendar, projection));
+                if !receipt.presentation_current(self, window, cx) { return; }
+                match command {
+                    multi_launcher::commands::CalendarCommand::Open { .. } => {
+                        self.open_gesture_calendar(query, receipt, snapshot, scope, revision, catalog, window, cx);
+                    }
+                    command @ (multi_launcher::commands::CalendarCommand::Search { .. }
+                        | multi_launcher::commands::CalendarCommand::Upcoming) => {
+                        let native = receipt.request.root;
+                        self.start_gesture_calendar_query(row.action, command, owner, snapshot, scope, revision,
+                            catalog, query, native, receipt, window, cx);
+                    }
+                    _ => {}
+                }
+            }
             FirstRoute::Omni { source: child, projection, catalog, target, command } => {
                 if self.plugin_membership_pending.is_some() || !self.omni_search_enabled()
                     || !self.search_catalog.providers.omni.launch_projection_current(&query, &row.action, &child, &projection)
@@ -687,6 +797,7 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(),
                     provider: self.search_catalog.providers.omni.clone(), projection, source: child,
                     query: query.clone(), action: row.action.clone(), saved,
+                    row: row.clone(), revision: accepted_revision,
                 };
                 let guard = external_launch::OmniGuard {
                     catalog, lease: Arc::new(AtomicBool::new(true)), effect_gate: Arc::new(external_launch::EffectGate::default()),
@@ -702,7 +813,8 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::Omni { .. } => return,
+                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::Omni { .. }
+                    | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

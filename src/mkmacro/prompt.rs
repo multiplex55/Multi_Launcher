@@ -52,6 +52,11 @@ impl Default for PromptBroker {
     }
 }
 impl PromptBroker {
+    /// Read-only admission check. An unavailable broker is treated as busy.
+    pub fn has_pending(&self) -> bool {
+        self.pending.lock().map_or(true, |pending| pending.is_some())
+    }
+
     pub fn set_repaint(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         *self.repaint.lock().unwrap() = Some(callback);
     }
@@ -128,6 +133,26 @@ pub fn production_prompt_broker() -> Arc<PromptBroker> {
 static IDS: AtomicU64 = AtomicU64::new(1);
 pub fn next_request_id() -> u64 {
     IDS.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn pending_check_does_not_take_the_prompt() {
+        let broker = PromptBroker::default();
+        assert!(!broker.has_pending());
+        let lifetime = Arc::new(());
+        let (response, _receiver) = mpsc::channel();
+        *broker.pending.lock().unwrap() = Some(PendingPrompt {
+            request: PromptRequest { id: 1, title: String::new(), prompt: String::new(), default_value: String::new() },
+            lifetime: Arc::downgrade(&lifetime), response: Some(response),
+        });
+        assert!(broker.has_pending());
+        assert!(broker.take_pending().unwrap().is_live());
+        assert!(!broker.has_pending());
+    }
 }
 
 #[cfg(all(test, windows))]

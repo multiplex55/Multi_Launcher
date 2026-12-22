@@ -820,3 +820,9 @@ P0.14 Layout Enabled retires direct Search mounts and queued authority while pre
 P0.14 checked Paste Sequences Enabled reserves the existing playback route owner and settles the settings change with exact route acknowledgement and guarded rollback. Uncertain outcomes remain fenced. Stock omitted controls remain omitted, and re-enable adopts a fresh saved catalog.
 
 Gesture Omni Launch supports guarded rank-zero App, Folder and Bookmark delivery with terminal settlement. Note, Todo, Calendar and other effects remain pending. Focused verification passed 408/408 after a test import correction. No real hook was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)
+
+## MkMacro membership and Gesture Omni Note and Calendar
+
+P0.14 MkMacro Enabled reserves the macro-only route and checks installation and settings acknowledgement. Definite failures restore the prior route and membership. Uncertain outcomes remain fenced. Cold enable initializes the exact retained runtime, and ordinary macro routes wait for any pending membership transaction.
+
+Gesture Omni Launch adds guarded Note and Calendar delivery through current terminal settlement and rehost checks. Todo Done remains pending. Focused verification passed 2022/2022 after compile corrections. No real native effects were exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)

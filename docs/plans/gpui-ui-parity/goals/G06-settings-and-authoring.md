@@ -175,3 +175,7 @@ P0.14 controls the exact installed Layout provider through the checked writer. T
 ## Paste Sequences membership
 
 P0.14 controls the exact installed Paste Sequences provider through checked membership and playback route settlement. Live work blocks changes, definite failures restore the prior state, and uncertain outcomes remain fenced. Re-enable adopts a fresh catalog. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)
+
+## MkMacro membership
+
+P0.14 controls exact installed MkMacro membership through the checked writer and macro-only route reservation. Live work blocks changes. Definite failures restore the prior route and membership, and uncertain outcomes remain fenced. Cold enable initializes the retained runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)

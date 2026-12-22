@@ -201,10 +201,31 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_calendar_query_with_gesture(action, command, owner, snapshot, scope, revision, catalog,
+            query, native, None, window, cx);
+    }
+
+    pub(super) fn start_gesture_calendar_query(
+        &mut self, action: Action, command: CalendarCommand, owner: Arc<CheckedCalendarOwner>,
+        snapshot: Arc<CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
+        query: String, native: NativeWindow, gesture: Arc<super::gesture_query::GestureOmniReceipt>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_calendar_query_with_gesture(action, command, owner, snapshot, scope, revision, catalog,
+            query, native, Some(gesture), window, cx);
+    }
+
+    fn start_calendar_query_with_gesture(
+        &mut self, action: Action, command: CalendarCommand, owner: Arc<CheckedCalendarOwner>,
+        snapshot: Arc<CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
+        query: String, native: NativeWindow, gesture: Option<Arc<super::gesture_query::GestureOmniReceipt>>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if !self.omni_search_enabled()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || gesture.as_ref().is_some_and(|receipt| !receipt.presentation_current(self, window, cx))
         {
             return;
         }
@@ -238,10 +259,12 @@ impl RootWindow {
         let source = (owner.clone(), snapshot.clone(), scope.clone(), revision);
         let worker_lease = lease.clone();
         let worker_catalog = catalog.clone();
+        let worker_gesture = gesture.clone();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let current = || {
                 worker_lease.load(Ordering::Acquire)
+                    && worker_gesture.as_ref().is_none_or(|receipt| receipt.identity_current())
                     && worker_catalog.load(Ordering::Acquire)
                     && scope.load(Ordering::Acquire) == revision
                     && !admission.is_fenced()
@@ -298,6 +321,7 @@ impl RootWindow {
                         return;
                     };
                     if root.restart_admission.is_fenced()
+                        || gesture.as_ref().is_some_and(|receipt| !receipt.presentation_current(root, window, cx))
                         || window.has_active_dialog(cx)
                         || !window.is_window_active()
                         || root.launcher_results.generation != generation

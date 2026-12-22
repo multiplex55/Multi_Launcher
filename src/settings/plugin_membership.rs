@@ -93,6 +93,7 @@ pub enum PluginMembershipTarget {
     NotificationInbox,
     Layout,
     PasteSequences,
+    MkMacro,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -132,6 +133,7 @@ impl PluginMembershipTarget {
             Self::NotificationInbox => <crate::plugins::notification_inbox::NotificationInboxPlugin as BuiltinIdentity>::ID,
             Self::Layout => <crate::plugins::layout::LayoutPlugin as BuiltinIdentity>::ID,
             Self::PasteSequences => <crate::plugins::paste_sequence::PasteSequencePlugin as BuiltinIdentity>::ID,
+            Self::MkMacro => <crate::plugins::mkmacro::MkMacroPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -166,6 +168,7 @@ impl PluginMembershipTarget {
         else if id == Self::NotificationInbox.id() { Some(Self::NotificationInbox) }
         else if id == Self::Layout.id() { Some(Self::Layout) }
         else if id == Self::PasteSequences.id() { Some(Self::PasteSequences) }
+        else if id == Self::MkMacro.id() { Some(Self::MkMacro) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -575,6 +578,7 @@ mod tests {
             (PluginMembershipTarget::NotificationInbox, "notification_inbox"),
             (PluginMembershipTarget::Layout, "layout"),
             (PluginMembershipTarget::PasteSequences, "paste_sequence"),
+            (PluginMembershipTarget::MkMacro, "mkmacro"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -612,6 +616,28 @@ mod tests {
         assert_eq!(Settings::restore_plugin_membership_checked(&path, &written, &prior), Err(PluginMembershipError::Conflict));
         assert!(PluginMembershipTarget::from_id("Paste_Sequence").is_none());
         assert!(PluginMembershipTarget::from_id("paste_sequences").is_none());
+    }
+
+    #[test]
+    fn mkmacro_membership_cancel_conflict_and_reenable_preserve_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["mkmacro","paste_sequence","MultiManager","custom"],"opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let prior = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest {
+            plugin: PluginMembershipTarget::MkMacro, enabled: false, reviewed_all_to_explicit: false,
+        };
+        assert!(PluginMembershipTarget::from_id("MkMacro").is_none());
+        let token = SettingsBooleanSaveToken::new(99);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &prior, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let disabled = Settings::save_plugin_membership_checked(&path, &prior, request, || true).unwrap().snapshot;
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &prior, request, || true), Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(enabled.snapshot.enabled, prior.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
     }
 
     #[test]

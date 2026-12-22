@@ -269,6 +269,16 @@ impl Provider {
             _ => false,
         }
     }
+
+    pub(super) fn gesture_projection_current(&self, query: &str, action: &Action, source: &OmniSource, issued: &Arc<Projection>) -> bool {
+        if !self.terminal_projection(query).is_some_and(|current| Arc::ptr_eq(&current, issued))
+            || issued.source_for(action).as_ref() != Some(source) { return false; }
+        match source {
+            OmniSource::Note => self.settings().include_notes && issued.note_for(action).is_some(),
+            OmniSource::Calendar => self.settings().include_calendar && issued.calendar_for(action).is_some(),
+            _ => self.launch_projection_current(query, action, source, issued),
+        }
+    }
     pub fn new(
         folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
         bookmarks: Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>>,

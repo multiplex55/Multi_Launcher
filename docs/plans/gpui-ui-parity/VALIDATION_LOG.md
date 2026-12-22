@@ -6615,3 +6615,13 @@ Initial compile-only run exited 101 with E0433 for a missing LauncherResultOrigi
 Final run `e7dee719-6399-4657-aba1-14b57c56cab7` built in 11m10s and passed 408/408, with 11862 skipped. Tests took 31.278s, exit 0. Log `gpui-paste-membership-gesture-omni-reverification.log`.
 
 Paste Sequences reserves the existing playback route, checks exact settings and route acknowledgement, restores the prior routes and membership on definite failure, and fences uncertain outcomes. Stock intentionally omitted controls remain omitted. Re-enable adopts a fresh saved catalog. No real hook was exercised. Gesture Omni Launch covers guarded rank-zero App, Folder and Bookmark delivery and terminal settlement. Note, Todo, Calendar and other effects remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## MkMacro membership and Gesture Omni Note and Calendar
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(settings_save) | test(mkmacro) | test(gesture_query) | test(omni_search) | test(note_editor) | test(calendar_view) | test(calendar_results) | test(external_launch)'`
+
+Initial compile-only run exited 101 with E0599 for the missing PromptBroker ensure_idle method, E0616 for private Provider.projection, and E0308 for modal App/Window mutability. Narrow corrections added a read-only has_pending check, retire_projection and mutable modal references. Log `gpui-mkmacro-membership-gesture-omni-children-verification.log`.
+
+Final run `5b2bf6c8-2205-47f8-bef7-5f2611ae5751` built in 11m14s and passed 2022/2022, with 10256 skipped. Tests took 142.659s, exit 0. Log `gpui-mkmacro-membership-gesture-omni-children-reverification.log`.
+
+MkMacro reserves its existing macro-only poller, checks settings and route acknowledgement, restores the prior route and membership on definite failure, and fences uncertain outcomes. Cold enable initializes and verifies the retained runtime pair. Ordinary macro routes wait during any pending membership change. Gesture Omni Note and Calendar use checked typed delivery, current terminal settlement and rehost guards. Unsupported effects do not use generic fallback. Todo Done remains pending. Tests used fakes and disposable data. No real native hotkey, recording or other native effect was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

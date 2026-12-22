@@ -1670,8 +1670,13 @@ impl ExternalCommandHost for OmniHost<'_> {
         match self.target {
             #[cfg(windows)]
             OmniTarget::Gesture(target, receipt) => {
+                use multi_launcher::plugins::omni_search::OmniSource;
+                let target_matches = matches!((&receipt.source, target.as_ref()),
+                    (OmniSource::App { .. }, OmniTarget::Saved(_) | OmniTarget::Indexed(_))
+                    | (OmniSource::Folder, OmniTarget::Folder)
+                    | (OmniSource::Bookmark, OmniTarget::Bookmark));
                 anyhow::ensure!(self.gesture.is_none() && receipt.current(self.guard)
-                    && !matches!(target.as_ref(), OmniTarget::Gesture(..) | OmniTarget::Tempfile(_)),
+                    && target_matches,
                     "Invalid Gesture Omni target.");
                 OmniHost { host: self.host, target, guard: self.guard, gesture: Some(receipt) }
                     .execute_external_command(command, action)

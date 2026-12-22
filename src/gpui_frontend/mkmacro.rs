@@ -3252,7 +3252,9 @@ impl RootWindow {
     }
 
     pub(super) fn open_mkmacro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() {
+        if self.restart_admission.is_fenced() || self.plugin_membership_uncertain
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MkMacro)
+            || self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro")) {
             return;
         }
         if let Some(view) = self

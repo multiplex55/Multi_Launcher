@@ -40,6 +40,13 @@ fn open_stamp_current(lease: &AtomicBool, issued: u64, current: u64) -> bool {
     lease.load(Ordering::Acquire) && issued == current
 }
 
+fn calendar_open_terminal_current(
+    owns_worker: bool, same_mount: bool, lease_current: bool, native_current: bool,
+    view_current: bool, gesture_current: bool,
+) -> bool {
+    owns_worker && same_mount && lease_current && native_current && view_current && gesture_current
+}
+
 fn preserve_calendar_presentation(open: bool, editing: bool, mutation_pending: bool) -> bool {
     open && (editing || mutation_pending)
 }
@@ -242,6 +249,7 @@ enum DetailsAction {
 #[derive(Clone)]
 enum OpenRoute {
     Search { action: Action, origin: LauncherResultOrigin },
+    Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
     Dashboard(dashboard::CalendarOpenOrigin),
     Pinned(dashboard::PinnedResultOrigin),
 }
@@ -249,6 +257,7 @@ impl OpenRoute {
     fn current_without_host(&self, query: &str, root: &RootWindow, cx: &App) -> bool {
         if root.restart_admission.is_fenced() || root.query.read(cx).value().as_str() != query { return false; }
         match self {
+            Self::Gesture(receipt) => receipt.root_current(root, cx),
             Self::Dashboard(origin) => origin.current(root, cx),
             Self::Pinned(origin) => origin.calendar_detached_current(root),
             Self::Search { action, origin } => root.launcher_results.query == query
@@ -308,6 +317,7 @@ pub(super) struct CalendarView {
     editor: Option<Editor>,
     mutation_lease: Option<Arc<AtomicBool>>,
     pending_open: Option<OpenReceipt>,
+    opening_worker: Option<Arc<AtomicBool>>,
     open_query: Option<String>,
     open_action: Option<Action>,
     open_omni: bool,
@@ -642,6 +652,7 @@ impl CalendarView {
             editor: None,
             mutation_lease: None,
             pending_open: None,
+            opening_worker: None,
             open_query: None,
             open_action: None,
             open_omni: false,
@@ -666,6 +677,18 @@ impl CalendarView {
             lease.store(false, Ordering::Release);
         }
     }
+    fn release_open_worker(&mut self, completed: &Arc<AtomicBool>) -> bool {
+        if !self.opening_worker.as_ref().is_some_and(|worker| Arc::ptr_eq(worker, completed)) { return false; }
+        if self.lease.as_ref().is_some_and(|lease| Arc::ptr_eq(lease, completed)) {
+            self.restore_popout = false;
+            self.lease = None;
+            self.focus_guard = None;
+            self.activation_guard = None;
+        }
+        self.opening_worker = None;
+        self.busy = false;
+        true
+    }
     pub(super) fn retire_omni_open(&mut self) {
         if self.open_omni { self.revoke_open(); }
     }
@@ -675,6 +698,10 @@ impl CalendarView {
         if let OpenRoute::Search { action, origin } = &receipt.route {
             self.open_action = Some(action.clone());
             self.open_omni = matches!(origin, LauncherResultOrigin::Omni(_));
+        }
+        if let OpenRoute::Gesture(source) = &receipt.route {
+            self.open_action = Some(source.action.clone());
+            self.open_omni = true;
         }
         let lease = receipt.lease.clone();
         self.lease = Some(lease.clone());
@@ -917,6 +944,15 @@ impl CalendarView {
         {
             return;
         }
+        if let OpenRoute::Gesture(source) = &receipt.route
+            && (!source.root_current(root, cx)
+                || source.source != multi_launcher::plugins::omni_search::OmniSource::Calendar
+                || source.projection.calendar_for(&source.action).is_none_or(|(_, snapshot, scope, revision)| {
+                    receipt.source.as_ref().is_none_or(|(expected, old_scope, old_revision, catalog)|
+                        !Arc::ptr_eq(&snapshot, expected) || !Arc::ptr_eq(&scope, old_scope)
+                        || revision != *old_revision || !catalog.load(Ordering::Acquire))
+                }))
+        { return; }
         let Some(native) = self.native.filter(|native| *native == receipt.native)
         else {
             return;
@@ -961,6 +997,11 @@ impl CalendarView {
         }
         let lease = receipt.lease.clone();
         let completion_lease = lease.clone();
+        let completion_gesture = match &receipt.route {
+            OpenRoute::Gesture(source) => Some(source.clone()),
+            _ => None,
+        };
+        self.opening_worker = Some(lease.clone());
         self.busy = true;
         self.feedback = None;
         let mount = self.mount.clone();
@@ -972,6 +1013,7 @@ impl CalendarView {
                     && match &receipt.route {
                         OpenRoute::Dashboard(origin) => origin.source_current(&snapshot),
                         OpenRoute::Pinned(origin) => origin.calendar_source_current(),
+                        OpenRoute::Gesture(source) => source.identity_current(),
                         OpenRoute::Search { .. } => true,
                     }
                     && receipt
@@ -992,29 +1034,31 @@ impl CalendarView {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    let restore = result.is_ok() && view.restore_popout && mount.matches(&view.mount);
-                    view.restore_popout = false;
-                    view.busy = false;
-                    if view
-                        .lease
-                        .as_ref()
-                        .is_some_and(|lease| Arc::ptr_eq(lease, &completion_lease))
-                    {
-                        view.lease = None;
-                        view.focus_guard = None;
-                        view.activation_guard = None;
-                    }
-                    if mount.is_current() && mount.matches(&view.mount) {
+                let updated = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    let owns_worker = view.opening_worker.as_ref()
+                        .is_some_and(|lease| Arc::ptr_eq(lease, &completion_lease));
+                    if !owns_worker { return; }
+                    let same_mount = mount.is_current() && mount.matches(&view.mount);
+                    let owns_lease = view.lease.as_ref()
+                        .is_some_and(|lease| Arc::ptr_eq(lease, &completion_lease));
+                    let gesture_current = completion_gesture.as_ref().is_none_or(|source|
+                        view.root.upgrade().is_some_and(|root| source.root_current(root.read(cx), cx)));
+                    let terminal_current = calendar_open_terminal_current(
+                        owns_worker, same_mount, owns_lease && completion_lease.load(Ordering::Acquire),
+                        json_utility::native_host_current(&completion_visibility, revision, Some(native), popout),
+                        view.native == Some(native) && view.current(window, cx)
+                            && !window.has_active_dialog(cx) && !window.has_active_prompt(),
+                        gesture_current,
+                    );
+                    let restore = result.is_ok() && view.restore_popout && mount.matches(&view.mount)
+                        && (completion_gesture.is_none() || terminal_current);
+                    view.release_open_worker(&completion_lease);
+                    let feedback_current = if completion_gesture.is_some() { terminal_current } else {
+                        same_mount && view.current(window, cx) && completion_lease.load(Ordering::Acquire)
+                            && json_utility::native_host_current(&completion_visibility, revision, Some(native), popout)
+                    };
+                    if feedback_current {
                         if let Err(error) = result
-                            && view.current(window, cx)
-                            && completion_lease.load(Ordering::Acquire)
-                            && json_utility::native_host_current(
-                                &completion_visibility,
-                                revision,
-                                Some(native),
-                                popout,
-                            )
                         {
                             view.feedback = Some(format!("Calendar state error: {error}"));
                         }
@@ -1025,6 +1069,11 @@ impl CalendarView {
                         view.request_rehost(window, cx);
                     }
                 });
+                if updated.is_err() {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.release_open_worker(&completion_lease) { cx.notify(); }
+                    });
+                }
             }
         })
         .detach();
@@ -2048,6 +2097,16 @@ impl RootWindow {
         self.mount_calendar_view(query, OpenRoute::Search { action, origin }, source, window, cx);
     }
 
+    pub(super) fn open_gesture_calendar(
+        &mut self, query: String, receipt: Arc<super::gesture_query::GestureOmniReceipt>,
+        snapshot: Arc<CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if receipt.presentation_current(self, window, cx) {
+            self.mount_calendar_view(query, OpenRoute::Gesture(receipt), Some((snapshot, scope, revision, catalog)), window, cx);
+        }
+    }
+
     pub(super) fn open_dashboard_calendar(
         &mut self,
         origin: dashboard::CalendarOpenOrigin,
@@ -2323,6 +2382,19 @@ mod tests {
         assert!(!open_stamp_current(&lease, 7, 8));
         lease.store(false, std::sync::atomic::Ordering::Release);
         assert!(!open_stamp_current(&lease, 7, 7));
+    }
+
+    #[::core::prelude::v1::test]
+    fn calendar_open_terminal_cannot_restore_after_gesture_or_host_replacement() {
+        let current = super::calendar_open_terminal_current;
+        assert!(current(true, true, true, true, true, true));
+        assert!(!current(false, true, true, true, true, true));
+        assert!(!current(true, false, true, true, true, true));
+        assert!(!current(true, true, false, true, true, true));
+        assert!(!current(true, true, true, false, true, true));
+        assert!(!current(true, true, true, true, false, true));
+        // A later gesture can retain the same query after the write succeeds.
+        assert!(!current(true, true, true, true, true, false));
     }
 
     #[test]

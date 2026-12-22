@@ -177,6 +177,9 @@ pub(super) enum OpenOrigin {
         query: String,
         action: Action,
     },
+    GestureOmni {
+        receipt: Arc<super::gesture_query::GestureOmniReceipt>,
+    },
     Link {
         generation: u64,
         index: usize,
@@ -7088,6 +7091,12 @@ impl RootWindow {
                             })
                     })
             }
+            OpenOrigin::GestureOmni { receipt } => self.omni_search_enabled()
+                && super::omni_search::notes_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    self.search_catalog.providers.omni.settings().include_notes)
+                && receipt.identity_current()
+                && receipt.source == multi_launcher::plugins::omni_search::OmniSource::Note
+                && receipt.projection.note_for(&receipt.action).is_some_and(|(v, note)| v == version && note.as_ref() == expected),
             OpenOrigin::Dashboard { .. } | OpenOrigin::PinnedDashboard { .. } | OpenOrigin::Graph { .. } => true,
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
@@ -7539,11 +7548,16 @@ impl RootWindow {
             }
             _ => None,
         };
+        let gesture_source = match &origin {
+            OpenOrigin::GestureOmni { receipt } => Some(receipt.clone()),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
             let current = || {
                 open_attempt_current(&worker_epoch, attempt)
                     && omni_source.as_ref().is_none_or(|(projection, action)|
                         projection.source_for(action) == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
+                    && gesture_source.as_ref().is_none_or(|receipt| receipt.identity_current())
                     && note::note_version() == version
                     && !admission.is_fenced()
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
@@ -7597,6 +7611,8 @@ impl RootWindow {
                                 })
                                 && root.query.read(cx).value().as_str() == query
                         }
+                        OpenOrigin::GestureOmni { receipt } => receipt.presentation_current(root, window, cx)
+                            && receipt.row.origin == (LauncherResultOrigin::OmniNote { version, note: Arc::new(expected.clone()) }),
                         OpenOrigin::Search {
                             generation,
                             index,
