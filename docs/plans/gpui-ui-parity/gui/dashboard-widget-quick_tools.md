@@ -13,3 +13,7 @@ Select `actions_obey_manual_auto_submit_and_whitespace_contracts`, `responsive_g
 ## Asynchronous Calculator ExecuteFirst
 
 Quick Tools awaits the checked non-Omni Calculator publication for its exact original source and query, and activates only the current ranked first result through the canonical launcher route. Unsupported or empty results leave the query for manual Search. Stale receipts and programmatic echoes cannot duplicate activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)
+
+## Terminal Omni ExecuteFirst
+
+Quick Tools can activate the exact current ranked first supported Omni child from a complete installed terminal projection. The issued source and association basis are checked before canonical activation. Incomplete, unsupported or empty results remain in Search for manual action. Provisional arrival remains pending. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)

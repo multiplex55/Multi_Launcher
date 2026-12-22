@@ -145,3 +145,7 @@ Gesture Health Add now delivers to attached, existing native and cold remembered
 ## Calculator Quick Tools asynchronous ExecuteFirst
 
 Dashboard Quick Tools can await non-Omni Calculator publication using the exact original source and query receipt. The terminal result uses canonical ranked-first activation. Unsupported and empty results remain in Search for manual action, and stale receipts or programmatic echoes cannot duplicate activation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)
+
+## Terminal Omni Quick Tools
+
+Dashboard Quick Tools can activate the exact current ranked first supported Omni child from a complete installed terminal projection. The issued association basis is revalidated immediately before canonical activation. Provisional Omni arrival remains pending. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)

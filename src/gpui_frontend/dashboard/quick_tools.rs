@@ -40,6 +40,34 @@ struct Submission {
     generation: u64,
     dashboard_epoch: u64,
     command_epoch: u64,
+    omni: Option<Arc<omni_search::Projection>>,
+    omni_basis: Option<OmniBasis>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OmniBasis {
+    catalog: (u64, u64),
+    associations: (u64, u64),
+    enabled: Option<HashSet<String>>,
+    capabilities: Option<HashMap<String, Vec<String>>>,
+    canonical_revision: u64,
+    index_generation: Option<u64>,
+}
+
+impl OmniBasis {
+    fn association_stamp(watch: &omni_search::AssociationWatch) -> (u64, u64) {
+        (watch.folders_revision.load(Ordering::Acquire), watch.bookmarks_revision.load(Ordering::Acquire))
+    }
+}
+
+fn omni_row_supported(projection: &omni_search::Projection, row: &LauncherSearchResult) -> bool {
+    let Some(child) = projection.source_for(&row.action) else { return false; };
+    omni_search::supported_child(&child, &row.action) && match &row.origin {
+        LauncherResultOrigin::Omni(source) => *source == child,
+        LauncherResultOrigin::OmniNote { version, note } => child == multi_launcher::plugins::omni_search::OmniSource::Note && projection.note_for(&row.action)
+            .is_some_and(|(current, selected)| current == *version && Arc::ptr_eq(&selected, note)),
+        _ => false,
+    }
 }
 
 pub(super) struct PendingCalculator {
@@ -103,6 +131,8 @@ impl Submission {
             // apply_launcher_query_change invalidates the former Dashboard body once.
             dashboard_epoch: dashboard_epoch.wrapping_add(1),
             command_epoch,
+            omni: None,
+            omni_basis: None,
         }
     }
 
@@ -125,7 +155,7 @@ impl Submission {
         if self.dashboard_epoch != dashboard_epoch || self.command_epoch != command_epoch {
             return Ok(None);
         }
-        if !terminal || omni_search::is_omni_query(&self.query) {
+        if !terminal || (omni_search::is_omni_query(&self.query) && self.omni.is_none()) {
             return Err("Auto submit is unavailable for this search. Choose a result when ready.");
         }
         if results.generation != self.generation || results.query != self.query
@@ -134,6 +164,13 @@ impl Submission {
             return Ok(None);
         }
         let Some(row) = results.actions.first() else { return Ok(None); };
+        if let Some(projection) = self.omni {
+            return if omni_row_supported(&projection, row) {
+                Ok(Some(FirstResult::SearchRow))
+            } else {
+                Err("The first result doesn't support auto submit. Choose a result in Search.")
+            };
+        }
         if supported_search_row(row) {
             return Ok(Some(FirstResult::SearchRow));
         }
@@ -152,6 +189,29 @@ impl Submission {
 }
 
 impl RootWindow {
+    fn quick_tool_omni_basis(&self) -> Option<OmniBasis> {
+        if self.plugin_membership_pending.is_some()
+            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("omni_search"))
+            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "omni_search")
+        { return None; }
+        let providers = &self.search_catalog.providers;
+        Some(OmniBasis {
+            catalog: providers.omni.catalog_stamp(),
+            associations: OmniBasis::association_stamp(&providers.association_watch),
+            enabled: self.enabled_plugins.clone(), capabilities: self.enabled_capabilities.clone(),
+            canonical_revision: self.search_catalog.canonical_revision,
+            index_generation: self.search_catalog.index_generation,
+        })
+    }
+
+    fn quick_tool_terminal_omni(&self, query: &str) -> Option<Arc<omni_search::Projection>> {
+        let providers = &self.search_catalog.providers;
+        if providers.omni.settings().include_notes && (!providers.notes_started.load(Ordering::Acquire)
+            || !providers.notes_error.lock().is_ok_and(|error| error.is_none())) { return None; }
+        self.omni_search.current_authority()?;
+        providers.omni.terminal_projection(query)
+    }
+
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
         match &row.origin {
             LauncherResultOrigin::Saved => self.search_catalog.saved_actions().contains(&row.action)
@@ -273,7 +333,8 @@ impl RootWindow {
         };
         let Some(query) = query_set_outcome_text(&outcome).map(str::to_owned) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
-        let submission = Submission::new(
+        let omni_basis = omni_search::is_omni_query(&query).then(|| self.quick_tool_omni_basis()).flatten();
+        let mut submission = Submission::new(
             query, self.launcher_results.generation, epoch, self.claim_search_command_epoch(),
         );
         if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
@@ -311,10 +372,16 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        if terminal && omni_basis.is_some() && omni_basis == self.quick_tool_omni_basis() {
+            submission.omni = self.quick_tool_terminal_omni(&actual);
+            submission.omni_basis = omni_basis;
+        }
         self.dispatch_quick_tool_first(submission, &actual, terminal, window, cx);
     }
 
     fn dispatch_quick_tool_first(&mut self, submission: Submission, actual: &str, terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let omni = submission.omni.clone();
+        let omni_basis = submission.omni_basis.clone();
         match submission.first(&self.launcher_results, terminal, self.dashboard_epoch, self.search_command_epoch) {
             Ok(None) => return,
             Err(error) => self.launcher_search_error = Some(error.into()),
@@ -322,7 +389,11 @@ impl RootWindow {
                 let Some(row) = self.launcher_results.resolve_result(
                     self.launcher_results.generation, 0, &actual,
                 ) else { return; };
-                if !self.quick_tool_row_current(&row, &actual) { return; }
+                if let Some(issued) = omni {
+                    if !self.quick_tool_terminal_omni(actual).is_some_and(|current| Arc::ptr_eq(&issued, &current))
+                        || !omni_row_supported(&issued, &row)
+                        || omni_basis.is_none() || omni_basis != self.quick_tool_omni_basis() { return; }
+                } else if !self.quick_tool_row_current(&row, &actual) { return; }
                 self.activate_launcher_result(
                     self.launcher_results.generation, 0, ActivationSource::Dashboard,
                     LauncherResultActivationOrigin::DashboardQuickTool, window, cx,
@@ -350,6 +421,62 @@ mod tests {
 
     fn action(command: &str) -> Action {
         Action { label: command.into(), desc: String::new(), action: command.into(), args: None }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_omni_requires_complete_exact_installed_first() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::omni_search::{OmniAppCatalog, OmniSearchSettings, OmniSource};
+        let provider = omni_search::Provider::new(None, None, Arc::new(Default::default()), Arc::new(Default::default()));
+        provider.apply_categories(OmniSearchSettings { include_apps: true, include_notes: false,
+            include_todos: false, include_calendar: false, include_folders: false, include_bookmarks: false, ..Default::default() });
+        let target = Action { label: "witness".into(), desc: String::new(), action: "https://example.com/".into(), args: None };
+        let query = "o witness";
+        provider.search(query);
+        assert!(provider.terminal_projection(query).is_none());
+        provider.install(Some(Arc::new(OmniAppCatalog::build(Arc::new(vec![target]), 17, || true).unwrap())));
+        assert!(provider.terminal_projection(query).is_none());
+        let actions = provider.search(query);
+        let projection = provider.terminal_projection(query).unwrap();
+        let row = LauncherSearchResult { action: actions[0].clone(), origin: LauncherResultOrigin::Omni(OmniSource::App { generation: 17, ordinal: 0 }), display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        let missing = Submission::new(query.into(), results.generation, 7, 9);
+        let mut submission = Submission::new(query.into(), results.generation, 7, 9);
+        submission.omni = Some(projection.clone());
+        results.replace(query.into(), vec![row.clone()], Default::default(), 10);
+        assert!(missing.first(&results, true, 8, 9).is_err());
+        assert!(matches!(submission.first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+        let mut unsupported = row.clone();
+        unsupported.origin = LauncherResultOrigin::Omni(OmniSource::Folder);
+        let mut submission = Submission::new(query.into(), results.generation, 7, 9);
+        submission.omni = Some(projection.clone());
+        results.replace(query.into(), vec![unsupported, row], Default::default(), 10);
+        assert!(submission.first(&results, true, 8, 9).is_err());
+        let mut submission = Submission::new(query.into(), results.generation, 7, 9);
+        submission.omni = Some(projection.clone());
+        results.replace(query.into(), Vec::new(), Default::default(), 10);
+        assert!(submission.first(&results, true, 8, 9).unwrap().is_none());
+        provider.install(None);
+        assert!(provider.terminal_projection(query).is_none());
+        provider.apply_categories(OmniSearchSettings { include_apps: true, include_notes: true,
+            include_todos: false, include_calendar: false, include_folders: false, include_bookmarks: false, ..Default::default() });
+        provider.search(query);
+        assert!(provider.terminal_projection(query).is_none());
+        assert!(!projection.settings_current());
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_omni_rejects_changed_association_after_first_selection() {
+        let watch = Arc::new(omni_search::AssociationWatch::default());
+        let issued = OmniBasis { catalog: (3, 5), associations: OmniBasis::association_stamp(&watch),
+            enabled: None, capabilities: None, canonical_revision: 7, index_generation: Some(11) };
+        let mut submission = Submission::new("o witness".into(), 13, 17, 19);
+        submission.omni_basis = Some(issued.clone());
+        let mut current = issued;
+        assert_eq!(submission.omni_basis.as_ref().map(|basis| basis == &current), Some(true));
+        (watch.callback(omni_search::Source::Bookmark))();
+        current.associations = OmniBasis::association_stamp(&watch);
+        assert!(submission.omni_basis.as_ref().is_some_and(|basis| basis != &current));
     }
 
     #[::core::prelude::v1::test]

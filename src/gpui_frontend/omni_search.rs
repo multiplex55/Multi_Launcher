@@ -149,6 +149,7 @@ pub(super) struct Projection {
     todos: Option<(Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>)>,
     calendar: Option<(Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>)>,
     settings_revision: (Arc<AtomicU64>, u64),
+    catalog_revision: u64,
 }
 impl Projection {
     pub(super) fn settings_current(&self) -> bool { self.settings_revision.0.load(Ordering::Acquire) == self.settings_revision.1 }
@@ -308,6 +309,35 @@ impl Provider {
     }
     pub fn source_for(&self, raw_query: &str, action: &Action) -> Option<OmniSource> {
         self.projection(raw_query)?.source_for(action)
+    }
+
+    /// A Quick Tool can consume only a complete installed projection.
+    pub(super) fn terminal_projection(&self, raw_query: &str) -> Option<Arc<Projection>> {
+        let projection = self.projection(raw_query)?;
+        let settings = self.settings.read().ok()?;
+        if self.catalog_stamp() != (projection.catalog_revision, projection.settings_revision.1)
+            || (settings.include_apps && !self.catalog_ready())
+            || (settings.include_folders && self.folders.is_none())
+            || (settings.include_bookmarks && self.bookmarks.is_none())
+            || (settings.include_notes && !projection.notes.as_ref().is_some_and(|snapshot| {
+                self.notes.lock().is_ok_and(|owner| owner.is_some())
+                    && snapshot.version == multi_launcher::plugins::note::note_version()
+                    && self.note_snapshots.current().is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+            }))
+            || (settings.include_todos && !projection.todos.as_ref().is_some_and(|(owner, snapshot)| {
+                snapshot.actionable && snapshot.status.is_none() && Arc::ptr_eq(&owner.snapshot(), snapshot)
+                    && self.todos.read().ok().and_then(|slot| slot.clone()).and_then(|slot| {
+                        slot.lock().ok().and_then(|value| value.as_ref()?.as_ref().ok().cloned())
+                    }).is_some_and(|current| Arc::ptr_eq(&current, owner))
+            }))
+            || (settings.include_calendar && !projection.calendar.as_ref().is_some_and(|(owner, snapshot)| {
+                snapshot.actionable && snapshot.status.is_none() && Arc::ptr_eq(&owner.snapshot(), snapshot)
+                    && self.calendar.read().ok().and_then(|slot| slot.clone()).and_then(|slot| {
+                        slot.lock().ok().and_then(|value| value.as_ref()?.as_ref().ok().cloned())
+                    }).is_some_and(|current| Arc::ptr_eq(&current, owner))
+            }))
+        { return None; }
+        Some(projection)
     }
 
     /// Check an Omni child against its original projection and the same watched child owner.
@@ -731,7 +761,10 @@ impl Provider {
             (settings.clone(), self.settings_revision.load(Ordering::Acquire))
         })?;
         if !settings.include_apps { return None; }
-        let catalog = self.catalog.read().ok()?.clone()?;
+        let (catalog, catalog_revision) = {
+            let catalog = self.catalog.read().ok()?;
+            (catalog.clone()?, self.catalog_revision.load(Ordering::Acquire))
+        };
         let rows = project_omni(query, &settings, &OmniSources {
             apps: Some(&catalog),
             folders: None, bookmarks: None, notes: None, todos: None, calendar: None,
@@ -739,14 +772,14 @@ impl Provider {
         let (actions, rows) = Self::index_rows(rows);
         Some((actions, Arc::new(Projection {
             query: query.to_owned(), rows, notes: None, todos: None, calendar: None,
-            settings_revision: (self.settings_revision.clone(), revision),
+            settings_revision: (self.settings_revision.clone(), revision), catalog_revision,
         })))
     }
 
     /// Dashboard requests retain their own projection without replacing Search's receipt.
     pub(super) fn project_isolated(&self, query: &str) -> (Vec<Action>, Arc<Projection>) {
         let (settings, settings_revision) = self.settings.read().map(|settings| (settings.clone(), self.settings_revision.load(Ordering::Acquire))).unwrap_or_else(|_| (OmniSearchSettings::default(), self.settings_revision.load(Ordering::Acquire)));
-        let catalog = self.catalog.read().ok().and_then(|value| value.clone());
+        let (catalog, catalog_revision) = self.catalog.read().map(|value| (value.clone(), self.catalog_revision.load(Ordering::Acquire))).unwrap_or((None, 0));
         let notes = if settings.include_notes {
             self.notes.lock().ok().and_then(|owner| owner.clone())
         } else {
@@ -784,7 +817,7 @@ impl Provider {
             notes: note_snapshot,
             todos: todo_owner.zip(todo_snapshot),
             calendar: calendar_owner.zip(calendar_snapshot),
-            settings_revision: (self.settings_revision.clone(), settings_revision),
+            settings_revision: (self.settings_revision.clone(), settings_revision), catalog_revision,
         });
         (actions, projection)
     }

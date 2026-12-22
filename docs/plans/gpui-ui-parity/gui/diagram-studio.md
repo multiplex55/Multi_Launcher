@@ -32,3 +32,7 @@ Add, Back and Forward layer operations use the shared transaction and undo owner
 ## Manual connector routes checkpoint
 
 Manual connector Add, Remove and Reset operate through shared geometry and transaction ownership. Exact selection, revision and route checks, cubic and point limits, undo and persistence apply. Focused verification passed. Native connector interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)
+
+## Connector point dragging checkpoint
+
+Manual connector point dragging uses shared handles and geometry, with exact original route, camera, mount, selection and capture checks. Validated preview and fast release settle one undoable transaction. Focused verification passed. Native connector interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)

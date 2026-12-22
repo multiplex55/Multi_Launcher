@@ -89,3 +89,7 @@ Diagram layer Add, Back and Forward use the shared transaction and undo owner wi
 ## Manual connector routes checkpoint
 
 Manual connector Add, Remove and Reset use the shared geometry and transaction owner. Exact selection, revision and route checks protect edits, including cubic and point limits, undo and persistence. Source review and focused verification passed after the import correction. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)
+
+## Connector point dragging checkpoint
+
+Manual connector points use shared handles and geometry. Exact original route, camera, mount, selection and capture checks protect preview and fast release. A validated final preview commits one undoable transaction. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#connector-point-dragging-and-terminal-omni-quick-tools)
