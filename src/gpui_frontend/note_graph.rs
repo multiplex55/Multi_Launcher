@@ -1,5 +1,11 @@
 //! Note Graph uses the shared graph model and layout.
 use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::NoteGraph;
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 900., height: 760. };
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize { width: 360., height: 300. };
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize { width: 2400., height: 1600. };
 use multi_launcher::graph::note_graph::{
     LayoutConfig, NoteGraphEngine, NoteGraphFilter, RenderSurface, build_draw_primitives,
 };
@@ -51,7 +57,7 @@ fn tag(value: &str) -> String {
         .to_lowercase()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Arguments {
     include: BTreeSet<String>,
     exclude: BTreeSet<String>,
@@ -155,6 +161,15 @@ fn drag_allowed(button: Option<MouseButton>, current: bool) -> bool {
     button == Some(MouseButton::Left) && current
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphEscape { Retain, CancelDrag, Close }
+
+fn graph_escape(held: bool, dragging: bool) -> GraphEscape {
+    if held { GraphEscape::Retain }
+    else if dragging { GraphEscape::CancelDrag }
+    else { GraphEscape::Close }
+}
+
 fn pin_dragged_node(node: &mut multi_launcher::graph::note_graph::NodePhysics, position: [f32; 2]) {
     node.position = position;
     node.pinned = true;
@@ -181,6 +196,9 @@ pub(super) struct View {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     host: WindowId,
+    request: Arguments,
+    focus: FocusHandle,
+    pub(super) resize_focus: FocusHandle,
     root: WeakEntity<RootWindow>,
     settings: NoteGraphSettings,
     engine: NoteGraphEngine,
@@ -225,6 +243,12 @@ fn graph_settings_from_fields(base: &NoteGraphSettings, fields: [String; 5]) -> 
 fn graph_settings_fields(settings: &NoteGraphSettings) -> [String; 5] {
     [settings.max_nodes.to_string(), settings.label_zoom_threshold.to_string(),
         settings.layout_iterations_per_frame.to_string(), settings.repulsion_strength.to_string(), settings.link_distance.to_string()]
+}
+
+fn invalidate_graph_model(engine: &mut NoteGraphEngine) {
+    let layout = std::mem::take(&mut engine.layout);
+    *engine = NoteGraphEngine::default();
+    engine.layout = layout;
 }
 
 fn graph_layout_config(settings: &NoteGraphSettings) -> LayoutConfig {
@@ -280,6 +304,8 @@ impl OpenReceipt {
                 && view.read(cx).current(&self.mount)
                 && view.read(cx).selected.as_deref() == Some(&self.slug)
                 && view.read(cx).version == Some(self.version)
+                && root.floating_workspace.is_mounted(KEY, view.read(cx).floating_mount_identity())
+                && !root.restart_admission.is_fenced()
                 && note::note_version() == self.version
         })
     }
@@ -317,18 +343,19 @@ impl View {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let mut settings = settings;
-        if args.root.is_some() || !args.include.is_empty() || !args.exclude.is_empty() || args.local
-        {
-            settings.include_tags = args.include.into_iter().collect();
-            settings.exclude_tags = args.exclude.into_iter().collect();
-        }
-        let depth = args.depth.unwrap_or(settings.local_graph_depth).clamp(1, 3);
+        settings.include_tags = args.include.iter().cloned().collect();
+        settings.exclude_tags = args.exclude.iter().cloned().collect();
+        let request = args.clone();
+        let depth = args.depth.unwrap_or(1).clamp(1, 3);
         let layout_fields = graph_settings_fields(&settings);
         Self {
             open: true,
             owner,
             mount,
             host: window.window_handle().window_id(),
+            request,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
             root,
             settings,
             engine: NoteGraphEngine::default(),
@@ -357,15 +384,44 @@ impl View {
             error: None,
         }
     }
+    pub(super) fn floating_mount_identity(&self) -> MountIdentity {
+        MountIdentity { generation: self.mount.generation(), session_epoch: self.mount.owner_identity() }
+    }
+    pub(super) fn floating_mount_is_current(&self, mount: MountIdentity) -> bool {
+        self.current(&self.mount) && self.floating_mount_identity() == mount
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.current(&self.mount) && self.host == window.window_handle().window_id()
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+    }
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) { self.focus.focus(window, cx); }
+    fn apply_request(&mut self, request: Arguments) {
+        self.settings.include_tags = request.include.iter().cloned().collect();
+        self.settings.exclude_tags = request.exclude.iter().cloned().collect();
+        self.local = request.local || request.root.is_some();
+        self.selected = request.root.clone();
+        self.depth = request.depth.unwrap_or(1).clamp(1, 3);
+        self.pending_center = self.selected.is_some();
+        invalidate_graph_model(&mut self.engine);
+        self.request = request;
+    }
+    fn reopen(&mut self, window: &Window) {
+        self.mount = self.owner.attach();
+        self.host = window.window_handle().window_id();
+        self.open = true;
+        self.bounds.set(None);
+        self.cancel_drag();
+    }
     fn current(&self, mount: &utility_mount::MountReceipt) -> bool {
         self.open && self.mount.matches(mount) && mount.is_current()
     }
     pub(super) fn shutdown(&mut self) {
         self.open = false;
         self.owner.retire();
+        self.bounds.set(None);
         self.cancel_drag();
     }
-    fn cancel_drag(&mut self) {
+    pub(super) fn cancel_drag(&mut self) {
         self.drag = None;
         self.drag_watch = None;
     }
@@ -504,7 +560,12 @@ impl View {
     fn settings_edit_current(&self, window: &mut Window, cx: &mut App) -> bool {
         self.open && self.mount.is_current() && self.host == window.window_handle().window_id() && window.is_window_active()
             && !window.has_active_dialog(cx) && !window.has_active_prompt()
-            && self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                !root.restart_admission.is_fenced() && root.floating_workspace.is_mounted(KEY, self.floating_mount_identity())
+                    && root.floating_workspace.focused_window() == Some(KEY)
+                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            })
     }
     fn apply_layout_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings_edit_current(window, cx) { return; }
@@ -564,7 +625,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if !selection_current(
-            self.current(mount),
+            self.current(mount) && self.settings_edit_current(window, cx),
             self.selected.as_deref(),
             self.version,
             slug,
@@ -610,7 +671,7 @@ impl View {
         let mount = self.mount.clone();
         self.shutdown();
         let root = self.root.clone();
-        window.defer(cx, move |_, app| {
+        window.defer(cx, move |window, app| {
             let _ = root.update(app, |root, cx| {
                 if root.note_graph_view.as_ref().is_some_and(|current| {
                     view.upgrade()
@@ -618,6 +679,7 @@ impl View {
                         && current.read(cx).mount.matches(&mount)
                 }) {
                     root.close_note_graph(cx);
+                    root.focus_focused_floating_window(window, cx);
                 }
             });
         });
@@ -704,6 +766,8 @@ fn paint_graph(
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_mount = self.floating_mount_identity();
+        if !self.settings_edit_current(window, cx) { self.cancel_drag(); }
         self.refresh();
         if !self.paused
             && self.open
@@ -746,20 +810,20 @@ impl Render for View {
                 let view = drag_view.clone();
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture {
-                        let _ = view.update(cx, |view, cx| view.move_drag(event, window, cx));
+                        let _ = view.update(cx, |view, cx| { if view.floating_mount_is_current(render_mount) && view.settings_edit_current(window, cx) { view.move_drag(event, window, cx); } else if view.floating_mount_is_current(render_mount) { view.cancel_drag(); } });
                     }
                 });
                 let view = drag_view.clone();
                 window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
-                        let _ = view.update(cx, |view, cx| view.finish_drag(event.position, window, cx));
+                        let _ = view.update(cx, |view, cx| { if view.floating_mount_is_current(render_mount) && view.settings_edit_current(window, cx) { view.finish_drag(event.position, window, cx); } else if view.floating_mount_is_current(render_mount) { view.cancel_drag(); } });
                     }
                 });
                 let view = drag_view.clone();
                 window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                     if phase == gpui::DispatchPhase::Capture {
                         let _ = view.update(cx, |view, cx| {
-                            if view.drag.is_some() { view.cancel_drag(); cx.notify(); }
+                            if view.floating_mount_is_current(render_mount) && view.drag.is_some() { view.cancel_drag(); cx.notify(); }
                         });
                     }
                 });
@@ -788,11 +852,13 @@ impl Render for View {
         let graph = div()
             .id("note-graph-canvas")
             .w_full()
+            .min_h(px(240.))
             .h(px(360.))
             .child(canvas)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if !view.floating_mount_is_current(render_mount) || !view.settings_edit_current(window, cx) { return; }
                     if !view.drag_current(window) { view.cancel_drag(); return; }
                     view.cancel_drag();
                     let Some(rect) = down_bounds.get() else {
@@ -836,10 +902,10 @@ impl Render for View {
         }
         layout_controls = layout_controls
             .child(Button::new("graph-apply-layout").label("Apply layout settings").small()
-                .on_click(cx.listener(|view, _, window, cx| view.apply_layout_settings(window, cx))))
+                .on_click(cx.listener(move |view, _, window, cx| { if view.floating_mount_is_current(render_mount) { view.apply_layout_settings(window, cx); } })))
             .child(Button::new("graph-show-labels").label(if self.settings.show_labels { "Show labels ✓" } else { "Show labels" }).small()
-                .on_click(cx.listener(|view, _, window, cx| {
-                    if !view.settings_edit_current(window, cx) { return; }
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.floating_mount_is_current(render_mount) || !view.settings_edit_current(window, cx) { return; }
                     view.settings.show_labels = !view.settings.show_labels;
                     view.save(cx);
                     cx.notify();
@@ -848,6 +914,12 @@ impl Render for View {
         let mut panel =
             div()
                 .id("note-graph")
+                .key_context("NoteGraphPane")
+                .track_focus(&self.focus)
+                .min_h_0()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -862,7 +934,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-global")
                                 .label("Global")
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.local = false;
                                     cx.notify();
                                 })),
@@ -870,7 +943,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-local")
                                 .label("Local")
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.local = true;
                                     v.pending_center = true;
                                     cx.notify();
@@ -879,14 +953,16 @@ impl Render for View {
                         .child(
                             Button::new("graph-pause")
                                 .label(if self.paused { "Resume" } else { "Pause" })
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.paused = !v.paused;
                                     v.settle_frames = 120;
                                     cx.notify();
                                 })),
                         )
                         .child(Button::new("graph-reset").label("Reset layout").on_click(
-                            cx.listener(|v, _, _, cx| {
+                            cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                 v.cancel_drag();
                                 for node in v.engine.layout.nodes.values_mut() {
                                     node.velocity = [0., 0.];
@@ -899,7 +975,7 @@ impl Render for View {
                         .child(
                             Button::new("graph-close")
                                 .label("Close")
-                                .on_click(cx.listener(|v, _, window, cx| v.close(window, cx))),
+                                .on_click(cx.listener(move |v, _, window, cx| { if v.floating_mount_is_current(render_mount) && v.settings_edit_current(window, cx) { v.close(window, cx); } })),
                         ),
                 )
                 .child(
@@ -910,7 +986,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-find")
                                 .label("Search")
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     let query = v.search.read(cx).value().to_string();
                                     if !query.trim().is_empty() {
                                         use fuzzy_matcher::FuzzyMatcher as _;
@@ -949,12 +1026,12 @@ impl Render for View {
                         .child(Input::new(&self.include).aria_label("Include tag"))
                         .child(
                             Button::new("graph-include").label("+ Include").on_click(
-                                cx.listener(|v, _, window, cx| v.add_tag(true, window, cx)),
+                                cx.listener(move |v, _, window, cx| { if v.floating_mount_is_current(render_mount) && v.settings_edit_current(window, cx) { v.add_tag(true, window, cx); } }),
                             ),
                         )
                         .child(Input::new(&self.exclude).aria_label("Exclude tag"))
                         .child(Button::new("graph-exclude").label("+ Exclude").on_click(
-                            cx.listener(|v, _, window, cx| v.add_tag(false, window, cx)),
+                            cx.listener(move |v, _, window, cx| { if v.floating_mount_is_current(render_mount) && v.settings_edit_current(window, cx) { v.add_tag(false, window, cx); } }),
                         )),
                 )
                 .child(
@@ -964,7 +1041,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-depth")
                                 .label(format!("Depth {}", self.depth))
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.depth = v.depth % 3 + 1;
                                     v.settings.local_graph_depth = v.depth;
                                     v.save(cx);
@@ -978,7 +1056,8 @@ impl Render for View {
                                 } else {
                                     "Any tag"
                                 })
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.include_all = !v.include_all;
                                     v.engine = NoteGraphEngine::default();
                                     cx.notify();
@@ -991,7 +1070,8 @@ impl Render for View {
                                 } else {
                                     "Orphans"
                                 })
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.orphan = !v.orphan;
                                     cx.notify();
                                 })),
@@ -999,7 +1079,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-tagged")
                                 .label(if self.tagged { "Tagged ✓" } else { "Tagged" })
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.tagged = !v.tagged;
                                     v.engine = NoteGraphEngine::default();
                                     cx.notify();
@@ -1008,7 +1089,8 @@ impl Render for View {
                         .child(
                             Button::new("graph-zoom-in")
                                 .label("+")
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.camera.zoom_at(1.25, [0., 0.]);
                                     cx.notify();
                                 })),
@@ -1016,13 +1098,15 @@ impl Render for View {
                         .child(
                             Button::new("graph-zoom-out")
                                 .label("−")
-                                .on_click(cx.listener(|v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.camera.zoom_at(0.8, [0., 0.]);
                                     cx.notify();
                                 })),
                         )
                         .child(Button::new("graph-details").label("Details").on_click(
-                            cx.listener(|v, _, _, cx| {
+                            cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                 v.details = !v.details;
                                 cx.notify();
                             }),
@@ -1037,7 +1121,7 @@ impl Render for View {
                     Button::new(format!("graph-result-{id}"))
                         .label(format!("{} [{id}]", note.title))
                         .on_click(
-                            cx.listener(move |v, _, _, cx| v.choose(target.clone(), true, cx)),
+                            cx.listener(move |v, _, window, cx| { if v.floating_mount_is_current(render_mount) && v.settings_edit_current(window, cx) { v.choose(target.clone(), true, cx); } }),
                         ),
                 );
             }
@@ -1054,7 +1138,8 @@ impl Render for View {
                             "{}:{value} ×",
                             if include { "include" } else { "exclude" }
                         ))
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                             let tags = if include {
                                 &mut v.settings.include_tags
                             } else {
@@ -1069,6 +1154,8 @@ impl Render for View {
             }
         }
         if let Some(id) = self.selected.clone() {
+            let center_id = id.clone();
+            let pin_id = id.clone();
             let pinned = self.engine.layout.nodes.get(&id).is_some_and(|n| n.pinned);
             let open_mount = self.mount.clone();
             let open_slug = id.clone();
@@ -1080,7 +1167,9 @@ impl Render for View {
                     .child(
                         Button::new("graph-center")
                             .label("Center")
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
+                                if v.selected.as_ref() != Some(&center_id) { return; }
                                 v.pending_center = true;
                                 cx.notify();
                             })),
@@ -1088,7 +1177,9 @@ impl Render for View {
                     .child(
                         Button::new("graph-pin")
                             .label(if pinned { "Unpin" } else { "Pin" })
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
+                                if v.selected.as_ref() != Some(&pin_id) { return; }
                                 if let Some(n) = v
                                     .selected
                                     .as_ref()
@@ -1122,7 +1213,8 @@ impl Render for View {
                         panel = panel.child(
                             Button::new(format!("graph-out-{link}"))
                                 .label(format!("→ {link}"))
-                                .on_click(cx.listener(move |v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.choose(target.clone(), true, cx)
                                 })),
                         );
@@ -1132,7 +1224,8 @@ impl Render for View {
                         panel = panel.child(
                             Button::new(format!("graph-back-{target}"))
                                 .label(format!("← {}", back.title))
-                                .on_click(cx.listener(move |v, _, _, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.choose(target.clone(), true, cx)
                                 })),
                         );
@@ -1158,29 +1251,272 @@ impl RootWindow {
         if self.restart_admission.is_fenced()
             || !window.is_window_active()
             || window.has_active_dialog(cx)
+            || window.has_active_prompt()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
             return;
         }
-        if let Some(view) = self.note_graph_view.take() {
-            view.update(cx, |view, _| view.shutdown());
+        let request = arguments(args);
+        if let Some(view) = self.note_graph_view.clone() {
+            if view.read(cx).request == request {
+                if !view.read(cx).open { view.update(cx, |view, cx| { view.reopen(window); cx.notify(); }); }
+                let mount = view.read(cx).floating_mount_identity();
+                if !self.floating_workspace.is_mounted(KEY, mount) { self.floating_workspace.mount(KEY, mount); }
+                self.raise_floating_workspace_window(KEY, mount, window, cx);
+                cx.notify();
+                return;
+            }
+            self.floating_workspace.retire(KEY);
+            view.update(cx, |view, cx| {
+                view.apply_request(request);
+                view.reopen(window);
+                cx.notify();
+            });
+            let mount = view.read(cx).floating_mount_identity();
+            self.floating_workspace.mount(KEY, mount);
+            self.raise_floating_workspace_window(KEY, mount, window, cx);
+            cx.notify();
+            return;
         }
         let root = cx.weak_entity();
         let settings = self.note_graph_settings.clone();
-        self.note_graph_view = Some(cx.new(|cx| View::new(root, args, settings, window, cx)));
+        let view = cx.new(|cx| View::new(root, args, settings, window, cx));
+        let mount = view.read(cx).floating_mount_identity();
+        self.note_graph_view = Some(view);
+        self.floating_workspace.mount(KEY, mount);
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
     }
     pub(super) fn close_note_graph(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = self.note_graph_view.take() {
-            view.update(cx, |view, _| view.shutdown());
+        if let Some(view) = &self.note_graph_view {
+            view.update(cx, |view, cx| { view.shutdown(); cx.notify(); });
         }
+        self.floating_workspace.retire(KEY);
         cx.notify();
     }
+
+    pub(super) fn handle_note_graph_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.note_graph_view.clone() else { return false; };
+        let (mount, owns_focus, dragging) = {
+            let state = view.read(cx);
+            (state.floating_mount_identity(), state.owns_focus(window, cx), state.drag.is_some())
+        };
+        if !owns_focus
+            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || self.floating_workspace.focused_window() != Some(KEY)
+            || self.restart_admission.is_fenced()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return false; }
+        match graph_escape(held, dragging) {
+            GraphEscape::Retain => {},
+            GraphEscape::CancelDrag => {
+                self.pane_escape_latched = true;
+                view.update(cx, |view, cx| { view.cancel_drag(); cx.notify(); });
+            }
+            GraphEscape::Close => {
+                self.pane_escape_latched = true;
+                self.close_note_graph(cx);
+                self.focus_focused_floating_window(window, cx);
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn render_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let key = KEY;
+    let view = root.note_graph_view.as_ref()?;
+    let state = view.read(cx);
+
+    let mount = state.floating_mount_identity();
+    if !state.floating_mount_is_current(mount) { return None; }
+    if !root.floating_workspace.is_mounted(key, mount) {
+        return None;
+    }
+    let (_, _, preferred) = root.floating_workspace_size_policy(key, cx)?;
+    let fitted =
+        root.floating_workspace
+            .fitted_rect(key, preferred, root.floating_move_viewport(key))?;
+    let movement = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Move)?;
+    let resize = root
+        .floating_workspace
+        .reserve_capture(key, mount, PointerKind::Resize)?;
+    let focused = root.floating_workspace.focused_window() == Some(key);
+    let title_text = "Note Graph";
+    let resize_focus = state.resize_focus.clone();
+    let title_drag = div()
+        .id("note-graph-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .pl(px(28.0))
+        .items_center()
+        .justify_center()
+        .child(
+            Label::new(title_text)
+                .id("note-graph-title")
+                .text_size(px(metrics.heading_text_size)),
+        );
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(42.0))
+        .items_center()
+        .px_2()
+        .bg(appearance::to_hsla(if focused {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("note-graph-frame-close")
+                .small()
+                .ghost()
+                .w(px(28.0))
+                .h(px(28.0))
+                .px_0()
+                .label("×")
+                .accessibility_label(format!("Close {title_text}"))
+                .tab_stop(false)
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if root.floating_workspace_mount_is_current(key, mount, cx) {
+                        root.close_note_graph(cx);
+                        root.focus_focused_floating_window(window, cx);
+                    }
+                })),
+        );
+    let resize_grip = div()
+        .id("note-graph-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label(format!("Resize {title_text}"))
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("NoteGraphResize")
+        .child(Label::new("↘"))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    key,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view.clone())
+        .child(floating_workspace::pointer_region(
+            resize_grip,
+            resize,
+            fitted,
+            cx,
+        ));
+    Some(
+        floating_workspace::floating_frame(
+            "note-graph-frame".into(),
+            title_text,
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .key_context("NoteGraphPane")
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            root.capture_root_pointer_down(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    key,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn plain_graph_command_is_the_same_default_request_as_absent_arguments() {
+        let plain = query_action("note graph").unwrap();
+        assert!(arguments(plain.args.as_deref()) == arguments(None));
+        assert!(arguments(None) != arguments(Some("#work alpha")));
+        assert!(arguments(plain.args.as_deref()) == arguments(Some("{}")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn graph_escape_cancels_drag_and_never_closes_on_held_key() {
+        assert_eq!(graph_escape(false, true), GraphEscape::CancelDrag);
+        assert_eq!(graph_escape(false, false), GraphEscape::Close);
+        assert_eq!(graph_escape(true, true), GraphEscape::Retain);
+        assert_eq!(graph_escape(true, false), GraphEscape::Retain);
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_graph_request_and_model_keep_camera_and_existing_pins() {
+        let first = arguments(Some("#work alpha"));
+        assert!(first == arguments(Some("#work alpha")));
+        assert!(first != arguments(Some("#other beta")));
+        let mut camera = Camera::default();
+        camera.zoom_at(2., [30., 20.]);
+        let retained_camera = camera;
+        let mut engine = NoteGraphEngine::default();
+        engine.layout.nodes.insert("alpha".into(), multi_launcher::graph::note_graph::NodePhysics {
+            position: [12., 18.], velocity: [0., 0.], pinned: true,
+        });
+        let retained_layout = engine.layout.clone();
+        invalidate_graph_model(&mut engine);
+        assert_eq!(engine.layout, retained_layout);
+        assert_eq!(camera, retained_camera);
+        assert!(first.include.contains("work"));
+    }
 
     #[::core::prelude::v1::test]
     fn layout_settings_clamp_and_preserve_unrelated_fields() {
@@ -1271,7 +1607,10 @@ mod tests {
     fn close_cannot_match_a_successor_mount() {
         let owner = utility_mount::MountOwner::default();
         let old = owner.attach();
+        owner.retire();
+        assert!(!old.is_current());
         let successor = owner.attach();
+        assert!(successor.is_current());
         assert!(!old.matches(&successor));
         let other = utility_mount::MountOwner::default().attach();
         assert!(!old.matches(&other));

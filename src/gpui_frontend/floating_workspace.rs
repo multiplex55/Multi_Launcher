@@ -31,6 +31,7 @@ pub(super) enum FloatingWindowKey {
     DataHealth,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
+    NoteGraph,
     NoteImageViewer(super::gpui::EntityId),
     NotePrint(super::gpui::EntityId),
     CalculationReference,

@@ -82,3 +82,7 @@ Each comparison mode and child surface has its own accepted row; no text-only mi
 ## Retained Folder Compare checkpoint
 
 Folder Compare retains the workspace across close and checked remount. Activity brings the exact retained Folder comparison forward using its mount and session receipt. Reopening retains the comparison without replaying an operation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)
+
+## Native rehosting checkpoint
+
+Diff supports checked Pop Out and Dock with the same retained workspace and session. Picker, folder operation, Activity navigation, Escape and retirement use checked host and mount ownership. Focused verification passed after interface corrections. Native interaction, placement and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)

@@ -113,6 +113,7 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
         return div().into_any_element();
     };
     let id = editor.view_id;
+    let mount = view.mount;
     let busy = view.running.get();
     let invalid = editor.current(cx).validate().err();
     let modes = [
@@ -130,7 +131,8 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
             .tab_stop(true)
             .disabled(busy)
             .selected(editor.draft.content_comparison == mode)
-            .on_click(cx.listener(move |view, _, _, cx| {
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !view.callback_current(mount, window, cx) { return; }
                 if let Some(editor) = view
                     .folder_rules
                     .as_mut()
@@ -174,7 +176,8 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
                 .tab_stop(true)
                 .selected(*field(&mut draft))
                 .disabled(busy || (index > 2 && !draft.use_text_compare_rules))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.callback_current(mount, window, cx) { return; }
                     if let Some(editor) = view
                         .folder_rules
                         .as_mut()
@@ -242,14 +245,16 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
                         .label("Apply + Rescan")
                         .tab_stop(true)
                         .disabled(busy || invalid.is_some())
-                        .on_click(cx.listener(move |view, _, _, cx| view.rescan_folder(id, cx))),
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.callback_current(mount, window, cx) { view.rescan_folder(id, cx); }
+                        })),
                 )
                 .child(
                     Button::new("diff-folder-rules-cancel")
                         .label("Cancel")
                         .tab_stop(true)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.cancel_folder_rules(window, cx);
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.callback_current(mount, window, cx) { view.cancel_folder_rules(window, cx); }
                         })),
                 ),
         )

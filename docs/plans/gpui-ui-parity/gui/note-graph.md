@@ -16,3 +16,7 @@ Attached View shares graph state and checks exact current note navigation. Full 
 Capture-phase window listeners support guarded outside-canvas drag and cancel on exit, deactivation or rebuild. [Verification](../VALIDATION_LOG.md#note-graph-pointer-ownership-and-programmer-inspector)
 
 Graph settings cover shared bounded layout configuration and persistence. [Verification](../VALIDATION_LOG.md#graph-settings-and-virtual-desktop-mutations)
+
+## Independent attached workspace checkpoint
+
+Note Graph uses an independently movable and resizable attached floating workspace. The retained engine, camera, pins, selection, filters and layout drafts survive close and reopen. Equivalent normalized requests reveal the same graph. Changed explicit requests update its source under a fresh mount. Stale mounts reject note navigation and settings actions. Canvas drag capture retires on hide or close, and authenticated Escape cancels an active drag or closes the graph and restores floating focus. Focused verification passed after interface corrections. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)

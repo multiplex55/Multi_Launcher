@@ -51,6 +51,8 @@ pub(super) struct BinaryPresentation {
 }
 
 impl BinaryPresentation {
+    pub(super) fn navigation_pending(&self) -> bool { self.navigating }
+
     pub(super) fn new(loaded: LoadedBinary, sources: [String; 2]) -> Self {
         Self {
             difference_count: loaded.model.differences.ranges.len(),
@@ -212,6 +214,7 @@ impl Drop for BinaryPresentation {
 pub(super) fn render(
     binary: &BinaryPresentation,
     id: u64,
+    mount: floating_workspace::MountIdentity,
     cx: &Context<diff_view::DiffView>,
 ) -> AnyElement {
     let source =
@@ -241,8 +244,8 @@ pub(super) fn render(
             .small()
             .tab_stop(true)
             .disabled(disabled)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if view.current_view_id() == id
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.callback_current(mount, window, cx) && view.current_view_id() == id
                     && let Some(binary) = view.binary.get_mut(&id)
                 {
                     binary.navigate(direction, id, cx);

@@ -6265,3 +6265,11 @@ Activity navigates retained mounted Folder Compare, existing Screenshot editor w
 Run 0c3f08c5-2861-44a0-8482-fc31ddc8324b passed 137/137, 11885 skipped. Build 19m10s, tests 8.185s, exit 0. Log gpui-diff-activity-notifications-timer-verification.log. Branch feat/gpui-ui-parity, predecessor b35682267.
 
 Folder Compare retains its workspace after close and remounts the exact current session. Activity checks the retained comparison receipt before reopening. Inbox commands clear local records by selected source, selected Windows app or all records. Unique confirmation generations, current selected fact, session, mount and restart checks protect submission. The shared worker provides durable or memory-only outcomes. Tests use disposable local data. Independent source review cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Diff rehosting and independent Note Graph
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diff_view) | test(diff_folder) | test(diff_binary) | test(diff_sessions) | test(diff_watch) | test(note_graph) | test(floating_workspace) | test(utility_mount) | test(utility_host) | test(activity)'`
+
+Initial compilation exited 101 with nine interface errors, corrected before retry. Initial log gpui-diff-note-graph-host-verification.log. Retry 2463f8e4-45d2-443a-b8e5-24cbd7d3646f passed 179/179, 11849 skipped. Build 2m32s, tests 10.259s, exit 0. Retry log gpui-diff-note-graph-host-verification-retry.log. Branch feat/gpui-ui-parity, predecessor c117ff452.
+
+Diff retains its workspace and session across checked native Pop Out and Dock. Mount and host receipts guard rehosting, picker completion, folder operations, Activity navigation, Escape and retirement. Note Graph retains its engine, camera, pins, selection, filters and drafts in an independent attached floating workspace. Requests are normalized, stale mounts reject actions, and checked canvas capture and Escape retire current interactions. Independent source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

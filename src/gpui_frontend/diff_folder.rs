@@ -218,6 +218,16 @@ fn report_summary(report: &ExecutionReport) -> String {
 }
 
 impl DiffView {
+    pub(super) fn folder_transfer_blocked(&self) -> bool {
+        self.folder_operations.planning.is_some() || self.folder_operations.preview.is_some()
+            || self.folder_operations.active.is_some()
+    }
+
+    pub(super) fn retire_folder_confirmation(&mut self) {
+        self.folder_operations.planning = None;
+        self.folder_operations.preview = None;
+    }
+
     fn operation_host(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OperationHost> {
         let host = OperationHost {
             mount: self.mount,
@@ -238,6 +248,7 @@ impl DiffView {
         if !self.operation_owner_current(host, cx)
             || window.window_handle().window_id() != host.window.window_id()
             || window.has_active_dialog(cx)
+            || window.has_active_prompt()
             || !window.is_window_active()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || checked_active_dialog_owner(window).ok().flatten() != Some(host.native)
@@ -263,7 +274,10 @@ impl DiffView {
                     .diff_view
                     .as_ref()
                     .is_some_and(|view| view.entity_id() == host.owner)
-                && root.floating_workspace.is_mounted(KEY, host.mount)
+                && self.receipt.is_current() && self.host == host.window.window_id()
+                && if self.popout {
+                    root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == self.host && p.native == self.native)
+                } else { root.floating_workspace.is_mounted(KEY, host.mount) }
         })
     }
 
@@ -301,7 +315,7 @@ impl DiffView {
         }
         let Some(host) = self.operation_host(window, cx) else {
             self.error =
-                Some("Activate the attached Diff window to preview a folder operation.".into());
+                Some("Activate the Diff window to preview a folder operation.".into());
             cx.notify();
             return;
         };
@@ -495,7 +509,7 @@ impl DiffView {
                 view.update(cx, |view, cx| {
                     if view.folder_operations.planning == Some(id) {
                         view.folder_operations.planning = None;
-                        view.error = Some("The attached Diff window closed.".into());
+                        view.error = Some("The Diff window closed.".into());
                         cx.notify();
                     }
                 });
@@ -716,6 +730,42 @@ struct FolderPathFilter {
     focused: bool,
 }
 
+impl DiffView {
+    pub(super) fn folder_filters_composing(&self, cx: &App) -> bool {
+        self.folders.values().filter_map(|p| p.path_filter.as_ref())
+            .any(|filter| filter.input.read(cx).has_active_composition())
+    }
+
+    pub(super) fn rebind_folder_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self.folders.iter().filter_map(|(&id, p)| p.path_filter.as_ref().map(|_| id)).collect();
+        for id in ids {
+            let text = self.folders[&id].path_filter.as_ref().unwrap().input.read(cx).value().to_string();
+            let input = cx.new(|cx| InputState::new(window, cx));
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            let subscription = cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
+                if !view.receipt.is_current() || !view.folders.get(&id).and_then(|p| p.path_filter.as_ref())
+                    .is_some_and(|f| f.input.entity_id() == input.entity_id()) { return; }
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    if let Some(filter) = view.folders.get_mut(&id).and_then(|p| p.path_filter.as_mut()) {
+                        filter.focused = matches!(event, InputEvent::Focus);
+                    }
+                } else if matches!(event, InputEvent::Change) {
+                    let text = input.read(cx).value().to_string();
+                    view.update_folder(id, |state, presentation| {
+                        if state.path_filter != text {
+                            state.path_filter = text;
+                            presentation.rows = project(state);
+                            presentation.reveal_anchor(state);
+                        }
+                    });
+                    cx.notify();
+                }
+            });
+            self.folders.get_mut(&id).unwrap().path_filter = Some(FolderPathFilter { input, _subscription: subscription, focused: false });
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WatchRefresh {
     observed: u64,
@@ -813,13 +863,14 @@ mod tests {
                 cx,
             );
         });
-        let mount = MountIdentity {
-            generation: 1,
-            session_epoch: 1,
-        };
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
         let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
             DiffView::new(
                 mount,
+                owner,
+                receipt,
                 WeakEntity::new_invalid(),
                 std::rc::Rc::new(std::cell::Cell::new(false)),
                 window,
@@ -1191,6 +1242,8 @@ impl DiffView {
             input.set_value(state.path_filter.clone(), window, cx)
         });
         let subscription = cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
+            if !view.receipt.is_current() || !view.folders.get(&id).and_then(|p| p.path_filter.as_ref())
+                .is_some_and(|f| f.input.entity_id() == input.entity_id()) { return; }
             if matches!(event, InputEvent::Focus | InputEvent::Blur)
                 && let Some(filter) = view
                     .folders
@@ -1411,6 +1464,7 @@ pub(super) fn render(
     cx: &Context<DiffView>,
 ) -> AnyElement {
     let owner = cx.weak_entity();
+    let mount = view.mount;
     let rows = gpui_kit::uniform_list(
         "diff-folder-rows",
         presentation.rows.len(),
@@ -1443,8 +1497,9 @@ pub(super) fn render(
                             .label(if expanded { "▾" } else { "▸" })
                             .small()
                             .tab_stop(true)
-                            .on_click(move |_, _, app| {
+                            .on_click(move |_, window, app| {
                                 let _ = expand_owner.update(app, |view, cx| {
+                                    if !view.callback_current(mount, window, cx) { return; }
                                     view.update_folder(id, |state, presentation| {
                                         if !state.expanded_nodes.remove(&path) {
                                             state.expanded_nodes.insert(path.clone());
@@ -1487,6 +1542,7 @@ pub(super) fn render(
                                                     SelectionGesture::Click
                                                 };
                                                 let _ = select_owner.update(app, |view, cx| {
+                                                    if !view.callback_current(mount, window, cx) { return; }
                                                     view.update_folder(
                                                         id,
                                                         |state, presentation| {
@@ -1548,7 +1604,7 @@ pub(super) fn render(
                 .truncate(),
         )
         .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-            view.folder_selection_key(id, event, window, cx);
+            if view.callback_current(mount, window, cx) { view.folder_selection_key(id, event, window, cx); }
         }))
         .child(render_controls(view, presentation, state, id, cx))
         .child(render_operation_preview(view, id, cx))
@@ -1574,10 +1630,10 @@ fn render_controls(
     id: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
-    let filters = render_filters(state, id, cx);
+    let filters = render_filters(state, id, view.mount, cx);
     let path_filter = render_path_filter(view, presentation, state, id, cx);
     let actions = render_actions(view, presentation, state, id, cx);
-    let sort = render_sort(state, id, cx);
+    let sort = render_sort(state, id, view.mount, cx);
     div()
         .flex()
         .flex_col()
@@ -1597,6 +1653,7 @@ fn render_path_filter(
     id: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
+    let view_mount = view.mount;
     if let Some(filter) = &presentation.path_filter {
         if view.folder_rescan_pending() {
             return Label::new(format!("Filter paths: {}", state.path_filter))
@@ -1623,13 +1680,15 @@ fn render_path_filter(
         .tab_stop(true)
         .disabled(view.folder_rescan_pending())
         .on_click(
-            cx.listener(move |view, _, window, cx| view.open_folder_path_filter(id, window, cx)),
+            cx.listener(move |state, _, window, cx| {
+                if state.callback_current(view_mount, window, cx) { state.open_folder_path_filter(id, window, cx); }
+            }),
         )
         .into_any_element()
 }
 
 #[inline(never)]
-fn render_filters(state: &FolderCompareState, id: u64, cx: &Context<DiffView>) -> AnyElement {
+fn render_filters(state: &FolderCompareState, id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
     let filters = [
         ("All", FolderDisplayFilter::All),
         ("Differences", FolderDisplayFilter::Differences),
@@ -1647,7 +1706,8 @@ fn render_filters(state: &FolderCompareState, id: u64, cx: &Context<DiffView>) -
                 .small()
                 .tab_stop(true)
                 .disabled(state.display_filter == filter)
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.callback_current(mount, window, cx) { return; }
                     view.update_folder(id, |state, presentation| {
                         state.display_filter = filter.clone();
                         presentation.rows = project(state);
@@ -1665,7 +1725,7 @@ fn render_filters(state: &FolderCompareState, id: u64, cx: &Context<DiffView>) -
 }
 
 #[inline(never)]
-fn render_sort(state: &FolderCompareState, id: u64, cx: &Context<DiffView>) -> AnyElement {
+fn render_sort(state: &FolderCompareState, id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
     let sort_headers = [
         ("Path", FolderSortColumn::Path),
         ("Status", FolderSortColumn::Status),
@@ -1684,7 +1744,8 @@ fn render_sort(state: &FolderCompareState, id: u64, cx: &Context<DiffView>) -> A
             .label(label)
             .small()
             .tab_stop(true)
-            .on_click(cx.listener(move |view, _, _, cx| {
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !view.callback_current(mount, window, cx) { return; }
                 view.update_folder(id, |state, presentation| {
                     state.sort.descending = state.sort.column == column && !state.sort.descending;
                     state.sort.column = column;
@@ -1714,6 +1775,7 @@ fn render_actions(
     id: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
+    let mount = view.mount;
     let open_path = state.primary_selection.clone();
     let can_open = open_path.as_ref().is_some_and(|path| {
         presentation.rows.iter().any(|row| &row.path == path)
@@ -1724,7 +1786,8 @@ fn render_actions(
         .small()
         .tab_stop(true)
         .disabled(!can_open || view.running.get())
-        .on_click(cx.listener(move |view, _, _, cx| {
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if !view.callback_current(mount, window, cx) { return; }
             if let Some(path) = &open_path
                 && view.workspace.current_view.id == id
                 && let DomainView::FolderCompare(state) = &view.workspace.current_view.view
@@ -1740,7 +1803,7 @@ fn render_actions(
         .flex()
         .flex_wrap()
         .gap_1()
-        .child(render_difference_navigation(id, cx))
+        .child(render_difference_navigation(id, mount, cx))
         .child(render_operation_actions(view, state, id, cx))
         .child(open_file)
         .child(
@@ -1750,7 +1813,9 @@ fn render_actions(
                 .tab_stop(true)
                 .disabled(view.running.get())
                 .on_click(
-                    cx.listener(move |view, _, window, cx| view.edit_folder_rules(id, window, cx)),
+                    cx.listener(move |view, _, window, cx| {
+                        if view.callback_current(mount, window, cx) { view.edit_folder_rules(id, window, cx); }
+                    }),
                 ),
         )
         .child(
@@ -1759,7 +1824,9 @@ fn render_actions(
                 .small()
                 .tab_stop(true)
                 .disabled(view.running.get())
-                .on_click(cx.listener(move |view, _, _, cx| view.rescan_folder(id, cx))),
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.callback_current(mount, window, cx) { view.rescan_folder(id, cx); }
+                })),
         )
         .into_any_element()
 }
@@ -1770,6 +1837,7 @@ fn render_operation_actions(
     id: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
+    let mount = view.mount;
     let busy = view.running.get()
         || MUTATION_ACTIVE.load(Ordering::Acquire)
         || view.folder_rescan_pending()
@@ -1798,7 +1866,7 @@ fn render_operation_actions(
                 .tab_stop(true)
                 .disabled(busy || !available)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.preview_folder_operation(id, kind, window, cx)
+                    if view.callback_current(mount, window, cx) { view.preview_folder_operation(id, kind, window, cx); }
                 }))
         });
     div()
@@ -1810,13 +1878,15 @@ fn render_operation_actions(
 }
 
 fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) -> AnyElement {
+    let mount = view.mount;
     let mut panel = div().flex().flex_col().gap_1();
     if let Some(planning) = view.folder_operations.planning {
         panel = panel.child(Label::new("Checking folder operation…")).child(
             Button::new("diff-folder-cancel-planning")
                 .label("Cancel")
                 .small()
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.callback_current(mount, window, cx) { return; }
                     if view.folder_operations.planning == Some(planning) {
                         view.folder_operations.planning = None;
                         cx.notify();
@@ -1835,7 +1905,8 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                 Button::new("diff-folder-cancel-operation")
                     .label("Cancel operation")
                     .small()
-                    .on_click(cx.listener(move |view, _, _, _| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.callback_current(mount, window, cx) { return; }
                         if let Some(active) = view
                             .folder_operations
                             .active
@@ -1975,7 +2046,7 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                                 || MUTATION_ACTIVE.load(Ordering::Acquire),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.execute_folder_operation(operation_id, window, cx)
+                            if view.callback_current(mount, window, cx) { view.execute_folder_operation(operation_id, window, cx); }
                         })),
                 )
                 .child(
@@ -1983,7 +2054,8 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                         .label("Cancel")
                         .small()
                         .tab_stop(true)
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.callback_current(mount, window, cx) { return; }
                             if view
                                 .folder_operations
                                 .preview
@@ -2000,7 +2072,7 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
 }
 
 #[inline(never)]
-fn render_difference_navigation(id: u64, cx: &Context<DiffView>) -> AnyElement {
+fn render_difference_navigation(id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
     let directions = [
         ("First difference", DifferenceNavigation::First),
         ("Previous difference", DifferenceNavigation::Previous),
@@ -2021,6 +2093,7 @@ fn render_difference_navigation(id: u64, cx: &Context<DiffView>) -> AnyElement {
                         .small()
                         .tab_stop(true)
                         .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.callback_current(mount, window, cx) { return; }
                             view.update_folder(id, |state, presentation| {
                                 let rows = &presentation.rows;
                                 let differences: Vec<_> = rows

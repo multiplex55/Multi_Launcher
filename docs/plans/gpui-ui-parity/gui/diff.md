@@ -30,3 +30,7 @@ Use the `diff_plugin` filter on `--test plugin_queries` for command routes. Sele
 ## Retained Folder Compare checkpoint
 
 Closed Folder Compare retains its workspace and Activity resolves the exact retained comparison receipt before attaching a new mount. Old mounts and replaced comparisons reject stale navigation. Focused verification passed with native reopening and window behavior still pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)
+
+## Pop Out and Dock checkpoint
+
+Checked native hosting retains the Diff workspace, session and draft state. Host and mount authority protect picker return, folder operations, Activity navigation, Escape and retirement. Focused automated verification passed. Native rehosting, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)

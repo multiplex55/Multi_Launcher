@@ -64,3 +64,7 @@ Existing standalone sources include `tests/note_panel_auto_save.rs`, `note_panel
 ## Exit and continuation
 
 Every owned editor, graph, asset, export, print, and settings surface has behavior/control/window evidence. Actual cross-feature routes remain explicitly open until their owners are available; no snapshot placeholder counts as a completed editor. Preserve egui read/write compatibility and continue G13 onward. Broader document-tool integration and final performance acceptance remain part of G25–G26.
+
+## Independent Note Graph checkpoint
+
+Note Graph is an independent attached floating workspace. Same normalized requests reveal retained state, while changed explicit requests update the graph source. Fresh mounts guard actions after reopen. Graph state, camera, pins, filters and drafts remain owned by the retained view. Canvas capture retires on hide or close, and authenticated Escape cancels a drag or closes the graph. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)

@@ -1904,6 +1904,7 @@ fn floating_owner_has_focus(
             .note_editors
             .editor_by_window_key(key, cx)
             .is_some_and(|editor| editor.read(cx).is_focused(window, cx)),
+        note_graph::KEY => root.note_graph_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::CalculationPad => root
             .calculation_pad_view
             .as_ref()

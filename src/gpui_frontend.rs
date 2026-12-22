@@ -3398,6 +3398,7 @@ struct RootWindow {
     diagram_studio: Option<Entity<diagram_studio::DiagramStudio>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
+    diff_host: diff_view::Host,
     batch_rename_view: Option<Entity<batch_rename::BatchRenameView>>,
     batch_rename_coordinator: batch_rename::CoordinatorSlot,
     search_replace_view: Option<Entity<search_replace::SearchReplaceView>>,
@@ -3415,7 +3416,6 @@ struct RootWindow {
     hotfolder_control_pending: Option<u64>,
     hotfolder_control_notice: Option<(u64, String, String)>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
-    diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
     #[cfg(windows)]
@@ -4701,6 +4701,7 @@ fn intercept_root_pane_escape(
     let ocr_results = context_stack_has_primary(&event.context_stack, "OcrResultPane");
     let todo_list = context_stack_has_primary(&event.context_stack, "TodoListPane");
     let pinboard_list = context_stack_has_primary(&event.context_stack, "ScreenshotPinsPane");
+    let note_graph = context_stack_has_primary(&event.context_stack, "NoteGraphPane");
     let notification_inbox = context_stack_has_primary(&event.context_stack, "NotificationInboxPane");
     let table = context_stack_has_primary(&event.context_stack, "TableUtilityPane");
     let convert = context_stack_has_primary(&event.context_stack, "ConvertPanelPane");
@@ -4726,7 +4727,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !hotkey_directory && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!note_graph && !plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !hotkey_directory && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4807,6 +4808,13 @@ fn intercept_root_pane_escape(
             if !view.is_mounted_in(window.window_handle().window_id(), true) { return false; }
             view.handle_escape(window, cx, receipt.held)
         }));
+    }
+    if diff && state.diff_host.popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        return root.update(cx, |root, cx| root.handle_diff_escape(window, cx, receipt.held));
     }
     if note_editor
         && let Some(view) = state.editor_for_native_note_window(
@@ -4947,6 +4955,9 @@ fn intercept_root_pane_escape(
     if data_health {
         return root.update(cx, |root, cx| root.handle_data_health_escape(window, cx, receipt.held));
     }
+    if note_graph {
+        return root.update(cx, |root, cx| root.handle_note_graph_escape(window, cx, receipt.held));
+    }
     if notification_inbox {
         let view = state.notification_inbox_view.clone();
         let handled = view.is_some_and(|view| root.update(cx, |root, cx| {
@@ -5027,6 +5038,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "OcrResultPane")
         && !context_stack_has_primary(context_stack, "TodoListPane")
         && !context_stack_has_primary(context_stack, "ScreenshotPinsPane")
+        && !context_stack_has_primary(context_stack, "NoteGraphPane")
         && !context_stack_has_primary(context_stack, "NotificationInboxPane")
         && !context_stack_has_primary(context_stack, "HotFolderPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
@@ -6760,6 +6772,9 @@ impl RootWindow {
     }
 
     fn revoke_focus_bound_utility_operations(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.note_graph_view {
+            view.update(cx, |view, _| view.cancel_drag());
+        }
         self.app_editor.revoke_sheet_handoff();
         if let Some(view) = &self.snippets_view { view.update(cx, |view, _| view.revoke_source()); }
         if let Some(view) = &self.plugin_editor {
@@ -6792,6 +6807,12 @@ impl RootWindow {
     fn cancel_multi_manager_capture(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = &self.multi_manager_view {
             view.update(cx, |view, _| view.cancel_capture());
+        }
+    }
+
+    fn cancel_note_graph_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.note_graph_view {
+            view.update(cx, |view, _| view.cancel_drag());
         }
     }
 
@@ -7228,6 +7249,7 @@ impl RootWindow {
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
+                note_graph::KEY => self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -7700,6 +7722,7 @@ impl RootWindow {
                     }
                 }
                 diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                note_graph::KEY => { if let Some(view) = &self.note_graph_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 search_replace::KEY => { if let Some(view) = &self.search_replace_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 #[cfg(windows)]
@@ -7770,6 +7793,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | diff_view::KEY
+                | note_graph::KEY
                 | batch_rename::KEY
                 | search_replace::KEY
                 | explorer_tabs::KEY
@@ -8040,6 +8064,7 @@ impl RootWindow {
                 }
             }
             diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            note_graph::KEY => { if let Some(view) = &self.note_graph_view { view.update(cx, |view, cx| { if !view.owns_focus(window, cx) { view.focus(window, cx); } }); } }
             batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             search_replace::KEY => { if let Some(view) = &self.search_replace_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             #[cfg(windows)]
@@ -8399,6 +8424,14 @@ impl RootWindow {
             file_search_preview::FLOATING_KEY => {
                 if let Some((view, _)) = self.attached_file_preview(cx) {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
+            note_graph::KEY => {
+                if let Some(view) = &self.note_graph_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
                 }
             }
             batch_rename::KEY => {
@@ -8818,6 +8851,11 @@ impl RootWindow {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
             },
+            note_graph::KEY => Some((
+                note_graph::MIN_SIZE,
+                note_graph::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, note_graph::DEFAULT_SIZE),
+            )),
             batch_rename::KEY => Some((
                 batch_rename::MIN_SIZE,
                 batch_rename::MAX_SIZE,
@@ -9125,6 +9163,7 @@ impl RootWindow {
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            note_graph::KEY => self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             search_replace::KEY => self.search_replace_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             #[cfg(windows)]
@@ -9356,6 +9395,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
             | diff_view::KEY
+            | note_graph::KEY
             | batch_rename::KEY
             | search_replace::KEY
             | explorer_tabs::KEY
@@ -9636,6 +9676,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::MkMacroStepSearch) => self.focus_mkmacro_find(None, window, cx),
             Some(key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY)) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(note_graph::KEY) => {
+                if let Some(view) = &self.note_graph_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -10570,6 +10615,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
+        self.drain_host_geometry::<diff_view::DiffView>(cx, false);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
@@ -10829,6 +10875,13 @@ impl RootWindow {
             else if cfg!(windows) { return Err("Table Utility has no checked native handle.".into()); }
         }
         self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        self.diff_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if self.diff_blocks_root_close(cx) { return Err("Diff is busy or changing presentation.".into()); }
+        if let Some(popup) = &self.diff_host.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Diff has no checked native handle.".into()); }
+        }
         if self.image_compare.blocks_close(cx) { return Err("Image Comparison is busy or changing presentation.".into()); }
         if let Some(popup) = &self.image_compare.popup {
             child_windows.push(popup.window);
@@ -11530,6 +11583,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -11546,6 +11600,7 @@ impl RootWindow {
         self.shutdown_password_generator();
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
+        <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
         self.shutdown_mouse_settings(cx);
         self.volume.retire();
@@ -12023,6 +12078,7 @@ impl RootWindow {
             || self.ocr_results.owns_focus(window, cx)
             || self.todo_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.pinboard_list_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.notification_inbox_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
@@ -18642,6 +18698,7 @@ impl RootWindow {
             return;
         }
         self.cancel_multi_manager_capture(cx);
+        self.cancel_note_graph_capture(cx);
         self.retire_context_favorite();
         let blocker = self.current_root_close_blocker(
             hash_clipboard_close_message(self.hash_clipboard_pending.kind()),
@@ -18813,6 +18870,7 @@ impl RootWindow {
         if self.recording.active()
             || self.screen_recorder.picker_pending()
             || self.image_compare.blocks_close(cx)
+            || self.diff_host.popup.is_some()
             || self.brightness.active()
             || self.volume.active()
             || self.data_health.staging()
@@ -18975,6 +19033,7 @@ impl RootWindow {
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
+        self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -18993,6 +19052,7 @@ impl RootWindow {
         self.shutdown_password_generator();
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
+        <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
         self.shutdown_mouse_settings(cx);
         self.volume.retire();
@@ -19077,6 +19137,7 @@ impl RootWindow {
         if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
+        retiring_search.extend(std::mem::take(&mut self.diff_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
         if let Some(popup) = self.date_time_studio.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         self.date_time_studio.retire();
@@ -19171,7 +19232,8 @@ impl RootWindow {
 
     fn diff_blocks_root_close(&self, cx: &App) -> bool {
         self.diff_running.get() || diff_view::mutation_active()
-            || self.diff_view.as_ref().is_some_and(|view| view.read(cx).picker_pending())
+            || self.diff_host.blocks_close()
+            || self.diff_view.as_ref().is_some_and(|view| view.read(cx).close_blocked(cx))
     }
 
     fn current_root_close_blocker(
@@ -20044,6 +20106,7 @@ impl Render for RootWindow {
         let mut floating_mkmacro_find = self.render_mkmacro_step_search(cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
+        let mut floating_note_graph_frame = note_graph::render_frame(self, cx, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
         let mut floating_batch_rename_frame = batch_rename::render_frame(self, cx, metrics, palette);
         let mut floating_search_replace_frame = search_replace::render_frame(self, cx, metrics, palette);
@@ -20557,9 +20620,6 @@ impl Render for RootWindow {
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.note_graph_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         // ScrollHandle bounds update during prepaint. Re-render either tool
         // when that measured body viewport changes, including native resizes.
         if docked_hash.is_some()
@@ -20578,6 +20638,7 @@ impl Render for RootWindow {
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
             || floating_diff_frame.is_some()
+            || floating_note_graph_frame.is_some()
             || floating_batch_rename_frame.is_some()
             || floating_search_replace_frame.is_some()
             || floating_file_operations_center_frame.is_some()
@@ -20942,6 +21003,8 @@ impl Render for RootWindow {
             } else if key == floating_workspace::FloatingWindowKey::MkMacroWindowPicker && let Some(frame) = floating_mkmacro_picker.take() {
                 workspace = workspace.child(frame);
             } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == note_graph::KEY && let Some(frame) = floating_note_graph_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == batch_rename::KEY && let Some(frame) = floating_batch_rename_frame.take() {
                 workspace = workspace.child(frame);
@@ -22513,6 +22576,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::Diff => self.diff_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::FolderSize => self.folder_size_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -23761,6 +23828,9 @@ pub(crate) fn run_foundation_window(
                     root.date_time_studio.retire();
                     table_windows.append(&mut root.date_time_studio.retiring);
                     root.image_compare.retire(None, cx);
+                    root.drain_host_geometry::<diff_view::DiffView>(cx, true);
+                    <diff_view::DiffView as utility_host::HostedUtility>::retire(root, cx);
+                    table_windows.append(&mut root.diff_host.retiring);
                     root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     table_windows.append(&mut root.table_utility_retiring);
                     if let Some(popup) = root.table_utility_popup.take() {
@@ -23795,6 +23865,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_recording_review_geometry(cx, true);
                     root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
                     root.drain_host_geometry::<image_compare::CompareView>(cx, true);
+                    root.drain_host_geometry::<diff_view::DiffView>(cx, true);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
@@ -24237,6 +24308,7 @@ pub(crate) fn run_foundation_window(
                 diagram_studio: None,
                 file_lock_view: None,
                 diff_view: None,
+                diff_host: diff_view::Host::default(),
                 batch_rename_view: None,
                 batch_rename_coordinator: batch_rename_for_root,
                 search_replace_view: None,
@@ -24254,7 +24326,6 @@ pub(crate) fn run_foundation_window(
                 hotfolder_control_pending: None,
                 hotfolder_control_notice: None,
                 unused_note_assets: None,
-                diff_sequence: 0,
                 diff_running: Rc::default(),
                 duplicate_finder_view: None,
                 #[cfg(windows)]
@@ -24781,6 +24852,7 @@ pub(crate) fn run_foundation_window(
                 let picker_pending = picker_pending_for_root_close.load(Ordering::Acquire);
                 let Ok(blocker) = root_for_window_close.update(app, |root, cx| {
                     root.cancel_multi_manager_capture(cx);
+                    root.cancel_note_graph_capture(cx);
                     root.retire_context_favorite();
                     root.current_root_close_blocker(clipboard_message, picker_pending, cx)
                 }) else {
@@ -25143,6 +25215,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
+                        root.drain_host_geometry::<diff_view::DiffView>(cx, false);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
@@ -26068,6 +26141,7 @@ pub(crate) fn run_foundation_window(
                                 let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
+                                let diff_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Diff).map(|(receipt, _)| receipt.clone());
                                 let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
                                 let directory_view = directory_receipt.and_then(|receipt| {
                                     root.hotkey_directory.as_ref().filter(|view| receipt.matches(&view.read(cx).receipt())).cloned()
@@ -26377,6 +26451,18 @@ pub(crate) fn run_foundation_window(
                                         root.focus_table_utility(window, cx);
                                         utility_focus_delivered = root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
                                             && receipt.is_current() && root.floating_workspace.is_mounted(table_utility::FLOATING_KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = diff_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::Diff, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_diff_mount(cx)
+                                        && root.floating_workspace.raise(diff_view::KEY)
+                                    {
+                                        root.focus_diff(false, window, cx);
+                                        utility_focus_delivered = root.diff_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(diff_view::KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = image_compare_receipt {

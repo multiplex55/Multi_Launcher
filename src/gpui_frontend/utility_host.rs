@@ -2913,7 +2913,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3262,6 +3262,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroRecordingReview => &mut root.mkmacro_recording_review.retiring,
         utility_mount::UtilityKind::BatchRename => &mut root.batch_rename_retiring,
         utility_mount::UtilityKind::ImageCompare => &mut root.image_compare.retiring,
+        utility_mount::UtilityKind::Diff => &mut root.diff_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
         utility_mount::UtilityKind::DateTimeStudio => &mut root.date_time_studio.retiring,
         utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,

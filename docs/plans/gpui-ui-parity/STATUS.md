@@ -648,3 +648,7 @@ File Search supports checked Ripgrep fallback recovery. Activity adds guarded ow
 ## G08/G23 retained Folder Compare and local Inbox clear
 
 Folder Compare retains its workspace across close and checked remount. Activity can reopen the exact retained Folder comparison by its mount and session receipt. Notification Inbox adds typed local clear actions for the selected source, Windows app or all records, with unique confirmation generations and checked session ownership. The shared Inbox worker reports persistence outcomes. Independent source review cleared corrections. Focused Nextest passed 137/137. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)
+
+## G08/G12 Diff rehosting and independent Note Graph
+
+Diff supports checked native Pop Out and Dock with a retained workspace, session and drafts. Rehosting, pickers, folder operations, Activity navigation, Escape and retirement are guarded. Note Graph is an independent attached floating workspace with retained graph state, normalized requests, checked mount and focus, canvas capture retirement and authenticated Escape. Independent source review cleared corrections. Focused Nextest passed 179/179. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)

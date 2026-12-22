@@ -31,6 +31,7 @@ pub(super) enum UtilityKind {
     FolderSize,
     BatchRename,
     ImageCompare,
+    Diff,
     TableUtility,
     DateTimeStudio,
     SearchReplace,

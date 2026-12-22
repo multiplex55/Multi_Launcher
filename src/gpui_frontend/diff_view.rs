@@ -20,6 +20,21 @@ use multi_launcher::{
 };
 use std::ops::Range;
 use std::sync::Mutex;
+use super::utility_host::HostedUtility;
+use super::utility_mount::{MountOwner, MountReceipt};
+
+#[derive(Default)]
+pub(super) struct Host {
+    owner: MountOwner,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
+}
+
+impl Host {
+    pub(super) fn blocks_close(&self) -> bool {
+        self.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
+    }
+}
 
 #[path = "diff_folder.rs"]
 mod folder;
@@ -39,6 +54,30 @@ fn remounted_diff(old: MountIdentity, generation: u64) -> MountIdentity {
 fn retained_folder_receipt(mount: MountIdentity, workspace: &DiffWorkspace) -> Option<(u64, u64)> {
     matches!(workspace.current_view.view, DomainView::FolderCompare(_))
         .then_some((mount.session_epoch, workspace.current_view.id))
+}
+
+fn diff_transfer_allowed(open: bool, rehosting: bool, current: bool, running: bool, picker: bool, composing: bool, mutation: bool) -> bool {
+    open && !rehosting && current && !running && !picker && !composing && !mutation
+}
+
+fn diff_callback_current(actual: MountIdentity, expected: MountIdentity, host_current: bool) -> bool {
+    actual == expected && host_current
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiffEscape {
+    Consume,
+    CancelRules,
+    ClosePopup,
+    CloseAttached,
+}
+
+fn diff_escape_action(held: bool, editing_rules: bool, blocked: bool, popout: bool) -> DiffEscape {
+    if held { DiffEscape::Consume }
+    else if editing_rules { DiffEscape::CancelRules }
+    else if blocked { DiffEscape::Consume }
+    else if popout { DiffEscape::ClosePopup }
+    else { DiffEscape::CloseAttached }
 }
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 440.0,
@@ -301,6 +340,33 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn diff_escape_consumes_blocked_and_held_without_closing_popup() {
+        use super::{diff_escape_action, DiffEscape};
+        assert_eq!(diff_escape_action(true, false, false, true), DiffEscape::Consume);
+        assert_eq!(diff_escape_action(false, false, true, true), DiffEscape::Consume);
+        assert_eq!(diff_escape_action(false, true, true, true), DiffEscape::CancelRules);
+        assert_eq!(diff_escape_action(false, false, false, true), DiffEscape::ClosePopup);
+    }
+    #[::core::prelude::v1::test]
+    fn diff_callbacks_reject_retired_mount_and_wrong_native_host() {
+        let old = MountIdentity { generation: 2, session_epoch: 7 };
+        let current = super::remounted_diff(old, 3);
+        assert!(super::diff_callback_current(current, current, true));
+        assert!(!super::diff_callback_current(current, old, true));
+        assert!(!super::diff_callback_current(current, current, false));
+    }
+    #[::core::prelude::v1::test]
+    fn diff_transfer_rejects_unsettled_or_retired_presentations() {
+        assert!(super::diff_transfer_allowed(true, false, true, false, false, false, false));
+        assert!(!super::diff_transfer_allowed(false, false, true, false, false, false, false));
+        assert!(!super::diff_transfer_allowed(true, true, true, false, false, false, false));
+        assert!(!super::diff_transfer_allowed(true, false, false, false, false, false, false));
+        assert!(!super::diff_transfer_allowed(true, false, true, true, false, false, false));
+        assert!(!super::diff_transfer_allowed(true, false, true, false, true, false, false));
+        assert!(!super::diff_transfer_allowed(true, false, true, false, false, true, false));
+        assert!(!super::diff_transfer_allowed(true, false, true, false, false, false, true));
+    }
     #[::core::prelude::v1::test]
     fn retained_folder_receipt_survives_remount_and_rejects_replacement() {
         let mount = MountIdentity { generation: 2, session_epoch: 2 };
@@ -852,6 +918,13 @@ mod tests {
 
 pub(super) struct DiffView {
     open: bool,
+    owner: MountOwner,
+    receipt: MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     pub(super) mount: MountIdentity,
     root: WeakEntity<RootWindow>,
     running: Rc<std::cell::Cell<bool>>,
@@ -878,6 +951,116 @@ pub(super) struct DiffView {
 }
 
 impl DiffView {
+    pub(super) fn receipt(&self) -> MountReceipt { self.receipt.clone() }
+    pub(super) fn is_mounted_in(&self, host: WindowId, popout: bool) -> bool {
+        self.open && self.receipt.is_current() && self.host == host && self.popout == popout
+    }
+    pub(super) fn close_blocked(&self, cx: &App) -> bool {
+        self.rehosting || self.running.get() || self.path_picker.is_some() || self.composing(cx) || folder::mutation_active()
+            || self.binary.values().any(BinaryPresentation::navigation_pending)
+            || self.folder_transfer_blocked()
+    }
+    fn path_subscriptions(paths: &[Entity<InputState>; 2], cx: &mut Context<Self>) -> [Subscription; 2] {
+        paths.each_ref().map(|path| {
+            cx.subscribe(path, |view: &mut Self, input, event: &InputEvent, cx| {
+                if !view.open || !view.receipt.is_current() || !view.paths.iter().any(|p| p.entity_id() == input.entity_id()) { return; }
+                if matches!(event, InputEvent::Change) {
+                    view.path_draft_revision = view.path_draft_revision.wrapping_add(1);
+                    if view.path_request.as_ref().is_some_and(|request| match &request.target {
+                        PathTarget::Draft(expected) => *expected != view.path_draft(cx),
+                        PathTarget::FileRefresh { .. } => false,
+                        PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
+                    }) { view.cancel_paths(); }
+                    cx.notify();
+                }
+            })
+        })
+    }
+
+    fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let texts = self.inputs.each_ref().map(|input| input.read(cx).value().to_string());
+        let paths = self.path_draft(cx);
+        self.receipt = self.owner.attach();
+        self.mount = remounted_diff(self.mount, self.receipt.generation());
+        self.host = host.window_id();
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.inputs = texts.map(|text| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5));
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            input
+        });
+        self.paths = paths.map(|text| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            input
+        });
+        self._path_subscriptions = Self::path_subscriptions(&self.paths, cx);
+        self.rebind_folder_filters(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn mount(&self) -> Option<MountIdentity> {
+        self.receipt.is_current().then_some(self.mount)
+    }
+
+    fn composing(&self, cx: &App) -> bool {
+        self.inputs.iter().any(|v| v.read(cx).has_active_composition())
+            || self.paths.iter().any(|v| v.read(cx).has_active_composition())
+            || self.folder_filters_composing(cx)
+            || self.folder_rules.is_some()
+    }
+
+    fn transfer_ready(&self, cx: &App) -> bool {
+        diff_transfer_allowed(self.open, self.rehosting, self.receipt.is_current(), self.running.get() || self.binary.values().any(BinaryPresentation::navigation_pending),
+            self.path_picker.is_some(), self.composing(cx) || self.folder_transfer_blocked(), folder::mutation_active())
+    }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.transfer_ready(cx) || !self.current(window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(source) = self.native.filter(|n| native_window_is_valid(*n) && current_foreground_identity() == Some(n.identity)) else { return; };
+        let gesture = hash_dock::Gesture { source, foreground_authorized: true,
+            visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
+        let target = !self.popout;
+        let receipt = self.receipt.clone();
+        self.rehosting = true;
+        self.transfer_source = Some((self.host, gesture, self.popout));
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<DiffView>(target, Some(gesture), receipt, None, None, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    fn current(&self, window: &mut Window, cx: &mut App) -> bool {
+        let modal = window.has_active_dialog(cx);
+        self.root.upgrade().is_some_and(|root| self.current_in_root(root.read(cx), window, cx, modal))
+    }
+
+    fn current_in_root(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        !self.rehosting && !root.restart_admission.is_fenced() && self.host_current_in_root(root, window, cx, modal)
+    }
+
+    fn host_current_in_root(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.open && self.receipt.is_current()
+            && self.host == window.window_handle().window_id() && window.is_window_active()
+            && self.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                && current_foreground_identity() == Some(native.identity))
+            && !window.has_active_prompt() && !modal
+            && if self.popout {
+                    root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == self.host && p.native == self.native)
+                        && json_utility::native_host_current(&root.root_visibility, root.root_visibility.request_revision.load(Ordering::Acquire), self.native, true)
+                } else {
+                    root.floating_workspace.is_mounted(KEY, self.mount) && root.floating_workspace_host_is_current()
+                        && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                }
+    }
+
+    pub(super) fn callback_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut App) -> bool {
+        diff_callback_current(self.mount, mount, self.current(window, cx))
+    }
+
     pub(super) fn activity_folder_receipt(&self) -> Option<(u64, u64)> {
         retained_folder_receipt(self.mount, &self.workspace)
     }
@@ -888,31 +1071,24 @@ impl DiffView {
 
     fn new(
         mount: MountIdentity,
+        owner: MountOwner,
+        receipt: MountReceipt,
         root: WeakEntity<RootWindow>,
         running: Rc<std::cell::Cell<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let paths = std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx)));
-        let subscriptions = paths.each_ref().map(|path| {
-            cx.subscribe(path, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                {
-                    view.path_draft_revision = view.path_draft_revision.wrapping_add(1);
-                    if view.path_request.as_ref().is_some_and(|request| match &request.target {
-                            PathTarget::Draft(expected) => *expected != view.path_draft(cx),
-                            PathTarget::FileRefresh { .. } => false,
-                            PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
-                        })
-                    {
-                        view.cancel_paths();
-                    }
-                    cx.notify();
-                }
-            })
-        });
+        let subscriptions = Self::path_subscriptions(&paths, cx);
         Self {
             open: true,
+            owner,
+            receipt,
+            host: window.window_handle().window_id(),
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
             mount,
             root,
             running,
@@ -1024,6 +1200,7 @@ impl DiffView {
         let Some(left) = payload.left else {
             return;
         };
+        self.retire_folder_confirmation();
         self.cancel_paths();
         self.path_picker = None;
         self.path_draft_revision = self.path_draft_revision.wrapping_add(1);
@@ -1076,6 +1253,7 @@ impl DiffView {
             cx.notify();
             return;
         }
+        self.retire_folder_confirmation();
         let cancellation = CancellationToken::default();
         let progress = FolderProgressSlot::default();
         self.path_request = Some(PathRequest {
@@ -1194,7 +1372,7 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.running.get() || self.path_picker.is_some() {
+        if !self.current(window, cx) || self.running.get() || self.path_picker.is_some() {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -1208,7 +1386,7 @@ impl DiffView {
                 root.diff_view
                     .as_ref()
                     .is_some_and(|view| view.entity_id() == owner_id)
-                    && root.floating_workspace.is_mounted(KEY, self.mount),
+                    && self.receipt.is_current(),
             )
         };
         if !owner_is_current {
@@ -1261,13 +1439,13 @@ impl DiffView {
             let _permit = permit;
             let selected = task.await;
             let owner_is_current = root.upgrade().is_some_and(|root| {
-                root.read_with(cx, |root, _| {
+                root.read_with(cx, |root, app| {
                     std::sync::Arc::ptr_eq(&root.restart_admission, &completion_admission)
                         && !completion_admission.is_fenced()
                         && root.diff_view
                             .as_ref()
                             .is_some_and(|view| view.entity_id() == owner_id)
-                        && root.floating_workspace.is_mounted(KEY, mount)
+                        && root.diff_view.as_ref().is_some_and(|view| view.read(app).mount == mount && view.read(app).receipt.is_current())
                 })
             });
             if !owner_is_current {
@@ -1291,7 +1469,7 @@ impl DiffView {
                     view.path_draft_revision,
                     &current_draft,
                     !completion_admission.is_fenced(),
-                ) && !view.running.get()
+                ) && !view.running.get() && view.current(window, cx)
                     && window.window_handle().window_id() == host_id
                     && checked_active_dialog_owner(window).ok().flatten() == Some(native)
                     && current_foreground_identity() == Some(native.identity);
@@ -1528,6 +1706,7 @@ impl DiffView {
         if folder::mutation_active() {
             return;
         }
+        self.retire_folder_confirmation();
         self.cancel_paths();
         self.folder_rules = None;
         let retired = self.workspace.current_view.id;
@@ -1561,7 +1740,7 @@ impl DiffView {
             return Some(Label::new("Comparing submitted text…").into_any_element());
         }
         if let Some(binary) = self.binary.get(&id) {
-            return Some(diff_binary::render(binary, id, cx));
+            return Some(diff_binary::render(binary, id, self.mount, cx));
         }
         if let (Some(presentation), DomainView::FolderCompare(state)) =
             (self.folders.get(&id), &self.workspace.current_view.view)
@@ -1709,6 +1888,7 @@ fn cell(
 
 impl Render for DiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mount = self.mount;
         let content = if self.folder_rules.is_some() {
             folder_rules::render(self, cx)
         } else {
@@ -1722,6 +1902,12 @@ impl Render for DiffView {
             .p_2()
             .track_focus(&self.focus)
             .key_context("DiffPane")
+            .when(self.popout, |body| body.child(
+                Button::new("diff-popup-dock").label("Dock").disabled(self.rehosting)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.callback_current(mount, window, cx) { view.request_rehost(window, cx); }
+                    }))
+            ))
             .child(content)
     }
 }
@@ -1729,6 +1915,7 @@ impl Render for DiffView {
 impl DiffView {
     #[inline(never)]
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
         let inputs = div().flex().gap_2().children(
             ["Left text draft", "Right text draft"]
                 .into_iter()
@@ -1761,14 +1948,18 @@ impl DiffView {
                             .label("Compare text")
                             .tab_stop(true)
                             .disabled(self.running.get())
-                            .on_click(cx.listener(|view, _, _, cx| view.compare(cx))),
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.callback_current(mount, window, cx) { view.compare(cx); }
+                            })),
                     )
                     .child(
                         Button::new("diff-back")
                             .label("Back")
                             .tab_stop(true)
                             .disabled(self.workspace.navigation_stack.is_empty())
-                            .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.callback_current(mount, window, cx) { view.back(window, cx); }
+                            })),
                     ),
             )
             .children(
@@ -1829,7 +2020,7 @@ impl DiffView {
                                 menu = menu.item(PopupMenuItem::new("Select File…").on_click(
                                     move |_, window, app| {
                                         let _ = file_owner.update(app, |view, cx| {
-                                            if view.mount == file_mount {
+                                            if view.callback_current(file_mount, window, cx) {
                                                 view.choose_path(
                                                     side,
                                                     PathPickerKind::File,
@@ -1843,7 +2034,7 @@ impl DiffView {
                                 menu.item(PopupMenuItem::new("Select Folder…").on_click(
                                     move |_, window, app| {
                                         let _ = folder_owner.update(app, |view, cx| {
-                                            if view.mount == folder_mount {
+                                            if view.callback_current(folder_mount, window, cx) {
                                                 view.choose_path(
                                                     side,
                                                     PathPickerKind::Folder,
@@ -1891,13 +2082,16 @@ impl DiffView {
                             .label("Compare files")
                             .tab_stop(true)
                             .disabled(self.running.get() || self.path_picker.is_some())
-                            .on_click(cx.listener(|view, _, _, cx| view.compare_files(cx))),
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.callback_current(mount, window, cx) { view.compare_files(cx); }
+                            })),
                     )
                     .children(self.path_request.is_some().then(|| {
                         Button::new("diff-cancel-paths")
                             .label("Cancel file comparison")
                             .tab_stop(true)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.callback_current(mount, window, cx) { return; }
                                 view.cancel_paths();
                                 cx.notify();
                             }))
@@ -1922,10 +2116,118 @@ impl Drop for DiffView {
     }
 }
 
+impl HostedUtility for DiffView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Diff;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "diff";
+    const TITLE: &'static str = "Diff";
+    const INITIAL: (f32, f32) = (880., 610.);
+    const MINIMUM: (f32, f32) = (440., 350.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.diff_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> { root.diff_host.popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> { &mut root.diff_host.popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.diff_host.retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.diff_view.clone() { view.update(cx, |view, cx| { view.error = message; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: multi_launcher::settings::RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout { root.floating_workspace.unmount(KEY); }
+        else { root.sync_diff_mount(cx); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.diff_view.as_ref().is_some_and(|view| destination.matches(&view.read(cx).receipt)) && root.sync_diff_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.floating_workspace.unmount(KEY); cx.notify(); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_diff_mount(cx); cx.notify(); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.diff_host.owner.retire();
+        if let Some(popup) = root.diff_host.popup.take() {
+            root.diff_host.retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
+        if let Some(view) = &root.diff_view { view.update(cx, |view, cx| view.shutdown(cx)); }
+        root.floating_workspace.unmount(KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transfer_source.is_some_and(|(host, gesture, popout)| !modal && !window.has_active_prompt()
+            && !self.composing(cx) && !self.running.get() && !folder::mutation_active()
+            && host == window.window_handle().window_id() && checked_native_window(window).ok().flatten() == Some(gesture.source)
+            && current_foreground_identity() == Some(gesture.source.identity)
+            && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
+            && !root.restart_admission.is_fenced())
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.open && self.popout && self.rehosting && self.receipt.is_current()
+            && root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == self.host && p.native == self.native)
+            && self.native.is_some_and(|n| native_window_is_valid(n) && current_foreground_identity() == Some(n.identity))
+    }
+    fn close_blocked(&self, cx: &App) -> bool {
+        DiffView::close_blocked(self, cx)
+    }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.diff_view.as_ref().is_some_and(|v| { let v = v.read(cx); v.open && v.popout && v.host == id && v.receipt.is_current() })
+            && root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == id && p.native == native)
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.root.upgrade().is_none() }
+    fn receipt(&self) -> MountReceipt { self.receipt.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.open && self.receipt.is_current() && self.host == id && self.popout == popout }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_host(host, native, window, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.transfer_source = None; }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { DiffView::focus(self, window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.owner.retire();
+        self.cancel_paths();
+        self.retire_folder_confirmation();
+        self.path_picker = None;
+        cx.notify();
+    }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl RootWindow {
+    pub(super) fn sync_diff_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
+        let view = self.diff_view.as_ref()?.read(cx);
+        if !view.open || view.popout { return None; }
+        let mount = view.mount()?;
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        }
+        Some(mount)
+    }
+
+    pub(super) fn focus_diff(&self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.diff_view {
+            view.update(cx, |view, cx| {
+                if resize { view.resize_focus.focus(window, cx); } else { view.focus(window, cx); }
+            });
+        }
+    }
+
     pub(super) fn activity_folder_receipt(&self, cx: &App) -> Option<(u64, u64)> {
         let view = self.diff_view.as_ref()?.read(cx);
-        if view.open && !self.floating_workspace.is_mounted(KEY, view.mount) {
+        if view.open && if view.popout {
+            !self.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == view.host && p.native == view.native)
+        } else { !self.floating_workspace.is_mounted(KEY, view.mount) } {
             return None;
         }
         view.activity_folder_receipt()
@@ -1937,13 +2239,16 @@ impl RootWindow {
         if view.read(cx).open && self.floating_workspace.is_mounted(KEY, old) {
             return Some(old);
         }
-        self.diff_sequence = self.diff_sequence.wrapping_add(1).max(1);
-        let mount = remounted_diff(old, self.diff_sequence);
+        let native = checked_native_window(window).ok().flatten();
         view.update(cx, |view, cx| {
-            view.mount = mount;
+            view.replace_host(window.window_handle(), native, window, cx);
+            view.popout = false;
+            view.rehosting = false;
+            view.transfer_source = None;
             view.open = true;
             cx.notify();
         });
+        let mount = view.read(cx).mount;
         self.floating_workspace.mount(KEY, mount);
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         Some(mount)
@@ -1951,6 +2256,12 @@ impl RootWindow {
 
     pub(super) fn reveal_activity_folder(&mut self, receipt: (u64, u64), window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() || self.activity_folder_receipt(cx) != Some(receipt) {
+            return;
+        }
+        if self.diff_host.popup.is_some() {
+            self.reveal_hosted_popup_if::<DiffView>(window, cx,
+                move |root, cx| root.activity_folder_receipt(cx) == Some(receipt),
+                |view, window, cx| view.focus(window, cx));
             return;
         }
         if let Some(mount) = self.attach_retained_diff(window, cx) {
@@ -1974,24 +2285,35 @@ impl RootWindow {
         {
             return;
         }
+        if self.diff_host.popup.is_some() {
+            self.reveal_hosted_popup_if::<DiffView>(window, cx, |_, _| true,
+                move |view, window, cx| view.open_payload(payload, window, cx));
+            return;
+        }
+        if self.diff_host.blocks_close() { return; }
+        let fresh = self.diff_view.as_ref().is_none_or(|view| !view.read(cx).open);
         let mount = if self.diff_view.is_some() {
             let Some(mount) = self.attach_retained_diff(window, cx) else { return; };
             mount
         } else {
-            self.diff_sequence = self.diff_sequence.wrapping_add(1).max(1);
-            let mount = MountIdentity {
-                generation: self.diff_sequence,
-                session_epoch: self.diff_sequence,
-            };
+            let owner = self.diff_host.owner.clone();
+            let receipt = owner.attach();
+            let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
             let root = cx.weak_entity();
             let running = self.diff_running.clone();
-            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, root, running, window, cx)));
+            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, window, cx)));
             self.floating_workspace.mount(KEY, mount);
             mount
         };
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         if let Some(view) = &self.diff_view {
             view.update(cx, |view, cx| view.open_payload(payload, window, cx));
+            if fresh && UtilityToolKey::parse("diff").ok().is_some_and(|key|
+                self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout))
+            {
+                let weak = view.downgrade();
+                window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(window, cx)); });
+            }
         }
         cx.notify();
     }
@@ -2006,10 +2328,13 @@ impl RootWindow {
             return;
         }
         if folder::mutation_active() || self.diff_view.as_ref().is_some_and(|view| view.read(cx).picker_pending()) { return; }
+        if self.diff_view.as_ref().is_some_and(|view| view.read(cx).close_blocked(cx)) { return; }
         if let Some(view) = &self.diff_view {
             view.update(cx, |view, cx| {
                 view.open = false;
+                view.owner.retire();
                 view.cancel_paths();
+                view.retire_folder_confirmation();
                 view.path_picker = None;
                 cx.notify();
             });
@@ -2025,26 +2350,33 @@ impl RootWindow {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
+        let modal = window.has_active_dialog(cx);
         let Some(view) = self.diff_view.as_ref().map(|view| view.read(cx)) else {
             return false;
         };
         let mount = view.mount;
-        let editing_rules = view.folder_rules.is_some();
         if !view.owns_focus(window, cx)
-            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
-            || window.has_active_dialog(cx)
+            || !view.host_current_in_root(self, window, cx, modal)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
             return false;
         }
+        let action = diff_escape_action(held, view.folder_rules.is_some(),
+            self.restart_admission.is_fenced() || view.close_blocked(cx), view.popout);
         if !held {
             self.pane_escape_latched = true;
-            if editing_rules {
-                if let Some(view) = self.diff_view.as_ref() {
-                    view.update(cx, |view, cx| view.cancel_folder_rules(window, cx));
+            match action {
+                DiffEscape::Consume => {}
+                DiffEscape::CancelRules => {
+                    if let Some(view) = self.diff_view.as_ref() {
+                        view.update(cx, |view, cx| view.cancel_folder_rules(window, cx));
+                    }
                 }
-            } else {
-                self.close_diff_view(mount, window, cx);
+                DiffEscape::ClosePopup => {
+                    self.drain_host_geometry::<DiffView>(cx, false);
+                    window.remove_window();
+                }
+                DiffEscape::CloseAttached => self.close_diff_view(mount, window, cx),
             }
         }
         true
@@ -2057,7 +2389,7 @@ pub(super) fn render_frame(
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
-    let mount = root.diff_view.as_ref()?.read(cx).mount;
+    let mount = root.sync_diff_mount(cx)?;
     Some(
         AttachedFrame {
             root: cx.weak_entity(),
@@ -2127,6 +2459,13 @@ fn build_frame(
         .child(floating_workspace::pointer_region(
             title_drag, movement, fitted, cx,
         ))
+        .child(Button::new("diff-popout").label("Pop Out").disabled(!view.read(cx).transfer_ready(cx))
+            .on_click({
+                let weak = view.downgrade();
+                move |_, window, app| { let _ = weak.update(app, |view, cx| {
+                    if view.callback_current(mount, window, cx) { view.request_rehost(window, cx); }
+                }); }
+            }))
         .child(
             Button::new("diff-close")
                 .label("×")
