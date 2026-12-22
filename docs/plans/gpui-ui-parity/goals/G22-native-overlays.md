@@ -92,3 +92,7 @@ Checked static pin controls and retained Mouse Settings are implemented with foc
 ### Live Pinboard and coordinate commands checkpoint
 
 Shared live pin ownership, frame leases and capture retirement and checked coordinate command dispatch have focused verification. Hidden and native input, overlay, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#live-pinboard-and-coordinate-commands)
+
+## Live Screenshot Pins list checkpoint
+
+Live Screenshot Pins rows show stock status and a single Pause or Resume control. Exact current list and pin mounts, rendered status, foreground, visibility revision and admission protect the shared board operation. Terminal or missing native controls are disabled, and the existing live child wake notifies only the current open list. Focused verification passed. Actual desktop and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-alignment-and-distribution-and-live-screenshot-pins-list)

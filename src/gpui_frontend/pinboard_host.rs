@@ -8,7 +8,7 @@ use multi_launcher::{
     hotkey::launcher_invocation::{ExclusiveOwner, exclusive_owners},
     mkmacro::{ScreenCaptureBackend, ScreenRect},
     pinboard::{
-        LivePinAttempt, Pin, PinCaptureIdentity, PinId, Pinboard, capture::CaptureCancellation,
+        LivePinAttempt, Pin, PinCaptureIdentity, PinId, Pinboard, capture::CaptureCancellation, live::PinLiveStatus,
     },
     settings::SavedWindowPosition,
 };
@@ -42,6 +42,37 @@ pub(super) struct ListRow {
     pub click_through: bool,
     pub topmost: bool,
     pub confirmed: bool,
+    pub live_status: Option<PinLiveStatus>,
+    pub live_available: bool,
+}
+
+pub(super) fn list_live_status_label(status: &PinLiveStatus) -> String {
+    match status {
+        PinLiveStatus::Live => "Live".into(),
+        PinLiveStatus::Paused => "Paused".into(),
+        PinLiveStatus::TemporarilyUnavailable(reason) => format!("Temporarily unavailable · {reason}"),
+        PinLiveStatus::SourceClosed => "Source closed · frozen frame".into(),
+        PinLiveStatus::Error(error) => format!("Error · {error}"),
+    }
+}
+
+pub(super) fn list_live_toggle_label(status: &PinLiveStatus) -> &'static str {
+    if matches!(status, PinLiveStatus::Paused) { "Resume" } else { "Pause" }
+}
+
+pub(super) fn list_live_toggle_available(status: &PinLiveStatus) -> bool {
+    !matches!(status, PinLiveStatus::SourceClosed | PinLiveStatus::Error(_))
+}
+
+fn list_live_action(rendered: &PinLiveStatus, current: &PinLiveStatus) -> Option<Control> {
+    if rendered != current || !list_live_toggle_available(current) { return None; }
+    Some(if matches!(current, PinLiveStatus::Paused) { Control::ResumeLive } else { Control::PauseLive })
+}
+
+fn admitted_list_live_action(list_current: bool, pin_current: bool, current_mount: PinMount,
+    rendered_mount: PinMount, rendered: &PinLiveStatus, current: &PinLiveStatus) -> Option<Control> {
+    (list_current && pin_current && current_mount == rendered_mount)
+        .then(|| list_live_action(rendered, current)).flatten()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +113,7 @@ fn acknowledge_native(
     result
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Fit,
     Actual,
@@ -119,7 +150,7 @@ impl PinView {
             return;
         }
         if let Ok(Some((controls, confirmed))) = self.owner.update(cx, |root, cx| {
-            root.apply_pin_control(mount, action, Some(window), cx)
+            root.apply_pin_control(mount, action, None, Some(window), cx)
         }) {
             self.controls = controls;
             self.native_confirmed = confirmed;
@@ -684,6 +715,7 @@ impl PinWindow {
                     view.mount = Some(mount);
                     if let (Some(source), Some(wake)) = (live_source, live_wake.clone()) {
                         let signal = wake.clone();
+                        let live_owner = root.clone();
                         source.set_child_wake_notifier(Some(Arc::new(move || signal.notify())));
                         cx.spawn_in(window, async move |view, cx| {
                             let mut last = None;
@@ -723,6 +755,13 @@ impl PinWindow {
                                                 cx.drop_image(old, None);
                                             }
                                         }
+                                        let _ = live_owner.update(cx, |root, cx| {
+                                            if root.pinboard_host.windows.get(&id).is_some_and(|host| host.mount == mount && host.active.load(Ordering::Acquire)) {
+                                                if let Some(list) = &root.pinboard_list_view
+                                                    && root.floating_workspace_mount_is_current(pinboard_list::KEY, list.read(cx).mount, cx)
+                                                { list.update(cx, |_, cx| cx.notify()); }
+                                            }
+                                        });
                                         cx.notify();
                                         true
                                     })
@@ -1081,6 +1120,11 @@ impl Host {
             .filter_map(|pin| {
                 let source = pin.current_image_handle()?;
                 let host = self.windows.get(&pin.id())?;
+                let live_status = pin.live_status();
+                let live_available = live_status.is_some() && host.active.load(Ordering::Acquire)
+                    && host.view.read(app).mount == Some(host.mount)
+                    && host.window.window_id() == host.mount.mount.0
+                    && native_window_is_valid(host.mount.mount.1);
                 Some(ListRow {
                     mount: host.mount,
                     dimensions: source.pixels().dimensions(),
@@ -1088,6 +1132,8 @@ impl Host {
                     click_through: pin.click_through(),
                     topmost: pin.always_on_top(),
                     confirmed: host.native_controls == Some(NativeControls::from_pin(pin)),
+                    live_status,
+                    live_available,
                 })
             })
             .collect()
@@ -1251,6 +1297,7 @@ impl RootWindow {
         &mut self,
         mount: PinMount,
         action: Control,
+        rendered_live: Option<&PinLiveStatus>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<(NativeControls, bool)> {
@@ -1274,6 +1321,8 @@ impl RootWindow {
         match action {
             Control::PauseLive | Control::ResumeLive => {
                 let board = self.pinboard.read(cx);
+                if rendered_live.is_some_and(|rendered| board.get(mount.id).and_then(Pin::live_status)
+                    .and_then(|current| list_live_action(rendered, &current)) != Some(action)) { return None; }
                 let applied = if matches!(action, Control::PauseLive) {
                     board.pause_live(mount.id)
                 } else {
@@ -1282,6 +1331,7 @@ impl RootWindow {
                 if !applied {
                     return None;
                 }
+                if let Some(list) = &self.pinboard_list_view { list.update(cx, |_, cx| cx.notify()); }
                 return Some((
                     desired,
                     self.pinboard_host.windows.get(&mount.id)?.native_controls == Some(desired),
@@ -1441,7 +1491,7 @@ pub(super) fn recover_from_list(
         }
         for mount in requested {
             if let Some((controls, confirmed)) =
-                root.apply_pin_control(*mount, Control::Recover, None, cx)
+                root.apply_pin_control(*mount, Control::Recover, None, None, cx)
                 && let Some(host) = root.pinboard_host.windows.get(&mount.id)
             {
                 host.view.update(cx, |view, cx| {
@@ -1452,6 +1502,44 @@ pub(super) fn recover_from_list(
                     }
                 });
             }
+        }
+    });
+}
+
+pub(super) fn toggle_live_from_list(
+    root: &WeakEntity<RootWindow>,
+    list: floating_workspace::MountIdentity,
+    revision: u64,
+    requested: PinMount,
+    rendered: &PinLiveStatus,
+    parent: &mut Window,
+    app: &mut App,
+) {
+    let _ = root.update(app, |root, cx| {
+        let Some((_, native)) = root.checked_pin_root(parent) else { return; };
+        #[cfg(windows)]
+        if root.root_visibility.has_current_visibility_request() { return; }
+        let list_current = root.floating_workspace_mount_is_current(pinboard_list::KEY, list, cx)
+            && root.floating_workspace.focused_window() == Some(pinboard_list::KEY);
+        if root.pinboard_host.is_busy() || root.restart_admission.is_fenced()
+            || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+            || current_foreground_identity() != Some(native.identity) || !parent.is_window_active()
+            || parent.has_active_dialog(cx) || parent.has_active_prompt()
+            || !root.external_owner_is_current(parent.focused(cx).as_ref(), parent, cx)
+        { return; }
+        let Some(host) = root.pinboard_host.windows.get(&requested.id) else { return; };
+        let pin_current = host.active.load(Ordering::Acquire)
+            && current_list_target(root.pinboard.read(cx), host.mount, requested);
+        let Some(action) = root.pinboard.read(cx).get(requested.id).and_then(Pin::live_status)
+            .and_then(|current| admitted_list_live_action(list_current, pin_current, host.mount, requested, rendered, &current)) else { return; };
+        if root.apply_pin_control(requested, action, Some(rendered), None, cx).is_some() {
+            if let Some(host) = root.pinboard_host.windows.get(&requested.id) {
+                let status = root.pinboard.read(cx).get(requested.id).and_then(Pin::live_status);
+                host.view.update(cx, |view, cx| {
+                    if view.mount == Some(requested) { view.live_status = status; cx.notify(); }
+                });
+            }
+            cx.notify();
         }
     });
 }
@@ -1897,6 +1985,69 @@ mod tests {
         assert!(!current_list_target(&board, superseded, rendered));
         assert!(board.close(id));
         assert!(!current_list_target(&board, rendered, rendered));
+    }
+
+    #[test]
+    fn pin_list_live_toggle_rejects_stale_status_mount_terminal_and_retired_list() {
+        use super::{admitted_list_live_action, list_live_status_label, list_live_toggle_available, list_live_toggle_label, PinLiveStatus};
+        use super::super::utility_mount::MountOwner;
+        struct FakeLive {
+            status: PinLiveStatus,
+            effects: usize,
+        }
+        impl FakeLive {
+            fn click(&mut self, list_current: bool, pin_current: bool, current: PinMount, rendered: PinMount, status: &PinLiveStatus) -> bool {
+                match admitted_list_live_action(list_current, pin_current, current, rendered, status, &self.status) {
+                    Some(Control::PauseLive) => self.status = PinLiveStatus::Paused,
+                    Some(Control::ResumeLive) => self.status = PinLiveStatus::Live,
+                    _ => return false,
+                }
+                self.effects += 1;
+                true
+            }
+        }
+        let mut board = Pinboard::default();
+        let identity = board.reserve_capture(PinCaptureOperationId::new(19).unwrap()).unwrap();
+        let rect = ScreenRect::new(0, 0, 1, 1);
+        board.reserve_selected_rect(identity, rect).unwrap();
+        board.stage_capture(identity, rect, image::RgbaImage::new(1, 1)).unwrap();
+        let id = board.commit_capture(identity).unwrap();
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 11, process_id: 7, thread_id: 5 } };
+        let mount = PinMount { id, mount: (WindowId::from(1), native), visibility_revision: 3 };
+        let reused = PinMount { mount: (WindowId::from(2), native), ..mount };
+        let replaced = PinMount { visibility_revision: 4, ..mount };
+        let list = MountOwner::default();
+        let list_receipt = list.attach();
+        let mut session = FakeLive { status: PinLiveStatus::Live, effects: 0 };
+        assert_eq!(list_live_status_label(&session.status), "Live");
+        assert_eq!(list_live_toggle_label(&session.status), "Pause");
+        assert!(!session.click(list_receipt.is_current(), false, mount, mount, &PinLiveStatus::Live));
+        assert!(!session.click(list_receipt.is_current(), true, reused, mount, &PinLiveStatus::Live));
+        assert!(!session.click(list_receipt.is_current(), true, replaced, mount, &PinLiveStatus::Live));
+        assert!(session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Live));
+        assert_eq!(list_live_status_label(&session.status), "Paused");
+        assert_eq!(list_live_toggle_label(&session.status), "Resume");
+        assert!(!session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Live));
+        assert!(session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Paused));
+        session.status = PinLiveStatus::TemporarilyUnavailable("minimized".into());
+        assert_eq!(list_live_status_label(&session.status), "Temporarily unavailable · minimized");
+        assert!(!session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Live));
+        let status = session.status.clone();
+        assert!(session.click(list_receipt.is_current(), true, mount, mount, &status));
+        for terminal in [PinLiveStatus::SourceClosed, PinLiveStatus::Error("lost".into())] {
+            session.status = terminal.clone();
+            assert!(!list_live_toggle_available(&terminal));
+            assert!(!session.click(list_receipt.is_current(), true, mount, mount, &terminal));
+        }
+        assert_eq!(list_live_status_label(&PinLiveStatus::SourceClosed), "Source closed · frozen frame");
+        assert_eq!(list_live_status_label(&PinLiveStatus::Error("lost".into())), "Error · lost");
+        list.retire();
+        session.status = PinLiveStatus::Paused;
+        assert!(!session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Paused));
+        let reopened = list.attach();
+        assert!(reopened.is_current());
+        assert!(!session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Paused));
+        assert_eq!(session.effects, 3);
     }
 
     #[test]

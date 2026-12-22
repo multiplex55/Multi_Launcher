@@ -128,6 +128,7 @@ impl Render for PinboardListView {
         let root = owner.read(cx);
         let rows = root.pinboard_host.rows(self.pinboard.read(cx), cx);
         let enabled = !root.pinboard_host.is_busy() && !root.restart_admission.is_fenced();
+        let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
         let mounts = rows.iter().map(|row| row.mount).collect::<Vec<_>>();
         let recover = rows
             .iter()
@@ -222,6 +223,19 @@ impl Render for PinboardListView {
                 let recover_owner = self.owner.clone();
                 let recover_target = row.mount;
                 let can_recover = enabled && (row.click_through || !row.confirmed);
+                let live_owner = self.owner.clone();
+                let live = row.live_status.map(|rendered| {
+                    let can_toggle = enabled && row.live_available && pinboard_host::list_live_toggle_available(&rendered);
+                    let status = pinboard_host::list_live_status_label(&rendered);
+                    let label = pinboard_host::list_live_toggle_label(&rendered);
+                    div().flex().flex_col().gap_1()
+                        .child(Label::new(status).id(SharedString::from(format!("screenshot-pin-live-status-{id}"))))
+                        .child(Button::new(SharedString::from(format!("screenshot-pin-live-toggle-{id}")))
+                            .label(label).disabled(!can_toggle).tab_stop(can_toggle)
+                            .on_click(move |_, window, app| {
+                                pinboard_host::toggle_live_from_list(&live_owner, mount, revision, target, &rendered, window, app);
+                            }))
+                });
                 let status = if !row.confirmed {
                     "Native controls awaiting confirmation"
                 } else if row.click_through {
@@ -257,6 +271,7 @@ impl Render for PinboardListView {
                                     .child(Label::new(status).id(SharedString::from(format!(
                                         "screenshot-pin-status-{id}"
                                     ))))
+                                    .children(live)
                                     .child(
                                         div()
                                             .flex()

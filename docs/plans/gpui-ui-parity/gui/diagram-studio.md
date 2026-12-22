@@ -52,3 +52,7 @@ Visual presets include primitive filtering, stable selected ID, first-survivor s
 ## Visual canvas clipboard checkpoint
 
 Visual canvas Select All, Copy, Cut, Paste and Delete use shared scene fragments and transactions with exact document, mount, revision, selection, native foreground and focus checks. Cut writes before deletion and repeat Paste offsets only identical text. Completed mutations use shared undo. Focused verification passed. Native clipboard interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-canvas-clipboard-and-terminal-process-switch-quick-tools)
+
+## Visual alignment and distribution checkpoint
+
+Visual alignment and distribution use shared expanded-group and rotated-bound geometry, current selection and revision checks and one undo transaction. Distribution requires three selection roots. Focused verification passed. Actual desktop interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-alignment-and-distribution-and-live-screenshot-pins-list)

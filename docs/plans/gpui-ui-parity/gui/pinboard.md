@@ -12,3 +12,7 @@ Select `pinboard_typed_actions_reach_the_gui_host_without_generic_visibility_or_
 G22 static controls now check exact native mount and desired/acknowledged state and recovery. Live pin evidence remains pending. [Verification](../VALIDATION_LOG.md#pinboard-controls-and-mouse-settings)
 
 Live pin implementation shares reservation and backend authority with the pin list. Frame leases, wake and selection exclusion protect the first-frame staging, restore and drain sequence. Pause/Resume and exports use current ownership. Native live capture, input, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#live-pinboard-and-coordinate-commands)
+
+## Live Screenshot Pins list checkpoint
+
+Live rows show stock status and a single Pause or Resume control. Exact list and pin mounts, rendered status, foreground, visibility revision and admission protect the shared board operation. Terminal status and unavailable native controls disable the toggle. The existing child wake notifies the current open list only. Focused verification passed with fake live transitions and stale mount and status coverage. Actual desktop and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-alignment-and-distribution-and-live-screenshot-pins-list)

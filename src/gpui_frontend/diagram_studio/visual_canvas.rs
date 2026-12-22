@@ -9,6 +9,8 @@ use multi_launcher::diagram::{
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
     VisualConnectorRoute, VisualColor, VisualOwnedLabel, VisualManualRoute, VisualRoutePoint, VisualSceneProjection,
     VisualPresetDraft, VisualPresetId, MAX_VISUAL_PRESET_COMPONENTS,
+    VisualAlign, VisualDistribution, MAX_VISUAL_TRANSACTION_OPERATIONS,
+    visual_canvas_align_selection, visual_canvas_distribute_selection, visual_canvas_resolve_membership,
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
@@ -207,6 +209,30 @@ struct PresetRequest {
     revision: u64,
     selection: BTreeSet<VisualObjectId>,
     action: PresetAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutAction { Align(VisualAlign), Distribute(VisualDistribution) }
+
+struct LayoutRequest {
+    revision: u64,
+    selection: BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>,
+    action: LayoutAction,
+}
+
+impl LayoutRequest {
+    fn current(&self, revision: Option<u64>, selection: &BTreeSet<VisualObjectId>, primary: Option<VisualObjectId>) -> bool {
+        revision == Some(self.revision) && selection == &self.selection && primary == self.primary
+    }
+
+    fn operations(&self, scene: &VisualScene, projection: &VisualSceneProjection) -> Option<Vec<VisualOperation>> {
+        let operations = match self.action {
+            LayoutAction::Align(align) => visual_canvas_align_selection(scene, projection, &self.selection, projection.items.len(), align),
+            LayoutAction::Distribute(distribute) => visual_canvas_distribute_selection(scene, projection, &self.selection, projection.items.len(), distribute),
+        }?;
+        (operations.len() <= MAX_VISUAL_TRANSACTION_OPERATIONS).then_some(operations)
+    }
 }
 
 impl PresetRequest {
@@ -1220,6 +1246,43 @@ impl DiagramStudio {
         }
         let selection = self.visual.selected.clone();
         let primary = self.visual.primary;
+        let layout = self.document.as_ref().and_then(DiagramDocumentController::visual_scene).and_then(|scene| {
+            let membership = visual_canvas_resolve_membership(scene, &selection)?;
+            if membership.roots.len() < 2 { return None; }
+            let projection = project_visual_scene(scene).ok()?;
+            visual_canvas_selection_bounds(scene, &projection, &selection, projection.items.len())?;
+            Some((Arc::new(projection), membership.roots.len()))
+        });
+        let layout_locked = locked || self.visual.properties.is_some() || self.visual.drag.is_some();
+        for (id, label, action, minimum) in [
+            ("diagram-visual-align-left", "Align left", LayoutAction::Align(VisualAlign::Left), 2),
+            ("diagram-visual-align-center-x", "Align center X", LayoutAction::Align(VisualAlign::HorizontalCenter), 2),
+            ("diagram-visual-align-right", "Align right", LayoutAction::Align(VisualAlign::Right), 2),
+            ("diagram-visual-align-top", "Align top", LayoutAction::Align(VisualAlign::Top), 2),
+            ("diagram-visual-align-center-y", "Align center Y", LayoutAction::Align(VisualAlign::VerticalCenter), 2),
+            ("diagram-visual-align-bottom", "Align bottom", LayoutAction::Align(VisualAlign::Bottom), 2),
+            ("diagram-visual-distribute-horizontal", "Distribute horizontal", LayoutAction::Distribute(VisualDistribution::Horizontal), 3),
+            ("diagram-visual-distribute-vertical", "Distribute vertical", LayoutAction::Distribute(VisualDistribution::Vertical), 3),
+        ] {
+            let enabled = !layout_locked && layout.as_ref().is_some_and(|(_, roots)| *roots >= minimum);
+            let projection = layout.as_ref().map(|(projection, _)| projection.clone());
+            let request = revision.map(|revision| LayoutRequest { revision, selection: selection.clone(), primary, action });
+            let mount = mount.clone();
+            let identity = identity.clone();
+            tools = tools.child(Button::new(id).label(label).disabled(!enabled).on_click(cx.listener(move |studio, _, window, cx| {
+                if window.has_active_prompt() || !studio.visual_current(&mount, &identity, revision, window, cx)
+                    || studio.visual.drag.is_some() || !studio.settle_visual_properties(cx) { return; }
+                let (Some(request), Some(projection), Some(document)) = (&request, &projection, studio.document.as_ref()) else { return; };
+                if !request.current(document.visual_revision(), &studio.visual.selected, studio.visual.primary) { return; }
+                let Some(scene) = document.visual_scene() else { return; };
+                match request.operations(scene, projection) {
+                    Some(operations) if operations.is_empty() => {}
+                    Some(operations) => studio.visual_apply(&operations, cx),
+                    None => studio.message = Some("Could not lay out the selected objects because their transformed outlines are unavailable or outside the supported range.".into()),
+                }
+                cx.notify();
+            })));
+        }
         let presets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.presets.iter().map(|preset| (preset.id, preset.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
         let selected_preset = self.visual.selected_preset;
@@ -1445,6 +1508,80 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn layout_uses_expanded_groups_rotated_bounds_and_one_undo() {
+        let (mut document, connector) = route_test_document();
+        let primitives: Vec<_> = document.visual_scene().unwrap().objects.iter()
+            .filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).map(|object| object.id).collect();
+        let initial = document.visual_scene().unwrap().clone();
+        let projection = project_visual_scene(&initial).unwrap();
+        let revision = document.visual_revision().unwrap();
+        let selection = BTreeSet::from([primitives[0], primitives[1], connector]);
+        let no_op = LayoutRequest { revision, selection: selection.clone(), primary: Some(primitives[0]), action: LayoutAction::Align(VisualAlign::Top) };
+        assert!(no_op.operations(&initial, &projection).unwrap().is_empty());
+        assert!(!no_op.current(Some(revision + 1), &selection, Some(primitives[0])));
+        assert!(!no_op.current(Some(revision), &selection, Some(primitives[1])));
+        assert!(!no_op.current(Some(revision), &BTreeSet::new(), Some(primitives[0])));
+        let frame = document.apply_visual_transaction(&[VisualOperation::Group {
+            frame: VisualObjectDraft { layer_id: DEFAULT_LAYER_ID, transform: VisualTransform::default(),
+                style: VisualStyle::default(), kind: VisualObjectKind::Container { label: "Group".into() } },
+            members: primitives.clone(),
+        }]).unwrap().created_objects[0];
+        let rotated = document.apply_visual_transaction(&[VisualOperation::AddObject(VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID, transform: VisualTransform { x: 700., y: 400., rotation_degrees: 45., ..VisualTransform::default() },
+            style: VisualStyle::default(), kind: VisualObjectKind::Primitive { shape: VisualPrimitiveShape::Rectangle },
+        })]).unwrap().created_objects[0];
+        let before = document.visual_scene().unwrap().clone();
+        let projection = project_visual_scene(&before).unwrap();
+        let selection = BTreeSet::from([frame, primitives[0], rotated, connector]);
+        let membership = visual_canvas_resolve_membership(&before, &selection).unwrap();
+        assert_eq!(membership.roots.len(), 2);
+        assert!(membership.expanded.contains(&primitives[1]));
+        assert!(!membership.expanded.contains(&connector));
+        let request = LayoutRequest { revision: document.visual_revision().unwrap(), selection, primary: Some(rotated), action: LayoutAction::Align(VisualAlign::Top) };
+        let operations = request.operations(&before, &projection).unwrap();
+        assert!(!operations.is_empty());
+        document.apply_visual_transaction(&operations).unwrap();
+        let after = document.visual_scene().unwrap().clone();
+        assert_eq!(after.objects.iter().find(|object| object.id == rotated).unwrap().transform.rotation_degrees, 45.);
+        assert_eq!(after.objects.iter().find(|object| object.id == connector), before.objects.iter().find(|object| object.id == connector));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene(), Some(&before));
+        assert!(document.redo().unwrap());
+        assert_eq!(document.visual_scene(), Some(&after));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layout.mld");
+        document.save_as(&path).unwrap();
+        let mut reopened = DiagramDocumentController::new();
+        assert_eq!(reopened.request_open(path).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(reopened.visual_scene(), Some(&after));
+    }
+
+    #[::core::prelude::v1::test]
+    fn distribution_requires_three_roots_and_uses_shared_projection() {
+        let (mut document, connector) = route_test_document();
+        let mut selected: BTreeSet<_> = document.visual_scene().unwrap().objects.iter()
+            .filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. } | VisualObjectKind::Connector { .. }))
+            .map(|object| object.id).collect();
+        let scene = document.visual_scene().unwrap();
+        let projection = project_visual_scene(scene).unwrap();
+        let mut request = LayoutRequest { revision: document.visual_revision().unwrap(), selection: selected.clone(), primary: None,
+            action: LayoutAction::Distribute(VisualDistribution::Horizontal) };
+        assert!(request.operations(scene, &projection).is_none());
+        let third = document.apply_visual_transaction(&[VisualOperation::AddObject(VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID, transform: VisualTransform { x: 100., y: 200., rotation_degrees: 30., ..VisualTransform::default() },
+            style: VisualStyle::default(), kind: VisualObjectKind::Primitive { shape: VisualPrimitiveShape::Rectangle },
+        })]).unwrap().created_objects[0];
+        selected.insert(third);
+        request.selection = selected;
+        request.revision = document.visual_revision().unwrap();
+        let scene = document.visual_scene().unwrap();
+        let projection = project_visual_scene(scene).unwrap();
+        let operations = request.operations(scene, &projection).unwrap();
+        assert!(!operations.is_empty());
+        assert!(operations.iter().all(|op| matches!(op, VisualOperation::ReplaceObject(object) if object.id != connector)));
+    }
 
     struct FakeVisualClipboard {
         text: std::sync::Mutex<String>,
