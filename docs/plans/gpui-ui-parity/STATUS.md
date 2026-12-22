@@ -660,3 +660,7 @@ Cold Theme Settings follows the remembered popup preference with a typed destina
 ## G23/G24 Calendar child hosting and Virtual Desktop Move Active
 
 Calendar event editor and details use independent child hosts with retained parent agenda ownership, exact child mount and occurrence receipts, guarded draft rebinding, admission and retirement. Virtual Desktop includes stock Move Active and Follow with a captured prior foreground HWND, PID, TID, process birth, visibility revision and one-shot checked movement and follow. Both source reviews cleared corrections. Focused Nextest passed 409/409. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)
+
+## G17/G21/G23 Diagram layers and Gesture Health Add
+
+Diagram adds Add, Back and Forward layer operations through the shared transaction and undo owner, with exact selection and layer revision checks and dirty or drag guards. Gesture Health Add supports attached, existing native and cold remembered popup hosts with typed source and destination receipts, exact activation epoch, queued visibility checks, clean drafts and one-shot name submission. Independent source reviews cleared corrections. Focused Nextest passed 352/352. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

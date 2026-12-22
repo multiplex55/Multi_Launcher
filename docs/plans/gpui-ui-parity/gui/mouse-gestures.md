@@ -26,3 +26,7 @@ The selected row Enabled control now works in both direction modes. Windows matc
 Up and Down move complete adjacent entries through checked persistence. Selection follows the moved slot. Mount, snapshot, dirty and busy guards protect the controls. Native interaction and failed persistence remain unverified.
 
 Token Import and Export check host and selection ownership, with draft preservation on failure. [Verification](../VALIDATION_LOG.md#table-utility-docking-and-gesture-token-exchange)
+
+## Dashboard Add destination checkpoint
+
+The retained Gesture Editor accepts Dashboard Add in its attached host, existing native popup or cold remembered-popup host after exact native acknowledgement. Source and destination receipts guard clean drafts and the one-shot name confirmation, and cancellation retires its authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

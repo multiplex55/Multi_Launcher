@@ -129,10 +129,51 @@ struct GestureOperationReceipt {
 }
 
 #[derive(Clone)]
+pub(super) struct DashboardAddOrigin {
+    pub(super) revision: u64,
+    pub(super) epoch: u64,
+    pub(super) root_window: WindowId,
+    pub(super) root_native: NativeWindow,
+    pub(super) source: Arc<dashboard::Source>,
+    pub(super) layout_current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+fn dashboard_add_epoch_current(expected: u64, actual: u64, popup: bool) -> bool {
+    actual == expected || (popup && actual == expected.wrapping_add(1))
+}
+
+fn add_transfer_source_matches(
+    issued: &utility_mount::MountReceipt, source: &utility_mount::MountReceipt,
+    issued_native: NativeWindow, source_native: NativeWindow, target_popup: bool,
+) -> bool {
+    target_popup && issued.matches(source) && issued_native == source_native
+}
+
+fn claim_add_name(claimed: &AtomicBool) -> bool { !claimed.swap(true, Ordering::AcqRel) }
+
+impl DashboardAddOrigin {
+    pub(super) fn current(&self, root: &RootWindow, cx: &App, popup: bool) -> bool {
+        #[cfg(windows)]
+        if root.root_visibility.has_current_visibility_request() { return false; }
+        root.gesture_membership_enabled() && !root.restart_admission.is_fenced()
+            && Arc::ptr_eq(&self.source, &root.dashboard_source)
+            && root.root_window.is_some_and(|window| window.window_id() == self.root_window)
+            && root.native_window == Some(self.root_native)
+            && root.root_visibility.is_current(self.revision, true)
+            && root.dashboard_body_owned(cx)
+            && !root.root_menu_or_dialog_open(&[])
+            && dashboard_add_epoch_current(self.epoch, root.dashboard_epoch, popup)
+            && (self.layout_current)()
+    }
+}
+
+#[derive(Clone)]
 struct AddOpenRequest {
     mount: utility_mount::MountReceipt,
     native: NativeWindow,
-    revision: u64,
+    origin: DashboardAddOrigin,
+    target_popup: bool,
+    claimed: Arc<AtomicBool>,
 }
 
 impl GestureOperationReceipt {
@@ -730,16 +771,18 @@ impl GestureEditor {
 
     fn add_open_current(&self, request: &AddOpenRequest, window: &Window, cx: &App) -> bool {
         request.mount.is_current() && request.mount.matches(&self.mount)
+            && request.target_popup == self.host_popout
+            && !request.claimed.load(Ordering::Acquire)
             && checked_native_window(window).ok().flatten() == Some(request.native)
             && self.root.upgrade().is_some_and(|root|
-                root.read(cx).root_visibility.is_current(request.revision, true))
+                request.origin.current(root.read(cx), cx, request.target_popup))
             && self.current(window, cx)
             && self.snapshot.as_ref().is_some_and(|snapshot| self.owner.editor_snapshot_is_current(snapshot))
     }
 
     fn present_add_name(&mut self, request: AddOpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.pending_projection.is_some() || self.dirty(cx)
-            || !self.add_open_current(&request, window, cx) || window.has_active_dialog(cx)
+            || !self.add_open_current(&request, window, cx) || !self.token_ui_unblocked(window, cx)
         { return; }
         let Some(snapshot) = &self.snapshot else { return; };
         let name = format!("Gesture {}", snapshot.database.gestures.len() + 1);
@@ -749,9 +792,17 @@ impl GestureEditor {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let owner = owner.clone();
             let request = request.clone();
+            let cancelled = request.claimed.clone();
+            let accepted = Arc::new(AtomicBool::new(false));
+            let close_accepted = accepted.clone();
+            let close_claim = request.claimed.clone();
             alert.title(Label::new("Add gesture"))
                 .description(Input::new(&input).aria_label("Gesture name"))
                 .close_button(true).keyboard(true).confirm()
+                .on_cancel(move |_, _, _| { cancelled.store(true, Ordering::Release); true })
+                .on_close(move |_, _, _| {
+                    if !close_accepted.load(Ordering::Acquire) { close_claim.store(true, Ordering::Release); }
+                })
                 .on_ok(move |_, window, app| {
                     let label = owner.update(app, |view, cx| {
                         if !view.add_open_current(&request, window, cx) || view.busy || view.dirty(cx) {
@@ -761,10 +812,12 @@ impl GestureEditor {
                         (!label.trim().is_empty()).then_some(label)
                     }).ok().flatten();
                     let Some(label) = label else { return false; };
+                    if accepted.swap(true, Ordering::AcqRel) { return false; }
                     let owner = owner.clone();
                     let request = request.clone();
                     window.defer(app, move |window, app| { let _ = owner.update(app, |view, cx| {
-                        if view.add_open_current(&request, window, cx) && !view.busy && !view.dirty(cx) {
+                        if view.add_open_current(&request, window, cx) && !view.busy && !view.dirty(cx)
+                            && claim_add_name(&request.claimed) {
                             view.run(Some(GestureEdit::AddNamed { label }), window, cx);
                         }
                     }); });
@@ -842,12 +895,26 @@ impl GestureEditor {
         cx.notify();
     }
 
-    pub(super) fn request_add_open(&mut self, window: &Window, revision: u64, cx: &mut Context<Self>) {
+    pub(super) fn request_add_open(&mut self, window: &Window, origin: DashboardAddOrigin, target_popup: bool, cx: &mut Context<Self>) {
         self.pending_add_open = (|| {
             let native = checked_native_window(window).ok().flatten()?;
-            Some(AddOpenRequest { mount: self.mount.clone(), native, revision })
+            Some(AddOpenRequest { mount: self.mount.clone(), native, origin, target_popup,
+                claimed: Arc::new(AtomicBool::new(false)) })
         })();
         cx.notify();
+    }
+
+    pub(super) fn dashboard_add_target_available(&self, cx: &App) -> bool {
+        self.open && !self.rehosting && !self.busy && !self.dirty(cx)
+            && self.pending_add_open.is_none() && self.binding_child.is_none() && self.recording.is_none()
+            && !self.recovery_pending() && self.pending_projection.is_none() && !self.pending_bind_open
+    }
+
+    pub(super) fn request_native_dashboard_add(&mut self, origin: DashboardAddOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.host_popout || !self.dashboard_add_target_available(cx) || !self.current(window, cx)
+            || !self.token_ui_unblocked(window, cx)
+            || !self.root.upgrade().is_some_and(|root| origin.current(root.read(cx), cx, true)) { return; }
+        self.request_add_open(window, origin, true, cx);
     }
 
     fn deliver_bind_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1230,7 +1297,9 @@ impl Render for GestureEditor {
         }
         panel = panel.child(self.recorder_pointer_capture(cx));
         self.observe_focus(window, cx);
-        if !self.busy && let Some(request) = self.pending_add_open.take() {
+        if !self.busy && window.is_window_active()
+            && self.pending_add_open.as_ref().is_some_and(|request| request.target_popup == self.host_popout)
+            && let Some(request) = self.pending_add_open.take() {
             let weak = cx.weak_entity();
             let mount = self.mount.clone();
             window.defer(cx, move |window, cx| {
@@ -2354,25 +2423,31 @@ impl RootWindow {
         }
         if self.gesture_editor.as_ref().is_some_and(|view| {
             let view = view.read(cx);
-            view.rehosting || view.host_popout || view.busy || view.recovery_pending() || view.dirty(cx)
+            view.rehosting || view.busy || view.recovery_pending() || view.dirty(cx)
+                || view.pending_add_open.is_some() || view.binding_child.is_some() || view.recording.is_some()
+                || view.pending_bind_open || view.pending_projection.is_some()
         }) {
             return false;
         }
-        let prefers_popout = UtilityToolKey::parse(host::KEY).ok().is_some_and(|key|
-            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
-        !prefers_popout || self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open)
+        true
     }
 
-    pub(super) fn open_dashboard_gesture_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dashboard_gesture_add_available(cx) {
+    pub(super) fn open_dashboard_gesture_add(&mut self, origin: DashboardAddOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dashboard_gesture_add_available(cx) || !origin.current(self, cx, false) {
             return;
         }
+        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).open && view.read(cx).host_popout) {
+            self.raise_gesture_popup_with_add(false, Some(origin), window, cx);
+            return;
+        }
+        let cold = self.gesture_editor.as_ref().is_none_or(|view| !view.read(cx).open);
+        let target_popup = cold && UtilityToolKey::parse(host::KEY).ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
         self.open_gesture_editor(false, window, cx);
-        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         if let Some(view) = self.gesture_editor.clone() {
             view.update(cx, |view, cx| {
                 if view.open && !view.rehosting && !view.host_popout {
-                    view.request_add_open(window, revision, cx);
+                    view.request_add_open(window, origin, target_popup, cx);
                 }
             });
         }
@@ -2449,6 +2524,9 @@ impl RootWindow {
                         if prefers_popout && view.request_rehost(true, window, cx) {
                             view.initial_start_from_render = true;
                         } else {
+                            if view.pending_add_open.as_ref().is_some_and(|request| request.target_popup) {
+                                view.pending_add_open = None;
+                            }
                             view.start_initial_snapshot(receipt, window, cx);
                         }
                     });
@@ -2614,6 +2692,40 @@ mod tests {
         AppliedWindowSize,
         floating_workspace::{FloatingWindowKey, FloatingWorkspace, MountIdentity, PointerKind},
     };
+
+    #[test]
+    fn dashboard_add_allows_only_the_expected_popup_activation_epoch() {
+        assert!(super::dashboard_add_epoch_current(4, 4, false));
+        assert!(!super::dashboard_add_epoch_current(4, 5, false));
+        assert!(super::dashboard_add_epoch_current(4, 4, true));
+        assert!(super::dashboard_add_epoch_current(4, 5, true));
+        assert!(!super::dashboard_add_epoch_current(4, 6, true));
+    }
+
+    #[test]
+    fn dashboard_add_cold_rebinding_requires_exact_original_mount_and_native() {
+        let owner = MountOwner::default();
+        let source = owner.attach();
+        let destination = owner.attach();
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 12, process_id: 34, thread_id: 56 } };
+        let changed = NativeWindow { identity: ForegroundIdentity { thread_id: 57, ..native.identity } };
+        assert!(!source.is_current());
+        assert!(destination.is_current());
+        assert!(super::add_transfer_source_matches(&source, &source, native, native, true));
+        assert!(!super::add_transfer_source_matches(&source, &destination, native, native, true));
+        assert!(!super::add_transfer_source_matches(&source, &source, native, changed, true));
+        assert!(!super::add_transfer_source_matches(&source, &source, native, native, false));
+    }
+
+    #[test]
+    fn dashboard_add_name_submit_is_single_use_and_cancelled_request_cannot_submit() {
+        let claim = AtomicBool::new(false);
+        assert!(super::claim_add_name(&claim));
+        assert!(!super::claim_add_name(&claim));
+        let cancelled = AtomicBool::new(false);
+        cancelled.store(true, Ordering::Release);
+        assert!(!super::claim_add_name(&cancelled));
+    }
 
     #[test]
     fn gesture_operation_settles_after_window_loss_for_exact_retained_owner() {

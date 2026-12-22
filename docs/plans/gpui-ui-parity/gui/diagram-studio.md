@@ -24,3 +24,7 @@ Visual authoring supports basic creation, guarded drag, file operations, undo/re
 Visual editing adds multiselection, connectors, grouping, properties and viewport controls with guarded rehost. Manual routing, layers, presets, images and full properties remain pending. [Verification](../VALIDATION_LOG.md#schedule-preparation-and-advanced-visual-editing)
 
 Bounded PNG/JPEG import uses checked document publication and off-thread hydration. [Verification](../VALIDATION_LOG.md#password-policy-and-visual-image-import)
+
+## Layer commands checkpoint
+
+Add, Back and Forward layer operations use the shared transaction and undo owner. Exact selection and current layer revision protect stale commands. Dirty and active drag checks protect document consistency. Focused verification passed. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

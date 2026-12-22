@@ -81,3 +81,7 @@ For Visual documents include object creation, selection and multiselection, marq
 Existing tests to locate by exact name include `visual_owned_label_inline_edit_commit_reedit_cancel_and_stale`, `visual_clipboard_events_deduplicate_and_failed_cut_preserves_scene`, `diagram_studio_visual_canvas_pointer_drag_moves_selection_once_and_supports_undo_redo`, and `diagram_studio_visual_canvas_text_focus_blocks_pointer_transform`. Discover the current compiled targets before selecting nextest filters; migrate behavior coverage rather than copying egui mechanics. Add GPUI production-view cases only for newly changed boundaries.
 
 This goal completes after source/visual modes, children, persistence, exports, and applicable native interaction evidence pass. A working canvas alone is insufficient. Update the execution ledger, commit accepted checkpoints, and continue to the next ready goal. Record genuine blockers with preserved work and an exact next action; do not declare omitted modes complete or run the full nextest suite after each widget.
+
+## Layer commands checkpoint
+
+Diagram layer Add, Back and Forward use the shared transaction and undo owner with exact current selection and layer revision. Dirty and drag guards reject stale mutation. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

@@ -6289,3 +6289,11 @@ Cold Theme Settings uses the remembered popup preference and a typed exact sourc
 Initial compilation exited 101 with E0502 and E0004. Initial log gpui-calendar-child-virtual-desktop-verification.log. Both errors were corrected before the successful retry. The verification exit-marker filename was mistyped on the retry, and the initial run retains exit 101. Retry 1572a1df-f3d1-4138-b860-952aa64f1c2b passed 409/409, 11631 skipped. Build 7m00s, tests 29.064s, exit 0. Retry log gpui-calendar-child-virtual-desktop-verification-retry.log. Branch feat/gpui-ui-parity, predecessor 832dda198.
 
 Calendar editor and details have independent child hosting with retained parent agenda, exact child mount and occurrence receipts, draft rebinding and guarded admission and retirement. Virtual Desktop Move Active and Follow bind the exact prior foreground identity, including HWND, PID, TID and process birth, to the current visibility revision. Stock rows use stable desktop identities and the checked one-shot move and follow service. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Diagram layers and Gesture Health Add
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(gesture_editor) | test(gesture_health) | test(mouse_gesture) | test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(utility_host) | test(utility_mount)'`
+
+Run 3eb59f30-18a3-400b-b400-7baefc51ab8a passed 352/352, 11692 skipped. Build 2m01s, tests 31.873s, exit 0. Log gpui-gesture-diagram-layer-verification.log. Branch feat/gpui-ui-parity, predecessor ea8163197.
+
+Diagram layers Add, Back and Forward use the shared transaction and undo owner. Exact current selection and layer revision, dirty state and drag guards protect mutation. Gesture Health Add uses typed source and destination authority for attached, existing native and cold remembered-popup delivery, including exact activation epoch, queued visibility checks, clean drafts and one-shot name submission. Source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

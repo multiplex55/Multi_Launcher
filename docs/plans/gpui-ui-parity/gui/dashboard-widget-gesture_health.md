@@ -13,3 +13,7 @@ Native and GPUI remain pending.
 ## GPUI source checkpoint
 
 The widget uses shared gesture statistics with bounded visible refresh and checked editor destinations. Embedded Add opens a cancellable name draft and validates mount, native window, visibility and successful snapshot before mutation. Existing and remembered popout Add remain pending. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#designer-note-relationships-and-dashboard-gesture-health)
+
+## Checked Add destinations
+
+Gesture Health Add supports attached, existing native and cold remembered-popup Gesture Editor destinations. Typed Dashboard source and acknowledged host receipts bind the exact layout, activation epoch and visibility. Pending visibility requests and dirty drafts reject admission. Name submission is single-use, with cancellation retiring its authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

@@ -137,3 +137,7 @@ Calendar retains its parent session across checked attached and native Pop Out a
 ## Calendar independent child hosting
 
 Calendar event editor and details now use independent hosts under the retained parent agenda owner. Exact child mount and occurrence receipts, draft rebinding and guarded admission and retirement preserve current editing and agenda state. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)
+
+## Gesture Health Add popup checkpoint
+
+Gesture Health Add now delivers to attached, existing native and cold remembered-popup Gesture Editor destinations. Typed Dashboard source and host receipts, activation epoch, pending visibility checks and clean drafts protect the single name-confirmation operation. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

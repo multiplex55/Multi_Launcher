@@ -89,7 +89,7 @@ impl RootWindow {
         &mut self, target: Target, generation: u64, identity: &SlotIdentity,
         epoch: u64, revision: u64, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if window.has_active_dialog(cx)
+        if window.has_active_dialog(cx) || window.has_active_prompt()
             || !self.dashboard_action_current(generation, identity, epoch, revision, window, cx)
             || !self.dashboard_source.snapshot().is_some_and(|snapshot| snapshot.slots.iter().any(|slot|
                 &slot.identity == identity && matches!(slot.widget, Widget::GestureHealth)))
@@ -99,7 +99,18 @@ impl RootWindow {
         }
         match target.command() {
             Command::MouseGesture(MouseGestureCommand::Dialog) => self.open_gesture_editor(false, window, cx),
-            Command::MouseGesture(MouseGestureCommand::Add) => self.open_dashboard_gesture_add(window, cx),
+            Command::MouseGesture(MouseGestureCommand::Add) => {
+                let Some(root_native) = self.native_window else { return; };
+                let source = self.dashboard_source.clone();
+                let slot = identity.clone();
+                let origin = crate::gpui_frontend::gesture_editor::DashboardAddOrigin {
+                    revision, epoch, root_window: window.window_handle().window_id(), root_native,
+                    source: source.clone(),
+                    layout_current: Arc::new(move || source.claim(|snapshot| snapshot.generation == generation
+                        && snapshot.slots.iter().any(|candidate| candidate.identity == slot && matches!(candidate.widget, Widget::GestureHealth)))),
+                };
+                self.open_dashboard_gesture_add(origin, window, cx);
+            }
             Command::MouseGesture(MouseGestureCommand::Binding) => self.open_gesture_editor(true, window, cx),
             Command::MouseGesture(MouseGestureCommand::Settings) => self.open_gesture_settings(window, cx),
             _ => {}

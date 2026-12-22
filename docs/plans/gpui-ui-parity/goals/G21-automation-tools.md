@@ -101,3 +101,7 @@ Finish only when all editors, runtime displays, nested pickers, and settings are
 ## Gesture binding ordering
 
 The editor supports checked adjacent moves of complete binding entries. Selection follows the moved slot, and mount, current snapshot, dirty and busy guards protect the controls. Native interaction and failed persistence remain unverified. [Verification](../VALIDATION_LOG.md#designer-test-and-gesture-ordering)
+
+## Gesture Health Add native destinations
+
+The Gesture Editor receives checked Dashboard Add in the attached host, existing native popup or cold remembered-popup destination. Exact activation epoch, source and destination authority, queued visibility guards, clean drafts and one-shot name submission protect admission. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)

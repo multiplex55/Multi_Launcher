@@ -335,6 +335,10 @@ impl GestureEditor {
             return false;
         };
         let root = root.read(cx);
+        if self.pending_add_open.as_ref().is_some_and(|request| {
+            request.target_popup != target_popout || !request.mount.matches(&self.mount)
+                || !request.origin.current(root, cx, false)
+        }) { self.pending_add_open = None; }
         let Some(source_native) = self.host_native else {
             return false;
         };
@@ -430,6 +434,7 @@ impl GestureEditor {
         &self,
         root: &RootWindow,
         window: &Window,
+        cx: &App,
         modal: bool,
     ) -> bool {
         let Some(active) = &self.transition else {
@@ -438,6 +443,8 @@ impl GestureEditor {
         let source = &active.source;
         !modal
             && self.rehosting
+            && self.pending_add_open.as_ref().is_none_or(|request| !request.target_popup
+                || request.origin.current(root, cx, false))
             && !self.operation_active()
             && self.dock_or_popout_candidate(active)
             && !source.popout
@@ -451,7 +458,7 @@ impl GestureEditor {
             )
     }
 
-    pub(in crate::gpui_frontend) fn popout_commit_current(&self, root: &RootWindow) -> bool {
+    pub(in crate::gpui_frontend) fn popout_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         let Some(active) = &self.transition else {
             return false;
         };
@@ -460,6 +467,8 @@ impl GestureEditor {
         };
         let source = &active.source;
         self.rehosting
+            && self.pending_add_open.as_ref().is_none_or(|request| !request.target_popup
+                || request.origin.current(root, cx, true))
             && !self.operation_active()
             && active.target_popout
             && !source.popout
@@ -593,7 +602,7 @@ impl GestureEditor {
         // observer can still be pending, so use the exact foreground HWND
         // and the positive launcher acknowledgement as authority.
         if target_popout {
-            if !self.popout_commit_current(root) {
+            if !self.popout_commit_current(root, cx) {
                 return Err("The exact Mouse Gestures popout could not be activated.".into());
             }
         } else {
@@ -619,7 +628,16 @@ impl GestureEditor {
                 );
             }
         }
-        self.apply_prepared(cx)
+        let add = self.pending_add_open.take().filter(|request| request.target_popup
+            && add_transfer_source_matches(&request.mount, source, request.native, active.source.native, target_popout)
+            && !self.dirty(cx) && request.origin.current(root, cx, true));
+        self.apply_prepared(cx)?;
+        if let Some(mut request) = add {
+            request.mount = self.mount.clone();
+            request.native = native;
+            self.pending_add_open = Some(request);
+        }
+        Ok(())
     }
 
     fn apply_prepared(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -663,6 +681,7 @@ impl GestureEditor {
         self.last_focus = active.focus;
         self.transition = None;
         self.lost_host = None;
+        self.pending_add_open = None;
         if !self.host_popout {
             let root = self.root.clone();
             let receipt = restored.clone();
@@ -713,6 +732,7 @@ impl GestureEditor {
             Some(active.ticket) == ticket && active.source.mount.matches(source)
         }) {
             self.transition = None;
+            self.pending_add_open = None;
         }
     }
 
@@ -843,6 +863,7 @@ impl GestureEditor {
 
     pub(in crate::gpui_frontend) fn shutdown_host(&mut self) {
         self.open = false;
+        self.pending_add_open = None;
         self.recording = None;
         self.recording_preview = None;
         self.initial_snapshot_pending = false;
@@ -862,6 +883,7 @@ impl GestureEditor {
         self.effect_authority.store(false, Ordering::Release);
         self.revoke_enabled_operation();
         self.cancel_recording(cx);
+        self.pending_add_open = None;
         if let Some(child) = self.binding_child.take() {
             child.update(cx, |child, cx| child.discard_host(cx));
         }

@@ -2497,11 +2497,11 @@ impl HostedUtility for super::gesture_editor::GestureEditor {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
-    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
-        self.transition_source_current(root, window, modal)
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.transition_source_current(root, window, cx, modal)
     }
-    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
-        self.popout_commit_current(root)
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.popout_commit_current(root, cx)
     }
     fn transfer_requires_activation(&self) -> bool { true }
     fn popout_error(&self) -> Option<String> { self.popout_error() }
@@ -3975,6 +3975,11 @@ impl RootWindow {
     }
 
     pub(super) fn raise_gesture_popup(&mut self, bind: bool, window: &Window, cx: &mut Context<Self>) {
+        self.raise_gesture_popup_with_add(bind, None, window, cx);
+    }
+
+    pub(super) fn raise_gesture_popup_with_add(&mut self, bind: bool,
+        add: Option<gesture_editor::DashboardAddOrigin>, window: &Window, cx: &mut Context<Self>) {
         let (Some(view), Some(popup), Some(root_native)) =
             (self.gesture_editor.clone(), &self.gesture_popup, self.native_window)
         else { return; };
@@ -3991,9 +3996,12 @@ impl RootWindow {
         if !source_current(self) || checked_native_window(window).ok().flatten() != Some(root_native) {
             return;
         }
+        if add.as_ref().is_some_and(|origin| !origin.current(self, cx, false)) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
         let receipt = view.read(cx).mount_receipt();
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let _permit = permit;
             let target_current = |root: &RootWindow, cx: &App| {
                 let editor = view.read(cx);
                 !root.restart_admission.is_fenced()
@@ -4002,14 +4010,18 @@ impl RootWindow {
                         && popup.native == Some(native))
                     && receipt.is_current() && receipt.matches(&editor.mount_receipt())
                     && editor.is_mounted_in(host.window_id(), true) && !editor.rehosting
+                    && add.as_ref().is_none_or(|_| editor.dashboard_add_target_available(cx))
             };
-            let current = root.update(cx, |root, cx| source_current(root) && target_current(root, cx)).unwrap_or(false);
+            let current = root.update(cx, |root, cx| source_current(root) && target_current(root, cx)
+                && add.as_ref().is_none_or(|origin| origin.current(root, cx, false))).unwrap_or(false);
             if !current || !native_window_is_valid(native)
                 || set_native_window_visible(native, true).is_err()
-                || !root.update(cx, |root, cx| source_current(root) && target_current(root, cx)).unwrap_or(false)
+                || !root.update(cx, |root, cx| source_current(root) && target_current(root, cx)
+                    && add.as_ref().is_none_or(|origin| origin.current(root, cx, false))).unwrap_or(false)
                 || activate_native_window(native).is_err()
                 || current_foreground_identity() != Some(native.identity)
-                || !root.update(cx, |root, cx| target_current(root, cx)).unwrap_or(false)
+                || !root.update(cx, |root, cx| target_current(root, cx)
+                    && add.as_ref().is_none_or(|origin| origin.current(root, cx, true))).unwrap_or(false)
             {
                 return;
             }
@@ -4017,10 +4029,14 @@ impl RootWindow {
                 if receipt.is_current() && receipt.matches(&editor.mount_receipt())
                     && checked_native_window(window).ok().flatten() == Some(native)
                     && current_foreground_identity() == Some(native.identity)
-                    && !window.has_active_dialog(cx)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
                 {
                     editor.focus_host(window, cx);
-                    editor.request_bind_open(bind, cx);
+                    if let Some(origin) = add {
+                        editor.request_native_dashboard_add(origin, window, cx);
+                    } else {
+                        editor.request_bind_open(bind, cx);
+                    }
                 }
             });
         }).detach();

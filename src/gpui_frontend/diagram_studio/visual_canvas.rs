@@ -2,17 +2,18 @@
 use super::*;
 use multi_launcher::diagram::{
     CanvasHit, CanvasMapping, ScenePoint, SceneRect, VisualObject, VisualObjectDraft,
-    VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
+    VisualLayerId, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
     VisualStyle, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test,
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
-    VisualConnectorRoute, VisualColor, VisualOwnedLabel, TITLE_OBJECT_ID,
+    VisualConnectorRoute, VisualColor, VisualOwnedLabel, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
 
 pub(super) struct CanvasState {
     selected: BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>,
     drag: Option<Drag>,
     center: ScenePoint,
     zoom: f64,
@@ -24,7 +25,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), drag: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -36,6 +37,52 @@ struct Properties {
     revision: u64,
     fields: Vec<Entity<TextareaState>>,
     initial: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerAction {
+    Add,
+    Back,
+    Forward,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerIntent {
+    Add { index: usize },
+    Move { object: VisualObjectId, layer: VisualLayerId, from: usize, to: usize },
+}
+
+fn layer_intent(
+    scene: &VisualScene,
+    selected: &BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>,
+    action: LayerAction,
+) -> Option<LayerIntent> {
+    if action == LayerAction::Add {
+        return (scene.layers.len() < MAX_VISUAL_LAYERS)
+            .then_some(LayerIntent::Add { index: scene.layers.len() });
+    }
+    let object = primary.filter(|id| selected.contains(id))
+        .or_else(|| selected.last().copied())?;
+    let layer = scene.objects.iter().find(|item| item.id == object)?.layer_id;
+    let from = scene.layers.iter().position(|item| item.id == layer)?;
+    let to = match action {
+        LayerAction::Back => from.checked_sub(1)?,
+        LayerAction::Forward => from.checked_add(1).filter(|index| *index < scene.layers.len())?,
+        LayerAction::Add => return None,
+    };
+    Some(LayerIntent::Move { object, layer, from, to })
+}
+
+impl LayerIntent {
+    fn operation(self) -> VisualOperation {
+        match self {
+            Self::Add { index } => VisualOperation::AddLayer {
+                name: format!("Layer {}", index + 1), to_index: index,
+            },
+            Self::Move { layer, to, .. } => VisualOperation::MoveLayer { id: layer, to_index: to },
+        }
+    }
 }
 
 fn connector_anchor(object: &VisualObject, target: &VisualObject) -> VisualAnchor {
@@ -112,6 +159,7 @@ impl CanvasState {
         self.cancel_drag();
         self.properties = None;
         self.selected.clear();
+        self.primary = None;
     }
 }
 
@@ -300,6 +348,7 @@ impl DiagramStudio {
                 Ok(outcome) => {
                     self.visual.properties = None;
                     if !outcome.created_objects.is_empty() {
+                        self.visual.primary = outcome.created_objects.last().copied();
                         self.visual.selected = outcome.created_objects.into_iter().collect();
                     }
                     self.message = None;
@@ -447,6 +496,7 @@ impl DiagramStudio {
         });
         match self.document.as_mut().unwrap().apply_visual_transaction(&[operation]) {
             Ok(outcome) => {
+                self.visual.primary = outcome.created_objects.last().copied();
                 self.visual.selected = outcome.created_objects.into_iter().collect();
                 self.message = None;
             }
@@ -502,14 +552,21 @@ impl DiagramStudio {
                 studio.visual.cancel_drag();
                 let hit = visual_canvas_hit_test(&projection, projection.items.len(), &[], map, screen, 0.0);
                 studio.visual.properties = None;
-                if !event.modifiers.shift { studio.visual.selected.clear(); }
+                if !event.modifiers.shift {
+                    studio.visual.selected.clear();
+                    studio.visual.primary = None;
+                }
                 if let CanvasHit::Object(id) = hit {
                     if event.modifiers.shift && studio.visual.selected.contains(&id) {
                         studio.visual.selected.remove(&id);
+                        if studio.visual.primary == Some(id) {
+                            studio.visual.primary = studio.visual.selected.last().copied();
+                        }
                         cx.notify();
                         return;
                     }
                     studio.visual.selected.insert(id);
+                    studio.visual.primary = Some(id);
                     let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, &studio.visual.selected) else { return; };
                     let objects = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)).cloned().collect();
                     let start = map.screen_to_world(screen);
@@ -602,6 +659,33 @@ impl DiagramStudio {
                 })));
         }
         let selection = self.visual.selected.clone();
+        let primary = self.visual.primary;
+        for (label, action) in [
+            ("Add layer", LayerAction::Add),
+            ("Layer back", LayerAction::Back),
+            ("Layer forward", LayerAction::Forward),
+        ] {
+            let intent = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                .and_then(|scene| layer_intent(scene, &selection, primary, action));
+            let mount = mount.clone();
+            let identity = identity.clone();
+            let selection = selection.clone();
+            let disabled = locked || self.visual.properties.is_some() || self.visual.drag.is_some() || intent.is_none();
+            tools = tools.child(Button::new(label).label(label).disabled(disabled)
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    if !studio.visual_current(&mount, &identity, revision, window, cx)
+                        || studio.visual.selected != selection || studio.visual.primary != primary
+                        || studio.visual.drag.is_some() || !studio.settle_visual_properties(cx) {
+                        return;
+                    }
+                    let current = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                        .and_then(|scene| layer_intent(scene, &selection, primary, action));
+                    if let Some(intent) = intent.filter(|intent| Some(*intent) == current) {
+                        studio.visual_apply(&[intent.operation()]);
+                        cx.notify();
+                    }
+                })));
+        }
         let can_connect = selection.len() == 2;
         for (label, action, enabled) in [
             ("Connect", 0, can_connect),
@@ -635,6 +719,7 @@ impl DiagramStudio {
                             if !ids.is_empty() {
                                 studio.visual_apply(&[VisualOperation::DeleteSelection(ids)]);
                                 studio.visual.selected.clear();
+                                studio.visual.primary = None;
                             }
                         }
                         _ => {}
@@ -693,6 +778,66 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn layer_actions_preserve_ids_order_hit_testing_and_undo() {
+        let mut document = DiagramDocumentController::new();
+        document.request_new_visual().unwrap();
+        let add = layer_intent(document.visual_scene().unwrap(), &BTreeSet::new(), None, LayerAction::Add).unwrap();
+        let second = document.apply_visual_transaction(&[add.operation()]).unwrap().created_layers[0];
+        let draft = |layer_id| VisualObjectDraft {
+            layer_id,
+            transform: VisualTransform { x: 1000.0, y: 1000.0, ..VisualTransform::default() },
+            style: VisualStyle::default(),
+            kind: VisualObjectKind::Primitive { shape: VisualPrimitiveShape::Rectangle },
+        };
+        let objects = document.apply_visual_transaction(&[
+            VisualOperation::AddObject(draft(DEFAULT_LAYER_ID)),
+            VisualOperation::AddObject(draft(second)),
+        ]).unwrap().created_objects;
+        let selected = BTreeSet::from([objects[0], objects[1]]);
+        let primary = Some(objects[1]);
+        let scene = document.visual_scene().unwrap();
+        assert!(layer_intent(scene, &selected, primary, LayerAction::Forward).is_none());
+        assert!(layer_intent(scene, &selected, Some(objects[0]), LayerAction::Back).is_none());
+        assert!(layer_intent(scene, &BTreeSet::new(), None, LayerAction::Back).is_none());
+        let back = layer_intent(scene, &selected, primary, LayerAction::Back).unwrap();
+        let map = CanvasMapping {
+            viewport: SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 400.0, y: 300.0 } },
+            clip: SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 400.0, y: 300.0 } },
+            center: ScenePoint { x: 1000.0, y: 1000.0 }, zoom: 1.0,
+        };
+        let top = |scene: &VisualScene| {
+            let projection = project_visual_scene(scene).unwrap();
+            visual_canvas_hit_test(&projection, projection.items.len(), &[], map,
+                map.world_to_screen(ScenePoint { x: 1000.0, y: 1000.0 }), 0.0)
+        };
+        assert_eq!(top(scene), CanvasHit::Object(objects[1]));
+        let revision = document.visual_revision();
+        document.apply_visual_transaction(&[back.operation()]).unwrap();
+        assert_ne!(document.visual_revision(), revision);
+        let scene = document.visual_scene().unwrap();
+        assert_eq!(scene.layers[0].id, second);
+        assert_eq!(top(scene), CanvasHit::Object(objects[0]));
+        assert!(layer_intent(scene, &selected, primary, LayerAction::Back).is_none());
+        let forward = layer_intent(scene, &selected, primary, LayerAction::Forward).unwrap();
+        assert!(forward != back);
+        assert!(document.undo().unwrap());
+        assert_eq!(top(document.visual_scene().unwrap()), CanvasHit::Object(objects[1]));
+        assert!(document.redo().unwrap());
+        assert_eq!(top(document.visual_scene().unwrap()), CanvasHit::Object(objects[0]));
+        document.apply_visual_transaction(&[forward.operation()]).unwrap();
+        assert_eq!(top(document.visual_scene().unwrap()), CanvasHit::Object(objects[1]));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layers.mld");
+        document.save_as(&path).unwrap();
+        let mut reopened = DiagramDocumentController::new();
+        assert_eq!(reopened.request_open(path).unwrap(), TransitionOutcome::Applied);
+        let loaded = reopened.visual_scene().unwrap();
+        assert_eq!(loaded.layers[1].id, second);
+        assert_eq!(top(loaded), CanvasHit::Object(objects[1]));
+        assert!(layer_intent(loaded, &selected, primary, LayerAction::Back).is_some());
+    }
 
     #[::core::prelude::v1::test]
     fn visual_property_draft_requires_settlement_until_applied_or_cancelled() {
