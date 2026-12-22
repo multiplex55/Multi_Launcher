@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Omni Search membership and Windows Overview
+
+P0.06/P0.14 checked Omni Search membership fences old catalog, projection, effect and Quick Tools authority. Direct child providers and shared watchers remain independent. Dirty or busy Omni settings block changes. Re-enable builds fresh authority.
+
+G23 Windows Overview uses shared window discovery with per-slot publication and checked manual refresh. Stale publications are blocked and show_close controls Close visibility. Focused verification passed 828/828. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#omni-membership-and-windows-overview)
+
 ## File Search membership and Dashboard Processes
 
 P0.14 File Search membership fences probe, popup, radial and Quick Tools authority through checked persistence. Live or dirty File Search surfaces prevent membership changes. Retired probes drain before a fresh query can take ownership.

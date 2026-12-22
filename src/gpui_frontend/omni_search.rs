@@ -302,6 +302,11 @@ impl Provider {
             self.catalog_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
+    pub(super) fn retire_membership(&self) {
+        self.settings_revision.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut projection) = self.projected.lock() { *projection = None; }
+        self.install(None);
+    }
     pub fn settings(&self) -> OmniSearchSettings {
         self.settings
             .read()
@@ -442,6 +447,35 @@ impl Owner {
 }
 
 impl RootWindow {
+    pub(super) fn omni_membership_enabled(&self) -> bool {
+        self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("omni_search"))
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "omni_search")
+    }
+
+    pub(super) fn omni_search_enabled(&self) -> bool {
+        self.omni_membership_enabled()
+            && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "omni_search")
+    }
+
+    pub(super) fn retire_omni_membership(&mut self, cx: &mut Context<Self>) {
+        if let Some(catalog) = self.omni_search.current_authority() {
+            self.external_launch.retire_omni_catalog_before_effect(&catalog);
+        }
+        self.omni_search.retire();
+        self.search_catalog.providers.omni.retire_membership();
+        self.retire_dashboard_omni_quick_tool();
+        self.calendar_results.retire();
+        if let Some(view) = &self.calendar_view {
+            view.update(cx, |view, _| view.retire_omni_open());
+        }
+    }
+
+    pub(super) fn reconcile_omni_membership(&mut self, cx: &mut Context<Self>) {
+        if self.omni_search_enabled() && self.omni_search.current_authority().is_none() {
+            self.rebuild_omni_catalog(cx);
+        }
+    }
+
     pub(super) fn apply_omni_categories(&mut self, categories: OmniSearchSettings, cx: &mut Context<Self>) {
         if self.search_catalog.providers.omni.settings() == categories { return; }
         self.external_launch.retire_omni_categories_before_effect();
@@ -504,14 +538,7 @@ impl RootWindow {
         let LauncherResultOrigin::Omni(child) = &result.origin else {
             return;
         };
-        if self
-            .enabled_plugins
-            .as_ref()
-            .is_some_and(|enabled| !enabled.contains("omni_search"))
-            || !multi_launcher::settings::provider_search_capability_enabled(
-                self.enabled_capabilities.as_ref(),
-                "omni_search",
-            )
+        if !self.omni_search_enabled()
             || self
                 .search_catalog
                 .providers
@@ -681,11 +708,7 @@ impl RootWindow {
 
     pub(super) fn rebuild_omni_catalog(&mut self, cx: &mut Context<Self>) {
         self.retire_dashboard_omni_quick_tool();
-        if self
-            .enabled_plugins
-            .as_ref()
-            .is_some_and(|enabled| !enabled.contains("omni_search"))
-        {
+        if !self.omni_search_enabled() {
             self.omni_search.retire();
             self.search_catalog.providers.omni.install(None);
             return;
@@ -706,7 +729,7 @@ impl RootWindow {
                 return;
             };
             let claimed = root.update(cx, |root, cx| {
-                if root.restart_admission.is_fenced()
+                if root.restart_admission.is_fenced() || !root.omni_search_enabled()
                     || !root.omni_search.settle_build(generation, &authority)
                 {
                     return None;
@@ -887,6 +910,32 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn membership_retirement_revokes_projections_and_builds_until_fresh_reenable() {
+        let provider = Provider::new(None, None, Arc::new(Default::default()), Arc::new(Default::default()));
+        let action = Action { label: "Editor".into(), desc: "App".into(), action: "editor.exe".into(), args: None };
+        let mut owner = Owner::default();
+        let (generation, authority) = owner.begin();
+        provider.install(Some(Arc::new(OmniAppCatalog::build(Arc::new(vec![action.clone()]), generation, || true).unwrap())));
+        provider.search("o");
+        let projection = provider.projection("o").unwrap();
+        assert!(projection.source_for(&action).is_some());
+        owner.retire();
+        provider.retire_membership();
+        assert!(!authority.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!owner.settle_build(generation, &authority));
+        assert!(!provider.catalog_ready());
+        assert!(provider.projection("o").is_none());
+        assert!(projection.source_for(&action).is_none());
+        let (fresh, fresh_authority) = owner.begin();
+        assert!(!owner.settle_build(generation, &authority));
+        assert!(owner.settle_build(fresh, &fresh_authority));
+        provider.install(Some(Arc::new(OmniAppCatalog::build(Arc::new(vec![action.clone()]), fresh, || true).unwrap())));
+        provider.search("o");
+        assert!(provider.source_for("o", &action).is_some());
+        assert!(projection.source_for(&action).is_none());
+    }
 
     #[test]
     fn cold_catalog_requires_exact_live_build_and_complete_other_sources() {

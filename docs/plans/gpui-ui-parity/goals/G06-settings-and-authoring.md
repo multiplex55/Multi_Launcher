@@ -123,3 +123,7 @@ P0.14 adds the exact installed Diff provider to checked membership persistence. 
 ## Notes Enabled membership checkpoint
 
 P0.14 adds exact Notes membership through the checked writer. Live or busy note surfaces, pending operations and dirty or busy Notes settings block conflicting transitions. Stale open and removal authority is retired while the shared watcher and Omni inclusion remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## Omni Search Enabled membership checkpoint
+
+P0.06/P0.14 adds checked Omni Search membership. Dirty or busy Omni settings block changes. Admission and settlement retire catalog, projection, Quick Tools and exact effect authority. Re-enable builds fresh authority while direct child providers and shared watchers remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#omni-membership-and-windows-overview)

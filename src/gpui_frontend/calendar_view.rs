@@ -252,8 +252,7 @@ impl OpenRoute {
                     LauncherResultOrigin::Provider(name) if name == "calendar" =>
                         current_provider(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
                     LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Calendar) =>
-                        root.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("omni_search"))
-                        && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "omni_search")
+                        root.omni_search_enabled()
                         && root.search_catalog.providers.omni.settings().include_calendar
                         && root.search_catalog.providers.omni.projection(query).and_then(|p| p.calendar_for(action)).is_some(),
                     _ => false,
@@ -662,6 +661,9 @@ impl CalendarView {
             lease.store(false, Ordering::Release);
         }
     }
+    pub(super) fn retire_omni_open(&mut self) {
+        if self.open_omni { self.revoke_open(); }
+    }
     fn arm_open(&mut self, receipt: OpenReceipt, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_open();
         self.open_query = Some(receipt.query.clone());
@@ -885,13 +887,7 @@ impl CalendarView {
                 LauncherResultOrigin::Omni(
                     multi_launcher::plugins::omni_search::OmniSource::Calendar,
                 ) => {
-                    root.enabled_plugins
-                        .as_ref()
-                        .is_some_and(|enabled| !enabled.contains("omni_search"))
-                        || !multi_launcher::settings::provider_search_capability_enabled(
-                            root.enabled_capabilities.as_ref(),
-                            "omni_search",
-                        )
+                    !root.omni_search_enabled()
                         || !root
                             .search_catalog
                             .providers
@@ -1955,14 +1951,7 @@ impl RootWindow {
                         }
                         let query = root.query.read(cx).value().to_string();
                         let relevant = omni_search::is_omni_query(&query)
-                            && root
-                                .enabled_plugins
-                                .as_ref()
-                                .is_none_or(|enabled| enabled.contains("omni_search"))
-                            && multi_launcher::settings::provider_search_capability_enabled(
-                                root.enabled_capabilities.as_ref(),
-                                "omni_search",
-                            )
+                            && root.omni_search_enabled()
                             && root
                                 .search_catalog
                                 .providers

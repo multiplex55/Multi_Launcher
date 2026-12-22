@@ -80,6 +80,7 @@ pub enum PluginMembershipTarget {
     FileSearch,
     Diff,
     Notes,
+    OmniSearch,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -106,6 +107,7 @@ impl PluginMembershipTarget {
             Self::FileSearch => <crate::plugins::file_search::FileSearchPlugin as BuiltinIdentity>::ID,
             Self::Diff => <crate::plugins::diff::DiffPlugin as BuiltinIdentity>::ID,
             Self::Notes => <crate::plugins::note::NotePlugin as BuiltinIdentity>::ID,
+            Self::OmniSearch => <crate::plugins::omni_search::OmniSearchPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -127,6 +129,7 @@ impl PluginMembershipTarget {
         else if id == Self::FileSearch.id() { Some(Self::FileSearch) }
         else if id == Self::Diff.id() { Some(Self::Diff) }
         else if id == Self::Notes.id() { Some(Self::Notes) }
+        else if id == Self::OmniSearch.id() { Some(Self::OmniSearch) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -478,6 +481,7 @@ mod tests {
             (PluginMembershipTarget::FileSearch, "file_search"),
             (PluginMembershipTarget::Diff, "diff"),
             (PluginMembershipTarget::Notes, "notes"),
+            (PluginMembershipTarget::OmniSearch, "omni_search"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

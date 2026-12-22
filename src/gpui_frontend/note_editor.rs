@@ -7043,7 +7043,7 @@ impl RootWindow {
         cx.notify();
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
-        if self.notes_membership_pending() { return false; }
+        if self.notes_membership_pending() && !matches!(origin, OpenOrigin::Omni { .. }) { return false; }
         if let OpenOrigin::Search { query, action, .. } = origin {
             let effective = multi_launcher::common::query::split_action_filters(query).0;
             if super::search_providers::note_mentions_query(&effective)
@@ -7071,7 +7071,7 @@ impl RootWindow {
                     )
             }
             OpenOrigin::Omni { query, action, .. } => {
-                super::omni_search::notes_enabled(
+                self.omni_search_enabled() && super::omni_search::notes_enabled(
                     self.enabled_plugins.as_ref(),
                     self.enabled_capabilities.as_ref(),
                     self.search_catalog.providers.omni.settings().include_notes,
@@ -7532,9 +7532,18 @@ impl RootWindow {
             OpenOrigin::TodoLink { receipt, .. } => Some(receipt.clone()),
             _ => None,
         };
+        let omni_source = match &origin {
+            OpenOrigin::Omni { query, action, .. } => {
+                let Some(projection) = self.search_catalog.providers.omni.projection(query) else { return; };
+                Some((projection, action.clone()))
+            }
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
             let current = || {
                 open_attempt_current(&worker_epoch, attempt)
+                    && omni_source.as_ref().is_none_or(|(projection, action)|
+                        projection.source_for(action) == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
                     && note::note_version() == version
                     && !admission.is_fenced()
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)

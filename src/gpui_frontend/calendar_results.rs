@@ -312,14 +312,7 @@ impl RootWindow {
                         || !catalog.load(Ordering::Acquire)
                         || source.2.load(Ordering::Acquire) != source.3
                         || !Arc::ptr_eq(&source.0.snapshot(), &source.1)
-                        || root
-                            .enabled_plugins
-                            .as_ref()
-                            .is_some_and(|enabled| !enabled.contains("omni_search"))
-                        || !multi_launcher::settings::provider_search_capability_enabled(
-                            root.enabled_capabilities.as_ref(),
-                            "omni_search",
-                        )
+                        || !root.omni_search_enabled()
                         || !root
                             .search_catalog
                             .providers

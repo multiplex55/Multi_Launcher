@@ -969,6 +969,7 @@ impl Origin {
     }
 
     fn document(&self, root: &RootWindow) -> Option<multi_launcher::commands::ExternalCommand> {
+        if !root.omni_search_enabled() { return None; }
         let (generation, ordinal) = self.document_receipt()?;
         root.omni_search.authority(generation)?;
         checked_document(

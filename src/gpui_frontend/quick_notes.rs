@@ -3531,8 +3531,9 @@ impl RootWindow {
     }
 
     pub(super) fn ensure_notes_owner(&mut self, _cx: &mut Context<Self>) {
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         if !notes_owner_needed(
-            self.enabled_plugins.as_ref(),
+            effective.as_deref(),
             self.enabled_capabilities.as_ref(),
             self.search_catalog.providers.omni.settings().include_notes,
             self.dashboard_needs_notes(),
@@ -3588,7 +3589,7 @@ impl RootWindow {
                         root.note_editors.refresh_backlinks(cx);
                         root.refresh_dashboard_recent_notes(true, cx);
                         let query = root.query.read(cx).value().to_string();
-                        let omni = super::omni_search::notes_enabled(
+                        let omni = root.omni_search_enabled() && super::omni_search::notes_enabled(
                             root.enabled_plugins.as_ref(),
                             root.enabled_capabilities.as_ref(),
                             root.search_catalog.providers.omni.settings().include_notes,

@@ -1945,14 +1945,7 @@ impl RootWindow {
                             );
                         if direct_edit || mentions || (root.todo_edit_search_enabled() && super::todo_links::is_query(&query))
                             || (omni_search::is_omni_query(&query)
-                            && root
-                                .enabled_plugins
-                                .as_ref()
-                                .is_none_or(|enabled| enabled.contains("omni_search"))
-                            && multi_launcher::settings::provider_search_capability_enabled(
-                                root.enabled_capabilities.as_ref(),
-                                "omni_search",
-                            )
+                            && root.omni_search_enabled()
                             && root.search_catalog.providers.omni.settings().include_todos
                             && !root.external_launch.defer_notes_wake_for_omni())
                         {

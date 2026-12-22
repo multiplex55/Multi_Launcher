@@ -12999,6 +12999,7 @@ impl RootWindow {
     }
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
+        self.reconcile_omni_membership(cx);
         self.refresh_hotkey_directory(cx);
         self.sync_playback_shortcut_scope();
         self.dismiss_revoked_cold_preparation(cx);
@@ -13333,7 +13334,7 @@ impl RootWindow {
                 } else if provider == "bookmarks" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::BookmarkDialog | StorageCommand::BookmarkAdd(_) | StorageCommand::BookmarkRemove(_)))) {
                     self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "omni_search" {
-                    omni_projection.as_ref().and_then(|projection| projection.source_for(action)).is_some_and(|source| omni_search::supported_child(&source, action))
+                    self.omni_search_enabled() && omni_projection.as_ref().and_then(|projection| projection.source_for(action)).is_some_and(|source| omni_search::supported_child(&source, action))
                 } else if provider == "folders" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_)))) {
                     self.search_catalog.providers.folder_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if external_launch::AssociationKind::from_provider_name(provider).is_some() {

@@ -309,10 +309,7 @@ impl Submission {
 
 impl RootWindow {
     fn quick_tool_omni_basis(&self) -> Option<OmniBasis> {
-        if self.plugin_membership_pending.is_some()
-            || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("omni_search"))
-            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "omni_search")
-        { return None; }
+        if !self.omni_search_enabled() { return None; }
         let providers = &self.search_catalog.providers;
         Some(OmniBasis {
             catalog: providers.omni.catalog_stamp(),
@@ -324,6 +321,7 @@ impl RootWindow {
     }
 
     fn quick_tool_omni_projection(&self, query: &str, cold_apps: bool) -> Option<Arc<omni_search::Projection>> {
+        if !self.omni_search_enabled() { return None; }
         let providers = &self.search_catalog.providers;
         if providers.omni.settings().include_notes && (!providers.notes_started.load(Ordering::Acquire)
             || !providers.notes_error.lock().is_ok_and(|error| error.is_none())) { return None; }

@@ -218,7 +218,8 @@ impl SettingsOmni {
         };
         let has_active_dialog = window.has_active_dialog(cx);
         let state = root.read(cx);
-        if !state.settings_editor.open
+        if !state.omni_membership_enabled()
+            || !state.settings_editor.open
             || state.restart_admission.is_fenced()
             || !window.is_window_active()
             || has_active_dialog
@@ -296,10 +297,7 @@ impl SettingsOmni {
                         view.attempt,
                     )
                         && !state.restart_admission.is_fenced()
-                        && state
-                            .enabled_plugins
-                            .as_ref()
-                            .is_none_or(|enabled| enabled.contains("omni_search"))
+                        && state.omni_membership_enabled()
                         && state.settings_path == path
                         && state
                             .settings_omni
@@ -447,10 +445,7 @@ impl Render for SettingsOmni {
 impl RootWindow {
     pub(super) fn open_omni_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_omni.is_some()
-            || self
-                .enabled_plugins
-                .as_ref()
-                .is_some_and(|enabled| !enabled.contains("omni_search"))
+            || !self.omni_membership_enabled()
         {
             return;
         }

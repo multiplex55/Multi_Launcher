@@ -205,3 +205,7 @@ Window List retains stock grouping and display configuration. Switch checks the 
 ## Window Close and Notes Graph
 
 Window List Close uses the shared checked WM_CLOSE post for the exact current native window. Notes Graph uses the shared watched note snapshot and graph engine, retaining surviving layout physics. Checked unique note links open the Dashboard note without history bookkeeping. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-close-and-notes-graph)
+
+## Windows Overview
+
+Windows Overview shares window discovery and checked Switch and Close owners with Window List. Each slot retains its own publication and manual refresh authority. Stale results cannot dispatch, and show_close controls Close visibility. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#omni-membership-and-windows-overview)

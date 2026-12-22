@@ -118,6 +118,7 @@ pub(super) enum Widget {
     Scratchpad { config: multi_launcher::dashboard::widgets::ScratchpadConfig, valid: bool },
     Processes { config: multi_launcher::dashboard::widgets::ProcessesConfig, valid: bool },
     Windows { config: multi_launcher::dashboard::widgets::WindowsConfig, valid: bool },
+    WindowsOverview { config: multi_launcher::dashboard::widgets::WindowsOverviewConfig, valid: bool },
     NotesTags(multi_launcher::dashboard::widgets::NotesTagsConfig),
     RecentCommands(RecentCommandsConfig),
     CommandHistory(multi_launcher::dashboard::widgets::CommandHistoryConfig),
@@ -341,10 +342,10 @@ fn command_viewport(
     }
 }
 
-fn runtime_key(slot: &SlotIdentity) -> (&str, Option<&str>, usize, usize) {
+fn runtime_key(slot: &SlotIdentity) -> (&str, Option<&str>, usize, usize, usize) {
     match slot {
-        SlotIdentity::Id { id, widget, .. } => (widget.as_str(), Some(id.as_str()), 0, 0),
-        SlotIdentity::Position { widget, row, col, .. } => (widget.as_str(), None, *row, *col),
+        SlotIdentity::Id { id, widget, occurrence } => (widget.as_str(), Some(id.as_str()), 0, 0, *occurrence),
+        SlotIdentity::Position { widget, row, col, occurrence } => (widget.as_str(), None, *row, *col, *occurrence),
     }
 }
 
@@ -352,7 +353,7 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
     // Timers and Clipboard + Snippets retain constructor settings. Recent
     // Clipboard accepts live settings but ignores malformed updates.
     let mut reusable: HashMap<_, _> = previous.iter()
-        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. }))
+        .filter(|slot| matches!(&slot.widget, Widget::Calendar(_) | Widget::Timers(_) | Widget::ClipboardSnippets(_) | Widget::ClipboardRecent { .. } | Widget::SnippetsFavorites { .. } | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. } | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::Scratchpad { .. } | Widget::Windows { .. } | Widget::WindowsOverview { .. }))
         .map(|slot| (runtime_key(&slot.identity), slot))
         .collect();
     let mut retained_clipboard = Vec::new();
@@ -373,6 +374,12 @@ fn retain_widget_runtime_config(previous: &[Slot], next: &mut [Slot]) -> Vec<(Sl
             (Widget::NotesRecent { config, valid: false }, Widget::NotesRecent { config: old, .. }) => *config = old.clone(),
             (Widget::NotesGraph { config, valid: false }, Widget::NotesGraph { config: old, .. }) => *config = old.clone(),
             (Widget::Scratchpad { config, valid: false }, Widget::Scratchpad { config: old, .. }) => *config = old.clone(),
+            (Widget::Windows { config, valid }, Widget::Windows { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
+            (Widget::WindowsOverview { config, valid }, Widget::WindowsOverview { config: old, valid: old_valid }) if !*valid => {
+                *config = old.clone(); *valid = *old_valid;
+            }
             (Widget::ClipboardSnippets(config), Widget::ClipboardSnippets(old)) => {
                 *config = old.clone();
                 retained_clipboard.push((previous.identity.clone(), slot.identity.clone()));
@@ -450,6 +457,11 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                     let config = serde_json::from_value(slot.settings.clone());
                     let valid = config.is_ok();
                     Widget::Windows { config: config.unwrap_or_default(), valid }
+                }
+                "windows_overview" => {
+                    let config = serde_json::from_value(slot.settings.clone());
+                    let valid = config.is_ok();
+                    Widget::WindowsOverview { config: config.unwrap_or_default(), valid }
                 }
                 "command_history" => Widget::CommandHistory(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
@@ -1607,11 +1619,11 @@ impl RootWindow {
                         .child(self.dashboard_process_list_tile(slot, config, *valid, generation, epoch, revision, cx)));
                     self.dashboard_tick(cx);
                 }
-                Widget::Windows { config, valid } => {
+                Widget::Windows { .. } | Widget::WindowsOverview { .. } => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_window_list_tile(slot, config, *valid, generation, epoch, revision, cx)));
+                        .child(self.dashboard_window_list_tile(slot, generation, epoch, revision, cx)));
                     self.dashboard_tick(cx);
                 }
                 Widget::Weather(config) => {

@@ -99,7 +99,7 @@ pub use todo_focus::{TodoFocusConfig, TodoFocusStatusFilter, TodoFocusWidget, pa
 pub use volume::{ProcessVolumeObservation, VolumeConfig, VolumeWidget, read_process_volumes};
 pub use weather_site::{WeatherSiteConfig, WeatherSiteWidget};
 pub use window_list::{WindowsConfig, WindowsWidget};
-pub use windows_overview::WindowsOverviewWidget;
+pub use windows_overview::{WindowsOverviewConfig, WindowsOverviewWidget};
 
 #[derive(Debug, Clone)]
 pub struct WidgetAction {

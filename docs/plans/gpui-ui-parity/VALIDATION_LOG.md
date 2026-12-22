@@ -1,5 +1,13 @@
 # Validation log
 
+## Omni membership and Windows Overview
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(omni_search) | test(quick_tools) | test(pinned_query_results) | test(note_editor) | test(calendar_view) | test(external_launch) | test(quick_notes) | test(settings_omni) | test(window_list) | test(windows_overview) | test(dashboard)'`
+
+Run `b37aa683-ce45-4de3-a1a9-e93e5bdb7c47` built in 9m37s and passed 828/828, with 11336 skipped. Tests took 57.169s, exit 0. Log `gpui-omni-membership-window-overview-verification.log`.
+
+Omni membership retirement fences exact catalog and typed receipts while retaining direct child owners and watchers. Windows Overview retains per-slot publication, rejects stale manual results and respects show_close. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
 ## File Search membership and Dashboard Processes
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(file_search) | test(process_search) | test(processes) | test(process_list) | test(system_data) | test(dashboard) | test(external_launch) | test(radial_runtime) | test(radial_saved_actions)'`
