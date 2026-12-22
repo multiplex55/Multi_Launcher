@@ -21,6 +21,7 @@ impl RootWindow {
             return;
         };
         self.calculator_search.active = true;
+        self.calculator_search.active_request = Some((pending.generation, pending.query.clone()));
         let query = pending.query.clone();
         let settings = self.search_catalog.calculator_settings.clone();
         let enabled = self.enabled_plugins.clone();
@@ -51,28 +52,43 @@ impl RootWindow {
                     root.restart_admission.is_fenced(),
                 );
                 let live = configured_calculator(root.search_catalog.calculator_settings.as_ref());
-                let output = output.admit(current, live.save_on_enter())?;
+                let Some(output) = output.admit(current, live.save_on_enter()) else {
+                    root.quick_tool_calculator_publication(&pending.query, pending.generation, false);
+                    return None;
+                };
                 let mut actions = pending.other_rows;
                 actions.splice(pending.insert_at..pending.insert_at, output.rows);
-                root.publish_launcher_provider_results(pending.query, actions, false, cx);
+                root.publish_launcher_provider_results(pending.query.clone(), actions, false, cx);
                 root.calculator_search.history = output.history.map(|entries| HistoryReceipt {
                     generation: root.launcher_results.generation,
                     entries,
                 });
+                root.quick_tool_calculator_publication(&pending.query, pending.generation, true);
+                let generation = root.launcher_results.generation;
                 cx.notify();
-                output.append.map(|entry| {
+                let write = output.append.map(|entry| {
                     cx.background_executor().spawn(async move {
                         let _ = append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
                     })
-                })
+                });
+                Some((write, generation))
             });
             // Publication claims the write. Keep the lane and restart permit until it
             // finishes so even an immediate history query observes the accepted entry.
-            if let Ok(Some(write)) = accepted {
-                write.await;
+            if let Ok(Some((write, generation))) = accepted {
+                if let Some(write) = write { write.await; }
+                if let Some(root) = owner.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_dashboard_calculator_quick_tool(generation, window, cx);
+                        });
+                    }
+                }
             }
             let _ = owner.update(cx, |root, cx| {
                 root.calculator_search.active = false;
+                root.calculator_search.active_request = None;
                 if root.restart_status.as_deref() == Some(SEARCH_PENDING_STATUS) {
                     root.restart_status = None;
                 }
@@ -88,8 +104,31 @@ impl RootWindow {
 #[derive(Default)]
 pub(super) struct SearchOwner {
     pub active: bool,
+    active_request: Option<(u64, String)>,
     pub pending: Option<PendingSearch>,
     history: Option<HistoryReceipt>,
+}
+
+impl SearchOwner {
+    pub(super) fn owns_request(&self, query: &str, generation: u64) -> bool {
+        self.active_request.as_ref().is_some_and(|(issued, text)| *issued == generation && text == query)
+            || self.pending.as_ref().is_some_and(|pending| pending.generation == generation && pending.query == query)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_tool_calculator_request_ownership_is_exact_for_pending_and_active_lanes() {
+    let mut owner = SearchOwner::default();
+    owner.pending = Some(PendingSearch { query: "= 2+2".into(), generation: 9, other_rows: Vec::new(), insert_at: 0 });
+    assert!(owner.owns_request("= 2+2", 9));
+    assert!(!owner.owns_request("= 2+2", 8));
+    assert!(!owner.owns_request("= 3+1", 9));
+    owner.pending = None;
+    owner.active_request = Some((9, "= 2+2".into()));
+    assert!(owner.owns_request("= 2+2", 9));
+    owner.active_request = None;
+    assert!(!owner.owns_request("= 2+2", 9));
 }
 
 pub(super) struct PendingSearch {
@@ -712,7 +751,7 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.action, "calc:history:1");
-        let owner = SearchOwner { active: false, pending: None,
+        let owner = SearchOwner { active: false, active_request: None, pending: None,
             history: Some(HistoryReceipt { generation: 9, entries }) };
         let result = owner.history_result(9, "id:calc:history:1 = list", &rows[0].1).unwrap();
         assert_eq!(result.index, 1);

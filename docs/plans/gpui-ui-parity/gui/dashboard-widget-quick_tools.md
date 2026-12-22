@@ -9,3 +9,7 @@ G23 owns `dashboard-widget-quick_tools`. The `QuickToolsWidget::settings_ui` cal
 Select `actions_obey_manual_auto_submit_and_whitespace_contracts`, `responsive_grid_bounds_buttons_and_keeps_duplicate_ids_when_resized_and_scaled` and `quicktools_jump_focus_then_enter_activates_manual_and_auto_actions_once`. Use an inert manual query for native testing.
 
 `G23-EGUI-DASHBOARD-QUICK-TOOLS` verifies the actual configured query-only action and selected Quick Tools settings callback. GPUI projects legacy and current manual entries in stock order, retains exact duplicate occurrence, and uses the typed Query Set outcome without submitting. Paired Windows replay, Auto Submit, Properties and widget Jump remain open. [Dashboard checkpoint](../CHECKPOINTS.md#p101-retained-dashboard-with-active-timers-and-manual-quick-tools)
+
+## Asynchronous Calculator ExecuteFirst
+
+Quick Tools awaits the checked non-Omni Calculator publication for its exact original source and query, and activates only the current ranked first result through the canonical launcher route. Unsupported or empty results leave the query for manual Search. Stale receipts and programmatic echoes cannot duplicate activation. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)

@@ -85,3 +85,7 @@ This goal completes after source/visual modes, children, persistence, exports, a
 ## Layer commands checkpoint
 
 Diagram layer Add, Back and Forward use the shared transaction and undo owner with exact current selection and layer revision. Dirty and drag guards reject stale mutation. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)
+
+## Manual connector routes checkpoint
+
+Manual connector Add, Remove and Reset use the shared geometry and transaction owner. Exact selection, revision and route checks protect edits, including cubic and point limits, undo and persistence. Source review and focused verification passed after the import correction. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)

@@ -6,7 +6,8 @@ use multi_launcher::diagram::{
     VisualStyle, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test,
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
-    VisualConnectorRoute, VisualColor, VisualOwnedLabel, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
+    VisualConnectorRoute, VisualColor, VisualOwnedLabel, VisualManualRoute, VisualRoutePoint,
+    MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
@@ -83,6 +84,86 @@ impl LayerIntent {
             Self::Move { layer, to, .. } => VisualOperation::MoveLayer { id: layer, to_index: to },
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteAction {
+    Add,
+    Remove,
+    Reset,
+}
+
+#[derive(Clone, PartialEq)]
+struct RouteIntent {
+    id: VisualObjectId,
+    connector: VisualConnector,
+    route: Option<VisualManualRoute>,
+}
+
+impl RouteIntent {
+    fn operation(self) -> VisualOperation {
+        VisualOperation::SetConnectorManualRoute { id: self.id, route: self.route }
+    }
+}
+
+#[derive(Clone)]
+struct RouteRequest {
+    selected: BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>,
+    revision: u64,
+    action: RouteAction,
+    intent: RouteIntent,
+}
+
+impl RouteRequest {
+    fn current(&self, scene: &VisualScene, selected: &BTreeSet<VisualObjectId>, primary: Option<VisualObjectId>, revision: Option<u64>) -> bool {
+        revision == Some(self.revision)
+            && self.selected == *selected && self.primary == primary
+            && route_intent(scene, selected, primary, self.action).as_ref() == Some(&self.intent)
+    }
+}
+
+fn route_intent(
+    scene: &VisualScene,
+    selected: &BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>,
+    action: RouteAction,
+) -> Option<RouteIntent> {
+    let id = primary.filter(|id| selected.contains(id)).or_else(|| selected.last().copied())?;
+    let object = scene.objects.iter().find(|object| object.id == id)?;
+    let VisualObjectKind::Connector { connector } = &object.kind else { return None; };
+    let route = match action {
+        RouteAction::Add => {
+            let projection = project_visual_scene(scene).ok()?;
+            let item = projection.items.iter().find(|item| item.object_id == id)?;
+            let VisualManualRoute::Polyline { mut points } =
+                multi_launcher::diagram::seed_manual_route(connector, item)? else { return None; };
+            if points.len() >= MAX_VISUAL_CONNECTOR_POINTS { return None; }
+            let end = item.open_paths.first()?.last()?;
+            let last = points.last()?;
+            let next = if (last.x - end.x).hypot(last.y - end.y) < 1e-9 {
+                VisualRoutePoint { x: last.x + if last.x > 0.0 { -16.0 } else { 16.0 }, y: last.y }
+            } else {
+                VisualRoutePoint { x: (last.x + end.x) / 2.0, y: (last.y + end.y) / 2.0 }
+            };
+            points.push(next);
+            if points.iter().any(|point| !point.x.is_finite() || !point.y.is_finite()
+                || point.x.abs() > MAX_VISUAL_COORDINATE_ABS || point.y.abs() > MAX_VISUAL_COORDINATE_ABS) {
+                return None;
+            }
+            Some(VisualManualRoute::Polyline { points })
+        }
+        RouteAction::Remove => {
+            let Some(VisualManualRoute::Polyline { mut points }) = connector.manual_route.clone() else { return None; };
+            points.pop()?;
+            (!points.is_empty()).then_some(VisualManualRoute::Polyline { points })
+        }
+        RouteAction::Reset => {
+            connector.manual_route.as_ref()?;
+            None
+        }
+    };
+    Some(RouteIntent { id, connector: connector.clone(), route })
 }
 
 fn connector_anchor(object: &VisualObject, target: &VisualObject) -> VisualAnchor {
@@ -686,6 +767,41 @@ impl DiagramStudio {
                     }
                 })));
         }
+        let route_object = primary.filter(|id| selection.contains(id)).or_else(|| selection.last().copied());
+        let connector_selected = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .and_then(|scene| scene.objects.iter().find(|object| Some(object.id) == route_object))
+            .is_some_and(|object| matches!(object.kind, VisualObjectKind::Connector { .. }));
+        if connector_selected {
+            for (label, action) in [
+                ("Add bend", RouteAction::Add),
+                ("Remove last bend", RouteAction::Remove),
+                ("Reset automatic", RouteAction::Reset),
+            ] {
+                let request = revision.and_then(|revision| {
+                    let intent = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                        .and_then(|scene| route_intent(scene, &selection, primary, action))?;
+                    Some(RouteRequest { selected: selection.clone(), primary, revision, action, intent })
+                });
+                let mount = mount.clone();
+                let identity = identity.clone();
+                let disabled = locked || self.visual.properties.is_some() || self.visual.drag.is_some() || request.is_none();
+                tools = tools.child(Button::new(label).label(label).disabled(disabled)
+                    .on_click(cx.listener(move |studio, _, window, cx| {
+                        if !studio.visual_current(&mount, &identity, revision, window, cx)
+                            || studio.visual.drag.is_some() || !studio.settle_visual_properties(cx) {
+                            return;
+                        }
+                        let Some(request) = request.as_ref() else { return; };
+                        let Some(document) = studio.document.as_ref() else { return; };
+                        if document.visual_scene().is_some_and(|scene| request.current(
+                            scene, &studio.visual.selected, studio.visual.primary, document.visual_revision(),
+                        )) {
+                            studio.visual_apply(&[request.intent.clone().operation()]);
+                            cx.notify();
+                        }
+                    })));
+            }
+        }
         let can_connect = selection.len() == 2;
         for (label, action, enabled) in [
             ("Connect", 0, can_connect),
@@ -778,6 +894,100 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_test_document() -> (DiagramDocumentController, VisualObjectId) {
+        let mut document = DiagramDocumentController::new();
+        document.request_new_visual().unwrap();
+        let draft = |x| VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID,
+            transform: VisualTransform { x, ..VisualTransform::default() },
+            style: VisualStyle::default(),
+            kind: VisualObjectKind::Primitive { shape: VisualPrimitiveShape::Rectangle },
+        };
+        let objects = document.apply_visual_transaction(&[
+            VisualOperation::AddObject(draft(-400.0)), VisualOperation::AddObject(draft(400.0)),
+        ]).unwrap().created_objects;
+        let selected = objects.into_iter().collect();
+        let connector = connector_draft(document.visual_scene().unwrap(), &selected).unwrap();
+        let id = document.apply_visual_transaction(&[VisualOperation::AddObject(connector)]).unwrap().created_objects[0];
+        (document, id)
+    }
+
+    #[::core::prelude::v1::test]
+    fn connector_route_actions_are_bound_to_revision_selection_and_undo() {
+        let (mut document, id) = route_test_document();
+        let selected = BTreeSet::from([id]);
+        let scene = document.visual_scene().unwrap();
+        let add = route_intent(scene, &selected, Some(id), RouteAction::Add).unwrap();
+        let VisualObjectKind::Connector { connector } = &scene.objects.iter().find(|object| object.id == id).unwrap().kind else { panic!("expected connector"); };
+        let projection = project_visual_scene(scene).unwrap();
+        let item = projection.items.iter().find(|item| item.object_id == id).unwrap();
+        let Some(VisualManualRoute::Polyline { points: seed }) = multi_launcher::diagram::seed_manual_route(connector, item) else { panic!("expected polyline"); };
+        let Some(VisualManualRoute::Polyline { points }) = &add.route else { panic!("expected polyline"); };
+        assert_eq!(points.len(), seed.len() + 1);
+        let end = item.open_paths[0].last().unwrap();
+        let last = seed.last().unwrap();
+        assert_eq!(points.last().unwrap().x, if (last.x - end.x).hypot(last.y - end.y) < 1e-9 {
+            last.x + if last.x > 0.0 { -16.0 } else { 16.0 }
+        } else { (last.x + end.x) / 2.0 });
+        let request = RouteRequest {
+            selected: selected.clone(), primary: Some(id), revision: document.visual_revision().unwrap(),
+            action: RouteAction::Add, intent: add.clone(),
+        };
+        assert!(request.current(scene, &selected, Some(id), document.visual_revision()));
+        assert!(!request.current(scene, &BTreeSet::new(), None, document.visual_revision()));
+        assert!(!request.current(scene, &selected, None, document.visual_revision()));
+        document.apply_visual_transaction(&[add.operation()]).unwrap();
+        let scene = document.visual_scene().unwrap();
+        assert!(!request.current(scene, &selected, Some(id), document.visual_revision()));
+        let remove = route_intent(scene, &selected, Some(id), RouteAction::Remove).unwrap();
+        document.apply_visual_transaction(&[remove.operation()]).unwrap();
+        let reset = route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Reset).unwrap();
+        document.apply_visual_transaction(&[reset.operation()]).unwrap();
+        assert!(route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Reset).is_none());
+        assert!(document.undo().unwrap());
+        assert!(route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Reset).is_some());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("route.mld");
+        document.save_as(&path).unwrap();
+        let mut reopened = DiagramDocumentController::new();
+        assert_eq!(reopened.request_open(path).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(reopened.visual_scene(), document.visual_scene());
+        let projection = project_visual_scene(reopened.visual_scene().unwrap()).unwrap();
+        assert!(projection.items.iter().any(|item| item.object_id == id && !item.open_paths.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn connector_route_actions_respect_cubic_and_point_limit() {
+        let (mut document, id) = route_test_document();
+        let selected = BTreeSet::from([id]);
+        let single = VisualManualRoute::Polyline { points: vec![VisualRoutePoint { x: 0.0, y: 20.0 }] };
+        document.apply_visual_transaction(&[VisualOperation::SetConnectorManualRoute { id, route: Some(single) }]).unwrap();
+        let remove = route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Remove).unwrap();
+        assert!(remove.route.is_none());
+        document.apply_visual_transaction(&[remove.operation()]).unwrap();
+        assert!(route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Remove).is_none());
+        let full = VisualManualRoute::Polyline {
+            points: (0..MAX_VISUAL_CONNECTOR_POINTS).map(|i| VisualRoutePoint { x: i as f64, y: 20.0 }).collect(),
+        };
+        document.apply_visual_transaction(&[VisualOperation::SetConnectorManualRoute { id, route: Some(full) }]).unwrap();
+        assert!(route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Add).is_none());
+        let mut object = document.visual_scene().unwrap().objects.iter().find(|object| object.id == id).unwrap().clone();
+        let VisualObjectKind::Connector { connector } = &mut object.kind else { panic!("expected connector"); };
+        connector.route = VisualConnectorRoute::Curved;
+        connector.manual_route = Some(VisualManualRoute::Cubic {
+            control1: VisualRoutePoint { x: -100.0, y: 50.0 },
+            control2: VisualRoutePoint { x: 100.0, y: 50.0 },
+        });
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(object)]).unwrap();
+        let scene = document.visual_scene().unwrap();
+        assert!(route_intent(scene, &selected, Some(id), RouteAction::Add).is_none());
+        assert!(route_intent(scene, &selected, Some(id), RouteAction::Remove).is_none());
+        let reset = route_intent(scene, &selected, Some(id), RouteAction::Reset).unwrap();
+        document.apply_visual_transaction(&[reset.operation()]).unwrap();
+        assert!(document.undo().unwrap());
+        assert!(route_intent(document.visual_scene().unwrap(), &selected, Some(id), RouteAction::Reset).is_some());
+    }
 
     #[::core::prelude::v1::test]
     fn layer_actions_preserve_ids_order_hit_testing_and_undo() {

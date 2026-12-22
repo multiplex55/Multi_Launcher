@@ -20,7 +20,6 @@ mod templates;
 mod visual;
 mod visual_canvas;
 mod visual_scene;
-pub(crate) use visual_scene::seed_manual_route;
 mod visual_templates;
 
 pub(crate) use assets::{
@@ -91,7 +90,7 @@ pub use visual_scene::{
     MAX_VISUAL_OUTLINE_POINTS, MAX_VISUAL_PROJECTED_ITEMS, MAX_VISUAL_PROJECTION_COORDINATE_ABS,
     MAX_VISUAL_TEXT_LINES_PER_OBJECT, MAX_VISUAL_TEXT_LINES_PER_SCENE, ProjectedStrokePrimitive,
     ProjectedVisualItem, VisualProjectedKind, VisualProjectionError, VisualSceneProjection,
-    color_with_opacity, project_visual_document, project_visual_scene,
+    color_with_opacity, project_visual_document, project_visual_scene, seed_manual_route,
 };
 
 pub use style::{edit_mermaid_style, mermaid_source_style, EffectiveMermaidColors, MermaidColor, MermaidNodeStyle, MermaidStyle, MermaidTheme, MermaidThemeVariables};

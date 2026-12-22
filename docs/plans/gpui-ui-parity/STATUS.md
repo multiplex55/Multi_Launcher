@@ -664,3 +664,7 @@ Calendar event editor and details use independent child hosts with retained pare
 ## G17/G21/G23 Diagram layers and Gesture Health Add
 
 Diagram adds Add, Back and Forward layer operations through the shared transaction and undo owner, with exact selection and layer revision checks and dirty or drag guards. Gesture Health Add supports attached, existing native and cold remembered popup hosts with typed source and destination receipts, exact activation epoch, queued visibility checks, clean drafts and one-shot name submission. Independent source reviews cleared corrections. Focused Nextest passed 352/352. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)
+
+## G17/G23 manual connector routes and Calculator Quick Tools
+
+Diagram manual connector Add, Remove and Reset use the shared route geometry and transaction owner, with exact selection, revision and route checks, cubic and point limits, undo and persistence. Dashboard Quick Tools can await non-Omni Calculator results and activate the exact ranked first current result through the canonical launcher route. Unsupported and empty results remain available for manual Search. Stale receipts and the programmatic query echo cannot execute twice. Both source reviews cleared corrections. Focused Nextest passed 285/285. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)

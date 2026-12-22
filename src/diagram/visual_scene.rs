@@ -855,7 +855,7 @@ fn route_connector(
 
 /// Seed editable geometry from the already projected route, so the editor
 /// never needs a second implementation of automatic routing.
-pub(crate) fn seed_manual_route(
+pub fn seed_manual_route(
     connector: &VisualConnector,
     item: &ProjectedVisualItem,
 ) -> Option<VisualManualRoute> {

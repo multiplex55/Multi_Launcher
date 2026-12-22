@@ -167,6 +167,7 @@ pub(super) struct UiState {
     gesture_health: gesture_health::Schedule,
     volume: volume::State,
     quick_tool_echo: Option<quick_tools::SearchEcho>,
+    pending_quick_tool_calculator: Option<quick_tools::PendingCalculator>,
 }
 
 struct RecentNotesSnapshot {
@@ -986,6 +987,7 @@ impl RootWindow {
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
+        self.retire_dashboard_calculator_quick_tool();
         self.retire_dashboard_pinned_jump();
         self.dashboard_ui.notes_tags.clear();
         self.dashboard_ui.todo.cancel_pending();

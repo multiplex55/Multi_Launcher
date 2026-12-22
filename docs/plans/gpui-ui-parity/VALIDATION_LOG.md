@@ -6297,3 +6297,11 @@ Calendar editor and details have independent child hosting with retained parent 
 Run 3eb59f30-18a3-400b-b400-7baefc51ab8a passed 352/352, 11692 skipped. Build 2m01s, tests 31.873s, exit 0. Log gpui-gesture-diagram-layer-verification.log. Branch feat/gpui-ui-parity, predecessor ea8163197.
 
 Diagram layers Add, Back and Forward use the shared transaction and undo owner. Exact current selection and layer revision, dirty state and drag guards protect mutation. Gesture Health Add uses typed source and destination authority for attached, existing native and cold remembered-popup delivery, including exact activation epoch, queued visibility checks, clean drafts and one-shot name submission. Source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Manual connector routes and Calculator Quick Tools
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(quick_tools) | test(calculator_search) | test(calculator) | test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene)'`
+
+Initial compilation exited 101 with E0252 for the duplicate seed_manual_route import. Initial log gpui-quick-tools-manual-route-verification.log. Corrected retry 3a9dbfaa-d57c-4b16-9d3f-ba54bb053987 passed 285/285, 11764 skipped. Build 10m41s, tests 26.271s, exit 0. Retry log gpui-quick-tools-manual-route-verification-retry.log. Branch feat/gpui-ui-parity, predecessor 9e2c8f768.
+
+Manual connector Add, Remove and Reset use the shared route geometry and transaction owner. Exact selection, revision and route checks, cubic and point limits, undo and persistence protect edits. Calculator Quick Tools accepts only the exact original non-Omni asynchronous Search request, then activates the current ranked first result through the canonical launcher path. Unsupported or empty terminal results leave the query for manual Search. Stale receipts and the programmatic echo cannot duplicate execution. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.

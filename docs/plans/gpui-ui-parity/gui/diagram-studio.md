@@ -28,3 +28,7 @@ Bounded PNG/JPEG import uses checked document publication and off-thread hydrati
 ## Layer commands checkpoint
 
 Add, Back and Forward layer operations use the shared transaction and undo owner. Exact selection and current layer revision protect stale commands. Dirty and active drag checks protect document consistency. Focused verification passed. Native interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-layers-and-gesture-health-add)
+
+## Manual connector routes checkpoint
+
+Manual connector Add, Remove and Reset operate through shared geometry and transaction ownership. Exact selection, revision and route checks, cubic and point limits, undo and persistence apply. Focused verification passed. Native connector interaction, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#manual-connector-routes-and-calculator-quick-tools)
