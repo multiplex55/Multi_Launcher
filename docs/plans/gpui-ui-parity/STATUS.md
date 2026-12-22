@@ -810,3 +810,7 @@ P0.14 Timestamp Enabled retires direct provider copy authority across transition
 ## Notification Inbox membership and Layouts file actions
 
 P0.14 Notification Inbox Enabled retires direct open authority and blocks changes while the view or accepted writes remain live. Shared timer recording remains independent. G23 Layouts adds typed import/export and autosave with retained drafts and checked file publication. Focused verification passed 699/699. Native picker and application evidence remain pending. Native PID28184 remains active. Visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)
+
+## Layout membership and Plugin Home Search
+
+P0.14 Layout Enabled retires direct Search mounts and queued authority while preserving the independent Dashboard Layouts owner. G23 Plugin Home adds retained pure Search and an exact filtered installed chooser. Typed Query Set is the supported delivery. Cold or stateful providers and other effects remain unsupported. Focused verification passed 695/695 after a fixture correction. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

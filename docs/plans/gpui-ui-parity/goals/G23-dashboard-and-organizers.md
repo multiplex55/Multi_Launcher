@@ -257,3 +257,7 @@ Layouts adds checked Delete, Dry Run and Edit using retained drafts, confirmatio
 ## Layouts file actions and autosave
 
 Layouts retains typed import choices, autosave and drafts. Export checks destination identity, bytes, aliases and no-clobber publication. Focused verification passed with synthetic data. Native picker ownership and visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)
+
+## Plugin Home Search and chooser
+
+Plugin Home retains allowlisted pure Search projections and an exact filtered installed chooser. Typed Query Set remains the supported delivery. Cold or stateful providers and other effects remain unsupported. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

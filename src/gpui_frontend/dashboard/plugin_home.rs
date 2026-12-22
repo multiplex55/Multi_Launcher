@@ -2,6 +2,56 @@
 use super::*;
 use multi_launcher::dashboard::widgets::{PluginHomeConfig, PluginHomeMode};
 use multi_launcher::launcher::command_help::CommandHelpProvider;
+use multi_launcher::plugin::Plugin;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// These searches depend only on the supplied text and immutable tables.
+// Other providers may sample live state or publish owner projections.
+fn retained_search_supported(name: &str) -> bool {
+    matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
+        | "asciiart" | "base_convert" | "unit_convert" | "convert_panel")
+}
+
+fn search_rows(
+    providers: &search_providers::InstalledLauncherProviders, plugin: &dyn Plugin, seed: &str, limit: usize,
+) -> Result<Vec<Action>, String> {
+    project_search(plugin.name(), seed, limit, |query| providers.retained_projection(plugin, query))
+}
+
+fn project_search(
+    name: &str, seed: &str, limit: usize, project: impl FnOnce(&str) -> Result<Vec<Action>, String>,
+) -> Result<Vec<Action>, String> {
+    let (query, filters) = multi_launcher::common::query::split_action_filters(seed);
+    if seed.trim().is_empty() { return Ok(Vec::new()); }
+    if !retained_search_supported(name) {
+        return Err(format!("Plugin '{name}' has no retained search preview."));
+    }
+    let actions = project(query.trim())?;
+    Ok(multi_launcher::common::query::apply_action_filters(actions, &filters)
+        .into_iter().take(limit.max(1)).collect())
+}
+
+fn installed_plugin<'a>(
+    config: &PluginHomeConfig, providers: &'a search_providers::InstalledLauncherProviders,
+    help: &[CommandHelpProvider],
+    enabled: Option<&HashSet<String>>,
+) -> Result<&'a dyn Plugin, String> {
+    let selected_name = provider(config, help, enabled)?.name.as_str();
+    let mut matches = providers.plugins().filter(|p| p.name() == selected_name);
+    let selected = matches.next().ok_or_else(|| format!("Plugin '{selected_name}' not found."))?;
+    if matches.next().is_some() {
+        return Err("Plugin identity is ambiguous.".into());
+    }
+    Ok(selected)
+}
+
+pub(in crate::gpui_frontend) fn chooser_names(providers: &search_providers::InstalledLauncherProviders, enabled: Option<&HashSet<String>>) -> Vec<String> {
+    let mut names: Vec<_> = providers.plugins().filter(|p| enabled.is_none_or(|set| set.contains(p.name())))
+        .map(|p| p.name().to_owned()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
 
 fn provider<'a>(
     config: &PluginHomeConfig, providers: &'a [CommandHelpProvider], enabled: Option<&HashSet<String>>,
@@ -38,7 +88,8 @@ fn query_outcome(action: &Action) -> Option<CommandOutcome> {
 #[derive(Clone)]
 struct Origin {
     slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
-    provider: String, index: usize, action: Action,
+    provider: String, index: usize, action: Action, mode: PluginHomeMode,
+    seed: Option<String>, claimed: Arc<AtomicBool>,
 }
 
 impl Origin {
@@ -50,9 +101,16 @@ impl Origin {
         root.dashboard_source.claim(|snapshot| {
             snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
                 let Widget::PluginHome { config, valid: true } = &slot.widget else { return false; };
-                slot.identity == self.slot && config.mode == PluginHomeMode::Commands
-                    && provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
-                        provider.name == self.provider && command_current(provider, config.limit, self.index, &self.action))
+                if slot.identity != self.slot || config.mode != self.mode || config.query_seed != self.seed { return false; }
+                match self.mode {
+                    PluginHomeMode::Commands => provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
+                        provider.name == self.provider && command_current(provider, config.limit, self.index, &self.action)),
+                    PluginHomeMode::Search => installed_plugin(config, &root.search_catalog.providers, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|plugin|
+                        plugin.name() == self.provider
+                        && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), plugin.name())
+                        && search_rows(&root.search_catalog.providers, plugin, config.query_seed.as_deref().unwrap_or_default(), config.limit)
+                            .is_ok_and(|rows| rows.get(self.index) == Some(&self.action))),
+                }
             })
         })
     }
@@ -64,19 +122,34 @@ impl RootWindow {
         let mut tile = div().flex().flex_col().gap_1();
         if !valid { return tile.child(Label::new("Invalid Plugin Home settings.")).into_any_element(); }
         let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
-        let selected = match provider(config, &self.search_catalog.command_help_providers, enabled.as_deref()) {
-            Ok(selected) => selected,
-            Err(error) => return tile.child(Label::new(error)).into_any_element(),
+        let (name, rows) = match config.mode {
+            PluginHomeMode::Commands => match provider(config, &self.search_catalog.command_help_providers, enabled.as_deref()) {
+                Ok(selected) => (selected.name.clone(), commands(selected, config.limit).to_vec()),
+                Err(error) => return tile.child(Label::new(error)).into_any_element(),
+            },
+            PluginHomeMode::Search => {
+                let seed = config.query_seed.as_deref().unwrap_or_default();
+                if seed.trim().is_empty() {
+                    return tile.child(Label::new("Set a query to preview search results.")).into_any_element();
+                }
+                let plugin = match installed_plugin(config, &self.search_catalog.providers, &self.search_catalog.command_help_providers, enabled.as_deref()) {
+                    Ok(plugin) => plugin, Err(error) => return tile.child(Label::new(error)).into_any_element(),
+                };
+                if !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), plugin.name()) {
+                    return tile.child(Label::new("Plugin search is disabled.")).into_any_element();
+                }
+                match search_rows(&self.search_catalog.providers, plugin, seed, config.limit) {
+                    Ok(rows) => (plugin.name().to_owned(), rows),
+                    Err(error) => return tile.child(Label::new(error)).into_any_element(),
+                }
+            }
         };
-        if config.mode == PluginHomeMode::Search {
-            return tile.child(Label::new("Plugin search preview is unavailable.")).into_any_element();
-        }
-        let rows = commands(selected, config.limit);
         if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
         for (index, action) in rows.iter().enumerate() {
             let supported = query_outcome(action).is_some();
             let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
-                provider: selected.name.clone(), index, action: action.clone() };
+                provider: name.clone(), index, action: action.clone(), mode: config.mode,
+                seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
             tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
                 .small().label(action.label.clone()).tab_stop(true).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
@@ -85,6 +158,7 @@ impl RootWindow {
                         || !origin.current(root, window, cx) { return; }
                     let Some(outcome) = query_outcome(&origin.action) else { return; };
                     let Some(permit) = root.restart_admission.admit() else { return; };
+                    if origin.claimed.swap(true, Ordering::AcqRel) { return; }
                     if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
                         root.launcher_search_error = Some(error);
                         cx.notify();
@@ -155,5 +229,64 @@ mod tests {
         assert!(!command_current(&selected, 1, 1, &action));
         selected.commands.swap(1, 2);
         assert!(!command_current(&selected, 2, 1, &action));
+    }
+
+    #[::core::prelude::v1::test]
+    fn search_seed_filters_before_limit_and_never_calls_unretained_owners() {
+        let rows = entry("media", &["first", "second", "third"]).commands;
+        let expected = rows.clone();
+        let projected = project_search("media", "  media  ", 0, |query| {
+            assert_eq!(query, "media");
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0], expected[0]);
+        let filtered = project_search("media", "media kind:todo !id:todo:item:1", 1, |query| {
+            assert_eq!(query, "media");
+            Ok(["todo:item:1", "other:item", "todo:item:2"].into_iter().map(|id| Action {
+                label: id.into(), desc: if id.starts_with("todo:") { "Todo" } else { "Other" }.into(),
+                action: id.into(), args: None,
+            }).collect())
+        }).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].action, "todo:item:2");
+        assert!(project_search("clipboard", "cb list", 5, |_| panic!("live owner")).is_err());
+        assert!(project_search("media", "  ", 5, |_| panic!("empty seed")).unwrap().is_empty());
+        assert!(project_search("media", "media", 5, |_| Err("cold".into())).is_err());
+        assert!(project_search("media", "media", 5, |_| Ok(Vec::new())).unwrap().is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn search_action_claim_is_shared_across_cloned_receipts() {
+        let origin = Origin { slot: SlotIdentity::Position { widget: "plugin_home".into(), row: 0, col: 0, occurrence: 0 }, generation: 1, epoch: 2, revision: 3,
+            provider: "media".into(), index: 0, action: entry("media", &["one"]).commands.remove(0),
+            mode: PluginHomeMode::Search, seed: Some("media".into()), claimed: Arc::new(AtomicBool::new(false)) };
+        let second = origin.clone();
+        assert!(!origin.claimed.swap(true, Ordering::AcqRel));
+        assert!(second.claimed.swap(true, Ordering::AcqRel));
+    }
+
+    #[::core::prelude::v1::test]
+    fn installed_first_and_commands_share_selection_and_keys_preview_is_typed() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let help = [entry("media", &["media"]), entry("keys", &["keys"])];
+        let config = PluginHomeConfig { mode: PluginHomeMode::Search, ..Default::default() };
+        let selected = provider(&config, &help, None).unwrap();
+        let installed = installed_plugin(&config, &providers, &help, None).unwrap();
+        assert_eq!(selected.name, "keys");
+        assert_eq!(installed.name(), selected.name);
+        let rows = search_rows(&providers, installed, "keys", 5).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "query:keys ");
+        assert_eq!(query_outcome(&rows[0]).as_ref().and_then(query_set_outcome_text), Some("keys "));
+        let effects = search_rows(&providers, installed, "keys ctrl+a", 5).unwrap();
+        assert_eq!(effects[0].action, "keys:ctrl+a");
+        assert!(query_outcome(&effects[0]).is_none());
+        let enabled = HashSet::from(["media".to_owned()]);
+        let names = chooser_names(&providers, Some(&enabled));
+        assert_eq!(names, ["media"]);
+        assert!(installed_plugin(&config, &providers, &help, Some(&enabled)).is_err());
+        assert!(installed_plugin(&PluginHomeConfig { plugin: Some("keys".into()), ..config },
+            &providers, &help, Some(&enabled)).is_err());
     }
 }

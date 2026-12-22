@@ -91,6 +91,7 @@ pub enum PluginMembershipTarget {
     Ip,
     Timestamp,
     NotificationInbox,
+    Layout,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -128,6 +129,7 @@ impl PluginMembershipTarget {
             Self::Ip => <crate::plugins::ip::IpPlugin as BuiltinIdentity>::ID,
             Self::Timestamp => <crate::plugins::timestamp::TimestampPlugin as BuiltinIdentity>::ID,
             Self::NotificationInbox => <crate::plugins::notification_inbox::NotificationInboxPlugin as BuiltinIdentity>::ID,
+            Self::Layout => <crate::plugins::layout::LayoutPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -160,6 +162,7 @@ impl PluginMembershipTarget {
         else if id == Self::Ip.id() { Some(Self::Ip) }
         else if id == Self::Timestamp.id() { Some(Self::Timestamp) }
         else if id == Self::NotificationInbox.id() { Some(Self::NotificationInbox) }
+        else if id == Self::Layout.id() { Some(Self::Layout) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -522,6 +525,7 @@ mod tests {
             (PluginMembershipTarget::Ip, "ip"),
             (PluginMembershipTarget::Timestamp, "timestamp"),
             (PluginMembershipTarget::NotificationInbox, "notification_inbox"),
+            (PluginMembershipTarget::Layout, "layout"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

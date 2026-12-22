@@ -13,3 +13,7 @@ Native and GPUI remain pending.
 ## Commands checkpoint
 
 Typed Query Set payloads use checked Dashboard delivery. Nonquery commands remain disabled. Search and exact installed chooser routes remain pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#media-membership-and-plugin-home-commands)
+
+## Search and chooser checkpoint
+
+Plugin Home retains allowlisted pure Search projections and the exact filtered installed chooser. Typed Query Set delivery remains supported. Cold or stateful providers and other effects remain unsupported. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

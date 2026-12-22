@@ -14,6 +14,7 @@ use multi_launcher::{
     },
 };
 use utility_mount::{MountOwner, MountReceipt};
+use multi_launcher::settings::PluginMembershipTarget;
 
 const ID: &str = "layout";
 
@@ -27,6 +28,11 @@ fn enabled(
 ) -> bool {
     membership.is_none_or(|set| set.contains(ID))
         && multi_launcher::settings::provider_search_capability_enabled(caps, ID)
+}
+
+fn membership_enabled(membership: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::Layout)
+        && membership.is_none_or(|set| set.contains(PluginMembershipTarget::Layout.id()))
 }
 
 #[derive(Clone, Default)]
@@ -247,11 +253,18 @@ fn same_published(
 }
 
 impl RootWindow {
+    pub(super) fn layout_direct_current(&self, raw: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && self.search_catalog.providers.layout.current(raw, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn layout_membership_blocked(&self) -> bool {
+        self.layout_preview_pending.is_some() || self.external_launch.auxiliary_effect_pending()
+    }
+
     fn layout_revision(&self, raw: &str, cx: &App) -> Option<u64> {
         if self.restart_admission.is_fenced()
-            || self
-                .plugin_membership_pending
-                .is_some_and(|plugin| plugin.id() == ID)
+            || !membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
             || !enabled(
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
@@ -821,6 +834,37 @@ mod tests {
         owner.admit(raw, 1, None);
         let request = owner.take_query().unwrap();
         assert!(owner.publish(&request, fixture(&request.effective)));
+    }
+    #[::core::prelude::v1::test]
+    fn membership_retires_direct_mount_without_closing_shared_dashboard_flight() {
+        use super::{membership_enabled, PluginMembershipTarget};
+        let members = HashSet::from(["layout".to_owned(), "layouts".to_owned()]);
+        assert!(membership_enabled(Some(&members), None));
+        assert!(!membership_enabled(Some(&members), Some(PluginMembershipTarget::Layout)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::Layout)));
+        assert!(membership_enabled(Some(&members), Some(PluginMembershipTarget::System)));
+        let mut owner = Owner::default();
+        owner.admit("layout show Work", 1, None);
+        let old = owner.take_query().unwrap();
+        let rows = fixture(&old.effective);
+        assert!(owner.publish(&old, rows.clone()));
+        let action = rows[0].action.clone();
+        assert!(owner.current("layout show Work", &action, Some(&members), None));
+        let dashboard_flight = owner.lifetime.try_effect_flight().unwrap();
+        owner.retire();
+        assert!(!old.mount.is_current());
+        assert!(!owner.publish(&old, rows.clone()));
+        assert!(!owner.current("layout show Work", &action, Some(&members), None));
+        assert!(owner.lifetime.try_effect_flight().is_none());
+        drop(dashboard_flight);
+        assert!(owner.lifetime.try_effect_flight().is_some());
+        owner.admit("layout show Work", 1, None);
+        let fresh = owner.take_query().unwrap();
+        assert!(owner.publish(&fresh, rows));
+        assert!(!old.mount.is_current());
+        assert!(owner.current("layout show Work", &action, Some(&members), None));
+        let denied = HashMap::from([("layout".to_owned(), Vec::new())]);
+        assert!(!owner.current("layout show Work", &action, Some(&members), Some(&denied)));
     }
     #[test]
     fn layout_same_wire_windows_bind_full_published_row_generation_and_index() {

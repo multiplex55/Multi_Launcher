@@ -21,3 +21,5 @@ Rename, duplicate, update and revert use checked captured bytes and shared fligh
 Delete, Dry Run and Edit use shared checked source and draft authority. Delete requires confirmation. Dry Run reports without restoring windows. Focused verification passed without native effects. Import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)
 
 Import/export and autosave use typed settings, retained drafts and checked file authority. Destination identity, bytes, aliases and no-clobber publication are checked. Focused verification passed without a native picker. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)
+
+Direct Layout membership preserves this card's independent shared flight and drafts. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

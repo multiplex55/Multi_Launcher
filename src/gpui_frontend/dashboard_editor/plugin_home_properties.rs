@@ -6,7 +6,8 @@ use multi_launcher::dashboard::widgets::{PluginHomeConfig, PluginHomeMode};
 pub(super) struct Fields {
     token: SlotToken,
     mount: utility_mount::MountReceipt,
-    inputs: [Entity<InputState>; 2],
+    inputs: [Entity<InputState>; 1],
+    chooser: Option<(u64, Vec<String>)>,
     _events: Vec<Subscription>,
 }
 
@@ -24,9 +25,12 @@ impl RenderOnce for Properties {
 }
 
 impl Editor {
-    fn plugin_home_known(&self, name: &str, cx: &App) -> bool {
-        name.is_empty() || self.root.upgrade().is_some_and(|root|
-            root.read(cx).search_catalog.command_help_providers.iter().any(|provider| provider.name == name))
+    fn plugin_home_choices(&self, cx: &App) -> Option<Vec<String>> {
+        self.root.upgrade().map(|root| {
+            let root = root.read(cx);
+            let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+            super::super::dashboard::plugin_home::chooser_names(&root.search_catalog.providers, enabled.as_deref())
+        })
     }
 
     fn plugin_home_config(&self, token: SlotToken) -> Option<Result<PluginHomeConfig, serde_json::Error>> {
@@ -70,17 +74,10 @@ impl Editor {
         if fields.inputs.iter().any(|input| input.read(cx).has_active_composition()) { return false; }
         let values = fields.inputs.each_ref().map(|input| input.read(cx).value().to_string());
         let Some(Ok(config)) = self.plugin_home_config(token) else { return false; };
-        let plugin = (!values[0].is_empty()).then(|| values[0].clone());
-        let seed = (!values[1].trim().is_empty()).then(|| values[1].clone());
-        if plugin == config.plugin && seed == config.query_seed { return true; }
-        if plugin != config.plugin && !self.plugin_home_known(&values[0], cx) {
-            self.status = Some("Choose an installed plugin name or leave it empty.".into());
-            cx.notify();
-            return false;
-        }
+        let seed = (!values[0].trim().is_empty()).then(|| values[0].clone());
+        if seed == config.query_seed { return true; }
         if self.busy || self.unverified || self.rehosting || !self.current(window, cx) || window.has_active_dialog(cx) { return false; }
-        if plugin != config.plugin && !self.set_plugin_home_property(token, Property::Plugin(plugin), cx) { return false; }
-        seed == config.query_seed || self.set_plugin_home_property(token, Property::QuerySeed(seed), cx)
+        self.set_plugin_home_property(token, Property::QuerySeed(seed), cx)
     }
 
     fn plugin_home_properties(&mut self, disabled: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -111,7 +108,7 @@ impl Editor {
             })));
         let Ok(config) = config else { return Some(panel.child(Label::new("Invalid Plugin Home settings.")).into_any_element()); };
         if self.plugin_home_fields.as_ref().is_none_or(|f| f.token != token || !f.mount.matches(&mount)) {
-            let inputs = [config.plugin.clone().unwrap_or_default(), config.query_seed.clone().unwrap_or_default()]
+            let inputs = [config.query_seed.clone().unwrap_or_default()]
                 .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
             let mut events = Vec::new();
             for (index, input) in inputs.iter().enumerate() {
@@ -123,18 +120,67 @@ impl Editor {
                         || window.has_active_dialog(cx) || !view.plugin_home_fields.as_ref().is_some_and(|fields|
                             fields.token == token && fields.inputs[index] == *input) { return; }
                     let value = input.read(cx).value().to_string();
-                    if index == 0 && !view.plugin_home_known(&value, cx) { return; }
-                    let property = if index == 0 { Property::Plugin((!value.is_empty()).then_some(value)) }
-                        else { Property::QuerySeed((!value.trim().is_empty()).then_some(value)) };
-                    view.set_plugin_home_property(token, property, cx);
+                    let property = Property::QuerySeed((!value.trim().is_empty()).then_some(value));
+                    if view.set_plugin_home_property(token, property, cx)
+                        && let Some(fields) = view.plugin_home_fields.as_mut() { fields.chooser = None; }
                 }));
             }
-            self.plugin_home_fields = Some(Fields { token, mount: mount.clone(), inputs, _events: events });
+            self.plugin_home_fields = Some(Fields { token, mount: mount.clone(), inputs, chooser: None, _events: events });
         }
         let fields = self.plugin_home_fields.as_ref()?;
-        panel = panel.child(Label::new("Plugin name (empty selects the first)"))
-            .child(Input::new(&fields.inputs[0]).disabled(disabled))
-            .child(Label::new("Query seed")).child(Input::new(&fields.inputs[1]).disabled(disabled));
+        let choices = self.plugin_home_choices(cx);
+        let selected = match config.plugin.as_deref() {
+            Some(name) if choices.as_ref().is_some_and(|names| !names.iter().any(|n| n == name)) =>
+                format!("{name} (unavailable)"),
+            Some(name) => name.to_owned(),
+            None => "First installed".to_owned(),
+        };
+        let trigger_mount = mount.clone();
+        panel = panel.child(Label::new("Plugin"))
+            .child(Button::new("plugin-home-choose").small().label(selected)
+                .disabled(disabled || choices.is_none())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.selected != Some(token) || view.revision != revision || !view.mount_is_current(&trigger_mount)
+                        || !view.current(window, cx) || window.has_active_dialog(cx)
+                        || !view.settle_plugin_home_fields(window, cx) { return; }
+                    let Some(names) = view.plugin_home_choices(cx) else { return; };
+                    let revision = view.revision;
+                    if let Some(fields) = view.plugin_home_fields.as_mut() {
+                        fields.chooser = if fields.chooser.is_some() { None } else { Some((revision, names)) };
+                        cx.notify();
+                    }
+                })));
+        if let Some((opening_revision, names)) = fields.chooser.as_ref().filter(|(r, names)|
+            *r == self.revision && choices.as_ref() == Some(names)) {
+            for (index, name) in std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate() {
+                let label = name.clone().unwrap_or_else(|| "First installed".into());
+                let receipt = mount.clone();
+                let opening_revision = *opening_revision;
+                panel = panel.child(Button::new(SharedString::from(format!("plugin-home-choice-{index}"))).small()
+                    .label(label).disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.selected != Some(token) || view.revision != opening_revision || !view.mount_is_current(&receipt)
+                            || !view.current(window, cx) || window.has_active_dialog(cx)
+                            || !view.settle_plugin_home_fields(window, cx) { return; }
+                        let Some(names) = view.plugin_home_choices(cx) else { return; };
+                        let valid = view.plugin_home_fields.as_ref().and_then(|f| f.chooser.as_ref())
+                            .is_some_and(|(r, saved)| *r == opening_revision && *saved == names
+                                && if index == 0 { name.is_none() } else { saved.get(index - 1) == name.as_ref() });
+                        if !valid { return; }
+                        if view.set_plugin_home_property(token, Property::Plugin(name.clone()), cx)
+                            && let Some(fields) = view.plugin_home_fields.as_mut() { fields.chooser = None; }
+                    })));
+            }
+            let receipt = mount.clone();
+            let opening_revision = *opening_revision;
+            panel = panel.child(Button::new("plugin-home-choice-cancel").small().label("Cancel")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.selected == Some(token) && view.revision == opening_revision && view.mount_is_current(&receipt)
+                        && view.current(window, cx) && !window.has_active_dialog(cx) && view.settle_plugin_home_fields(window, cx)
+                        && let Some(fields) = view.plugin_home_fields.as_mut() { fields.chooser = None; cx.notify(); }
+                })));
+        }
+        panel = panel.child(Label::new("Query seed")).child(Input::new(&fields.inputs[0]).disabled(disabled));
         for (index, mode) in [PluginHomeMode::Commands, PluginHomeMode::Search].into_iter().enumerate() {
             let receipt = mount.clone();
             panel = panel.child(Button::new(SharedString::from(format!("plugin-home-mode-{index}"))).small()

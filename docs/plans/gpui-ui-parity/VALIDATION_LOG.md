@@ -6595,3 +6595,13 @@ Timestamp transitions retire the exact direct provider copy and require fresh st
 Run `4bea7c09-065b-4abe-bbbc-50df1808b547` built in 23m44s and passed 699/699, with 11560 skipped. Tests took 43.101s, exit 0. Log `gpui-inbox-membership-layouts-file-verification.log`.
 
 Inbox retains exact accepted read and clear receipts after close until the shared session reports completion. Direct membership transitions retire open receipts while timer recording remains independent. Layouts retains complete typed import choices, autosave and drafts. Export checks destination identity and bytes, aliases and no-clobber publication. Picker ownership requires native evidence. No real picker, Inbox write or native effect was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Layout membership and Plugin Home Search
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(layout_preview) | test(dashboard::layouts) | test(external_launch) | test(plugin_home) | test(checked_editor) | test(dashboard)'`
+
+Initial run `8ff0c5ad-52fd-474a-be2c-c0bb74df5a1d` built in 13m10s and passed 694/695, with 11569 skipped. Tests took 44.139s, exit 100. The search_seed_filters_before_limit fixture gave an unrelated row the Todo description, which the stock kind filter matches. Independent review confirmed changing the fixture description to Other preserves the filter-before-limit assertion. Production code was unchanged. Log `gpui-layout-membership-plugin-home-search-verification.log`.
+
+Final run `f6297f26-5fc3-428d-9a85-be6a55846716` built in 1m08s and passed 695/695, with 11569 skipped. Tests took 43.708s, exit 0. Log `gpui-layout-membership-plugin-home-search-reverification.log`.
+
+Layout membership retires direct mounts and rows while preserving the independent Dashboard Layouts owner and shared flight. Plugin Home retains allowlisted pure Search projections and the exact filtered installed chooser. Query Set delivery remains typed. Cold or stateful providers and other effects remain unsupported. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

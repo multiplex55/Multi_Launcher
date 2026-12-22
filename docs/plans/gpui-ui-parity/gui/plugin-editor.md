@@ -89,3 +89,7 @@ The checked writer controls the exact installed Timestamp provider and retires p
 ## Notification Inbox Enabled membership
 
 The checked writer controls the exact installed Inbox provider. A live view or draining accepted write blocks changes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)
+
+## Layout Enabled membership
+
+The checked writer controls direct Layout Search and retires prior mounts across transitions. Dashboard Layouts remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

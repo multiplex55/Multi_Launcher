@@ -51,7 +51,7 @@ pub(super) use clipboard_snippets::DashboardOrigin as DashboardSnippetOrigin;
 mod clipboard_history;
 mod system_snapshot;
 pub(super) mod recycle_bin;
-mod plugin_home;
+pub(super) mod plugin_home;
 mod now_playing;
 pub(super) use now_playing::Origin as DashboardMediaOrigin;
 mod gesture_health;

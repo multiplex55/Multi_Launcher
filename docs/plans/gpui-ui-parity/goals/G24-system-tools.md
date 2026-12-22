@@ -128,3 +128,7 @@ System Controls shares the all-target Brightness helper and exact inventory and 
 ## Task Manager Enabled membership
 
 Direct Task Manager Search uses checked membership and retires stale launch authority across transitions. The exact foreground handoff remains guarded. Focused verification passed. Native launch and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#task-manager-membership-and-layouts-restore)
+
+## Layout Enabled membership
+
+Direct Layout Search uses checked membership and fresh mount authority after transitions. Dashboard Layouts remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)

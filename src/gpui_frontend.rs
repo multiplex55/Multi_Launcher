@@ -13349,6 +13349,8 @@ impl RootWindow {
                     self.inbox_direct_current(&query, action)
                 } else if provider == "timestamp" {
                     self.timestamp_direct_current(&query, action)
+                } else if provider == "layout" {
+                    self.layout_direct_current(&query, action)
                 } else if provider == "shell" {
                     self.shell_direct_current(&query, action)
                 } else if provider == "mouse_gestures" {
@@ -15225,7 +15227,9 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "layout") {
-            self.activate_layout_preview(generation, index, source, origin, query, result.action, window, cx);
+            if self.layout_direct_current(&query, &result.action) {
+                self.activate_layout_preview(generation, index, source, origin, query, result.action, window, cx);
+            }
             return;
         }
         // Aggregate percentages remain informational. Only the current typed
