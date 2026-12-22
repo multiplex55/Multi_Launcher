@@ -7,6 +7,8 @@ use multi_launcher::plugins::layout::{dashboard_restore_receipt, dashboard_dry_r
 use multi_launcher::plugins::layouts_storage::{self, CheckedLayoutEdit, Layout, LayoutMatch, LayoutStore};
 use multi_launcher::windows_layout::{collect_layout_windows, LayoutWindowOptions};
 use std::{path::PathBuf, time::{Duration, Instant}};
+#[path = "layout_files.rs"]
+mod files;
 
 struct Row {
     name: String, created: Option<String>, notes: Option<String>,
@@ -100,9 +102,11 @@ pub(super) struct State {
     selected: HashMap<SlotIdentity, String>, pending: Option<Arc<AtomicBool>>, error: Option<String>,
     observed_version: Option<u64>,
     drafts: HashMap<SlotIdentity, Draft>, write: Option<WriteFlight>,
+    files: files::State,
 }
 impl State {
     pub(super) fn retire(&mut self) {
+        self.files.retire();
         if let Some(write) = &self.write { write.lease.store(false, Ordering::Release); }
         for draft in self.drafts.values_mut() { draft.fields = None; }
         if let Some(pending) = &self.pending { pending.store(false, Ordering::Release); }
@@ -111,6 +115,7 @@ impl State {
     }
     pub(super) fn heartbeat(&self, slots: &[Slot], generation: u64, visible: bool, now: Instant) -> Option<Duration> {
         if !visible { return None; }
+        if self.files.pending() { return Some(Duration::from_secs(1)); }
         if self.pending.is_some() { return Some(Duration::from_millis(100)); }
         let scheduled = slots.iter().filter_map(|slot| match &slot.widget {
             Widget::Layouts { config, valid: true } => Some(self.clocks.get(&slot.identity)
@@ -211,6 +216,7 @@ impl Origin {
     }
     pub(in crate::gpui_frontend) fn current_ui(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
         Arc::ptr_eq(&self.source, &root.dashboard_source) && self.current()
+            && !root.dashboard_ui.layouts.files.pending()
             && root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
             && !window.has_active_dialog(cx) && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
             && root.dashboard_ui.layouts.displayed.get(&self.slot).is_some_and(|p|
@@ -236,6 +242,26 @@ impl Origin {
     }
 }
 impl RootWindow {
+    fn dashboard_layout_picker_owned(&self, allow_owner: bool) -> bool {
+        let state = &self.dashboard_ui.layouts;
+        state.files.picker_owned(&self.dashboard_source, state.generation, self.dashboard_epoch,
+            self.native_window, &self.root_visibility, allow_owner)
+    }
+
+    pub(super) fn preserve_dashboard_layout_picker_on_deactivation(&mut self) -> bool {
+        if !self.dashboard_layout_picker_owned(false) { return false; }
+        let state = &mut self.dashboard_ui.layouts;
+        state.files.advance_picker_epoch(self.dashboard_epoch.wrapping_add(1));
+        for draft in state.drafts.values_mut() { draft.fields = None; }
+        if let Some(pending) = &state.pending { pending.store(false, Ordering::Release); }
+        for (slot, publication) in &state.displayed {
+            if !state.files.holds(slot) { publication.lease.store(false, Ordering::Release); }
+        }
+        let files = &state.files;
+        state.displayed.retain(|slot, _| files.holds(slot));
+        state.clocks.retain(|slot, _| files.holds(slot));
+        true
+    }
     fn request_dashboard_layout(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
         if !origin.current_ui(self, window, cx) { return; }
         if origin.operation != Operation::Remove || !self.require_confirm_destructive {
@@ -273,11 +299,13 @@ impl RootWindow {
         });
     }
     pub(in crate::gpui_frontend) fn dashboard_layouts_blocks_close(&self, cx: &App) -> bool {
-        self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.drafts.values().any(|d| d.dirty() || d.composing(cx))
+        self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.files.pending()
+            || self.dashboard_ui.layouts.drafts.values().any(|d| d.dirty() || d.composing(cx))
     }
 
     pub(in crate::gpui_frontend) fn revoke_dashboard_layout_edits(&mut self) {
         if let Some(write) = &self.dashboard_ui.layouts.write { write.lease.store(false, Ordering::Release); }
+        self.dashboard_ui.layouts.files.revoke_effect();
     }
 
     /// Retired drafts remain recoverable when their card is no longer presented.
@@ -338,7 +366,10 @@ impl RootWindow {
                 if !Arc::ptr_eq(&draft.id, &id) || !draft.fields.as_ref().is_some_and(|f|
                     if is_rename { f.rename == *source } else { f.notes == *source }) { return; }
                 let target = if is_rename { &mut draft.rename_text } else { &mut draft.value.notes };
-                if *target != value { *target = value; draft.revision = draft.revision.wrapping_add(1); cx.notify(); }
+                if *target != value {
+                    *target = value; draft.revision = draft.revision.wrapping_add(1);
+                    root.dashboard_ui.layouts.files.draft_changed(&slot); cx.notify();
+                }
             }));
         }
         if let Some(draft) = self.dashboard_ui.layouts.drafts.get_mut(slot) && Arc::ptr_eq(&draft.id, &id) {
@@ -348,9 +379,15 @@ impl RootWindow {
 
     fn start_dashboard_layout_edit(&mut self, slot: &SlotIdentity, generation: u64, epoch: u64, revision: u64,
         draft_id: &Arc<()>, draft_revision: u64, kind: EditKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_dashboard_layout_edit_in_flight(slot, generation, epoch, revision, draft_id, draft_revision, kind, None, window, cx);
+    }
+
+    fn start_dashboard_layout_edit_in_flight(&mut self, slot: &SlotIdentity, generation: u64, epoch: u64, revision: u64,
+        draft_id: &Arc<()>, draft_revision: u64, kind: EditKind, inherited: Option<crate::gpui_frontend::layout_preview::EffectFlight>,
+        window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
             || !self.dashboard_action_current(generation, slot, epoch, revision, window, cx)
-            || self.dashboard_ui.layouts.write.is_some() { return; }
+            || self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.files.pending() { return; }
         let state = &self.dashboard_ui.layouts;
         let Some(draft) = state.drafts.get(slot) else { return; };
         let Some(publication) = state.displayed.get(slot) else { return; };
@@ -372,7 +409,7 @@ impl RootWindow {
         let Some(native) = self.native_window else { return; };
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
-        let Some(flight) = self.search_catalog.providers.layout.lifetime.try_effect_flight() else { return; };
+        let Some(flight) = inherited.or_else(|| self.search_catalog.providers.layout.lifetime.try_effect_flight()) else { return; };
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone(); let inactive = lease.clone();
         let guard = Subscription::join(cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release)),
@@ -437,6 +474,7 @@ impl RootWindow {
         }).detach();
     }
     pub(super) fn drive_dashboard_layouts(&mut self, snapshot: &Snapshot, visible: bool, cx: &mut Context<Self>) {
+        if !visible && self.dashboard_layout_picker_owned(true) { return; }
         let state = &mut self.dashboard_ui.layouts;
         if !visible { state.retire(); return; }
         if state.generation != Some(snapshot.generation) {
@@ -461,6 +499,7 @@ impl RootWindow {
         let mut health = false;
         for slot in &snapshot.slots {
             let Widget::Layouts { config, valid: true } = &slot.widget else { continue; };
+            if state.files.holds(&slot.identity) { continue; }
             let interval = Duration::try_from_secs_f32(config.refresh_interval_secs.max(1.0)).unwrap_or(Duration::from_secs(30));
             let clock = state.clocks.entry(slot.identity.clone()).or_insert(Clock {
                 last: now.checked_sub(interval).unwrap_or(now), requested: false,
@@ -619,6 +658,7 @@ impl RootWindow {
             .disabled(!current_version || !p.lease.load(Ordering::Acquire) || edit_origin.claimed.load(Ordering::Acquire))
             .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(edit_origin.clone(), window, cx))));
         if let Some(error) = &p.projection.load_error { return tile.child(Label::new(error.clone())).into_any_element(); }
+        tile = tile.child(self.render_dashboard_layout_files(&id, generation, epoch, revision, cx));
         if !current_version || !p.lease.load(Ordering::Acquire) {
             tile = tile.child(Label::new("Layouts changed. Refresh required."));
         }

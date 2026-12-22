@@ -1192,16 +1192,17 @@ impl RootWindow {
     }
 
     pub(super) fn invalidate_dashboard_actions(&mut self) {
-        self.invalidate_dashboard_actions_inner(false, false);
+        self.invalidate_dashboard_actions_inner(false, false, false);
     }
 
     pub(super) fn invalidate_dashboard_actions_on_deactivation(&mut self) {
         let preserve_process_handoff = self.external_launch.dashboard_process_handoff_current();
         let preserve_window_handoff = self.external_launch.dashboard_window_handoff_current();
-        self.invalidate_dashboard_actions_inner(preserve_process_handoff, preserve_window_handoff);
+        let preserve_layout_picker = self.preserve_dashboard_layout_picker_on_deactivation();
+        self.invalidate_dashboard_actions_inner(preserve_process_handoff, preserve_window_handoff, preserve_layout_picker);
     }
 
-    fn invalidate_dashboard_actions_inner(&mut self, preserve_process_handoff: bool, preserve_window_handoff: bool) {
+    fn invalidate_dashboard_actions_inner(&mut self, preserve_process_handoff: bool, preserve_window_handoff: bool, preserve_layout_picker: bool) {
         self.recycle_clean.retire_dashboard();
         self.dashboard_ui.now_playing.revoke();
         if preserve_window_handoff { self.dashboard_ui.windows.revoke_paint(); }
@@ -1224,7 +1225,7 @@ impl RootWindow {
         self.dashboard_ui.pinned_results.cancel_pending();
         self.dashboard_ui.system_status.clear();
         self.dashboard_ui.system_actions.clear();
-        self.dashboard_ui.layouts.retire();
+        if !preserve_layout_picker { self.dashboard_ui.layouts.retire(); }
         self.dashboard_ui.recycle_bin.clear();
         self.dashboard_ui.gesture_health.clear();
         self.retire_dashboard_brightness();

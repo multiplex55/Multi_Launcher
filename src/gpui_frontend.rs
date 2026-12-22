@@ -3313,6 +3313,7 @@ struct RootWindow {
     pinboard_host: pinboard_host::Host,
     pinboard_list_view: Option<Entity<pinboard_list::PinboardListView>>,
     notification_inbox_view: Option<Entity<notification_inbox::InboxView>>,
+    notification_inbox_retirements: notification_inbox::Retirements,
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
@@ -13344,6 +13345,8 @@ impl RootWindow {
                     self.task_manager_direct_current(&query, action)
                 } else if provider == "ip" {
                     self.ip_direct_current(&query, action)
+                } else if provider == "notification_inbox" {
+                    self.inbox_direct_current(&query, action)
                 } else if provider == "timestamp" {
                     self.timestamp_direct_current(&query, action)
                 } else if provider == "shell" {
@@ -15447,8 +15450,8 @@ impl RootWindow {
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notification_inbox") {
             if notification_inbox::current_activation(
-                origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
-            ) && let Err(error) = self.open_notification_inbox(window, cx) {
+                origin, source, &query, &result, plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref(),
+            ) && let Err(error) = self.open_notification_inbox(self.notification_inbox_retirements.open_receipt(), window, cx) {
                 self.launcher_search_error = Some(error);
                 cx.notify();
             }
@@ -24432,6 +24435,7 @@ pub(crate) fn run_foundation_window(
                 pinboard_host: Default::default(),
                 pinboard_list_view: None,
                 notification_inbox_view: None,
+                notification_inbox_retirements: Default::default(),
                 json_view: None,
                 xml_view: None,
                 regex_view: None,

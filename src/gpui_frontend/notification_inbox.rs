@@ -12,6 +12,7 @@ use multi_launcher::plugins::{
     },
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+use multi_launcher::settings::PluginMembershipTarget;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::NotificationInbox;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -30,6 +31,66 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 const STALE: &str = "The notification changed or is no longer available.";
 const MEMORY_ONLY: &str = "Inbox history is unavailable; this session is memory only.";
 const PAGE_SIZE: usize = 50;
+
+trait DrainSource<R, C> {
+    fn completed(&self, read: Option<&R>, clear: Option<&C>) -> Option<(bool, bool)>;
+}
+
+impl DrainSource<InboxReadRequest, InboxClearRequest> for Arc<TimerSession> {
+    fn completed(&self, read: Option<&InboxReadRequest>, clear: Option<&InboxClearRequest>) -> Option<(bool, bool)> {
+        let snapshot = self.try_inbox_snapshot()?;
+        Some((read.is_some_and(|r| snapshot.read_outcome(r).is_some()),
+            clear.is_some_and(|r| snapshot.clear_outcome(r).is_some())))
+    }
+}
+
+struct RetiredWrites<S = Arc<TimerSession>, R = InboxReadRequest, C = InboxClearRequest> {
+    session: S,
+    read: Option<R>,
+    clear: Option<C>,
+}
+
+impl<S: DrainSource<R, C>, R, C> RetiredWrites<S, R, C> {
+    fn pending(&mut self) -> bool {
+        let Some((read_done, clear_done)) = self.session.completed(self.read.as_ref(), self.clear.as_ref()) else { return true; };
+        if read_done { self.read = None; }
+        if clear_done { self.clear = None; }
+        self.read.is_some() || self.clear.is_some()
+    }
+}
+
+fn drain_retired<T>(writes: &mut Vec<T>, pending: impl FnMut(&mut T) -> bool) -> bool {
+    writes.retain_mut(pending);
+    !writes.is_empty()
+}
+
+#[derive(Default)]
+pub(super) struct Retirements {
+    writes: Vec<RetiredWrites>,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OpenReceipt(u64);
+
+impl Retirements {
+    pub(super) fn busy(&mut self) -> bool {
+        drain_retired(&mut self.writes, RetiredWrites::pending)
+    }
+
+    fn track(&mut self, writes: Option<RetiredWrites>) {
+        if let Some(writes) = writes { self.writes.push(writes); }
+    }
+
+    pub(super) fn retire_direct(&mut self) { self.epoch = self.epoch.wrapping_add(1); }
+    pub(super) fn open_receipt(&self) -> OpenReceipt { OpenReceipt(self.epoch) }
+    fn current(&self, receipt: OpenReceipt) -> bool { self.epoch == receipt.0 }
+}
+
+fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+    pending != Some(PluginMembershipTarget::NotificationInbox)
+        && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::NotificationInbox.id()))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClearConfirmation<T = InboxClearTarget> {
@@ -146,6 +207,13 @@ pub(super) struct InboxView {
 }
 
 impl InboxView {
+    fn take_writes(&mut self) -> Option<RetiredWrites> {
+        if self.pending.is_none() && self.clear_pending.is_none() { return None; }
+        Some(RetiredWrites {
+            session: self.session.clone(), read: self.pending.take(), clear: self.clear_pending.take(),
+        })
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         session: Arc<TimerSession>,
@@ -393,12 +461,25 @@ impl InboxView {
 }
 
 impl RootWindow {
+    pub(super) fn inbox_direct_current(&self, query: &str, action: &Action) -> bool {
+        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn inbox_membership_blocked(&mut self) -> bool {
+        self.notification_inbox_view.is_some() || self.notification_inbox_retirements.busy()
+    }
+
     pub(super) fn open_notification_inbox(
         &mut self,
+        receipt: OpenReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.restart_admission.is_fenced()
+        if !self.notification_inbox_retirements.current(receipt)
+            || !membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notification_inbox")
+            || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || self
@@ -418,7 +499,8 @@ impl RootWindow {
             view.mount
         } else {
             if let Some(old) = self.notification_inbox_view.take() {
-                old.update(cx, |view, _| view.retire());
+                let writes = old.update(cx, |view, _| { let writes = view.take_writes(); view.retire(); writes });
+                self.notification_inbox_retirements.track(writes);
             }
             let root = cx.weak_entity();
             let view = cx.new(|cx| InboxView::new(root, session, window, cx));
@@ -942,10 +1024,13 @@ fn close_attached(
     {
         return;
     }
-    view.update(cx, |view, cx| {
+    let writes = view.update(cx, |view, cx| {
+        let writes = view.take_writes();
         view.retire();
         cx.notify();
+        writes
     });
+    root.notification_inbox_retirements.track(writes);
     root.notification_inbox_view = None;
     root.floating_workspace.unmount(KEY);
     root.focus_focused_floating_window(window, cx);
@@ -981,6 +1066,57 @@ pub(super) fn handle_escape(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn retired_read_and_clear_block_until_exact_receipts_complete() {
+        use super::{drain_retired, DrainSource, RetiredWrites};
+        use std::sync::{Arc, Mutex};
+        type Key = (u64, u64);
+        type Published = (Option<Key>, Option<Key>);
+        #[derive(Clone, Default)]
+        struct Fake(Arc<Mutex<Option<Published>>>);
+        impl DrainSource<Key, Key> for Fake {
+            fn completed(&self, read: Option<&Key>, clear: Option<&Key>) -> Option<(bool, bool)> {
+                let published = self.0.lock().unwrap();
+                let (r, c) = published.as_ref()?;
+                Some((read.is_some_and(|key| Some(key) == r.as_ref()),
+                    clear.is_some_and(|key| Some(key) == c.as_ref())))
+            }
+        }
+        let source = Fake::default();
+        let mut retired = vec![RetiredWrites {
+            session: source.clone(), read: Some((1, 7)), clear: Some((1, 8)),
+        }];
+        assert!(drain_retired(&mut retired, RetiredWrites::pending));
+        *source.0.lock().unwrap() = Some((Some((2, 7)), Some((1, 6))));
+        assert!(drain_retired(&mut retired, RetiredWrites::pending));
+        assert!(retired[0].read.is_some() && retired[0].clear.is_some());
+        *source.0.lock().unwrap() = Some((Some((1, 7)), Some((2, 8))));
+        assert!(drain_retired(&mut retired, RetiredWrites::pending));
+        assert!(retired[0].read.is_none() && retired[0].clear.is_some());
+        *source.0.lock().unwrap() = Some((Some((1, 7)), Some((1, 8))));
+        assert!(!drain_retired(&mut retired, RetiredWrites::pending));
+        assert!(retired.is_empty());
+    }
+    #[::core::prelude::v1::test]
+    fn membership_transition_retires_open_receipts_without_touching_session() {
+        use super::{membership_enabled, PluginMembershipTarget, Retirements};
+        let members = std::collections::HashSet::from(["notification_inbox".to_owned(), "timer".to_owned()]);
+        assert!(membership_enabled(Some(&members), None));
+        assert!(!membership_enabled(Some(&members), Some(PluginMembershipTarget::NotificationInbox)));
+        assert!(!membership_enabled(None, Some(PluginMembershipTarget::NotificationInbox)));
+        assert!(membership_enabled(Some(&members), Some(PluginMembershipTarget::System)));
+        let mut retired = Retirements::default();
+        assert!(!retired.busy());
+        let old = retired.open_receipt();
+        assert!(retired.current(old));
+        retired.retire_direct();
+        assert!(!retired.current(old));
+        let fresh = retired.open_receipt();
+        assert!(retired.current(fresh));
+        retired.retire_direct();
+        assert!(!retired.current(old) && !retired.current(fresh));
+        assert!(!retired.busy());
+    }
     use super::{NotificationInboxPlugin, ReadFilter, current_provider, date, page_limits};
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
@@ -1011,6 +1147,11 @@ mod tests {
             Some(&HashSet::new()),
             None
         ));
+        let disabled = std::collections::HashMap::from([("notification_inbox".to_owned(), Vec::new())]);
+        assert!(!current_provider("notifications", &action, None, Some(&disabled)));
+        let mut forged = action.clone();
+        forged.args = Some(String::new());
+        assert!(!current_provider("inbox", &forged, None, None));
         action.label.push('!');
         assert!(!current_provider("inbox", &action, None, None));
     }

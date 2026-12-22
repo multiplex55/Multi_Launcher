@@ -7,6 +7,213 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+const MAX_LAYOUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn read_layout_file_bounded(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(file.metadata()?.is_file(), "Expected a layout file.");
+    let mut bytes = Vec::new();
+    file.take(MAX_LAYOUT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_LAYOUT_FILE_BYTES, "Layout file is too large.");
+    Ok(Some(bytes))
+}
+
+pub fn parse_import_layout(bytes: &[u8]) -> anyhow::Result<Layout> {
+    if let Ok(layout) = serde_json::from_slice::<Layout>(bytes) { return Ok(layout); }
+    let store: LayoutStore = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(store.layouts.len() == 1, "JSON must contain a single layout.");
+    Ok(store.layouts.into_iter().next().unwrap())
+}
+
+/// Publish bytes only against the exact reviewed destination. Missing files are
+/// created without replacing a file that appeared after review.
+pub fn save_layout_file_checked(path: &Path, expected: Option<&[u8]>, bytes: &[u8], current: impl Fn() -> bool) -> anyhow::Result<()> {
+    save_layout_file_checked_claimed(path, expected, bytes, current, || true)
+}
+
+pub fn save_layout_file_checked_claimed(path: &Path, expected: Option<&[u8]>, bytes: &[u8], current: impl Fn() -> bool,
+    claim: impl Fn() -> bool) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let valid = || current() && read_layout_file_bounded(path).is_ok_and(|live| live.as_deref() == expected);
+    let entered = std::cell::Cell::new(false);
+    let commit = || valid() && (entered.get() || (claim() && { entered.set(true); true })) && valid();
+    anyhow::ensure!(valid(), "Layout file changed or request was superseded.");
+    if expected.is_some() {
+        crate::common::atomic_file::save_atomic_if(path, bytes, commit)?;
+    } else {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(bytes)?; staged.as_file().sync_all()?;
+        anyhow::ensure!(commit(), "Layout file changed or request was superseded.");
+        staged.persist_noclobber(path).map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportIdentity {
+    #[cfg(windows)]
+    Windows(crate::file_operations::NativeFileIdentity),
+    #[cfg(unix)]
+    Unix(u64, u64),
+}
+
+fn export_identity(file: &std::fs::File) -> anyhow::Result<ExportIdentity> {
+    #[cfg(windows)]
+    { Ok(ExportIdentity::Windows(crate::file_operations::native_file_identity(file)?)) }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(ExportIdentity::Unix(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    { let _ = file; anyhow::bail!("File identity is unavailable.") }
+}
+
+fn export_path_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() }
+    #[cfg(not(windows))]
+    { a == b }
+}
+
+fn open_export_directory(path: &Path) -> anyhow::Result<std::fs::File> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.is_dir(), "Export parent is not a directory.");
+    Ok(file)
+}
+
+/// Retain open handles so the reviewed identities cannot be recycled during review.
+#[derive(Clone)]
+pub struct LayoutExportDestination {
+    selected: PathBuf,
+    resolved: PathBuf,
+    parent_identity: ExportIdentity,
+    _parent: std::sync::Arc<std::fs::File>,
+    existing: Option<(ExportIdentity, std::sync::Arc<std::fs::File>, Vec<u8>)>,
+}
+
+impl LayoutExportDestination {
+    pub fn path(&self) -> &Path { &self.selected }
+    pub fn exists(&self) -> bool { self.existing.is_some() }
+
+    fn current(&self) -> anyhow::Result<()> {
+        use std::io::Read as _;
+        let parent = self.selected.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let canonical = std::fs::canonicalize(parent)?;
+        let resolved = canonical.join(self.selected.file_name().ok_or_else(|| anyhow::anyhow!("Missing export filename."))?);
+        anyhow::ensure!(export_path_equal(&resolved, &self.resolved)
+            && export_identity(&open_export_directory(&canonical)?)? == self.parent_identity,
+            "Export parent changed.");
+        match (&self.existing, std::fs::symlink_metadata(&self.selected)) {
+            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            (Some((identity, _, bytes)), Ok(meta)) if meta.is_file() && !meta.file_type().is_symlink() => {
+                anyhow::ensure!(export_path_equal(&std::fs::canonicalize(&self.selected)?, &self.resolved), "Export destination was redirected.");
+                let file = std::fs::File::open(&self.selected)?;
+                anyhow::ensure!(export_identity(&file)? == *identity, "Export destination was replaced.");
+                let mut actual = Vec::new();
+                (&file).take(MAX_LAYOUT_FILE_BYTES + 1).read_to_end(&mut actual)?;
+                anyhow::ensure!(actual == *bytes, "Export destination changed.");
+                anyhow::ensure!(export_identity(&std::fs::File::open(&self.selected)?)? == *identity, "Export destination was replaced.");
+                Ok(())
+            }
+            _ => anyhow::bail!("Export destination changed or is inaccessible."),
+        }
+    }
+
+    fn ensure_not_live(&self, live: &Path) -> anyhow::Result<()> {
+        // Resolve the parent even for missing files. Any uncertain identity or
+        // inaccessible existing path fails closed.
+        let parent = live.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let live_name = std::fs::canonicalize(parent)?.join(live.file_name().ok_or_else(|| anyhow::anyhow!("Missing live filename."))?);
+        anyhow::ensure!(!export_path_equal(&self.resolved, &live_name), "Cannot export over the live layouts file.");
+        match std::fs::File::open(live) {
+            Ok(file) => {
+                anyhow::ensure!(file.metadata()?.is_file(), "Live layouts path is not a file.");
+                let live_id = export_identity(&file)?;
+                if let Some((id, _, _)) = &self.existing {
+                    anyhow::ensure!(*id != live_id, "Cannot export over the live layouts file.");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::ensure!(matches!(std::fs::symlink_metadata(live), Err(e) if e.kind() == std::io::ErrorKind::NotFound), "Cannot resolve live layouts file.");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
+pub fn review_layout_export_destination(path: &Path, live: &Path) -> anyhow::Result<LayoutExportDestination> {
+    use std::io::Read as _;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = std::fs::canonicalize(parent)?;
+    let parent_file = open_export_directory(&parent)?;
+    let parent_identity = export_identity(&parent_file)?;
+    let resolved = parent.join(path.file_name().ok_or_else(|| anyhow::anyhow!("Missing export filename."))?);
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink()
+                && export_path_equal(&std::fs::canonicalize(path)?, &resolved), "Export destination was redirected.");
+            let file = std::fs::File::open(path)?;
+            let identity = export_identity(&file)?;
+            let mut bytes = Vec::new();
+            (&file).take(MAX_LAYOUT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 <= MAX_LAYOUT_FILE_BYTES, "Layout file is too large.");
+            Some((identity, std::sync::Arc::new(file), bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let destination = LayoutExportDestination { selected: path.to_owned(), resolved, parent_identity,
+        _parent: std::sync::Arc::new(parent_file), existing };
+    destination.current()?;
+    destination.ensure_not_live(live)?;
+    Ok(destination)
+}
+
+pub fn save_layout_export_checked(destination: &LayoutExportDestination, live: &Path, bytes: &[u8],
+    current: impl Fn() -> bool, claim: impl Fn() -> bool) -> anyhow::Result<()> {
+    let expected = destination.existing.as_ref().map(|(_, _, bytes)| bytes.as_slice());
+    save_layout_file_checked_claimed(&destination.resolved, expected, bytes,
+        || current() && destination.current().is_ok() && destination.ensure_not_live(live).is_ok(), claim)
+}
+
+pub fn import_layout_new_checked(path: &Path, resolved: Option<&Path>, expected: Option<&[u8]>, mut layout: Layout,
+    current: impl Fn() -> bool, claim: impl Fn() -> bool) -> anyhow::Result<(LayoutStore, Layout)> {
+    let _transaction = layouts_transaction_guard();
+    anyhow::ensure!(current(), "Layout import was superseded.");
+    if let Some(resolved) = resolved { anyhow::ensure!(std::fs::canonicalize(path)? == resolved, "Layouts path changed."); }
+    let bytes = read_layout_file_bounded(path)?;
+    anyhow::ensure!(bytes.as_deref() == expected, "Layouts file changed.");
+    let mut store = match bytes.as_deref().map(|b| decode_layouts_bytes(path, b)).transpose()? {
+        Some(LoadState::Loaded(store)) => store, _ => LayoutStore::default(),
+    };
+    let base = layout.name.clone();
+    let mut name = base.clone(); let mut n = 1usize;
+    while store.layouts.iter().any(|l| l.name == name) {
+        name = if n == 1 { format!("{base} (imported)") } else { format!("{base} (imported) {n}") };
+        n = n.checked_add(1).ok_or_else(|| anyhow::anyhow!("Too many imported layouts."))?;
+    }
+    layout.name = name; store.layouts.push(layout.clone());
+    let output = serde_json::to_vec_pretty(&store)?;
+    save_layout_file_checked_claimed(path, expected, &output, || current() && resolved.is_none_or(|r| std::fs::canonicalize(path).is_ok_and(|p| p == r)), claim)?;
+    bump_layouts_version();
+    Ok((store, layout))
+}
+
 #[derive(Clone, Debug)]
 pub enum CheckedLayoutEdit {
     Update(Layout),
@@ -380,6 +587,92 @@ pub fn list_layouts(store: &LayoutStore) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn import_parses_single_layout_or_single_store_and_preserves_metadata() {
+        let single = br#"{"name":"Work","notes":"notes","created_at":"then","options":{"launch_missing":true}}"#;
+        let parsed = parse_import_layout(single).unwrap();
+        assert_eq!(parsed.notes, "notes"); assert_eq!(parsed.created_at.as_deref(), Some("then"));
+        assert!(parsed.options.launch_missing);
+        let store = serde_json::to_vec(&LayoutStore { version: 1, layouts: vec![parsed.clone()] }).unwrap();
+        assert_eq!(parse_import_layout(&store).unwrap(), parsed);
+        assert!(parse_import_layout(br#"{"version":1,"layouts":[]}"#).is_err());
+        assert!(parse_import_layout(br#"{"version":1,"layouts":[{"name":"A"},{"name":"B"}]}"#).is_err());
+        assert!(parse_import_layout(b"{bad").is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn import_new_chooses_unique_name_and_checks_exact_store_and_claim() {
+        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("layouts.json");
+        let raw = br#"{"version":0,"layouts":[{"name":"Work"},{"name":"Work (imported)"}]}"#;
+        std::fs::write(&path, raw).unwrap(); let resolved = std::fs::canonicalize(&path).unwrap();
+        assert!(import_layout_new_checked(&path, Some(&resolved), Some(raw), layout("Work"), || true, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let claims = std::cell::Cell::new(0);
+        let (store, added) = import_layout_new_checked(&path, Some(&resolved), Some(raw), layout("Work"), || true,
+            || { claims.set(claims.get() + 1); true }).unwrap();
+        assert_eq!(claims.get(), 1); assert_eq!(added.name, "Work (imported) 2"); assert_eq!(store.version, 1);
+        assert!(import_layout_new_checked(&path, Some(&resolved), Some(raw), layout("Work"), || true, || panic!("stale claim")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_checks_missing_empty_overwrite_alias_and_claim() {
+        let dir = tempfile::tempdir().unwrap(); let live = dir.path().join("layouts.json");
+        let destination = dir.path().join("export.json");
+        std::fs::write(&live, b"live").unwrap();
+        let alias = dir.path().join("alias.json"); std::fs::hard_link(&live, &alias).unwrap();
+        assert!(review_layout_export_destination(&alias, &live).is_err());
+        assert!(review_layout_export_destination(&destination, &live).is_ok());
+        assert!(save_layout_file_checked_claimed(&destination, None, b"new", || true, || false).is_err());
+        assert!(!destination.exists());
+        std::fs::write(&destination, b"").unwrap();
+        assert!(save_layout_file_checked_claimed(&destination, None, b"new", || true, || panic!("stale claim")).is_err());
+        save_layout_file_checked_claimed(&destination, Some(b""), b"new", || true, || true).unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"new");
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_rejects_same_bytes_replacement_and_parent_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("output");
+        std::fs::create_dir(&parent).unwrap();
+        let live = dir.path().join("layouts.json");
+        let path = parent.join("export.json");
+        std::fs::write(&path, b"old").unwrap();
+        let reviewed = review_layout_export_destination(&path, &live).unwrap();
+        std::fs::rename(&path, parent.join("original.json")).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        assert!(save_layout_export_checked(&reviewed, &live, b"new", || true, || panic!("replaced")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        #[cfg(unix)]
+        {
+            let missing = parent.join("missing.json");
+            let reviewed = review_layout_export_destination(&missing, &live).unwrap();
+            std::fs::rename(&parent, dir.path().join("previous")).unwrap();
+            std::fs::create_dir(&parent).unwrap();
+            assert!(save_layout_export_checked(&reviewed, &live, b"new", || true, || panic!("redirected")).is_err());
+            assert!(!missing.exists());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_fails_closed_on_uncertain_live_identity_and_rechecks_after_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("layouts.json");
+        let path = dir.path().join("export.json");
+        std::fs::create_dir(&live).unwrap();
+        assert!(review_layout_export_destination(&path, &live).is_err());
+        std::fs::remove_dir(&live).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        let reviewed = review_layout_export_destination(&path, &live).unwrap();
+        assert!(save_layout_export_checked(&reviewed, &live, b"new", || true, || {
+            std::fs::rename(&path, dir.path().join("original")).unwrap();
+            std::fs::write(&path, b"old").unwrap();
+            true
+        }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
     use std::sync::{Arc, Barrier};
 
     fn layout(name: &str) -> Layout {

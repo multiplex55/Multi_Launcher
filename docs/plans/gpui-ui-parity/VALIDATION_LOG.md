@@ -6587,3 +6587,11 @@ Direct IP membership retires exact request and row epochs while retaining the sh
 Run `37983e93-9ce9-4799-beb7-602bbfe51683` built in 16m22s and passed 916/916, with 11333 skipped. Tests took 59.645s, exit 0. Log `gpui-timestamp-membership-layouts-aux-verification.log`.
 
 Timestamp transitions retire the exact direct provider copy and require fresh stock row authority. Layouts uses shared checked auxiliary source, retained drafts, confirmation and captured bytes, with no-clobber and partial file publication handling. Dry Run reports without restoring windows. No real clipboard, window, shell or native effects were performed. Import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Notification Inbox membership and Layouts file actions
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(notification_inbox) | test(timer_session) | test(layouts_storage) | test(layout_files) | test(dashboard) | test(layout_preview)'`
+
+Run `4bea7c09-065b-4abe-bbbc-50df1808b547` built in 23m44s and passed 699/699, with 11560 skipped. Tests took 43.101s, exit 0. Log `gpui-inbox-membership-layouts-file-verification.log`.
+
+Inbox retains exact accepted read and clear receipts after close until the shared session reports completion. Direct membership transitions retire open receipts while timer recording remains independent. Layouts retains complete typed import choices, autosave and drafts. Export checks destination identity and bytes, aliases and no-clobber publication. Picker ownership requires native evidence. No real picker, Inbox write or native effect was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

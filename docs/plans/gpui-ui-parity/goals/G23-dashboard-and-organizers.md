@@ -253,3 +253,7 @@ The Layouts card uses exact captured bytes and checked shared-flight writes for 
 ## Layouts auxiliary actions
 
 Layouts adds checked Delete, Dry Run and Edit using retained drafts, confirmation and captured source bytes. File publication preserves no-clobber and partial outcomes. Dry Run reports without restoring windows. Focused verification passed. Import/export and autosave remain pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)
+
+## Layouts file actions and autosave
+
+Layouts retains typed import choices, autosave and drafts. Export checks destination identity, bytes, aliases and no-clobber publication. Focused verification passed with synthetic data. Native picker ownership and visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)

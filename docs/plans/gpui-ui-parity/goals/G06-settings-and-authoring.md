@@ -163,3 +163,7 @@ P0.14 controls the exact installed IP provider through the checked writer. Trans
 ## Timestamp Enabled membership
 
 P0.14 controls the exact installed Timestamp provider through the checked writer. Transitions retire prior direct copy authority. Stock conversion and capability checks remain in place. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)
+
+## Notification Inbox Enabled membership
+
+P0.14 controls the exact installed Notification Inbox provider through the checked writer. Live views and accepted writes block membership changes until the exact drain completes. Direct open authority retires across transitions, while timer recording remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)

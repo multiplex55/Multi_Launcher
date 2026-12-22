@@ -85,3 +85,7 @@ The checked writer controls the exact installed IP provider. Transitions retire 
 ## Timestamp Enabled membership
 
 The checked writer controls the exact installed Timestamp provider and retires prior direct copy authority across transitions. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)
+
+## Notification Inbox Enabled membership
+
+The checked writer controls the exact installed Inbox provider. A live view or draining accepted write blocks changes. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)

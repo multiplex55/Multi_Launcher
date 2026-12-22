@@ -806,3 +806,7 @@ P0.14 IP Enabled fences direct sampling and copy authority across transitions wh
 ## Timestamp membership and Layouts auxiliary actions
 
 P0.14 Timestamp Enabled retires direct provider copy authority across transitions. G23 Layouts adds checked Delete, Dry Run and Edit. Dry Run produces a report without restoring windows. Focused verification passed 916/916. Import/export and autosave remain pending. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#timestamp-membership-and-layouts-auxiliary-actions)
+
+## Notification Inbox membership and Layouts file actions
+
+P0.14 Notification Inbox Enabled retires direct open authority and blocks changes while the view or accepted writes remain live. Shared timer recording remains independent. G23 Layouts adds typed import/export and autosave with retained drafts and checked file publication. Focused verification passed 699/699. Native picker and application evidence remain pending. Native PID28184 remains active. Visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)

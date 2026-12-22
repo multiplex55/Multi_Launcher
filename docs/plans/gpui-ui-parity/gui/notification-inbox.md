@@ -12,3 +12,5 @@ Select `notification_inbox_both_commands_open_the_same_retained_host_without_set
 ## Local clear checkpoint
 
 Clear source, Clear app and Clear all locally use typed targets and a unique confirmation generation. The selected fact, session and current mount are checked at submission. A source or app target is invalidated if its selected fact disappears. Existing filters remain active, and the shared Inbox worker owns local deletion and persistence receipts. Clear affects only local Inbox records. Source review and focused automated verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)
+
+Direct Search uses checked membership and retired open receipts. Accepted read and clear writes retain their exact drain receipts after close. Shared timer recording remains independent. Focused verification passed without native Inbox writes. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notification-inbox-membership-and-layouts-file-actions)
