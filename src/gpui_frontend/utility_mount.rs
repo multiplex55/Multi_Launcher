@@ -32,6 +32,7 @@ pub(super) enum UtilityKind {
     BatchRename,
     ImageCompare,
     Diff,
+    Calendar,
     TableUtility,
     DateTimeStudio,
     SearchReplace,

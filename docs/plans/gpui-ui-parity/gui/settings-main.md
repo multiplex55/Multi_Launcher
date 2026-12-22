@@ -134,3 +134,7 @@ Restore Submenus uses an exact confirmation receipt bound to the Settings mount 
 ## Radial preferences
 
 Ordinary Radial enablement, shared tap/hold threshold, default menu, interaction, submenu presentation, safety, global inputs and scope use the retained Settings draft. Current document choices and shared hotkey diagnostics/reservations participate in pre-save validation. Sparse saves preserve raw values and defaults and use restart classification. Global scope normalization occurs only on explicit disabling. Concurrent document publication can race the pre-save check. Menu editing and skin remain pending. Restore Submenus uses the checked workflow described above. Native and visual verification remain pending. [Validation](../VALIDATION_LOG.md#radial-settings-and-mkmacro-test-ocr)
+
+## Cold Theme destination checkpoint
+
+Cold Theme entry shares the retained Settings transfer and awaits existing operation blockers. Typed source and entry receipts guard native destination acknowledgement, Theme reveal and attached rollback. The ordinary Settings entry and retained owners continue through the same transfer lifecycle. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)

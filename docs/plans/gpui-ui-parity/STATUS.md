@@ -652,3 +652,7 @@ Folder Compare retains its workspace across close and checked remount. Activity 
 ## G08/G12 Diff rehosting and independent Note Graph
 
 Diff supports checked native Pop Out and Dock with a retained workspace, session and drafts. Rehosting, pickers, folder operations, Activity navigation, Escape and retirement are guarded. Note Graph is an independent attached floating workspace with retained graph state, normalized requests, checked mount and focus, canvas capture retirement and authenticated Escape. Independent source review cleared corrections. Focused Nextest passed 179/179. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)
+
+## G06/G23 cold Theme Settings and Calendar rehosting
+
+Cold Theme Settings follows the remembered popup preference with a typed destination and checked source, entry, focus and visibility through transfer. The acknowledged native host receives Theme, with guarded attached rollback on failure. Calendar supports checked attached and native parent Pop Out and Dock with retained session, prefills, drafts, reveal and close authority. Independent child hosting remains pending. Independent source reviews cleared corrections. Focused Nextest passed 240/240. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)

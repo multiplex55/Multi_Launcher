@@ -182,7 +182,46 @@ impl DeferredSettingsMenuEntry {
 }
 
 #[derive(Clone)]
+enum ColdDestination {
+    General,
+    Theme { index: usize, action: Action },
+}
+
+fn cold_theme_row_current(destination: &ColdDestination, rows: &[LauncherSearchResult]) -> bool {
+    match destination {
+        ColdDestination::General => true,
+        ColdDestination::Theme { index, action } => rows.get(*index).is_some_and(|row| {
+            matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "settings") && row.action == *action
+        }),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdStart { Retire, Wait, Transfer }
+
+fn cold_start(current: bool, busy: bool) -> ColdStart {
+    if !current { ColdStart::Retire }
+    else if busy { ColdStart::Wait }
+    else { ColdStart::Transfer }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemeEpochs {
+    entry: u64,
+    focus: u64,
+    search: Option<u64>,
+    results: u64,
+    visibility: u64,
+}
+
+fn cold_theme_epochs_current(expected: ThemeEpochs, observed: ThemeEpochs, leased: bool) -> bool {
+    leased && expected == observed
+}
+
+#[derive(Clone)]
 pub(super) struct ColdPopoutIntent {
+    destination: ColdDestination,
+    focus_lease: Arc<AtomicBool>,
     pub receipt: settings_editor::SettingsShellReceipt,
     pub mount: floating_workspace::MountIdentity,
     pub navigation_id: EntityId,
@@ -224,6 +263,8 @@ impl TransitionReceipt {
 
 pub(super) struct PendingTransition {
     pub receipt: TransitionReceipt,
+    cold_theme: Option<ColdPopoutIntent>,
+    _cold_theme_focus_guard: Option<Subscription>,
     pub source_controls: Vec<InputControl>,
     pub destination_window: Option<WindowId>,
     pub destination_native: Option<NativeWindow>,
@@ -264,6 +305,7 @@ pub(super) struct State {
     restart_request_serial: u64,
     restart_request: Option<(SettingsRestartRequest, bool)>,
     cold_popout: Option<ColdPopoutIntent>,
+    theme_fallback: Option<ColdPopoutIntent>,
     pub(super) retiring: Vec<RetiringHashWindow>,
     pub(super) paste_focus_return_window: Option<WindowId>,
 }
@@ -366,6 +408,8 @@ impl State {
         };
         self.pending = Some(PendingTransition {
             receipt: receipt.clone(),
+            cold_theme: None,
+            _cold_theme_focus_guard: None,
             source_controls,
             destination_window: None,
             destination_native: None,
@@ -438,6 +482,7 @@ impl State {
 
     pub(super) fn clear_cold_popout(&mut self) {
         self.cold_popout = None;
+        self.theme_fallback = None;
     }
 
     pub(super) fn native_receipt(&self) -> Option<settings_editor::SettingsShellReceipt> {
@@ -1386,17 +1431,42 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return; };
+        self.schedule_settings_cold_destination(search_epoch, expected_navigation_query, ColdDestination::General, window, cx);
+    }
+
+    pub(super) fn schedule_theme_settings_popout(
+        &mut self,
+        search_epoch: u64,
+        index: usize,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.schedule_settings_cold_destination(Some(search_epoch), None,
+            ColdDestination::Theme { index, action }, window, cx)
+    }
+
+    fn schedule_settings_cold_destination(
+        &mut self,
+        search_epoch: Option<u64>,
+        expected_navigation_query: Option<String>,
+        destination: ColdDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return false; };
         if self.utility_presentations.preference(key) != Some(RememberedPresentation::Popout) {
-            return;
+            return false;
         }
-        let Some(receipt) = self.settings_editor.shell_receipt() else { return; };
-        let Some(mount) = self.settings_editor.mount_identity() else { return; };
-        let Some(navigation) = self.settings_navigation.as_ref() else { return; };
-        if receipt.presentation != settings_editor::SettingsPresentation::Attached { return; }
+        let Some(receipt) = self.settings_editor.shell_receipt() else { return false; };
+        let Some(mount) = self.settings_editor.mount_identity() else { return false; };
+        let Some(navigation) = self.settings_navigation.as_ref() else { return false; };
+        if receipt.presentation != settings_editor::SettingsPresentation::Attached { return false; }
         let (navigation_epoch, navigation_query) = navigation.read(cx).query_snapshot(cx);
         let expected_navigation_query = expected_navigation_query.unwrap_or(navigation_query);
         self.settings_host.set_cold_popout(ColdPopoutIntent {
+            destination,
+            focus_lease: Arc::new(AtomicBool::new(true)),
             receipt,
             mount,
             navigation_id: navigation.entity_id(),
@@ -1415,6 +1485,7 @@ impl RootWindow {
             let Some(root) = weak.upgrade() else { return; };
             let _ = root.update(app, |root, cx| root.try_start_settings_cold_popout(window, cx));
         });
+        true
     }
 
     pub(super) fn try_start_settings_cold_popout(
@@ -1422,16 +1493,51 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(intent) = self.settings_host.cold_popout().cloned() else { return; };
-        if !self.settings_remembered_popout_intent_current(&intent, window, cx) {
-            self.settings_host.clear_cold_popout();
-            return;
+        if let Some(intent) = self.settings_host.theme_fallback.clone() {
+            if !self.cold_theme_basis_current(&intent, cx)
+                || !self.settings_editor.shell_receipt().is_some_and(|shell| shell.matches_exact(&intent.receipt)) {
+                self.settings_host.theme_fallback = None;
+            } else if window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) {
+                self.settings_host.theme_fallback = None;
+                if intent.initial_focus.is_focused(window) {
+                    self.open_settings_theme_section(window, cx);
+                }
+            }
         }
-        if self.settings_transition_busy(cx) {
-            return;
+        let Some(intent) = self.settings_host.cold_popout().cloned() else { return; };
+        let current = self.settings_remembered_popout_intent_current(&intent, window, cx);
+        let busy = self.settings_transition_busy(cx) || window.has_active_dialog(cx) || window.has_active_prompt();
+        match cold_start(current, busy) {
+            ColdStart::Retire => { self.settings_host.clear_cold_popout(); return; }
+            ColdStart::Wait => return,
+            ColdStart::Transfer => {},
         }
         self.settings_host.take_cold_popout();
-        self.start_settings_popout(window, cx);
+        let theme = matches!(&intent.destination, ColdDestination::Theme { .. }).then_some(intent);
+        self.start_settings_popout_with_theme(theme.clone(), window, cx);
+        if let Some(intent) = theme {
+            if !self.settings_host.transition_pending() && self.cold_theme_basis_current(&intent, cx) {
+                self.open_settings_theme_section(window, cx);
+            }
+        }
+    }
+
+    fn cold_theme_basis_current(&self, intent: &ColdPopoutIntent, cx: &App) -> bool {
+        let ColdDestination::Theme { action, .. } = &intent.destination else { return true; };
+        let expected = ThemeEpochs { entry: intent.entry_epoch, focus: intent.focus_epoch,
+            search: intent.search_epoch, results: intent.result_generation, visibility: intent.visibility_revision };
+        let observed = ThemeEpochs { entry: self.settings_entry_epoch.current(), focus: self.settings_focus_intent_epoch,
+            search: Some(self.search_command_epoch), results: self.launcher_results.generation,
+            visibility: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        !self.restart_admission.is_fenced()
+            && cold_theme_epochs_current(expected, observed, intent.focus_lease.load(Ordering::Acquire))
+            && self.query.read(cx).value().as_str() == intent.root_query
+            && self.settings_navigation.as_ref().is_some_and(|navigation| navigation.entity_id() == intent.navigation_id
+                && navigation.read(cx).query_snapshot(cx) == (intent.navigation_epoch, intent.navigation_query.clone()))
+            && cold_theme_row_current(&intent.destination, &self.launcher_results.actions)
+            && theme_provider_row_is_current(&intent.root_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
 
     fn settings_remembered_popout_intent_current(
@@ -1460,6 +1566,7 @@ impl RootWindow {
             && intent.search_epoch.is_none_or(|attempt| self.search_command_epoch == attempt)
             && self.query.read(cx).value().as_str() == intent.root_query
             && self.launcher_results.generation == intent.result_generation
+            && self.cold_theme_basis_current(intent, cx)
             && intent.initial_focus.is_focused(window)
             && self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
     }
@@ -1477,6 +1584,8 @@ impl RootWindow {
             })
             || receipt.source.window != source_window
             || !native_window_is_valid(receipt.source.native)
+            || self.settings_host.transition().and_then(|pending| pending.cold_theme.as_ref())
+                .is_some_and(|intent| !self.cold_theme_basis_current(intent, cx))
         {
             return false;
         }
@@ -1501,6 +1610,15 @@ impl RootWindow {
 
     pub(super) fn start_settings_popout(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_settings_popout_with_theme(None, window, cx);
+    }
+
+    fn start_settings_popout_with_theme(
+        &mut self,
+        cold_theme: Option<ColdPopoutIntent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1552,6 +1670,20 @@ impl RootWindow {
         ) else {
             return;
         };
+        if let Some(intent) = &cold_theme {
+            let lease = intent.focus_lease.clone();
+            let native = source.native;
+            let guard = cx.on_blur(&intent.initial_focus, window, move |_, window, _| {
+                // Activation of the prepared popup intentionally blurs the source.
+                if window.is_window_active() && current_foreground_identity() == Some(native.identity) {
+                    lease.store(false, Ordering::Release);
+                }
+            });
+            if let Some(pending) = self.settings_host.transition_mut() {
+                pending.cold_theme = Some(intent.clone());
+                pending._cold_theme_focus_guard = Some(guard);
+            }
+        }
         self.set_settings_transfer_controls_readonly(&source_controls, true, cx);
         self.settings_editor.status = Some("Preparing Settings window…".into());
         let Some(mount) = self.settings_editor.mount_identity() else {
@@ -1869,7 +2001,11 @@ impl RootWindow {
                                 cx,
                             ) && current_foreground_identity() == Some(native.identity)
                             {
-                                if let Some(controls) = root.settings_transfer_controls(cx) {
+                                if let Some(intent) = &cold_theme {
+                                    if root.cold_theme_basis_current(intent, cx) {
+                                        root.open_settings_theme_section(window, cx);
+                                    }
+                                } else if let Some(controls) = root.settings_transfer_controls(cx) {
                                     root.focus_settings_transfer_control(&controls, focus, window, cx);
                                 }
                             }
@@ -1904,6 +2040,12 @@ impl RootWindow {
             return;
         };
         self.restore_settings_transfer_controls_readonly(&pending.source_controls, cx);
+        if let Some(intent) = pending.cold_theme {
+            if self.cold_theme_basis_current(&intent, cx)
+                && self.settings_editor.shell_receipt().is_some_and(|shell| shell.matches_exact(&intent.receipt)) {
+                self.settings_host.theme_fallback = Some(intent);
+            }
+        }
         if pending.receipt.target == Target::Attached {
             self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
         }
@@ -2742,6 +2884,46 @@ mod tests {
         ForegroundIdentity, NativeWindow, WindowId,
         settings_editor::{SettingsEditorState, SettingsPresentation, SettingsShellReceipt},
     };
+
+    #[test]
+    fn cold_theme_transfer_waits_for_blockers_and_retires_stale_intents() {
+        use super::{cold_start, ColdStart};
+        assert_eq!(cold_start(true, true), ColdStart::Wait);
+        assert_eq!(cold_start(true, false), ColdStart::Transfer);
+        assert_eq!(cold_start(false, true), ColdStart::Retire);
+        assert_eq!(cold_start(false, false), ColdStart::Retire);
+    }
+
+    #[test]
+    fn cold_theme_epoch_receipt_rejects_each_superseding_intent() {
+        use super::{cold_theme_epochs_current, ThemeEpochs};
+        let current = ThemeEpochs { entry: 1, focus: 2, search: Some(3), results: 4, visibility: 5 };
+        assert!(cold_theme_epochs_current(current, current, true));
+        assert!(!cold_theme_epochs_current(current, current, false));
+        for stale in [ThemeEpochs { entry: 8, ..current }, ThemeEpochs { focus: 8, ..current },
+            ThemeEpochs { search: Some(8), ..current }, ThemeEpochs { results: 8, ..current },
+            ThemeEpochs { visibility: 8, ..current }] {
+            assert!(!cold_theme_epochs_current(current, stale, true));
+        }
+    }
+
+    #[test]
+    fn cold_theme_requires_exact_provider_row_and_index() {
+        use super::{Action, LauncherSearchResult, LauncherResultOrigin, ColdDestination, cold_theme_row_current};
+        let action = Action { label: "Theme Settings".into(), desc: "Settings".into(), action: "theme:dialog".into(), args: None };
+        let destination = ColdDestination::Theme { index: 0, action: action.clone() };
+        let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("settings".into()), display_label: None, hide_description: false };
+        assert!(cold_theme_row_current(&destination, std::slice::from_ref(&row)));
+        assert!(!cold_theme_row_current(&destination, &[]));
+        let mut changed = row.clone();
+        changed.action.label.push('!');
+        assert!(!cold_theme_row_current(&destination, std::slice::from_ref(&changed)));
+        let mut wrong_provider = row.clone();
+        wrong_provider.origin = LauncherResultOrigin::Provider("other".into());
+        assert!(!cold_theme_row_current(&destination, std::slice::from_ref(&wrong_provider)));
+        assert!(!cold_theme_row_current(&destination, &[wrong_provider, row]));
+        assert!(cold_theme_row_current(&ColdDestination::General, &[]));
+    }
 
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {

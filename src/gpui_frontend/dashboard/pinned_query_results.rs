@@ -863,6 +863,16 @@ impl Origin {
             && self.scope.config.click() == ClickBehavior::RunAction
             && self.layout_current()
     }
+    pub(in crate::gpui_frontend) fn calendar_detached_current(&self, root: &RootWindow) -> bool {
+        self.calendar_source_current()
+            && Arc::ptr_eq(&root.dashboard_source, &self.scope.source)
+            && root.dashboard_epoch == self.scope.epoch
+            && self.scope.live()
+            && root.dashboard_ui.pinned_results.cards.get(&self.scope.slot)
+                .and_then(|card| card.publication.as_ref())
+                .is_some_and(|live| Arc::ptr_eq(live, &self.publication))
+            && self.offered(true, Provider::installed(root, &self.scope.config).stamp(), || self.document(root).is_some())
+    }
 
     pub(in crate::gpui_frontend) fn history_receipt(&self) -> Option<Arc<super::super::history_search::Receipt>> {
         let RowSource::History { receipt: Some(receipt), .. } = self.row.source.as_ref()? else { return None; };

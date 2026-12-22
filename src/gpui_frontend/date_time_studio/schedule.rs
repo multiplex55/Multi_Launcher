@@ -122,7 +122,7 @@ impl ScheduleReceipt {
                 .and_then(|value| minute_local(value.instant_utc).ok()) == Some(self.local))
     }
 
-    fn source_current(&self, root: &RootWindow, cx: &App) -> bool {
+    pub(in crate::gpui_frontend) fn source_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.mount.is_current() && self.selection_current() && !root.restart_admission.is_fenced()
             && root.date_time_studio.view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);

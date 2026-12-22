@@ -1092,7 +1092,7 @@ impl RootWindow {
         let Some(shell) = self.settings_editor.shell_receipt() else { return; };
         if !self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
             || self.restart_admission.is_fenced() || !window.is_window_active()
-            || window.has_active_dialog(cx)
+            || window.has_active_dialog(cx) || window.has_active_prompt()
         { return; }
         let section = MainSection::LauncherWindow;
         self.settings_editor.reveal_section(section);
@@ -1101,7 +1101,7 @@ impl RootWindow {
         let root = cx.weak_entity();
         window.refresh();
         window.on_next_frame(move |window, app| {
-            deliver_theme_section(root, entry, revision, 16, window, app);
+            deliver_theme_section(root, shell, entry, revision, 16, window, app);
         });
         cx.notify();
     }
@@ -1126,6 +1126,7 @@ impl RootWindow {
 
 fn deliver_theme_section(
     root: WeakEntity<RootWindow>,
+    shell: settings_editor::SettingsShellReceipt,
     entry: settings_host::EntryReceipt,
     revision: u64,
     retries: u8,
@@ -1135,11 +1136,12 @@ fn deliver_theme_section(
     if !entry.is_current() || retries == 0 { return; }
     let retry = root.update(app, |root, cx| {
         let host = window.window_handle().window_id();
-        if !window.is_window_active() || window.has_active_dialog(cx)
+        if !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
             || root.restart_admission.is_fenced()
             || root.settings_editor.disclosure_revision() != revision
             || !root.settings_editor.section_expanded(MainSection::LauncherWindow)
-            || !root.settings_editor.shell_receipt().is_some_and(|shell| root.settings_shell_host_current(&shell, host, cx))
+            || !root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&shell)
+                && root.settings_shell_host_current(&current, host, cx))
         { return false; }
         if !root.settings_editor.disclosure_rendered(host, revision) { return true; }
         let Some(view) = root.settings_theme.clone() else { return false; };
@@ -1152,7 +1154,7 @@ fn deliver_theme_section(
         false
     }).unwrap_or(false);
     if retry {
-        window.on_next_frame(move |window, app| deliver_theme_section(root, entry, revision, retries - 1, window, app));
+        window.on_next_frame(move |window, app| deliver_theme_section(root, shell, entry, revision, retries - 1, window, app));
     }
 }
 

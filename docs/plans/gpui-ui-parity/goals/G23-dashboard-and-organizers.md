@@ -129,3 +129,7 @@ Volume sliders use per-slot exact endpoint or session identity, local drafts and
 ## Retained Folder Compare navigation and local Inbox clear
 
 Activity can reopen an exact retained Folder comparison after its view closes. Notification Inbox adds explicit local clear by selected source, selected Windows app or all records. Typed session-bound commands, unique confirmation generations and persisted worker outcomes protect local changes. Source review cleared corrections. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#retained-folder-compare-and-local-inbox-clear)
+
+## Retained Calendar parent hosting
+
+Calendar retains its parent session across checked attached and native Pop Out and Dock. Prefills, drafts, reveal and close retain exact mount and host ownership. Independent event child hosting remains pending. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)

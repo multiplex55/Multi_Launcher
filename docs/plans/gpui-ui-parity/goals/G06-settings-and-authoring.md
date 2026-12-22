@@ -87,3 +87,7 @@ P0.14 MultiManager membership uses the checked plugin settings transaction and r
 ## Bookmarks and Folders membership
 
 P0.14 uses retained owner and watcher authority for checked membership. Authoring, drop and repair guard transitions. Off-thread reconciliation refreshes the exact expected state before settlement and preserves the last good projection on malformed data. Omni settings remain independent. Native and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#bookmark-and-folder-membership-and-contextual-designer-test)
+
+## Cold Theme Settings checkpoint
+
+The checked Theme launcher route follows the remembered Settings popup preference. A typed cold destination retains exact source, entry, focus and visibility authority through the existing Settings transfer, with Theme reveal on the acknowledged native destination and guarded attached rollback. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)

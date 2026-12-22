@@ -16,3 +16,7 @@ The retained `cal` agenda shows canonical events for the selected day or the sev
 ## Retained authoring
 
 Ordinary create, edit, delete and duplicate now route through checked owners. Stable semantic and index IDs support retained drafts and modal state. Native editor and recurrence interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
+## Native parent hosting checkpoint
+
+The retained Calendar parent can Pop Out and Dock while preserving the current session, prefills and drafts. Host and mount receipts guard reveal and close, including checked Calendar navigation. Independent event child hosting remains pending. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)

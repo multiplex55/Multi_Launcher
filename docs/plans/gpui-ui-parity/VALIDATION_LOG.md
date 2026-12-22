@@ -6273,3 +6273,11 @@ Folder Compare retains its workspace after close and remounts the exact current 
 Initial compilation exited 101 with nine interface errors, corrected before retry. Initial log gpui-diff-note-graph-host-verification.log. Retry 2463f8e4-45d2-443a-b8e5-24cbd7d3646f passed 179/179, 11849 skipped. Build 2m32s, tests 10.259s, exit 0. Retry log gpui-diff-note-graph-host-verification-retry.log. Branch feat/gpui-ui-parity, predecessor c117ff452.
 
 Diff retains its workspace and session across checked native Pop Out and Dock. Mount and host receipts guard rehosting, picker completion, folder operations, Activity navigation, Escape and retirement. Note Graph retains its engine, camera, pins, selection, filters and drafts in an independent attached floating workspace. Requests are normalized, stale mounts reject actions, and checked canvas capture and Escape retire current interactions. Independent source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Cold Theme Settings and Calendar rehosting
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(settings_host) | test(settings_navigation) | test(calendar) | test(date_time_studio) | test(pinned_query_results) | test(floating_workspace) | test(utility_mount) | test(utility_host)'`
+
+Initial compilation exited 101 with E0004 for three missing Calendar arms. Initial log gpui-calendar-theme-host-verification.log. Corrected retry c8a0adcc-6545-4e6e-b7a9-20e4bcc73528 passed 240/240, 11793 skipped. Build 2m10s, tests 15.711s, exit 0. Retry log gpui-calendar-theme-host-verification-retry.log. Branch feat/gpui-ui-parity, predecessor 6a4360895.
+
+Cold Theme Settings uses the remembered popup preference and a typed exact source, entry, focus and visibility receipt. The transfer waits for existing blockers, acknowledges the native destination before Theme reveal, and guards rollback to attached Theme. Calendar retains its parent session through attached and native Pop Out and Dock, preserving prefills and drafts and checking reveal, close and mount authority. Independent Calendar child hosting remains pending. Both source reviews cleared corrections. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
