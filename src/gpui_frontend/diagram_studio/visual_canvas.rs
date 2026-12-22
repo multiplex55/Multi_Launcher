@@ -19,6 +19,85 @@ use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, Clipb
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 mod assets;
 
+pub(super) struct MinimapDrag {
+    pub(super) layout: multi_launcher::diagram::CanvasMinimap,
+    pub(super) capture: Rc<Cell<bool>>,
+    offset: ScenePoint,
+}
+
+struct EditorMinimap {
+    drag: MinimapDrag,
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: u64,
+    bounds: gpui::Bounds<Pixels>,
+    visible: gpui::Bounds<Pixels>,
+    _activation: Option<Subscription>,
+}
+
+fn captured_minimap_current(drag: Option<&EditorMinimap>, capture: &Rc<Cell<bool>>, mount: &utility_mount::MountReceipt,
+    identity: &RenderDocumentIdentity, revision: Option<u64>, bounds: gpui::Bounds<Pixels>, visible: gpui::Bounds<Pixels>) -> bool {
+    drag.is_some_and(|drag| Rc::ptr_eq(&drag.drag.capture, capture) && drag.mount.is_current()
+        && drag.mount.matches(mount) && &drag.identity == identity && Some(drag.revision) == revision && drag.bounds == bounds && drag.visible == visible)
+}
+
+pub(super) fn minimap_mapping(bounds: gpui::Bounds<Pixels>, visible: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f64) -> CanvasMapping {
+    let mut map = mapping(bounds, center, zoom);
+    map.clip = mapping(visible, center, zoom).viewport;
+    map
+}
+
+pub(super) fn minimap_layout(projection: &VisualSceneProjection, map: CanvasMapping) -> Option<multi_launcher::diagram::CanvasMinimap> {
+    let clip = map.clip;
+    let width = (clip.width() - 12.).min(136.);
+    let height = (clip.height() - 12.).min(92.);
+    if width < 48. || height < 40. { return None; }
+    let frame = SceneRect { min: ScenePoint { x: clip.max.x - width - 6., y: clip.max.y - height - 6. },
+        max: ScenePoint { x: clip.max.x - 6., y: clip.max.y - 6. } };
+    let a = map.screen_to_world(clip.min);
+    let b = map.screen_to_world(clip.max);
+    let visible = SceneRect { min: ScenePoint { x: a.x.min(b.x), y: a.y.min(b.y) },
+        max: ScenePoint { x: a.x.max(b.x), y: a.y.max(b.y) } };
+    multi_launcher::diagram::visual_canvas_minimap_layout(projection, visible, frame)
+}
+
+impl MinimapDrag {
+    pub(super) fn begin(layout: multi_launcher::diagram::CanvasMinimap, pointer: ScenePoint, center: ScenePoint, capture: Rc<Cell<bool>>) -> Option<Self> {
+        let world = layout.screen_to_world(pointer)?;
+        let offset = if layout.viewport.contains_point(pointer) {
+            ScenePoint { x: center.x - world.x, y: center.y - world.y }
+        } else { ScenePoint::default() };
+        Some(Self { layout, capture, offset })
+    }
+    pub(super) fn center_at(&self, pointer: ScenePoint) -> Option<ScenePoint> {
+        if !pointer.x.is_finite() || !pointer.y.is_finite() { return None; }
+        let frame = self.layout.frame;
+        let world = self.layout.screen_to_world(ScenePoint { x: pointer.x.clamp(frame.min.x, frame.max.x),
+            y: pointer.y.clamp(frame.min.y, frame.max.y) })?;
+        let center = ScenePoint { x: world.x + self.offset.x, y: world.y + self.offset.y };
+        (center.x.is_finite() && center.y.is_finite()).then_some(center)
+    }
+}
+
+pub(super) fn paint_minimap(layout: &multi_launcher::diagram::CanvasMinimap, window: &mut Window) {
+    let rect = |r: SceneRect| gpui::Bounds::from_corners(gpui::point(px(r.min.x as f32), px(r.min.y as f32)),
+        gpui::point(px(r.max.x as f32), px(r.max.y as f32)));
+    let at = |p: ScenePoint| gpui::point(px(p.x as f32), px(p.y as f32));
+    window.paint_quad(gpui::fill(rect(layout.frame), gpui::rgb(0xfafafa)));
+    for (paths, closed, color) in [(&layout.outlines, true, 0x999999), (&layout.open_paths, false, 0x777777)] {
+        for points in paths {
+            if points.len() < 2 { continue; }
+            let mut path = gpui::PathBuilder::stroke(px(0.8));
+            path.move_to(at(points[0]));
+            for point in &points[1..] { path.line_to(at(*point)); }
+            if closed { path.close(); }
+            if let Ok(path) = path.build() { window.paint_path(path, gpui::rgb(color)); }
+        }
+    }
+    window.paint_quad(gpui::quad(rect(layout.viewport), px(0.), gpui::rgba(0x2470c923), px(1.3), gpui::rgb(0x2470c9), gpui::BorderStyle::Solid));
+    window.paint_quad(gpui::quad(rect(layout.frame), px(3.), gpui::transparent_black(), px(1.), gpui::rgb(0x696969), gpui::BorderStyle::Solid));
+}
+
 /// Committed projection and exact parent-owned image keys for a read-only viewer.
 #[derive(Clone)]
 pub(super) struct VisualViewerSnapshot {
@@ -27,6 +106,9 @@ pub(super) struct VisualViewerSnapshot {
 }
 
 impl VisualViewerSnapshot {
+    pub(super) fn minimap(&self, bounds: gpui::Bounds<Pixels>, visible: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f64) -> Option<multi_launcher::diagram::CanvasMinimap> {
+        minimap_layout(self.projection.as_ref().ok()?, minimap_mapping(bounds, visible, center, zoom))
+    }
     pub(super) fn bounds(&self) -> Option<SceneRect> {
         self.projection.as_ref().ok()?.bounds
     }
@@ -122,6 +204,7 @@ pub(super) struct CanvasState {
     selected_preset: Option<VisualPresetId>,
     last_paste: Option<(String, u32)>,
     drag: Option<Drag>,
+    minimap: Option<EditorMinimap>,
     center: ScenePoint,
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
@@ -132,7 +215,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -482,7 +565,11 @@ impl CanvasState {
 
     pub(super) fn cancel_drag(&mut self) {
         self.drag = None;
+        self.minimap = None;
     }
+
+    pub(super) fn cancel_minimap(&mut self) -> bool { self.minimap.take().is_some() }
+    pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() }
 
     pub(super) fn cancel_edit(&mut self) {
         self.cancel_drag();
@@ -503,7 +590,7 @@ pub(super) fn mapping(bounds: gpui::Bounds<Pixels>, center: ScenePoint, zoom: f6
     CanvasMapping { viewport: rect, clip: rect, center, zoom }
 }
 
-fn point(position: gpui::Point<Pixels>) -> ScenePoint {
+pub(super) fn point(position: gpui::Point<Pixels>) -> ScenePoint {
     ScenePoint { x: position.x.as_f32() as f64, y: position.y.as_f32() as f64 }
 }
 
@@ -1049,6 +1136,10 @@ impl DiagramStudio {
         let mount = self.mount.clone();
         let identity = self.identity.clone();
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
+        if self.visual.minimap.as_ref().is_some_and(|drag| !drag.mount.is_current()
+            || !drag.mount.matches(&mount) || drag.identity != identity || Some(drag.revision) != revision) {
+            self.visual.minimap = None;
+        }
         if self.visual.drag.as_ref().is_some_and(|drag| {
             !drag_current(drag, &mount, &identity, revision)
                 || !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
@@ -1070,17 +1161,32 @@ impl DiagramStudio {
         let bounds = self.visual.bounds.clone();
         let center = self.visual.center;
         let zoom = self.visual.zoom;
-        let capture = self.visual.drag.as_ref().map(|drag| drag.capture.clone())
+        let capture = self.visual.minimap.as_ref().map(|drag| drag.drag.capture.clone())
+            .or_else(|| self.visual.drag.as_ref().map(|drag| drag.capture.clone()))
             .unwrap_or_else(|| Rc::new(Cell::new(false)));
         let paint_capture = capture.clone();
         let paint_mount = mount.clone();
         let paint_identity = identity.clone();
         let paint_bounds = bounds.clone();
+        let painted_bounds = Rc::new(Cell::new(None));
+        let render_bounds = painted_bounds.clone();
         let painted = scene.clone();
         let images = self.visual.assets.images.clone();
         let drag_view = cx.weak_entity();
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
             paint_bounds.set(Some(bounds));
+            render_bounds.set(Some((bounds, visible)));
+            let resize_view = drag_view.clone();
+            let resize_capture = paint_capture.clone();
+            window.defer(app, move |_, app| {
+                let _ = resize_view.update(app, |studio, cx| {
+                    if studio.visual.minimap.as_ref().is_some_and(|d| Rc::ptr_eq(&d.drag.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
+                        studio.visual.minimap = None;
+                        cx.notify();
+                    }
+                });
+            });
             // Register before mouse-down so a release before the next paint is observed.
             let view = drag_view.clone();
             let receipt = paint_capture.clone();
@@ -1089,6 +1195,15 @@ impl DiagramStudio {
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
+                            if event.pressed_button != Some(MouseButton::Left) || !studio.visual_current(&mount, &identity, revision, window, cx) {
+                                studio.visual.minimap = None;
+                            } else if let Some(center) = studio.visual.minimap.as_ref().and_then(|drag| drag.drag.center_at(point(event.position))) {
+                                studio.visual.center = center;
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
                             studio.move_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
                         }
@@ -1102,6 +1217,14 @@ impl DiagramStudio {
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
+                            if studio.visual_current(&mount, &identity, revision, window, cx) {
+                                if let Some(center) = studio.visual.minimap.as_ref().and_then(|drag| drag.drag.center_at(point(event.position))) { studio.visual.center = center; }
+                            }
+                            studio.visual.minimap = None;
+                            cx.notify();
+                            return;
+                        }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
                             studio.finish_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
                         }
@@ -1115,6 +1238,11 @@ impl DiagramStudio {
             window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
+                            studio.visual.minimap = None;
+                            cx.notify();
+                            return;
+                        }
                         if captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision).is_some() {
                             studio.visual.cancel_drag();
                             cx.notify();
@@ -1122,23 +1250,49 @@ impl DiagramStudio {
                     });
                 }
             });
-            if let Some(scene) = painted.as_ref() { paint_scene(scene, &selected, target, &images, bounds, mapping(bounds, center, zoom), window, app); }
+            if let Some(scene) = painted.as_ref() {
+                let map = mapping(bounds, center, zoom);
+                paint_scene(scene, &selected, target, &images, bounds, map, window, app);
+                if let Ok(projection) = project_visual_scene(scene) {
+                    if let Some(layout) = minimap_layout(&projection, minimap_mapping(bounds, visible, center, zoom)) { paint_minimap(&layout, window); }
+                }
+            }
         }).w_full().h_full();
         let down_mount = mount.clone();
         let down_identity = identity.clone();
-        let down_bounds = bounds.clone();
+        let down_bounds = painted_bounds;
         let down_scene = scene.clone();
         let surface = div().id("diagram-visual-canvas").aria_label("Visual diagram canvas")
             .flex_1().min_h_0().w_full().child(canvas)
             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
                 if !studio.settle_visual_properties(cx) { return; }
-                let Some(bounds) = down_bounds.get() else { return; };
+                if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
+                let Some((bounds, visible)) = down_bounds.get() else { return; };
                 if capture.get() { return; }
+                if studio.visual.center != center || studio.visual.zoom != zoom { return; }
                 let Some(scene) = down_scene.as_ref() else { return; };
                 let Ok(projection) = project_visual_scene(scene) else { return; };
                 let map = mapping(bounds, center, zoom);
                 let screen = point(event.position);
+                if let Some(layout) = minimap_layout(&projection, minimap_mapping(bounds, visible, center, zoom)).filter(|layout| layout.frame.contains_point(screen)) {
+                    if studio.visual.drag.is_some() || studio.visual.minimap.is_some() { return; }
+                    let Some(revision) = revision else { return; };
+                    let Some(drag) = MinimapDrag::begin(layout, screen, studio.visual.center, capture.clone()) else { return; };
+                    let Some(center) = drag.center_at(screen) else { return; };
+                    capture.set(true);
+                    let watch = capture.clone();
+                    let activation = cx.observe_window_activation(window, move |studio, window, cx| {
+                        if !window.is_window_active() && studio.visual.minimap.as_ref().is_some_and(|d| Rc::ptr_eq(&d.drag.capture, &watch)) {
+                            studio.visual.minimap = None;
+                            cx.notify();
+                        }
+                    });
+                    studio.visual.center = center;
+                    studio.visual.minimap = Some(EditorMinimap { drag, mount: down_mount.clone(), identity: down_identity.clone(), revision, bounds, visible, _activation: Some(activation) });
+                    cx.notify();
+                    return;
+                }
                 if studio.visual.drag.is_some() {
                     studio.visual.cancel_drag();
                     cx.notify();
@@ -1237,6 +1391,7 @@ impl DiagramStudio {
             tools = tools.child(Button::new(label).label(label).disabled(locked)
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx) { return; }
+                    if studio.visual.minimap.is_some() { return; }
                     studio.visual.cancel_drag();
                     studio.visual.center.x += dx / studio.visual.zoom;
                     studio.visual.center.y += dy / studio.visual.zoom;
@@ -1462,6 +1617,7 @@ impl DiagramStudio {
         tools = tools.child(Button::new("diagram-visual-fit").label("Fit view").disabled(locked)
             .on_click(cx.listener(move |studio, _, window, cx| {
                 if !studio.visual_current(&fit_mount, &fit_identity, revision, window, cx) { return; }
+                if studio.visual.minimap.is_some() { return; }
                 let Some(bounds) = studio.visual.bounds.get() else { return; };
                 let Some(content) = studio.document.as_ref()
                     .and_then(DiagramDocumentController::visual_scene)
@@ -1508,6 +1664,77 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn minimap_uses_visible_clip_without_changing_canvas_camera() {
+        let (document, _) = route_test_document();
+        let projection = project_visual_scene(document.visual_scene().unwrap()).unwrap();
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(900.), px(700.)));
+        let visible = gpui::Bounds::from_corners(gpui::point(px(100.), px(80.)), gpui::point(px(400.), px(280.)));
+        let center = ScenePoint { x: 200., y: -50. };
+        let map = minimap_mapping(bounds, visible, center, 2.);
+        assert_eq!(map.viewport, mapping(bounds, center, 2.).viewport);
+        let layout = minimap_layout(&projection, map).unwrap();
+        assert_eq!(layout.frame.max, ScenePoint { x: 394., y: 274. });
+        let screen_center = ScenePoint { x: (layout.viewport.min.x + layout.viewport.max.x) / 2.,
+            y: (layout.viewport.min.y + layout.viewport.max.y) / 2. };
+        let actual = layout.screen_to_world(screen_center).unwrap();
+        let expected = map.screen_to_world(ScenePoint { x: 250., y: 180. });
+        assert!((actual.x - expected.x).abs() < 1e-8 && (actual.y - expected.y).abs() < 1e-8);
+        let tiny = gpui::Bounds::from_corners(gpui::point(px(100.), px(80.)), gpui::point(px(140.), px(110.)));
+        assert!(minimap_layout(&projection, minimap_mapping(bounds, tiny, center, 2.)).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn minimap_press_offset_recenter_clamp_and_independent_cameras() {
+        let (document, _) = route_test_document();
+        let projection = project_visual_scene(document.visual_scene().unwrap()).unwrap();
+        let viewport = SceneRect { min: ScenePoint { x: 0., y: 0. }, max: ScenePoint { x: 600., y: 400. } };
+        let center = ScenePoint { x: 25., y: 40. };
+        let map = CanvasMapping { viewport, clip: viewport, center, zoom: 1. };
+        let layout = minimap_layout(&projection, map).unwrap();
+        let inside = ScenePoint { x: (layout.viewport.min.x + layout.viewport.max.x) / 2.,
+            y: (layout.viewport.min.y + layout.viewport.max.y) / 2. };
+        let editor = MinimapDrag::begin(layout.clone(), inside, center, Rc::new(Cell::new(false))).unwrap();
+        let unchanged = editor.center_at(inside).unwrap();
+        assert!((unchanged.x - center.x).abs() < 1e-8 && (unchanged.y - center.y).abs() < 1e-8);
+        let outside = layout.frame.min;
+        assert!(!layout.viewport.contains_point(outside));
+        let viewer = MinimapDrag::begin(layout.clone(), outside, center, Rc::new(Cell::new(false))).unwrap();
+        assert_eq!(viewer.center_at(outside), layout.screen_to_world(outside));
+        let beyond = ScenePoint { x: layout.frame.max.x + 100., y: layout.frame.max.y + 100. };
+        assert_eq!(viewer.center_at(beyond), viewer.center_at(layout.frame.max));
+        assert!(viewer.center_at(ScenePoint { x: f64::NAN, y: 0. }).is_none());
+        assert!(!Rc::ptr_eq(&editor.capture, &viewer.capture));
+        // A release before repaint still uses the original mapping and offset.
+        assert_eq!(editor.center_at(beyond), editor.center_at(layout.frame.max));
+    }
+
+    #[::core::prelude::v1::test]
+    fn minimap_rejects_tiny_canvas_and_stale_capture() {
+        let (document, _) = route_test_document();
+        let projection = project_visual_scene(document.visual_scene().unwrap()).unwrap();
+        let tiny = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 40., y: 30. } };
+        assert!(minimap_layout(&projection, CanvasMapping { viewport: tiny, clip: tiny, center: ScenePoint::default(), zoom: 1. }).is_none());
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(600.), px(400.)));
+        let rect = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 600., y: 400. } };
+        let layout = minimap_layout(&projection, CanvasMapping { viewport: rect, clip: rect, center: ScenePoint::default(), zoom: 1. }).unwrap();
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let identity = RenderDocumentIdentity::fresh();
+        let capture = Rc::new(Cell::new(true));
+        let drag = EditorMinimap { drag: MinimapDrag::begin(layout.clone(), layout.frame.min, ScenePoint::default(), capture.clone()).unwrap(),
+            mount: mount.clone(), identity: identity.clone(), revision: 1, bounds, visible: bounds, _activation: None };
+        assert!(captured_minimap_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds));
+        assert!(!captured_minimap_current(Some(&drag), &Rc::new(Cell::new(true)), &mount, &identity, Some(1), bounds, bounds));
+        assert!(!captured_minimap_current(Some(&drag), &capture, &mount, &identity, Some(2), bounds, bounds));
+        assert!(!captured_minimap_current(Some(&drag), &capture, &mount, &RenderDocumentIdentity::fresh(), Some(1), bounds, bounds));
+        let resized = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(601.), px(400.)));
+        assert!(!captured_minimap_current(Some(&drag), &capture, &mount, &identity, Some(1), resized, resized));
+        assert!(!captured_minimap_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, resized));
+        owner.retire();
+        assert!(!captured_minimap_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds));
+    }
 
     #[::core::prelude::v1::test]
     fn layout_uses_expanded_groups_rotated_bounds_and_one_undo() {

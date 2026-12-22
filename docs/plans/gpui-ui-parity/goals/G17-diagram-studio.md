@@ -121,3 +121,7 @@ Visual canvas Select All, Copy, Cut, Paste and Delete use the shared selection, 
 ## Visual alignment and distribution checkpoint
 
 Visual alignment and distribution use shared expanded-group and rotated-bound geometry, current selection and revision checks and a single undoable transaction. Distribution requires three selection roots. Focused verification passed. Actual desktop, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-alignment-and-distribution-and-live-screenshot-pins-list)
+
+## Visual minimap checkpoint
+
+The Visual minimap uses an independent clipped camera without changing document dirtiness or undo history. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)

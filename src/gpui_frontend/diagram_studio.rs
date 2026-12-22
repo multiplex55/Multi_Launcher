@@ -611,6 +611,11 @@ impl DiagramStudio {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if self.visual.minimap_active() && key != "escape" {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let primary = if cfg!(target_os = "macos") {
             modifiers.platform && !modifiers.control
         } else {
@@ -622,7 +627,11 @@ impl DiagramStudio {
         {
             self.visual_clipboard_shortcut(visual_canvas::VisualClipboardAction::Delete, window, cx);
         } else if key == "escape" {
-            if self.pending() {
+            if self.visual.cancel_minimap() {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.pending() {
                 self.file_action(FileAction::Resolve(TransitionDecision::Cancel), window, cx);
             } else {
                 self.close(window, cx);

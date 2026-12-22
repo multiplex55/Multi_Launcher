@@ -113,3 +113,8 @@ Paste Sequences membership uses the existing checked route owner and settings ro
 ## MkMacro membership and Gesture Omni Note and Calendar
 
 MkMacro membership uses checked macro-only route settlement and preserves the exact runtime owner. Ordinary macro routes wait during pending membership changes. Gesture Omni Note and Calendar use typed delivery with current terminal and rehost guards. Todo Done remains pending. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)
+
+
+## Direct Gesture associations
+
+Query ExecuteFirst binds exact rank-zero Folder, Bookmark and Web results to checked source, settings and one-shot Shell authority. Superseded receipts cannot settle the presentation. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)

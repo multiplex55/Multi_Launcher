@@ -96,6 +96,21 @@ struct VisualPan {
     _activation: Option<Subscription>,
 }
 
+struct ViewerMinimap {
+    drag: visual_canvas::MinimapDrag,
+    receipt: Receipt,
+    bounds: gpui::Bounds<Pixels>,
+    visible: gpui::Bounds<Pixels>,
+    zoom: f64,
+    _activation: Option<Subscription>,
+}
+
+fn captured_viewer_minimap_current(drag: Option<&ViewerMinimap>, capture: &Rc<Cell<bool>>, receipt: &Receipt,
+    live: &Receipt, bounds: gpui::Bounds<Pixels>, visible: gpui::Bounds<Pixels>) -> bool {
+    receipt.matches(live) && drag.is_some_and(|drag| drag.receipt.matches(live)
+        && Rc::ptr_eq(&drag.drag.capture, capture) && drag.bounds == bounds && drag.visible == visible)
+}
+
 fn captured_pan_current(pan: Option<&VisualPan>, capture: &Rc<Cell<bool>>, receipt: &Receipt, live: &Receipt, host: WindowId, live_host: WindowId) -> bool {
     host == live_host && receipt.matches(live) && pan.is_some_and(|pan| Rc::ptr_eq(&pan.capture, capture))
 }
@@ -124,6 +139,7 @@ pub(in crate::gpui_frontend) struct Viewer {
     visual: Option<visual_canvas::VisualViewerSnapshot>,
     visual_center: Option<multi_launcher::diagram::ScenePoint>,
     pan: Option<VisualPan>,
+    minimap: Option<ViewerMinimap>,
     status: String,
     locked: bool,
 }
@@ -674,6 +690,7 @@ impl Viewer {
         self.host = host;
         self.native = native;
         self.pan = None;
+        self.minimap = None;
         self.receipt.child = self.owner.attach();
         cx.notify();
     }
@@ -735,6 +752,7 @@ impl Viewer {
             visual: None,
             visual_center: None,
             pan: None,
+            minimap: None,
             status: String::new(),
             locked: false,
         };
@@ -790,7 +808,7 @@ impl Viewer {
         self.locked = studio.busy() || studio.pending();
         if let Some(key) = document_key(studio) {
             if std::mem::discriminant(&key) != std::mem::discriminant(&self.receipt.document) { return false; }
-            if key != self.receipt.document { self.pan = None; }
+            if key != self.receipt.document { self.pan = None; self.minimap = None; }
             if key.identity() != self.receipt.document.identity() {
                 self.camera = Camera::Fit;
                 self.visual_center = None;
@@ -887,6 +905,7 @@ impl Viewer {
         self.frame = None;
         self.visual = None;
         self.pan = None;
+        self.minimap = None;
         cx.notify();
     }
 
@@ -1008,7 +1027,7 @@ impl utility_host::HostedUtility for Viewer {
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { Viewer::focus(self, window, cx); }
     fn shutdown(&mut self, cx: &mut Context<Self>) { self.retire(cx); }
-    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; cx.notify(); }
+    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; self.minimap = None; cx.notify(); }
     fn close_blocked(&self, _: &App) -> bool { self.rehosting }
     fn allow_native_close_in_window(&mut self, id: WindowId, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.rehosting || !self.mounted(id, true) || self.native != native || window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
@@ -1037,6 +1056,7 @@ impl Render for Viewer {
                     if !view.input_current(&receipt, window, cx) {
                         return;
                     }
+                    if camera.is_some() && view.minimap.is_some() { return; }
                     if let Some(camera) = camera {
                         view.camera = camera;
                         if camera == Camera::Fit { view.visual_center = None; }
@@ -1089,7 +1109,10 @@ impl Render for Viewer {
         let host = self.host.window_id();
         let visual = self.visual.clone();
         let visual_center = self.visual_center();
-        let capture = self.pan.as_ref().map(|pan| pan.capture.clone()).unwrap_or_else(|| Rc::new(Cell::new(false)));
+        let capture = self.minimap.as_ref().map(|drag| drag.drag.capture.clone())
+            .or_else(|| self.pan.as_ref().map(|pan| pan.capture.clone())).unwrap_or_else(|| Rc::new(Cell::new(false)));
+        let painted_bounds = Rc::new(Cell::new(None));
+        let measure_bounds = painted_bounds.clone();
         let paint_capture = capture.clone();
         let paint_owner = owner.clone();
         let paint_receipt = receipt.clone();
@@ -1103,6 +1126,7 @@ impl Render for Viewer {
                         let _ = owner.update(app, |view, cx| {
                             if receipt.matches(&view.receipt) && view.viewport != size {
                                 view.viewport = size;
+                                view.minimap = None;
                                 cx.notify();
                             }
                         });
@@ -1110,14 +1134,40 @@ impl Render for Viewer {
                 }
             },
             move |bounds, _, window, app| {
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                measure_bounds.set(Some((bounds, visible)));
+                let resize_owner = paint_owner.clone();
+                let resize_capture = paint_capture.clone();
+                let resize_receipt = paint_receipt.clone();
+                window.defer(app, move |_, app| {
+                    let _ = resize_owner.update(app, |view, cx| {
+                        if resize_receipt.matches(&view.receipt) && view.minimap.as_ref().is_some_and(|d|
+                            Rc::ptr_eq(&d.drag.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
+                            view.minimap = None; cx.notify();
+                        }
+                    });
+                });
                 if let Some(visual) = &visual {
                     visual.paint(bounds, visual_center, f64::from(zoom), window, app);
+                    if let Some(layout) = visual.minimap(bounds, visible, visual_center, f64::from(zoom)) {
+                        visual_canvas::paint_minimap(&layout, window);
+                    }
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
                     window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
+                                if host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
+                                    if event.pressed_button == Some(MouseButton::Left) && view.input_current(&receipt, window, cx) {
+                                        if let Some(center) = view.minimap.as_ref().and_then(|d| d.drag.center_at(visual_canvas::point(event.position))) {
+                                            let zoom = view.minimap.as_ref().unwrap().zoom;
+                                            view.visual_center = Some(center); view.camera = Camera::Manual(zoom as f32);
+                                        }
+                                    } else { view.minimap = None; }
+                                    cx.notify();
+                                    return;
+                                }
                                 if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) {
                                     view.move_visual_pan(event.position, event.pressed_button, &receipt, window, cx);
                                 }
@@ -1127,9 +1177,18 @@ impl Render for Viewer {
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
-                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                         if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
                             let _ = owner.update(cx, |view, cx| {
+                                if host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
+                                    if view.input_current(&receipt, window, cx) {
+                                        if let Some(center) = view.minimap.as_ref().and_then(|d| d.drag.center_at(visual_canvas::point(event.position))) {
+                                            let zoom = view.minimap.as_ref().unwrap().zoom;
+                                            view.visual_center = Some(center); view.camera = Camera::Manual(zoom as f32);
+                                        }
+                                    }
+                                    view.minimap = None; cx.notify(); return;
+                                }
                                 if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
                             });
                         }
@@ -1140,6 +1199,9 @@ impl Render for Viewer {
                     window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
+                                if host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
+                                    view.minimap = None; cx.notify(); return;
+                                }
                                 if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
                             });
                         }
@@ -1163,7 +1225,28 @@ impl Render for Viewer {
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
                     if view.visual.is_some() && !capture.get() && view.input_current(&receipt, window, cx) {
-                        if view.pan.is_some() { return; }
+                        if view.pan.is_some() || view.minimap.is_some() { return; }
+                        let Some((bounds, visible)) = painted_bounds.get() else { return; };
+                        if view.visual_center() != visual_center || view.visual_zoom() as f32 != zoom { return; }
+                        if let Some(layout) = view.visual.as_ref().and_then(|v| v.minimap(bounds, visible, visual_center, f64::from(zoom)))
+                            .filter(|layout| layout.frame.contains_point(visual_canvas::point(event.position))) {
+                            let pointer = visual_canvas::point(event.position);
+                            let Some(drag) = visual_canvas::MinimapDrag::begin(layout, pointer, visual_center, capture.clone()) else { return; };
+                            let Some(center) = drag.center_at(pointer) else { return; };
+                            capture.set(true);
+                            let watch = capture.clone();
+                            let mount = receipt.clone();
+                            let activation = cx.observe_window_activation(window, move |view, window, cx| {
+                                if !window.is_window_active() && captured_viewer_minimap_current(view.minimap.as_ref(), &watch, &mount, &view.receipt, bounds, visible) {
+                                    view.minimap = None; cx.notify();
+                                }
+                            });
+                            view.visual_center = Some(center);
+                            view.camera = Camera::Manual(zoom);
+                            view.minimap = Some(ViewerMinimap { drag, receipt: receipt.clone(), bounds, visible, zoom: f64::from(zoom), _activation: Some(activation) });
+                            cx.notify();
+                            return;
+                        }
                         capture.set(true);
                         let watch = capture.clone();
                         let mount = receipt.clone();
@@ -1182,7 +1265,7 @@ impl Render for Viewer {
             .on_scroll(cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &gpui::ScrollEvent, window, cx| {
-                    if view.visual.is_some() && view.input_current(&receipt, window, cx) {
+                    if view.minimap.is_none() && view.visual.is_some() && view.input_current(&receipt, window, cx) {
                         let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
                         let zoom = (view.visual_zoom() * f64::from((delta * 0.001).exp())).clamp(0.025, 8.);
                         view.camera = Camera::Manual(zoom as f32);
@@ -1202,6 +1285,16 @@ impl Render for Viewer {
             });
         div()
             .size_full()
+            .on_key_down(cx.listener({
+                let receipt = self.receipt();
+                move |view, event: &KeyDownEvent, window, cx| {
+                    if view.minimap.is_some() && view.input_current(&receipt, window, cx) {
+                        if event.keystroke.key.as_str() == "escape" { view.minimap = None; cx.notify(); }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .flex()
             .flex_col()
             .p_2()

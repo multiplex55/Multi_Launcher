@@ -6633,3 +6633,13 @@ MkMacro reserves its existing macro-only poller, checks settings and route ackno
 Run `88d9f451-975e-4fd8-872b-2df569b7f7ba` built in 11m30s and passed 357/357, with 11923 skipped. Tests took 25.242s, exit 0. Log `gpui-missing-membership-gesture-omni-todo-verification.log`.
 
 Missing membership revokes direct projection and wake authority and retires the old frontend through its existing shutdown and reaper. Independent radial and Designer scans carry the membership epoch. Stale rows and queued prefill cannot authorize Edit after a transition. Open authoring drafts remain independent and diagnostic rows cannot execute. Gesture Omni Todo Done binds the original rank-zero result, checked self-publication and terminal settlement, recording successful history. Tests used fakes and disposable data. No real user data or native effect was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Visual minimaps and direct Gesture associations
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(search_providers) | test(external_launch) | test(plugin_editor)'`
+
+Initial compile-only run exited 101 with a minimap.as_ref typo and four missing Ordering imports. Narrow syntax and import corrections resolved the errors. Log `gpui-visual-minimap-gesture-provider-association-verification.log`.
+
+Final run `cacbe611-6534-41de-b14d-ffc6bb9591d1` built in 3m59s and passed 414/414, with 11872 skipped. Tests took 31.528s, exit 0. Log `gpui-visual-minimap-gesture-provider-association-reverification.log`.
+
+Visual minimaps use clipped independent cameras and leave document dirtiness and undo unchanged. Direct Gesture Folder, Bookmark and Web launches bind the exact rank-zero stock source and settings, release, visibility and one-shot lease. Durable association checks precede Shell admission. Terminal presentation rejects superseded receipts. Tests used fake launch effects. No native launch or visual evidence was collected. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

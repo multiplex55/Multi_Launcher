@@ -5,6 +5,7 @@ use multi_launcher::plugins::{
     todo::{CheckedTodoOwner, CheckedTodoSnapshot},
 };
 use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}};
+use std::sync::atomic::Ordering;
 
 pub(super) fn clipboard_catalog_is_current(
     shared: &multi_launcher::clipboard_modify::runtime::SharedClipboardModifierCatalog,
@@ -1173,7 +1174,67 @@ impl Drop for InstalledLauncherProviders {
     fn drop(&mut self) { self.association_watch.close(); self.notes_wake.close(); }
 }
 
+#[derive(Clone)]
+pub(super) struct AssociationAuthority {
+    watch: Arc<super::omni_search::AssociationWatch>,
+    source: Option<super::omni_search::Source>,
+    revision: u64,
+}
+
+impl AssociationAuthority {
+    pub(super) fn current(&self) -> bool {
+        use super::omni_search::Source;
+        let revision = match self.source {
+            Some(Source::Folder) => self.watch.folders_revision.load(Ordering::Acquire),
+            Some(Source::Bookmark) => self.watch.bookmarks_revision.load(Ordering::Acquire),
+            None => 0,
+        };
+        revision == self.revision
+    }
+}
+
 impl InstalledLauncherProviders {
+    pub(super) fn association_authority(&self, kind: super::external_launch::AssociationKind,
+        query: &str, action: &Action, enabled: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>) -> Option<AssociationAuthority> {
+        use super::external_launch::AssociationKind;
+        let name = match kind {
+            AssociationKind::Folder => "folders",
+            AssociationKind::Bookmark => "bookmarks",
+            AssociationKind::Web(provider) => provider.plugin().name(),
+            _ => return None,
+        };
+        if enabled.is_some_and(|set| !set.contains(name))
+            || !multi_launcher::settings::provider_search_capability_enabled(caps, name) { return None; }
+        let source = match kind {
+            AssociationKind::Folder => Some(super::omni_search::Source::Folder),
+            AssociationKind::Bookmark => Some(super::omni_search::Source::Bookmark),
+            AssociationKind::Web(_) => None,
+            _ => return None,
+        };
+        let authority = AssociationAuthority { watch: self.association_watch.clone(), source,
+            revision: self.association_revision(source) };
+        let current = match kind {
+            AssociationKind::Folder => self.folders.as_ref().is_some_and(|provider|
+                search_routed([provider.as_ref() as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
+                    .iter().filter(|(name, row)| name == "folders" && row == action).count() == 1),
+            AssociationKind::Bookmark => self.bookmarks.as_ref().is_some_and(|provider|
+                search_routed([provider.as_ref() as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
+                    .iter().filter(|(name, row)| name == "bookmarks" && row == action).count() == 1),
+            AssociationKind::Web(provider) => search_routed([provider.plugin()], query, enabled, caps)
+                .iter().filter(|(name, row)| WebProvider::from_name(name) == Some(provider) && row == action).count() == 1,
+            _ => false,
+        };
+        (current && authority.current()).then_some(authority)
+    }
+
+    fn association_revision(&self, source: Option<super::omni_search::Source>) -> u64 {
+        match source {
+            Some(super::omni_search::Source::Folder) => self.association_watch.folders_revision.load(Ordering::Acquire),
+            Some(super::omni_search::Source::Bookmark) => self.association_watch.bookmarks_revision.load(Ordering::Acquire),
+            None => 0,
+        }
+    }
     /// Resolve a gesture editor list without replacing the foreground Search
     /// projection. The caller supplies current membership and capability gates.
     pub(super) fn gesture_action_choices(
@@ -2002,6 +2063,61 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gesture_associations_bind_exact_stock_rows_and_owner_revision() {
+        use super::super::external_launch::{provider_association, AssociationKind};
+        use super::super::LauncherResultOrigin;
+        use super::super::omni_search::{AssociationWatch, Source};
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{bookmarks, folders};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder_path = dir.path().join("folders.json");
+        let bookmark_path = dir.path().join("bookmarks.json");
+        let folder_path = folder_path.to_str().unwrap();
+        let bookmark_path = bookmark_path.to_str().unwrap();
+        folders::save_folders(folder_path, &[folders::FolderEntry {
+            label: "Fixture".into(), path: "fixture-folder".into(), alias: None,
+        }]).unwrap();
+        bookmarks::save_bookmarks(bookmark_path, &[bookmarks::BookmarkEntry {
+            url: "https://fixture.example".into(), alias: Some("Fixture".into()),
+        }]).unwrap();
+        let watch = Arc::new(AssociationWatch::default());
+        let providers = super::InstalledLauncherProviders::with_providers(
+            Some(folders::FoldersPlugin::new_for_path_with_wake(folder_path, Some(watch.callback(Source::Folder)))),
+            Some(bookmarks::BookmarksPlugin::new_for_path_with_wake(bookmark_path, Some(watch.callback(Source::Bookmark)))),
+            false, watch.clone(),
+        );
+        let enabled = HashSet::from(["folders", "bookmarks", "web_search"].map(str::to_owned));
+        for (name, query, rows, kind, source) in [
+            ("folders", "f Fixture", providers.pinned_folders().unwrap().search("f Fixture"), AssociationKind::Folder, Some(Source::Folder)),
+            ("bookmarks", "bm Fixture", providers.pinned_bookmarks().unwrap().search("bm Fixture"), AssociationKind::Bookmark, Some(Source::Bookmark)),
+            ("web_search", "g fixture", super::WebProvider::Google.plugin().search("g fixture"), AssociationKind::Web(super::WebProvider::Google), None),
+        ] {
+            let row = &rows[0];
+            assert_eq!(provider_association(&LauncherResultOrigin::Provider(name.into()), row).unwrap().0, kind);
+            let authority = providers.association_authority(kind, query, row, Some(&enabled), None).unwrap();
+            assert!(authority.current());
+            assert!(providers.association_authority(kind, query, row, Some(&HashSet::new()), None).is_none());
+            let caps = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(providers.association_authority(kind, query, row, Some(&enabled), Some(&caps)).is_none());
+            let mut forged = row.clone(); forged.desc.push('!');
+            assert!(providers.association_authority(kind, query, &forged, Some(&enabled), None).is_none());
+            assert!(provider_association(&LauncherResultOrigin::Saved, row).is_none());
+            if let Some(source) = source {
+                watch.callback(source)();
+                assert!(!authority.current());
+                assert!(providers.association_authority(kind, query, row, Some(&enabled), None).unwrap().current());
+            }
+        }
+        let mutation = providers.pinned_folders().unwrap().search("f add Fixture");
+        for row in mutation {
+            assert!(provider_association(&LauncherResultOrigin::Provider("folders".into()), &row).is_none());
+        }
+    }
+
     #[test]
     fn association_membership_fences_receipts_and_refreshes_shared_owners() {
         use multi_launcher::plugin::Plugin;

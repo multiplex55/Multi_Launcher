@@ -1335,6 +1335,9 @@ impl PluginEditorView {
                 None
             };
             let _ = root.update(cx, |root, cx| {
+                // A completed or canceled capability write ends the old settings
+                // epoch even when the canonical map did not change.
+                root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
                 let Some(view) = owner.upgrade() else {
                     return;
                 };

@@ -1088,6 +1088,16 @@ pub(super) enum OmniTarget {
     Tempfile(multi_launcher::actions::tempfiles::ListedTempFile),
     #[cfg(windows)]
     Gesture(Box<OmniTarget>, Box<super::gesture_query::GestureOmniReceipt>),
+    #[cfg(windows)]
+    GestureProvider(Box<super::gesture_query::GestureProviderReceipt>),
+}
+
+impl OmniTarget {
+    fn gesture_provider(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::GestureProvider(_)) { return true; }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -1567,13 +1577,13 @@ impl ExternalLaunch {
             omni_lease: match &request.command {
                 RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
                 RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
-            omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
+            omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)) && !target.gesture_provider(), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
             guard_catalog: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.catalog.clone()), _ => None },
             omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command,
+            query_retire_lease: matches!(&request.command, RunCommand::Omni { target, .. } if target.gesture_provider()) || matches!(&request.command,
                 RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
                 | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::DashboardLayout { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
-            shell_handoff: matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::KeysSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+            shell_handoff: matches!(&request.command, RunCommand::Omni { target, .. } if target.gesture_provider()) || matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::KeysSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
         });
@@ -1685,6 +1695,32 @@ impl ExternalCommandHost for OmniHost<'_> {
         }
         let current = || self.current();
         match self.target {
+            #[cfg(windows)]
+            OmniTarget::GestureProvider(receipt) => {
+                anyhow::ensure!(self.gesture.is_none() && receipt.current(self.guard)
+                    && receipt.action == *action && association_command(receipt.kind, action).as_ref() == Some(command),
+                    "Gesture provider result changed.");
+                let current = || receipt.current(self.guard);
+                let claim = || self.guard.effect_gate.claim(current) && current();
+                match receipt.kind {
+                    AssociationKind::Folder => checked_folder_effect_with(action, command,
+                        multi_launcher::plugins::folders::FOLDERS_FILE, current, || true, claim,
+                        |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify)),
+                    AssociationKind::Bookmark => {
+                        let path = multi_launcher::plugins::bookmarks::BOOKMARKS_FILE;
+                        checked_association_with(AssociationKind::Bookmark, action, command, "", path, |target| {
+                            multi_launcher::actions::exec::launch_association_if_current(target, || {
+                                current() && multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(path, action).unwrap_or(false)
+                                    && claim()
+                            })
+                        })
+                    }
+                    AssociationKind::Web(provider) => checked_web_association_with(provider, action, command, &receipt.query, |target| {
+                        multi_launcher::actions::exec::launch_association_if_current(target, claim)
+                    }),
+                    _ => anyhow::bail!("Unsupported Gesture provider association."),
+                }
+            }
             #[cfg(windows)]
             OmniTarget::Gesture(target, receipt) => {
                 use multi_launcher::plugins::omni_search::OmniSource;
@@ -5287,6 +5323,13 @@ impl RootWindow {
                     && guard.visible_lease_current()
                     && frequent_usage != Some(false)
                     && origin.handoff_current(self, window));
+        #[cfg(windows)]
+        let provider_shell_handoff = matches!(&receipt.request.command,
+            RunCommand::Omni { target: OmniTarget::GestureProvider(gesture), guard, .. }
+                if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered()
+                    && gesture.settlement_current(guard) && self.native_window == Some(guard.native));
+        #[cfg(not(windows))]
+        let provider_shell_handoff = false;
         let desktop_handoff = matches!(&receipt.request.command,
             RunCommand::VirtualDesktop { authority, guard, switched }
                 if receipt.result.outcome.is_ok() && switched.load(Ordering::Acquire)
@@ -5501,6 +5544,14 @@ impl RootWindow {
                     && receipt.request.query == gesture.query
                     && self.native_window == Some(guard.native)
                     && gesture.settlement_current(guard),
+            #[cfg(windows)]
+            RunCommand::Omni { target: OmniTarget::GestureProvider(gesture), guard, .. } =>
+                receipt.request.source == ActivationSource::Gesture
+                    && receipt.request.action == gesture.action
+                    && receipt.request.query == gesture.query
+                    && self.native_window == Some(guard.native)
+                    && gesture.settlement_current(guard)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
             RunCommand::Todo { owner, guard, scope, revision, membership, gesture: Some(gesture), .. } =>
                 receipt.request.source == ActivationSource::Gesture
@@ -5536,7 +5587,7 @@ impl RootWindow {
             && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
                 if window.has_active_dialog(cx) || window.has_active_prompt())
             && (local_focus_owned || native_switch_handoff || system_settlement
-                || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff) && !window.is_window_active())) && switch_current;
+                || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff) && !window.is_window_active())) && switch_current;
         if let RunCommand::DashboardSystem { origin, .. } = &receipt.request.command {
             origin.settle(self);
         }
@@ -7622,6 +7673,30 @@ mod tests {
             checked_document_association_with(&action, &command, |_| panic!("symlink launched"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gesture_web_association_claims_only_current_once() {
+        use super::{checked_web_association_with, EffectGate};
+        use crate::gpui_frontend::search_providers::WebProvider;
+        use std::cell::Cell;
+        let provider = WebProvider::Google;
+        let query = "g fixture";
+        let action = provider.plugin().search(query).remove(0);
+        let (_, command) = super::provider_association_by_name("web_search", &action).unwrap();
+        let current = Cell::new(true);
+        let calls = Cell::new(0);
+        let gate = EffectGate::default();
+        for (live, expected) in [(false, false), (true, true), (true, false)] {
+            current.set(live);
+            let result = checked_web_association_with(provider, &action, &command, query, |target| {
+                anyhow::ensure!(target == action.action && gate.claim(|| current.get()), "retired");
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), expected);
+        }
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

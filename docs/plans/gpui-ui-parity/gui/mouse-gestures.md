@@ -42,3 +42,7 @@ Rank-zero Note and Calendar delivery uses typed receipts, current terminal settl
 ## Omni Todo Done
 
 The original rank-zero Todo result uses checked self-publication and terminal settlement. Successful history is recorded. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)
+
+## Direct provider associations
+
+Query ExecuteFirst uses checked rank-zero Folder, Bookmark and Web source and settings receipts. One-shot Shell admission and current terminal presentation guard delivery. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)

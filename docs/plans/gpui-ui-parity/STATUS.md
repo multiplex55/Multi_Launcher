@@ -832,3 +832,9 @@ Gesture Omni Launch adds guarded Note and Calendar delivery through current term
 P0.14 checked Missing Enabled retires direct projection, wake and frontend authority on admission and settlement. Independent radial and Designer scans bind the same membership epoch. Old rows and queued prefill cannot revive after re-enable. Existing open drafts remain independent, and diagnostics cannot execute.
 
 P0.15 Gesture Omni Todo Done uses the original rank-zero result and checked self-publication and terminal settlement. Successful history is retained. Focused verification passed 357/357 using fakes and disposable data. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)
+
+## Visual minimaps and direct Gesture associations
+
+G17 Visual minimaps use independent clipped cameras without changing document dirtiness or undo history.
+
+P0.18 Gesture Query ExecuteFirst covers exact rank-zero direct Folder, Bookmark and Web results. Source, settings, release, visibility and one-shot launch authority guard execution and terminal presentation. Focused verification passed 414/414 after compile corrections. No native launch or visual evidence was collected. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-minimaps-and-direct-gesture-associations)

@@ -134,6 +134,7 @@ enum FirstRoute {
     Utility,
     Saved(ExternalCommand),
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
+    ProviderAssociation(ExternalCommand, external_launch::AssociationKind, super::search_providers::AssociationAuthority, ProviderSettingsWitness),
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
     Process(super::process_search::Authority),
     Omni {
@@ -178,6 +179,48 @@ pub(super) struct GestureOmniReceipt {
     pub saved: Option<Arc<[Action]>>,
     pub row: LauncherSearchResult,
     pub revision: u64,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct GestureProviderReceipt {
+    pub request: Request,
+    pub turn: invocation::Turn,
+    pub generation: u64,
+    pub activation_epoch: u64,
+    pub generation_signal: Arc<AtomicU64>,
+    pub activation_signal: Arc<AtomicU64>,
+    pub authority: super::search_providers::AssociationAuthority,
+    settings: ProviderSettingsWitness,
+    pub kind: external_launch::AssociationKind,
+    pub query: String,
+    pub action: Action,
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone)]
+struct ProviderSettingsWitness { signal: Arc<AtomicU64>, epoch: u64 }
+
+#[cfg(any(test, windows))]
+impl ProviderSettingsWitness {
+    fn current(&self) -> bool { self.signal.load(Ordering::Acquire) == self.epoch }
+}
+
+#[cfg(windows)]
+impl GestureProviderReceipt {
+    pub(super) fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(
+            self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending(),
+        ) && self.authority.current() && self.settings.current()
+    }
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool {
+        guard.current() && !guard.visibility.has_current_visibility_request() && self.identity_current()
+    }
+    pub(super) fn settlement_current(&self, guard: &external_launch::OmniGuard) -> bool {
+        guard.receipt_current() && !guard.visibility.has_current_visibility_request() && self.identity_current()
+    }
 }
 
 impl GestureOmniReceipt {
@@ -376,6 +419,24 @@ mod tests {
     use crate::gpui_frontend::LauncherResultOrigin;
     use super::super::ForegroundIdentity;
     use super::super::query_set_outcome_text;
+
+    #[::core::prelude::v1::test]
+    fn direct_provider_settings_epoch_revokes_claim_and_settlement() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        use super::super::external_launch::EffectGate;
+        let signal = Arc::new(AtomicU64::new(4));
+        let witness = super::ProviderSettingsWitness { signal: signal.clone(), epoch: 4 };
+        let gate = EffectGate::default();
+        assert!(witness.current());
+        signal.fetch_add(1, Ordering::AcqRel); // settings staging
+        assert!(!gate.claim(|| witness.current()));
+        assert!(!witness.current()); // terminal presentation is stale too
+        signal.fetch_add(1, Ordering::AcqRel); // cancellation or adoption
+        assert!(!witness.current());
+        let fresh = super::ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+        assert!(gate.claim(|| fresh.current()));
+        assert!(!gate.claim(|| fresh.current()));
+    }
 
     #[::core::prelude::v1::test]
     fn same_query_gesture_omni_settlement_rejects_superseded_release_or_turn() {
@@ -725,6 +786,16 @@ impl RootWindow {
                     &execution.query, &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref())?;
                 return Some((row, FirstRoute::Process(authority)));
             }
+            if let Some((kind, command)) = external_launch::provider_association(&row.origin, &row.action) {
+                if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+                let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                let authority = self.search_catalog.providers.association_authority(kind, &execution.query,
+                    &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref())?;
+                if self.plugin_membership_uncertain { return None; }
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::ProviderAssociation(command, kind, authority, settings)));
+            }
             let indexed = self.search_catalog.actions.get(self.search_catalog.saved_count..)?;
             let route = indexed_first_route(&row, self.indexed_applications.snapshot.as_ref(), indexed)?;
             Some((row, route))
@@ -775,6 +846,26 @@ impl RootWindow {
                     &query, &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref()) {
                     self.start_gesture_process_switch(row.action, authority, query, request, turn, window, cx);
                 }
+            }
+            FirstRoute::ProviderAssociation(command, kind, authority, settings) => {
+                let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                    || !authority.current() || !settings.current()
+                    || external_launch::provider_association(&row.origin, &row.action).as_ref() != Some(&(kind, command.clone()))
+                    || self.search_catalog.providers.association_authority(kind, &query, &row.action,
+                        enabled.as_deref(), self.enabled_capabilities.as_ref()).is_none() { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureProviderReceipt {
+                    request, turn, generation, activation_epoch, kind, authority, settings, query: query.clone(), action: row.action.clone(),
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(),
+                };
+                let guard = external_launch::OmniGuard { catalog: Arc::new(AtomicBool::new(true)),
+                    lease: Arc::new(AtomicBool::new(true)), effect_gate: Arc::new(external_launch::EffectGate::default()),
+                    visibility: self.root_visibility.clone(), revision: accepted_revision,
+                    native: receipt.request.root, admission: self.restart_admission.clone() };
+                self.start_omni_launch(row.action, command, external_launch::OmniTarget::GestureProvider(Box::new(receipt)),
+                    guard, query, source, window, cx);
             }
             FirstRoute::OmniNote { version, note, projection } => {
                 let activation_epoch = self.claim_search_command_epoch();
@@ -843,7 +934,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
