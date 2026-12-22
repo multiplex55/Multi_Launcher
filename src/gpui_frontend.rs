@@ -3455,6 +3455,7 @@ struct RootWindow {
     todo_wake: Arc<HashWakeSignal>,
     calendar_view: Option<Entity<calendar_view::CalendarView>>,
     calendar_host: calendar_view::Host,
+    calendar_child_host: calendar_view::child::Host,
     note_graph_view: Option<Entity<note_graph::View>>,
     note_graph_settings: multi_launcher::settings::NoteGraphSettings,
     calendar_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, String>>>>,
@@ -4696,6 +4697,7 @@ fn intercept_root_pane_escape(
     let duplicate_finder = context_stack_has_primary(&event.context_stack, "DuplicateFinderPane");
     let diff = context_stack_has_primary(&event.context_stack, "DiffPane");
     let calendar = context_stack_has_primary(&event.context_stack, "CalendarPane");
+    let calendar_child = context_stack_has_primary(&event.context_stack, "CalendarChildPane");
     let batch_rename = context_stack_has_primary(&event.context_stack, "BatchRenamePane");
     let search_replace = context_stack_has_primary(&event.context_stack, "SearchReplacePane");
     let file_operations_center = context_stack_has_primary(&event.context_stack, "FileOperationsCenterPane");
@@ -4729,7 +4731,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!note_graph && !plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !calendar && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !hotkey_directory && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!note_graph && !plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !calendar && !calendar_child && !batch_rename && !search_replace && !file_operations_center && !explorer_tabs && !ocr_results && !todo_list && !pinboard_list && !notification_inbox && !table && !convert && !date_studio && !password_generator && !screen_recorder && !image_compare && !brightness && !volume && !cpu_list && !data_health && !hotfolder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !hotkey_directory && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -4810,6 +4812,13 @@ fn intercept_root_pane_escape(
             if !view.is_mounted_in(window.window_handle().window_id(), true) { return false; }
             view.handle_escape(window, cx, receipt.held)
         }));
+    }
+    if calendar_child && [state.calendar_child_host.popup.as_ref(), state.calendar_host.popup.as_ref()].into_iter().flatten().any(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        return root.update(cx, |root, cx| root.handle_calendar_child_escape(window, cx, receipt.held));
     }
     if calendar && state.calendar_host.popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
@@ -4904,6 +4913,9 @@ fn intercept_root_pane_escape(
         let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held)));
         if handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
         return handled;
+    }
+    if calendar_child {
+        return root.update(cx, |root, cx| root.handle_calendar_child_escape(window, cx, receipt.held));
     }
     if calendar {
         return root.update(cx, |root, cx| root.handle_calendar_escape(window, cx, receipt.held));
@@ -7263,6 +7275,7 @@ impl RootWindow {
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
                 calendar_view::KEY => self.calendar_view.as_ref().is_some_and(|view| view.read(cx).mount_identity() == mount),
+                calendar_view::child::KEY => self.calendar_child_host.view.as_ref().is_some_and(|view| view.read(cx).identity() == mount),
                 note_graph::KEY => self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
@@ -7522,6 +7535,7 @@ impl RootWindow {
         }
         if self.floating_workspace.raise(key) {
             match key {
+                calendar_view::child::KEY => self.focus_calendar_child(false, window, cx),
                 table_utility::FLOATING_KEY => self.focus_table_utility(window, cx),
                 convert_panel::KEY => self.focus_convert_panel(false, window, cx),
                 date_time_studio::KEY => self.focus_date_studio(false, window, cx),
@@ -7809,6 +7823,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | diff_view::KEY
                 | calendar_view::KEY
+                | calendar_view::child::KEY
                 | note_graph::KEY
                 | batch_rename::KEY
                 | search_replace::KEY
@@ -8081,6 +8096,7 @@ impl RootWindow {
             }
             diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             calendar_view::KEY => self.focus_calendar(false, window, cx),
+            calendar_view::child::KEY => self.focus_calendar_child(false, window, cx),
             note_graph::KEY => { if let Some(view) = &self.note_graph_view { view.update(cx, |view, cx| { if !view.owns_focus(window, cx) { view.focus(window, cx); } }); } }
             batch_rename::KEY => { if let Some(view) = &self.batch_rename_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             search_replace::KEY => { if let Some(view) = &self.search_replace_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
@@ -8526,6 +8542,7 @@ impl RootWindow {
                 }
             }
             calendar_view::KEY => self.focus_calendar(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            calendar_view::child::KEY => self.focus_calendar_child(payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             unused_note_assets::KEY => {
                 if let Some(view) = &self.unused_note_assets {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -8931,6 +8948,10 @@ impl RootWindow {
                 calendar_view::MIN_SIZE, calendar_view::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, calendar_view::DEFAULT_SIZE),
             )),
+            calendar_view::child::KEY => Some((
+                calendar_view::child::MIN_SIZE, calendar_view::child::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, calendar_view::child::DEFAULT_SIZE),
+            )),
             unused_note_assets::KEY => Some((
                 unused_note_assets::MIN_SIZE,
                 unused_note_assets::MAX_SIZE,
@@ -9186,6 +9207,7 @@ impl RootWindow {
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             calendar_view::KEY => self.calendar_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            calendar_view::child::KEY => self.calendar_child_host.view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             note_graph::KEY => self.note_graph_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             batch_rename::KEY => self.batch_rename_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             search_replace::KEY => self.search_replace_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
@@ -9419,6 +9441,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestures
             | diff_view::KEY
             | calendar_view::KEY
+            | calendar_view::child::KEY
             | note_graph::KEY
             | batch_rename::KEY
             | search_replace::KEY
@@ -9756,6 +9779,7 @@ impl RootWindow {
                 }
             }
             Some(calendar_view::KEY) => self.focus_calendar(false, window, cx),
+            Some(calendar_view::child::KEY) => self.focus_calendar_child(false, window, cx),
             Some(unused_note_assets::KEY) => {
                 if let Some(view) = &self.unused_note_assets {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -10645,6 +10669,7 @@ impl RootWindow {
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
         self.drain_host_geometry::<diff_view::DiffView>(cx, false);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
+        self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
@@ -10906,11 +10931,17 @@ impl RootWindow {
         self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.diff_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.calendar_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        self.calendar_child_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if self.calendar_blocks_root_close(cx) { return Err("Calendar is busy or changing presentation.".into()); }
         if let Some(popup) = &self.calendar_host.popup {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("Calendar has no checked native handle.".into()); }
+        }
+        if let Some(popup) = &self.calendar_child_host.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Calendar Event has no checked native handle.".into()); }
         }
         if self.diff_blocks_root_close(cx) { return Err("Diff is busy or changing presentation.".into()); }
         if let Some(popup) = &self.diff_host.popup {
@@ -11621,6 +11652,7 @@ impl RootWindow {
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
+        self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -11639,6 +11671,7 @@ impl RootWindow {
         self.image_compare.retire(None, cx);
         <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::CalendarView as utility_host::HostedUtility>::retire(self, cx);
+        <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
         self.shutdown_mouse_settings(cx);
         self.volume.retire();
@@ -18919,6 +18952,7 @@ impl RootWindow {
             || self.image_compare.blocks_close(cx)
             || self.diff_host.popup.is_some()
             || self.calendar_host.popup.is_some()
+            || self.calendar_child_host.popup.is_some()
             || self.brightness.active()
             || self.volume.active()
             || self.data_health.staging()
@@ -19088,6 +19122,7 @@ impl RootWindow {
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
+        self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -19108,6 +19143,7 @@ impl RootWindow {
         self.image_compare.retire(None, cx);
         <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::CalendarView as utility_host::HostedUtility>::retire(self, cx);
+        <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
         self.shutdown_mouse_settings(cx);
         self.volume.retire();
@@ -19194,6 +19230,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
         retiring_search.extend(std::mem::take(&mut self.diff_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.calendar_host.retiring));
+        retiring_search.extend(std::mem::take(&mut self.calendar_child_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
         if let Some(popup) = self.date_time_studio.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         self.date_time_studio.retire();
@@ -19292,7 +19329,7 @@ impl RootWindow {
             || self.diff_view.as_ref().is_some_and(|view| view.read(cx).close_blocked(cx))
     }
     fn calendar_blocks_root_close(&self, cx: &App) -> bool {
-        self.calendar_host.blocks_close()
+        self.calendar_host.blocks_close() || self.calendar_child_host.blocks_close(cx)
             || self.calendar_view.as_ref().is_some_and(|view| view.read(cx).blocks_root_close())
     }
 
@@ -20170,6 +20207,7 @@ impl Render for RootWindow {
         let mut floating_note_graph_frame = note_graph::render_frame(self, cx, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
         let mut floating_calendar_frame = calendar_view::render_frame(self, cx, metrics, palette);
+        let mut floating_calendar_child = calendar_view::child::render_frame(self, cx, metrics, palette);
         let mut floating_batch_rename_frame = batch_rename::render_frame(self, cx, metrics, palette);
         let mut floating_search_replace_frame = search_replace::render_frame(self, cx, metrics, palette);
         #[cfg(windows)]
@@ -20698,6 +20736,7 @@ impl Render for RootWindow {
             || floating_gesture_editor_frame.is_some()
             || floating_diff_frame.is_some()
             || floating_calendar_frame.is_some()
+            || floating_calendar_child.is_some()
             || floating_note_graph_frame.is_some()
             || floating_batch_rename_frame.is_some()
             || floating_search_replace_frame.is_some()
@@ -21065,6 +21104,8 @@ impl Render for RootWindow {
             } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == calendar_view::KEY && let Some(frame) = floating_calendar_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == calendar_view::child::KEY && let Some(frame) = floating_calendar_child.take() {
                 workspace = workspace.child(frame);
             } else if key == note_graph::KEY && let Some(frame) = floating_note_graph_frame.take() {
                 workspace = workspace.child(frame);
@@ -22174,6 +22215,7 @@ struct RootVisibility {
     window_search_update: Arc<AtomicBool>,
     snippet_origin: Arc<Mutex<Option<(u64, multi_launcher::active_window::ExternalForegroundWindow)>>>,
     keys_origin: Arc<Mutex<Option<(u64, keys_search::Target)>>>,
+    virtual_desktop_origin: Arc<Mutex<Option<(u64, virtual_desktop_search::WindowReceipt)>>>,
     mkmacro_keyboard_origin: Arc<Mutex<Option<MacroKeyboardReveal>>>,
     #[cfg(windows)]
     request_sender: Arc<Mutex<Option<Sender<()>>>>,
@@ -22646,6 +22688,8 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::CalendarChild => self.calendar_child_host.view.as_ref()
+                .is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::FolderSize => self.folder_size_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -22885,6 +22929,7 @@ impl RootVisibility {
             window_search_update: Arc::new(AtomicBool::new(false)),
             snippet_origin: Arc::new(Mutex::new(None)),
             keys_origin: Arc::new(Mutex::new(None)),
+            virtual_desktop_origin: Arc::new(Mutex::new(None)),
             mkmacro_keyboard_origin: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             request_sender: Arc::new(Mutex::new(None)),
@@ -23681,6 +23726,7 @@ pub(crate) fn run_foundation_window(
     let initial_return_target = capture_foreground_identity();
     let initial_snippet_origin = capture_snippet_origin(initial_return_target);
     let initial_keys_origin = initial_snippet_origin.as_ref().and_then(keys_search::Target::capture);
+    let initial_desktop_origin = initial_snippet_origin.as_ref().and_then(virtual_desktop_search::capture_active_origin);
     let (activity_center, hash_session) = new_activity_hash_session();
     let transfer_jobs = Arc::new(Mutex::new(multi_launcher::file_transfer::TransferJobs::with_data_root(activity_center.clone(), app_data_root.clone())));
     let transfer_jobs_for_root = transfer_jobs.clone();
@@ -23896,10 +23942,13 @@ pub(crate) fn run_foundation_window(
                     root.image_compare.retire(None, cx);
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
+                    root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
                     <diff_view::DiffView as utility_host::HostedUtility>::retire(root, cx);
                     <calendar_view::CalendarView as utility_host::HostedUtility>::retire(root, cx);
+                    <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(root, cx);
                     table_windows.append(&mut root.diff_host.retiring);
                     table_windows.append(&mut root.calendar_host.retiring);
+                    table_windows.append(&mut root.calendar_child_host.retiring);
                     root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     table_windows.append(&mut root.table_utility_retiring);
                     if let Some(popup) = root.table_utility_popup.take() {
@@ -23936,6 +23985,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_host_geometry::<image_compare::CompareView>(cx, true);
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
+                    root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
@@ -24436,6 +24486,7 @@ pub(crate) fn run_foundation_window(
                 todo_wake: todo_wake_for_root.clone(),
                 calendar_view: None,
                 calendar_host: calendar_view::Host::default(),
+                calendar_child_host: calendar_view::child::Host::default(),
                 note_graph_view: None,
                 note_graph_settings: note_graph_settings.clone(),
                 calendar_owner: calendar_slot_for_root.clone(),
@@ -24879,6 +24930,7 @@ pub(crate) fn run_foundation_window(
                     } else {
                         root.invalidate_dashboard_actions();
                         root.recycle_clean.retire();
+                        if let Ok(mut origin) = root.root_visibility.virtual_desktop_origin.lock() { *origin = None; }
                         root.search_catalog.providers.browser_tabs.revoke_review();
                         root.external_launch.retire_on_os_deactivation();
                         root.external_launch.retire_omni_before_effect();
@@ -25295,6 +25347,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
                         root.drain_host_geometry::<diff_view::DiffView>(cx, false);
                         root.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
+                        root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
@@ -25404,6 +25457,11 @@ pub(crate) fn run_foundation_window(
             if let Ok(mut origin) = visibility.keys_origin.lock() {
                 *origin = if current_foreground_identity() == Some(native_window.identity) {
                     initial_keys_origin.map(|origin| (visibility.request_revision.load(Ordering::Acquire), origin))
+                } else { None };
+            }
+            if let Ok(mut origin) = visibility.virtual_desktop_origin.lock() {
+                *origin = if current_foreground_identity() == Some(native_window.identity) {
+                    initial_desktop_origin.map(|origin| (visibility.request_revision.load(Ordering::Acquire), origin))
                 } else { None };
             }
             root_view.update(cx, |root, cx| {
@@ -25911,6 +25969,7 @@ pub(crate) fn run_foundation_window(
                         (None, None)
                     };
                     let keys_origin = snippet_origin.as_ref().and_then(keys_search::Target::capture);
+                    let desktop_origin = snippet_origin.as_ref().and_then(virtual_desktop_search::capture_active_origin);
                     if !turn.current() || !visibility.is_current(revision, desired_visible) {
                         continue;
                     }
@@ -26222,6 +26281,7 @@ pub(crate) fn run_foundation_window(
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let diff_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Diff).map(|(receipt, _)| receipt.clone());
                                 let calendar_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Calendar).map(|(receipt, _)| receipt.clone());
+                                let calendar_child_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::CalendarChild).map(|(receipt, _)| receipt.clone());
                                 let directory_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::HotkeyDirectory).map(|(receipt, _)| receipt);
                                 let directory_view = directory_receipt.and_then(|receipt| {
                                     root.hotkey_directory.as_ref().filter(|view| receipt.matches(&view.read(cx).receipt())).cloned()
@@ -26531,6 +26591,17 @@ pub(crate) fn run_foundation_window(
                                         root.focus_table_utility(window, cx);
                                         utility_focus_delivered = root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
                                             && receipt.is_current() && root.floating_workspace.is_mounted(table_utility::FLOATING_KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = calendar_child_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::CalendarChild, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_calendar_child_mount(cx)
+                                        && root.floating_workspace.raise(calendar_view::child::KEY) {
+                                        root.focus_calendar_child(false, window, cx);
+                                        utility_focus_delivered = root.calendar_child_host.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(calendar_view::child::KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = calendar_receipt {
@@ -26885,6 +26956,7 @@ pub(crate) fn run_foundation_window(
                     if !desired_visible && visibility.is_current(revision, false) {
                         if let Ok(mut saved) = visibility.snippet_origin.lock() { *saved = None; }
                         if let Ok(mut saved) = visibility.keys_origin.lock() { *saved = None; }
+                        if let Ok(mut saved) = visibility.virtual_desktop_origin.lock() { *saved = None; }
                     }
                     if !desired_visible {
                         if let Some((_, closed, _)) = close_hide {
@@ -27343,6 +27415,15 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if desired_visible && turn.current() && !turn.pending() && visibility.is_current(revision, true) {
+                        // Publish the exact foreground capture before any retained
+                        // Virtual Desktop query can start its resumed projection.
+                        if let Ok(mut saved) = visibility.virtual_desktop_origin.lock() {
+                            if !turn.current() || turn.pending() || !visibility.is_current(revision, true) { continue; }
+                            *saved = virtual_desktop_search::active_origin_for_reveal(
+                                desktop_origin, revision, was_visible, root_activation_accepted,
+                                foreground == foreground_before_transition && return_target == foreground && show_request_is_current,
+                            );
+                        }
                         if !was_visible && root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.cpu_list.resume();
@@ -27351,12 +27432,24 @@ pub(crate) fn run_foundation_window(
                                 root.refresh_dashboard_context_links(cx);
                                 root.refresh_dashboard_notes_tags(false, cx);
                                 let query = root.query.read(cx).value().to_string();
+                                root.invalidate_active_desktop_projection(&query);
                                 if root.search_catalog.providers.browser_tabs.needs_resume(&query)
                                     || root.resume_sysinfo(&query)
                                     || root.resume_processes(&query)
                                     || root.project_virtual_desktop(&query)
                                     || root.resume_ip(&query)
                                 {
+                                    root.refresh_launcher_results_with_viewport(query, false, cx);
+                                    cx.notify();
+                                }
+                            });
+                        } else if root_activation_accepted && !restart_admission_for_hotkey.is_fenced() {
+                            // A repeated reveal has no new external origin. Retire
+                            // an earlier overview or move-active result even when
+                            // its query text and visible workspace are unchanged.
+                            let _ = root_view.update(&mut *cx, |root, cx| {
+                                let query = root.query.read(cx).value().to_string();
+                                if root.invalidate_active_desktop_projection(&query) {
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                     cx.notify();
                                 }

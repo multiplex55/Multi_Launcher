@@ -4845,6 +4845,7 @@ impl Render for NoteEditor {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
             | calendar_view::KEY
+            | calendar_view::child::KEY
             | note_graph::KEY
             | qr_generator::FLOATING_KEY
             | table_utility::FLOATING_KEY
@@ -6420,6 +6421,7 @@ impl RootWindow {
             }),
             floating_workspace::FloatingWindowKey::HashGenerator
             | calendar_view::KEY
+            | calendar_view::child::KEY
             | note_graph::KEY
             | qr_generator::FLOATING_KEY
             | table_utility::FLOATING_KEY

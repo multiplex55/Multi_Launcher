@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use multi_launcher::window_catalog::{WindowSwitchIdentity, WindowCatalogSnapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WindowReceipt {
+pub(super) struct WindowReceipt {
     identity: WindowSwitchIdentity,
     birth: u64,
 }
@@ -21,6 +21,44 @@ fn window_receipt(hwnd: usize) -> Option<WindowReceipt> {
     let identity = multi_launcher::window_catalog::current_switch_identity(hwnd)?;
     let birth = multi_launcher::window_catalog::process_creation_filetime(identity.native.pid)?;
     Some(WindowReceipt { identity, birth })
+}
+
+pub(super) fn capture_active_origin(origin: &multi_launcher::active_window::ExternalForegroundWindow) -> Option<WindowReceipt> {
+    let (hwnd, pid, tid) = origin.identity();
+    let foreground = || super::current_foreground_identity().is_some_and(|live|
+        live.hwnd == hwnd && live.process_id == pid && live.thread_id == tid);
+    if !foreground() || pid == std::process::id() { return None; }
+    let receipt = window_receipt(hwnd)?;
+    (receipt.identity.native.pid == pid && receipt.identity.native.tid == tid && foreground()
+        && window_receipt(hwnd).as_ref() == Some(&receipt))
+        .then_some(receipt)
+}
+
+fn active_origin_current(issued: Option<&(u64, WindowReceipt)>, revision: u64, window: &WindowReceipt) -> bool {
+    issued.is_some_and(|(saved_revision, saved)| *saved_revision == revision && saved == window)
+}
+
+pub(super) fn active_origin_for_reveal(
+    captured: Option<WindowReceipt>,
+    revision: u64,
+    was_visible: bool,
+    activation_accepted: bool,
+    source_matches: bool,
+) -> Option<(u64, WindowReceipt)> {
+    if was_visible || !activation_accepted || !source_matches { return None; }
+    captured.map(|origin| (revision, origin))
+}
+
+fn active_query(query: &str) -> bool {
+    let query = split_action_filters(query).0;
+    let mut terms = query.split_whitespace();
+    if !terms.next().is_some_and(|word| word.eq_ignore_ascii_case("vd")) { return false; }
+    match terms.next() {
+        None => true,
+        Some(word) if word.eq_ignore_ascii_case("list") => terms.next().is_none(),
+        Some(word) if word.eq_ignore_ascii_case("move") => terms.next().is_some_and(|word| word.eq_ignore_ascii_case("active")),
+        _ => false,
+    }
 }
 
 fn follow_after_move(
@@ -174,7 +212,7 @@ fn project_workspace(query: &str, snapshot: VirtualDesktopSnapshot, basis: multi
         }
         rows.push((action, target));
     }
-    Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics, catalog_generation: None, launch_source: None, workspace_source: Some(basis) }
+    Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics, catalog_generation: None, launch_source: None, workspace_source: Some(basis), active_origin: None }
 }
 
 fn validate_mutation(mutation: &VirtualDesktopMutation, snapshot: &VirtualDesktopSnapshot) -> Result<(), String> {
@@ -208,9 +246,15 @@ struct Projection {
     catalog_generation: Option<u64>,
     launch_source: Option<(Arc<AtomicU64>, u64)>,
     workspace_source: Option<multi_manager::WorkspaceBindingBasis>,
+    active_origin: Option<(u64, WindowReceipt)>,
 }
 
+#[cfg(test)]
 fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
+    project_with_active(query, snapshot, None)
+}
+
+fn project_with_active(query: &str, snapshot: VirtualDesktopSnapshot, active_origin: Option<(u64, WindowReceipt)>) -> Projection {
     let actions = VirtualDesktopPlugin::search_bounded_snapshot(query, &snapshot);
     let diagnostics = actions
         .iter()
@@ -236,6 +280,12 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
                         return None;
                     }
                     Target::Switch(Some(id))
+                }
+                Command::VirtualDesktop(VirtualDesktopCommand::MoveActiveWindow { target, follow }) => {
+                    let desktop = VirtualDesktopId::parse(&target).ok()?;
+                    let window = active_origin.as_ref()?.1.clone();
+                    if !snapshot.capabilities.window_movement || !snapshot.desktops.iter().any(|d| d.id == desktop) { return None; }
+                    Target::Move { window, desktop, follow }
                 }
                 Command::VirtualDesktop(VirtualDesktopCommand::SwitchNext)
                 | Command::VirtualDesktop(VirtualDesktopCommand::SwitchPrevious) => {
@@ -274,6 +324,7 @@ fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
         catalog_generation: None,
         launch_source: None,
         workspace_source: None,
+        active_origin,
     }
 }
 
@@ -311,7 +362,7 @@ fn project_windows(
         else { diagnostics.push(action); }
     }
     Projection { query: query.to_owned(), snapshot: Some(snapshot), rows, diagnostics,
-        catalog_generation: Some(catalog.generation), launch_source: None, workspace_source: None }
+        catalog_generation: Some(catalog.generation), launch_source: None, workspace_source: None, active_origin: None }
 }
 
 fn project_launch(query: &str, snapshot: VirtualDesktopSnapshot, actions: &[Action], timeout: u64,
@@ -330,7 +381,7 @@ fn project_launch(query: &str, snapshot: VirtualDesktopSnapshot, actions: &[Acti
         }
     }
     Projection { query: query.into(), snapshot: Some(snapshot), rows, diagnostics,
-        catalog_generation: None, launch_source: Some(source), workspace_source: None }
+        catalog_generation: None, launch_source: Some(source), workspace_source: None, active_origin: None }
 }
 
 #[derive(Clone)]
@@ -342,12 +393,23 @@ pub(super) struct Authority {
     epoch: Arc<AtomicU64>,
     revision: u64,
     claimed: Arc<AtomicBool>,
+    active_origin_revision: Option<u64>,
     launch_source: Option<(Arc<AtomicU64>, u64)>,
     launch_catalog: Option<Arc<multi_launcher::window_catalog::WindowCatalog>>,
     launched: Arc<Mutex<Option<multi_launcher::virtual_desktop::launch::LaunchWindowIdentity>>>,
 }
 
 impl Authority {
+    pub(super) fn active_origin_is_current(&self, visibility: &RootVisibility, revision: u64) -> bool {
+        if self.action.action != "vd:move-active" { return true; }
+        let Target::Move { window, .. } = &self.target else { return false; };
+        #[cfg(windows)]
+        if visibility.has_current_visibility_request() { return false; }
+        self.active_origin_revision == Some(revision)
+            && visibility.request_revision.load(Ordering::Acquire) == revision
+            && visibility.virtual_desktop_origin.lock().is_ok_and(|issued| active_origin_current(issued.as_ref(), revision, window))
+            && self.backend.window_current(window)
+    }
     pub(super) fn is_launch(&self) -> bool { matches!(self.target, Target::Launch(_)) }
     pub(super) fn attach_launch_catalog(&mut self, catalog: Arc<multi_launcher::window_catalog::WindowCatalog>) {
         self.launch_catalog = Some(catalog);
@@ -691,6 +753,7 @@ impl Owner {
             epoch: self.epoch.clone(),
             revision: self.epoch.load(Ordering::Acquire),
             claimed: Arc::new(AtomicBool::new(false)),
+            active_origin_revision: projection.active_origin.as_ref().map(|(revision, _)| *revision),
             launch_source: projection.launch_source.clone(),
             launch_catalog: None,
             launched: Arc::new(Mutex::new(None)),
@@ -737,6 +800,7 @@ impl Plugin for Owner {
             "vd list",
             "vd current",
             "vd switch ",
+            "vd move active ",
             "vd next",
             "vd previous",
             "vd create ",
@@ -773,6 +837,14 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    /// A newly acknowledged visibility revision can replace the active-window
+    /// source even when the launcher query itself did not change.
+    pub(super) fn invalidate_active_desktop_projection(&mut self, query: &str) -> bool {
+        if !active_query(query) || !self.virtual_desktop_query_eligible(query) { return false; }
+        self.search_catalog.providers.virtual_desktop.retire_projection();
+        true
+    }
+
     pub(super) fn virtual_desktop_windows_query(&self, query: &str) -> bool {
         query.split_whitespace().nth(0).is_some_and(|s| s.eq_ignore_ascii_case("vd"))
             && query.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("windows"))
@@ -845,6 +917,15 @@ impl RootWindow {
         if let Some(basis) = &binding_basis {
             let stale = owner.projected.lock().is_ok_and(|projection| projection.as_ref().is_some_and(|p| p.workspace_source.as_ref() != Some(basis)));
             if stale { owner.retire_projection(); }
+        }
+        let active_origin = if active_query(&effective) {
+            let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+            self.root_visibility.virtual_desktop_origin.lock().ok().and_then(|origin| origin.clone())
+                .filter(|(issued, _)| *issued == revision)
+        } else { None };
+        if active_query(&effective) && owner.projected.lock().is_ok_and(|projection|
+            projection.as_ref().is_some_and(|p| p.active_origin != active_origin)) {
+            owner.retire_projection();
         }
         if owner.has_projection(&effective) {
             return false;
@@ -926,6 +1007,7 @@ impl RootWindow {
                                         catalog_generation: None,
                                         launch_source: None,
                                         workspace_source: None,
+                                        active_origin: None,
                                         diagnostics: vec![Action { label: "Windows are unavailable".into(),
                                             desc: error.into(), action: "query:vd ".into(), args: None }],
                                     },
@@ -934,7 +1016,7 @@ impl RootWindow {
                                 project_workspace(&query_for_worker, snapshot, basis, workspace_navigation)
                             } else if let Some((actions, timeout, source, revision)) = launch_data {
                                 project_launch(&query_for_worker, snapshot, &actions, timeout, (source, revision))
-                            } else { project(&query_for_worker, snapshot) }
+                            } else { project_with_active(&query_for_worker, snapshot, active_origin.clone()) }
                         }
                         Err(error) => Projection {
                             query: query_for_worker,
@@ -943,6 +1025,7 @@ impl RootWindow {
                             catalog_generation: None,
                             launch_source: None,
                             workspace_source: None,
+                            active_origin: active_origin.clone(),
                             diagnostics: vec![Action {
                                 label: "Virtual desktops are unavailable".into(),
                                 desc: format!(
@@ -957,6 +1040,10 @@ impl RootWindow {
             },
             |root, (revision, projection), cx| {
                 if !root.project_virtual_desktop(&projection.query) {
+                    return false;
+                }
+                if active_query(&projection.query) && !root.root_visibility.virtual_desktop_origin.lock()
+                    .is_ok_and(|origin| origin.as_ref().filter(|(issued, _)| *issued == root.root_visibility.request_revision.load(Ordering::Acquire)) == projection.active_origin.as_ref()) {
                     return false;
                 }
                 if projection.workspace_source.as_ref().is_some_and(|basis| root.workspace_binding_basis(cx).as_ref() != Some(basis)) { return false; }
@@ -1324,7 +1411,68 @@ mod tests {
         let (action, target) = projection.rows.into_iter().next().unwrap();
         (Authority { action, target, snapshot: snapshot(), backend: backend.clone(),
             epoch: Arc::new(AtomicU64::new(0)), revision: 0, claimed: Arc::new(AtomicBool::new(false)),
-            launch_source: None, launch_catalog: None, launched: Arc::new(Mutex::new(None)) }, backend)
+            active_origin_revision: None, launch_source: None, launch_catalog: None, launched: Arc::new(Mutex::new(None)) }, backend)
+    }
+
+    #[::core::prelude::v1::test]
+    fn move_active_rows_need_a_captured_origin_and_preserve_stock_order() {
+        let origin = test_receipt();
+        let no_origin = project("vd move active Work 3", snapshot());
+        assert!(no_origin.rows.is_empty());
+        let projection = project_with_active("vd move active Work 3", snapshot(), Some((9, origin.clone())));
+        assert_eq!(projection.rows.len(), 2);
+        assert_eq!(projection.rows[0].0.label, "Move Active Window to Work 3");
+        assert_eq!(projection.rows[1].0.label, "Move Active Window to Work 3 and Follow");
+        assert!(matches!(&projection.rows[0].1, Target::Move { window, desktop, follow: false } if window == &origin && desktop == &id(3)));
+        assert!(matches!(&projection.rows[1].1, Target::Move { window, desktop, follow: true } if window == &origin && desktop == &id(3)));
+        let overview = project_with_active("vd", snapshot(), Some((9, origin.clone())));
+        assert_eq!(overview.rows.iter().filter(|(action, _)| action.action == "vd:move-active").count(), 6);
+        let mut unavailable = snapshot();
+        unavailable.capabilities.window_movement = false;
+        assert!(project_with_active("vd move active", unavailable, Some((9, origin))).rows.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn active_move_rejects_changed_reveal_or_window_and_is_one_shot() {
+        let (mut authority, backend) = window_authority();
+        let origin = test_receipt();
+        let projection = project_with_active("vd move active Work 3", snapshot(), Some((9, origin.clone())));
+        let (action, target) = projection.rows.into_iter().next().unwrap();
+        authority.action = action;
+        authority.target = target;
+        authority.active_origin_revision = Some(9);
+        let visibility = RootVisibility::new();
+        visibility.request_revision.store(9, Ordering::Release);
+        *visibility.virtual_desktop_origin.lock().unwrap() = Some((9, origin.clone()));
+        assert!(authority.active_origin_is_current(&visibility, 9));
+        assert!(!authority.active_origin_is_current(&visibility, 8));
+        let mut reused = origin.clone();
+        reused.birth += 1;
+        *visibility.virtual_desktop_origin.lock().unwrap() = Some((9, reused));
+        assert!(!authority.active_origin_is_current(&visibility, 9));
+        assert!(!active_origin_current(None, 9, &origin));
+        *visibility.virtual_desktop_origin.lock().unwrap() = Some((9, origin));
+        assert!(authority.execute_claimed(&|| authority.active_origin_is_current(&visibility, 9), &|| true).is_ok());
+        assert!(authority.execute(&|| true).is_err());
+        assert_eq!(backend.moves.load(Ordering::Acquire), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn active_origin_publication_is_new_reveal_only_and_refreshes_retained_query_shapes() {
+        let origin = test_receipt();
+        let accepted = active_origin_for_reveal(Some(origin.clone()), 10, false, true, true);
+        assert_eq!(accepted, Some((10, origin.clone())));
+        assert!(active_origin_for_reveal(Some(origin.clone()), 11, true, true, true).is_none());
+        assert!(active_origin_for_reveal(Some(origin.clone()), 11, false, false, true).is_none());
+        assert!(active_origin_for_reveal(Some(origin), 11, false, true, false).is_none());
+        for query in ["vd", "vd list", "vd move active Work"] {
+            assert!(active_query(query));
+            let projection = project_with_active(query, snapshot(), accepted.clone());
+            assert!(projection.active_origin.is_some());
+            assert!(projection.rows.iter().any(|(row, _)| row.action == "vd:move-active"));
+        }
+        assert!(!active_query("vd windows"));
+        assert!(!active_query("vd switch 2"));
     }
 
     #[::core::prelude::v1::test]

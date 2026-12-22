@@ -211,6 +211,7 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     const INITIAL: (f32, f32);
     const MINIMUM: (f32, f32);
     const RESIZABLE: bool = true;
+    fn tool_key(&self) -> &'static str { Self::KEY }
     fn popup_title(&self) -> SharedString { Self::TITLE.into() }
     fn workspace(root: &RootWindow) -> Option<Entity<Self>>;
     fn popup(root: &RootWindow) -> Option<&UtilityPopup>;
@@ -2913,7 +2914,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3264,6 +3265,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::ImageCompare => &mut root.image_compare.retiring,
         utility_mount::UtilityKind::Diff => &mut root.diff_host.retiring,
         utility_mount::UtilityKind::Calendar => &mut root.calendar_host.retiring,
+        utility_mount::UtilityKind::CalendarChild => &mut root.calendar_child_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
         utility_mount::UtilityKind::DateTimeStudio => &mut root.date_time_studio.retiring,
         utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,
@@ -3386,7 +3388,7 @@ impl RootWindow {
         ) {
             return;
         }
-        let Ok(key) = UtilityToolKey::parse(T::KEY) else {
+        let Ok(key) = UtilityToolKey::parse(workspace.tool_key()) else {
             return;
         };
         match ShellGeometry::attach(
@@ -3419,6 +3421,7 @@ impl RootWindow {
         self.drain_host_geometry::<super::regex_tester::RegexWorkspace>(cx, detach);
     }
     pub(super) fn drain_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>, detach: bool) {
+        let tool_key = T::workspace(self).map(|view| view.read(cx).tool_key()).unwrap_or(T::KEY);
         let Some(popup) = T::popup_mut(self).as_mut() else {
             return;
         };
@@ -3433,7 +3436,7 @@ impl RootWindow {
         let Some((sample, factory)) = sample else {
             return;
         };
-        let Ok(key) = UtilityToolKey::parse(T::KEY) else {
+        let Ok(key) = UtilityToolKey::parse(tool_key) else {
             return;
         };
         let mut store = self
@@ -4450,7 +4453,7 @@ impl RootWindow {
         };
         let root = cx.entity().downgrade();
         let visibility = self.root_visibility.clone();
-        let key = UtilityToolKey::parse(T::KEY).ok();
+        let key = UtilityToolKey::parse(workspace.read(cx).tool_key()).ok();
         let (geometry, preference) = key.map_or((None, None), |key| {
             let mut store = self
                 .utility_size_store
@@ -4468,8 +4471,8 @@ impl RootWindow {
             T::INITIAL
         };
         let root_native = self.native_window;
-        let (failed_popout_host, failed_popout_native) = if T::KIND
-            == utility_mount::UtilityKind::MkMacroRecordingReview && popout
+        let (failed_popout_host, failed_popout_native) = if matches!(T::KIND,
+            utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::CalendarChild) && popout
         {
             let source_native = gesture
                 .map(|gesture| gesture.source)

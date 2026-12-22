@@ -70,7 +70,7 @@ impl CommandBus {
             VirtualDesktopCommand::List | VirtualDesktopCommand::Current |
             VirtualDesktopCommand::Switch { .. } | VirtualDesktopCommand::SwitchNext |
             VirtualDesktopCommand::SwitchPrevious | VirtualDesktopCommand::ActivateWindow { .. } |
-            VirtualDesktopCommand::MoveWindow { .. } | VirtualDesktopCommand::Create |
+            VirtualDesktopCommand::MoveWindow { .. } | VirtualDesktopCommand::MoveActiveWindow { .. } | VirtualDesktopCommand::Create |
             VirtualDesktopCommand::CloseCurrent | VirtualDesktopCommand::Rename { .. } | VirtualDesktopCommand::Launch(_) |
             VirtualDesktopCommand::BindWorkspace { .. } | VirtualDesktopCommand::UnbindWorkspace { .. }
         )) = super::parse_action(action) else {

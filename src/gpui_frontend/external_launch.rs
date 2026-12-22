@@ -1987,10 +1987,14 @@ fn execute_request(
                     hwnd: root.hwnd, pid: root.process_id, tid: root.thread_id,
                 };
                 let receipt_guard = guard.clone();
-                authority.execute_window_hosted(initiating, &|| guard.current(),
-                    Arc::new(move || receipt_guard.receipt_current()), &|| guard.effect_current())
+                authority.execute_window_hosted(initiating,
+                    &|| guard.current() && authority.active_origin_is_current(&guard.visibility, guard.revision),
+                    Arc::new(move || receipt_guard.receipt_current()),
+                    &|| authority.active_origin_is_current(&guard.visibility, guard.revision) && guard.effect_current())
             } else {
-                authority.execute_claimed(&|| guard.current(), &|| guard.effect_current())
+                authority.execute_claimed(
+                    &|| guard.current() && authority.active_origin_is_current(&guard.visibility, guard.revision),
+                    &|| authority.active_origin_is_current(&guard.visibility, guard.revision) && guard.effect_current())
             };
             if effect.is_ok() && guard.effect_gate.is_entered()
                 && (authority.foreground_target_current() || authority.destination_current()) {
@@ -2745,11 +2749,15 @@ impl RootWindow {
     ) {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
             || !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || self.root_menu_or_dialog_open(&window.context_stack())
+            || self.plugin_membership_pending.is_some()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !authority.live() || !authority.matches_action(&action) { return; }
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         if !self.root_visibility.is_current_visible_revision(revision, native)
-            || self.root_visibility.has_current_visibility_request() { return; }
+            || self.root_visibility.has_current_visibility_request()
+            || !authority.active_origin_is_current(&self.root_visibility, revision) { return; }
         if let Some(text) = authority.query_target() {
             if authority.workspace_basis().is_some_and(|basis| self.workspace_binding_basis(cx).as_ref() != Some(basis)) { return; }
             self.search_catalog.providers.virtual_desktop.bind_navigation(&authority);
@@ -4375,6 +4383,8 @@ impl RootWindow {
                                 RunCommand::VirtualDesktop { authority, guard, .. } => guard.current()
                                     && root.native_window == Some(guard.native) && authority.live()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !root.root_menu_or_dialog_open(&window.context_stack())
+                                    && authority.active_origin_is_current(&guard.visibility, guard.revision)
                                     && root.plugin_membership_pending.is_none()
                                     && root.search_catalog.providers.virtual_desktop.current(&request.query, &request.action,
                                         root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),

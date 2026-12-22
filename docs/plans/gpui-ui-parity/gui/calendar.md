@@ -20,3 +20,7 @@ Ordinary create, edit, delete and duplicate now route through checked owners. St
 ## Native parent hosting checkpoint
 
 The retained Calendar parent can Pop Out and Dock while preserving the current session, prefills and drafts. Host and mount receipts guard reveal and close, including checked Calendar navigation. Independent event child hosting remains pending. Focused verification passed after interface corrections. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)
+
+## Independent Calendar child hosting
+
+The retained parent agenda owns independent editor and details child hosts. Child mount, exact occurrence, draft rebinding, admission and retirement are checked. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

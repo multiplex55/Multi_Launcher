@@ -12,3 +12,7 @@ Select `editor_commit_uses_latest_valid_event_and_rejects_corruption`, `retained
 ## Checked authoring checkpoint
 
 Ordinary create and edit retain draft fields, dirty state and Cancel. Shared stock recurrence transforms bind the exact selected occurrence. Checked preimages and atomic writes preserve unknown metadata. The opener avoids reentry and pending leases settle across retired mounts. Actual editor and native recurrence interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
+## Independent host checkpoint
+
+The independent event editor rebinds the retained parent-owned draft to the checked child mount. Occurrence, admission, Save and close retirement remain guarded with the parent agenda preserved. Source review and focused verification passed. Native editor and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

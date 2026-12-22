@@ -22,3 +22,5 @@ Create, close and rename use checked same-session desktop identities. Launch and
 Launch uses checked child identity, bounded discovery and move/follow receipts. Bind/unbind awaits a retained workspace draft owner. [Verification](../VALIDATION_LOG.md#timer-sound-and-virtual-desktop-launch)
 
 Bind/unbind uses retained workspace draft authority and checked desktop snapshots, including hidden operation. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)
+
+Move Active and Follow publish stock rows for the exact captured prior foreground HWND, PID, TID and process birth under the current visibility revision. The one-shot checked service moves to the stable desktop GUID and guards follow separately. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

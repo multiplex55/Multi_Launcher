@@ -133,3 +133,7 @@ Activity can reopen an exact retained Folder comparison after its view closes. N
 ## Retained Calendar parent hosting
 
 Calendar retains its parent session across checked attached and native Pop Out and Dock. Prefills, drafts, reveal and close retain exact mount and host ownership. Independent event child hosting remains pending. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#cold-theme-settings-and-calendar-rehosting)
+
+## Calendar independent child hosting
+
+Calendar event editor and details now use independent hosts under the retained parent agenda owner. Exact child mount and occurrence receipts, draft rebinding and guarded admission and retirement preserve current editing and agenda state. Source review and focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

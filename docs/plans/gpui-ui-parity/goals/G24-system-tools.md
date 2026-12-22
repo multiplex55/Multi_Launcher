@@ -92,3 +92,7 @@ Completion requires all owned specialized settings and system surfaces, plus app
 ## Browser Tabs settings
 
 G24-C adds scoped Recalculate on each query persistence and Settings navigation. Verified canonical settings are adopted by the live provider after Save. Cancel leaves the draft local. Focused verification passed 238/238 with expanded access. Native switching, live UI and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#temporary-files-and-browser-tabs-settings)
+
+## Virtual Desktop Move Active and Follow
+
+Stock Move Active and Follow search rows bind a stable desktop GUID and the exact captured prior foreground HWND, PID, TID and process birth to the accepted visibility revision. The guarded service evaluates command authority once before movement and validates follow separately. Missing, stale and replaced sources reject effects. Source review and focused verification passed. Native movement, follow and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

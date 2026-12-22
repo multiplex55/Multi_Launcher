@@ -198,6 +198,7 @@ impl VirtualDesktopPlugin {
             rest.is_empty() || ["list", "current", "next", "previous"]
                 .iter().any(|command| rest.eq_ignore_ascii_case(command))
                 || strip_command(rest, "switch").is_some()
+                || strip_command(rest, "move active").is_some()
                 || strip_command(rest, "windows").is_some()
                 || rest.eq_ignore_ascii_case("create")
                 || rest.eq_ignore_ascii_case("close")
@@ -308,7 +309,7 @@ impl VirtualDesktopPlugin {
         if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return vec![row]; }
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
             return Self::overview(snapshot).into_iter().filter(|row| {
-                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch" | "vd:create")
+                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch" | "vd:create" | "vd:move-active")
                     || row.action == "query:vd "
             }).collect();
         }
@@ -336,6 +337,9 @@ impl VirtualDesktopPlugin {
                 ("Switch Next", "vd:next")
             } else { ("Switch Previous", "vd:previous") };
             return vec![simple_action(label, "Virtual Desktop", action)];
+        }
+        if let Some(filter) = strip_command(rest, "move active") {
+            return Self::desktop_actions(snapshot, filter, true);
         }
         strip_command(rest, "switch").map(|filter| Self::desktop_actions(snapshot, filter, false)
             .into_iter().filter(|row| row.action == "vd:switch").collect()).unwrap_or_default()
@@ -1535,7 +1539,7 @@ mod tests {
         let source = source();
         let plugin = plugin(Arc::clone(&source));
         for query in ["vd create", "vd close", "vd close current", "vd rename 2 Work | Focus",
-            "vd rename", "vd rename 2   "] {
+            "vd rename", "vd rename 2   ", "vd move active", "vd move active 2"] {
             assert_eq!(VirtualDesktopPlugin::search_bounded_snapshot(query, &source.snapshot),
                 plugin.search(query), "{query}");
         }

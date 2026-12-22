@@ -17,6 +17,7 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum FloatingWindowKey {
     Calendar,
+    CalendarChild,
     HashGenerator,
     QrGenerator,
     TableUtility,

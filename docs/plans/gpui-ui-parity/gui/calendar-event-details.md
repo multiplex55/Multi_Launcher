@@ -16,3 +16,7 @@ A Day agenda row opens details for the exact current occurrence. Source changes 
 ## Checked mutations
 
 Delete and duplicate use checked writes against the exact occurrence and shared stock recurrence scope transforms. Native recurrence interaction and visual acceptance remain pending. [Validation receipt](../VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+
+## Independent host checkpoint
+
+Event details use an independent child host with exact current occurrence and mount receipts. The parent retains the agenda and owns checked admission, child navigation and retirement. Source review and focused verification passed. Native details and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-child-hosting-and-virtual-desktop-move-active)

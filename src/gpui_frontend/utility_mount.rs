@@ -33,6 +33,7 @@ pub(super) enum UtilityKind {
     ImageCompare,
     Diff,
     Calendar,
+    CalendarChild,
     TableUtility,
     DateTimeStudio,
     SearchReplace,

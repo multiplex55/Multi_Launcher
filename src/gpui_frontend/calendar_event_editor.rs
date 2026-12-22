@@ -152,6 +152,18 @@ struct Draft {
 }
 
 impl Editor {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.inputs.iter().any(|input| input.read(cx).has_active_composition())
+            || self.notes.read(cx).has_active_composition() || self.count.read(cx).has_active_composition()
+    }
+    pub(super) fn rebind(&mut self, window: &mut Window, cx: &mut Context<CalendarView>) {
+        let draft = self.draft(cx);
+        self.lease.store(false, Ordering::Release);
+        self.lease = Arc::new(AtomicBool::new(true));
+        self.inputs = draft.fields.map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
+        self.notes = cx.new(|cx| TextareaState::new(window, cx).default_value(draft.notes).auto_grow(3, 8));
+        self.count = cx.new(|cx| InputState::new(window, cx).default_value(draft.count));
+    }
     pub(super) fn new(
         snapshot: Arc<CheckedCalendarSnapshot>,
         day: NaiveDate,
@@ -726,5 +738,17 @@ mod tests {
         assert!(changed != original);
         changed = original.clone();
         assert!(changed == original);
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_draft_keeps_incomplete_text_and_recurrence() {
+        let mut draft = draft();
+        draft.fields[1] = "2026-".into();
+        draft.notes = "Unfinished notes".into();
+        let rebound = draft.clone();
+        assert!(rebound == draft);
+        assert_eq!(rebound.fields[1], "2026-");
+        assert_eq!(rebound.weekdays, [Weekday::Mon, Weekday::Wed]);
+        assert!(rebound.event(None).is_err());
     }
 }
