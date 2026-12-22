@@ -221,6 +221,26 @@ pub struct UndoRecord {
     pub operation_label: String,
 }
 
+/// Identifies a particular Undo record without retaining clipboard contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoWitness(u64);
+
+#[derive(Default)]
+struct UndoState {
+    revision: u64,
+    record: Option<UndoRecord>,
+}
+impl UndoState {
+    fn update(&mut self, record: Option<UndoRecord>) {
+        self.revision = self.revision.saturating_add(1);
+        self.record = record;
+    }
+    fn witness(&self) -> Option<UndoWitness> {
+        // Exhaustion disables checked witnesses rather than reusing one.
+        (self.record.is_some() && self.revision < u64::MAX).then_some(UndoWitness(self.revision))
+    }
+}
+
 /// Exact reviewed clipboard content remains private and is never formatted.
 #[derive(Clone)]
 pub struct ClipboardReview {
@@ -258,18 +278,21 @@ enum RetryPolicy {
 pub struct ClipboardService<B> {
     backend: B,
     commit: Mutex<()>,
-    undo: Mutex<Option<UndoRecord>>,
+    undo: Mutex<UndoState>,
 }
 impl<B: ClipboardBackend> ClipboardService<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
             commit: Mutex::new(()),
-            undo: Mutex::new(None),
+            undo: Mutex::new(UndoState::default()),
         }
     }
     pub fn undo_record(&self) -> Option<UndoRecord> {
-        self.undo.lock().unwrap().clone()
+        self.undo.lock().unwrap().record.clone()
+    }
+    pub fn undo_witness(&self) -> Option<UndoWitness> {
+        self.undo.lock().unwrap().witness()
     }
 
     /// Commit a dialog action only while its protected snapshot and caller's
@@ -334,7 +357,7 @@ impl<B: ClipboardBackend> ClipboardService<B> {
             modified_text: output.to_owned(),
             operation_label: label.to_owned(),
         };
-        *self.undo.lock().unwrap() = Some(record);
+        self.undo.lock().unwrap().update(Some(record));
         Ok(CheckedClipboardOutcome::Written)
     }
 
@@ -443,11 +466,11 @@ impl<B: ClipboardBackend> ClipboardService<B> {
         if !written {
             return Ok(false);
         }
-        *self.undo.lock().unwrap() = Some(UndoRecord {
+        self.undo.lock().unwrap().update(Some(UndoRecord {
             original_text,
             modified_text: output,
             operation_label: label.to_owned(),
-        });
+        }));
         Ok(true)
     }
     pub fn apply_pipeline<C: Cancellation + ?Sized>(
@@ -470,7 +493,7 @@ impl<B: ClipboardBackend> ClipboardService<B> {
             modified_text: output,
             operation_label: label.to_string(),
         };
-        *self.undo.lock().unwrap() = Some(rec.clone());
+        self.undo.lock().unwrap().update(Some(rec.clone()));
         Ok(rec)
     }
 
@@ -538,7 +561,7 @@ impl<B: ClipboardBackend> ClipboardService<B> {
             modified_text: output.to_string(),
             operation_label: label.to_string(),
         };
-        *self.undo.lock().unwrap() = Some(rec.clone());
+        self.undo.lock().unwrap().update(Some(rec.clone()));
         Ok(rec)
     }
     pub fn undo(&self) -> Result<UndoRecord, ClipboardError> {
@@ -548,6 +571,15 @@ impl<B: ClipboardBackend> ClipboardService<B> {
     /// Restore the last committed text only while the protected clipboard and
     /// the launcher's authority remain current at the acquired writer.
     pub fn undo_checked(&self, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+        self.undo_checked_with_claim(current, None, &|| true)
+    }
+
+    pub fn undo_checked_with_claim(
+        &self,
+        current: &dyn Fn() -> bool,
+        expected: Option<UndoWitness>,
+        claim: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipboardError> {
         if !current() {
             return Ok(false);
         }
@@ -555,12 +587,13 @@ impl<B: ClipboardBackend> ClipboardService<B> {
         if !current() {
             return Ok(false);
         }
-        let record = self
-            .undo
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(ClipboardError::NoUndo)?;
+        let record = {
+            let undo = self.undo.lock().unwrap();
+            if expected.is_some() && undo.witness() != expected {
+                return Ok(false);
+            }
+            undo.record.clone().ok_or(ClipboardError::NoUndo)?
+        };
         if !current() {
             return Ok(false);
         }
@@ -576,11 +609,11 @@ impl<B: ClipboardBackend> ClipboardService<B> {
         let (_, stamp) = snapshot?;
         if !self
             .backend
-            .write_stamped_if(&record.original_text, stamp, current)?
+            .write_stamped_if(&record.original_text, stamp, &|| current() && claim() && current())?
         {
             return Ok(false);
         }
-        *self.undo.lock().unwrap() = None;
+        self.undo.lock().unwrap().update(None);
         Ok(true)
     }
 
@@ -599,11 +632,11 @@ impl<B: ClipboardBackend> ClipboardService<B> {
             .undo
             .lock()
             .unwrap()
-            .clone()
+            .record.clone()
             .ok_or(ClipboardError::NoUndo)?;
         let _current = self.read_with_policy(policy)?;
         self.write_with_policy(&rec.original_text, policy)?;
-        *self.undo.lock().unwrap() = None;
+        self.undo.lock().unwrap().update(None);
         Ok(rec)
     }
 
@@ -834,7 +867,7 @@ mod tests {
             modified_text: "old output".into(),
             operation_label: "old".into(),
         };
-        *service.undo.lock().unwrap() = Some(prior.clone());
+        service.undo.lock().unwrap().update(Some(prior.clone()));
         let intent = ClipboardModifyIntent::Stages(vec![StageSpec {
             operation: OperationId::Uppercase,
             arguments: StageArguments::default(),
@@ -892,7 +925,7 @@ mod tests {
             service.backend.state.lock().unwrap().writes,
             vec!["É SOURCE", "replacement B 😀"]
         );
-        *service.undo.lock().unwrap() = Some(prior.clone());
+        service.undo.lock().unwrap().update(Some(prior.clone()));
         {
             let mut s = service.backend.state.lock().unwrap();
             s.source = Err(ClipboardError::ProtectedItem);
@@ -1245,6 +1278,76 @@ mod tests {
     fn empty_text_is_accepted() {
         let s = svc("");
         assert_eq!(s.commit_output("x".into(), "op").unwrap().original_text, "");
+    }
+
+    struct CheckedUndoBackend(std::sync::Mutex<(String, u32)>);
+    impl ClipboardBackend for CheckedUndoBackend {
+        fn read_text(&self) -> Result<String, ClipboardError> {
+            Ok(self.0.lock().unwrap().0.clone())
+        }
+        fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+            let mut state = self.0.lock().unwrap();
+            state.0 = text.into();
+            state.1 += 1;
+            Ok(())
+        }
+        fn read_stamped(&self) -> Result<(String, ClipboardStamp), ClipboardError> {
+            let state = self.0.lock().unwrap();
+            Ok((state.0.clone(), ClipboardStamp::from_sequence(state.1).unwrap()))
+        }
+        fn write_stamped_if(&self, text: &str, stamp: ClipboardStamp, current: &dyn Fn() -> bool)
+            -> Result<bool, ClipboardError> {
+            let mut state = self.0.lock().unwrap();
+            if ClipboardStamp::from_sequence(state.1) != Some(stamp) || !current() {
+                return Ok(false);
+            }
+            state.0 = text.into();
+            state.1 += 1;
+            Ok(true)
+        }
+    }
+    fn checked_undo_service() -> ClipboardService<CheckedUndoBackend> {
+        ClipboardService::new(CheckedUndoBackend(std::sync::Mutex::new(("original".into(), 1))))
+    }
+
+    #[test]
+    fn checked_undo_witness_rejects_even_same_text_newer_record() {
+        let service = checked_undo_service();
+        service.commit_output("modified".into(), "first").unwrap();
+        let first = service.undo_witness().unwrap();
+        service.commit_output("modified".into(), "second").unwrap();
+        let latest = service.undo_witness().unwrap();
+        assert_ne!(first, latest);
+        let record = service.undo_record();
+        assert!(!service.undo_checked_with_claim(&|| true, Some(first), &|| panic!("stale claim")).unwrap());
+        assert_eq!(service.read_text_for_modify_once().unwrap(), "modified");
+        assert_eq!(service.undo_record(), record);
+        assert!(service.undo_checked_with_claim(&|| true, Some(latest), &|| true).unwrap());
+        assert!(service.undo_witness().is_none());
+        assert!(!service.undo_checked_with_claim(&|| true, Some(latest), &|| panic!("consumed claim")).unwrap());
+    }
+
+    #[test]
+    fn checked_undo_rechecks_after_claim_without_consuming_record() {
+        let service = checked_undo_service();
+        service.commit_output("modified".into(), "first").unwrap();
+        let witness = service.undo_witness().unwrap();
+        let record = service.undo_record();
+        let live = std::cell::Cell::new(true);
+        let claims = std::cell::Cell::new(0);
+        let current = || live.get();
+        let claim = || {
+            claims.set(claims.get() + 1);
+            live.set(false);
+            true
+        };
+        assert!(!service.undo_checked_with_claim(&current, Some(witness), &claim).unwrap());
+        assert_eq!(claims.get(), 1);
+        assert_eq!(service.read_text_for_modify_once().unwrap(), "modified");
+        assert_eq!(service.undo_record(), record);
+        assert_eq!(service.undo_witness(), Some(witness));
+        assert!(service.undo_checked(&|| true).unwrap());
+        assert_eq!(service.read_text_for_modify_once().unwrap(), "original");
     }
 
     #[test]

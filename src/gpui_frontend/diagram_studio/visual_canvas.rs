@@ -11,6 +11,7 @@ use multi_launcher::diagram::{
     VisualPresetDraft, VisualPresetId, MAX_VISUAL_PRESET_COMPONENTS,
     VisualAlign, VisualDistribution, MAX_VISUAL_TRANSACTION_OPERATIONS,
     visual_canvas_align_selection, visual_canvas_distribute_selection, visual_canvas_resolve_membership,
+    visual_canvas_marquee_selection,
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
@@ -33,6 +34,61 @@ struct EditorMinimap {
     bounds: gpui::Bounds<Pixels>,
     visible: gpui::Bounds<Pixels>,
     _activation: Option<Subscription>,
+}
+
+struct Marquee {
+    capture: Rc<Cell<bool>>,
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: u64,
+    bounds: gpui::Bounds<Pixels>,
+    visible: gpui::Bounds<Pixels>,
+    mapping: CanvasMapping,
+    projection: Arc<VisualSceneProjection>,
+    initial: BTreeSet<VisualObjectId>,
+    initial_primary: Option<VisualObjectId>,
+    extend: bool,
+    start: ScenePoint,
+    end: ScenePoint,
+    moved: bool,
+    _activation: Option<Subscription>,
+}
+
+fn marquee_point(map: CanvasMapping, point: ScenePoint) -> ScenePoint {
+    ScenePoint { x: point.x.clamp(map.clip.min.x, map.clip.max.x), y: point.y.clamp(map.clip.min.y, map.clip.max.y) }
+}
+
+fn marquee_selection_result(drag: &Marquee) -> BTreeSet<VisualObjectId> {
+    let mut selected = if drag.extend { drag.initial.clone() } else { BTreeSet::new() };
+    if drag.moved {
+        let rect = SceneRect { min: drag.mapping.screen_to_world(drag.start), max: drag.mapping.screen_to_world(drag.end) };
+        selected.extend(visual_canvas_marquee_selection(&drag.projection, drag.projection.items.len(), rect));
+    }
+    selected
+}
+
+fn marquee_primary(drag: &Marquee, selected: &BTreeSet<VisualObjectId>) -> Option<VisualObjectId> {
+    if drag.extend && !drag.moved { drag.initial_primary } else { selected.last().copied() }
+}
+
+fn captured_marquee_current(drag: Option<&Marquee>, capture: &Rc<Cell<bool>>, mount: &utility_mount::MountReceipt,
+    identity: &RenderDocumentIdentity, revision: Option<u64>, bounds: gpui::Bounds<Pixels>, visible: gpui::Bounds<Pixels>,
+    selected: &BTreeSet<VisualObjectId>, primary: Option<VisualObjectId>) -> bool {
+    drag.is_some_and(|d| Rc::ptr_eq(&d.capture, capture) && d.mount.is_current() && d.mount.matches(mount)
+        && &d.identity == identity && Some(d.revision) == revision && d.bounds == bounds && d.visible == visible && &d.initial == selected && d.initial_primary == primary)
+}
+
+fn update_marquee(drag: &mut Marquee, pointer: ScenePoint) {
+    if !pointer.x.is_finite() || !pointer.y.is_finite() { return; }
+    let pointer = marquee_point(drag.mapping, pointer);
+    drag.moved |= (pointer.x - drag.start.x).hypot(pointer.y - drag.start.y) > 1.5;
+    drag.end = pointer;
+}
+
+fn paint_marquee(start: ScenePoint, end: ScenePoint, window: &mut Window) {
+    let rect = gpui::Bounds::from_corners(gpui::point(px(start.x.min(end.x) as f32), px(start.y.min(end.y) as f32)),
+        gpui::point(px(start.x.max(end.x) as f32), px(start.y.max(end.y) as f32)));
+    window.paint_quad(gpui::quad(rect, px(0.), gpui::rgba(0x2675d825), px(1.), gpui::rgb(0x2675d8), gpui::BorderStyle::Solid));
 }
 
 fn captured_minimap_current(drag: Option<&EditorMinimap>, capture: &Rc<Cell<bool>>, mount: &utility_mount::MountReceipt,
@@ -205,6 +261,7 @@ pub(super) struct CanvasState {
     last_paste: Option<(String, u32)>,
     drag: Option<Drag>,
     minimap: Option<EditorMinimap>,
+    marquee: Option<Marquee>,
     center: ScenePoint,
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
@@ -215,7 +272,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -566,12 +623,16 @@ impl CanvasState {
     pub(super) fn cancel_drag(&mut self) {
         self.drag = None;
         self.minimap = None;
+        self.marquee = None;
     }
 
-    pub(super) fn cancel_minimap(&mut self) -> bool { self.minimap.take().is_some() }
-    pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() }
+    pub(super) fn cancel_minimap(&mut self) -> bool {
+        let minimap = self.minimap.take().is_some();
+        self.marquee.take().is_some() || minimap
+    }
+    pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() || self.marquee.is_some() }
     pub(super) fn template_interaction_blocked(&self) -> bool {
-        self.drag.is_some() || self.minimap.is_some() || self.properties.is_some()
+        self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some()
     }
 
     pub(super) fn cancel_edit(&mut self) {
@@ -830,7 +891,7 @@ fn paint_projection(projection: &VisualSceneProjection, selected: &BTreeSet<Visu
 
 impl DiagramStudio {
     fn begin_visual_drag(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visual.drag.is_some() || drag.capture.replace(true) { return; }
+        if self.visual.drag.is_some() || self.visual.minimap_active() || drag.capture.replace(true) { return; }
         let watch = drag.token.clone();
         drag._activation = Some(cx.observe_window_activation(window, move |studio, window, cx| {
             if !window.is_window_active() && same_drag(studio.visual.drag.as_ref(), Some(&watch)) {
@@ -1143,6 +1204,10 @@ impl DiagramStudio {
             || !drag.mount.matches(&mount) || drag.identity != identity || Some(drag.revision) != revision) {
             self.visual.minimap = None;
         }
+        if self.visual.marquee.as_ref().is_some_and(|drag| !drag.mount.is_current() || !drag.mount.matches(&mount)
+            || drag.identity != identity || Some(drag.revision) != revision || drag.initial != self.visual.selected || drag.initial_primary != self.visual.primary) {
+            self.visual.marquee = None;
+        }
         if self.visual.drag.as_ref().is_some_and(|drag| {
             !drag_current(drag, &mount, &identity, revision)
                 || !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
@@ -1164,7 +1229,8 @@ impl DiagramStudio {
         let bounds = self.visual.bounds.clone();
         let center = self.visual.center;
         let zoom = self.visual.zoom;
-        let capture = self.visual.minimap.as_ref().map(|drag| drag.drag.capture.clone())
+        let capture = self.visual.marquee.as_ref().map(|drag| drag.capture.clone())
+            .or_else(|| self.visual.minimap.as_ref().map(|drag| drag.drag.capture.clone()))
             .or_else(|| self.visual.drag.as_ref().map(|drag| drag.capture.clone()))
             .unwrap_or_else(|| Rc::new(Cell::new(false)));
         let paint_capture = capture.clone();
@@ -1174,6 +1240,7 @@ impl DiagramStudio {
         let painted_bounds = Rc::new(Cell::new(None));
         let render_bounds = painted_bounds.clone();
         let painted = scene.clone();
+        let marquee_paint = self.visual.marquee.as_ref().filter(|d| d.moved).map(|d| (d.start, d.end));
         let images = self.visual.assets.images.clone();
         let drag_view = cx.weak_entity();
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
@@ -1188,6 +1255,9 @@ impl DiagramStudio {
                         studio.visual.minimap = None;
                         cx.notify();
                     }
+                    if studio.visual.marquee.as_ref().is_some_and(|d| Rc::ptr_eq(&d.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
+                        studio.visual.marquee = None; cx.notify();
+                    }
                 });
             });
             // Register before mouse-down so a release before the next paint is observed.
@@ -1198,6 +1268,12 @@ impl DiagramStudio {
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_marquee_current(studio.visual.marquee.as_ref(), &receipt, &mount, &identity, revision, bounds, visible, &studio.visual.selected, studio.visual.primary) {
+                            if event.pressed_button != Some(MouseButton::Left) || !studio.visual_current(&mount, &identity, revision, window, cx) {
+                                studio.visual.marquee = None;
+                            } else if let Some(drag) = &mut studio.visual.marquee { update_marquee(drag, point(event.position)); }
+                            cx.notify(); return;
+                        }
                         if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
                             if event.pressed_button != Some(MouseButton::Left) || !studio.visual_current(&mount, &identity, revision, window, cx) {
                                 studio.visual.minimap = None;
@@ -1220,6 +1296,16 @@ impl DiagramStudio {
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_marquee_current(studio.visual.marquee.as_ref(), &receipt, &mount, &identity, revision, bounds, visible, &studio.visual.selected, studio.visual.primary) {
+                            if studio.visual_current(&mount, &identity, revision, window, cx) {
+                                if let Some(mut drag) = studio.visual.marquee.take() {
+                                    update_marquee(&mut drag, point(event.position));
+                                    studio.visual.selected = marquee_selection_result(&drag);
+                                    studio.visual.primary = marquee_primary(&drag, &studio.visual.selected);
+                                }
+                            } else { studio.visual.marquee = None; }
+                            cx.notify(); return;
+                        }
                         if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
                             if studio.visual_current(&mount, &identity, revision, window, cx) {
                                 if let Some(center) = studio.visual.minimap.as_ref().and_then(|drag| drag.drag.center_at(point(event.position))) { studio.visual.center = center; }
@@ -1241,6 +1327,9 @@ impl DiagramStudio {
             window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = view.update(cx, |studio, cx| {
+                        if captured_marquee_current(studio.visual.marquee.as_ref(), &receipt, &mount, &identity, revision, bounds, visible, &studio.visual.selected, studio.visual.primary) {
+                            studio.visual.marquee = None; cx.notify(); return;
+                        }
                         if captured_minimap_current(studio.visual.minimap.as_ref(), &receipt, &mount, &identity, revision, bounds, visible) {
                             studio.visual.minimap = None;
                             cx.notify();
@@ -1256,6 +1345,7 @@ impl DiagramStudio {
             if let Some(scene) = painted.as_ref() {
                 let map = mapping(bounds, center, zoom);
                 paint_scene(scene, &selected, target, &images, bounds, map, window, app);
+                if let Some((start, end)) = marquee_paint { paint_marquee(start, end, window); }
                 if let Ok(projection) = project_visual_scene(scene) {
                     if let Some(layout) = minimap_layout(&projection, minimap_mapping(bounds, visible, center, zoom)) { paint_minimap(&layout, window); }
                 }
@@ -1343,7 +1433,24 @@ impl DiagramStudio {
                     }
                 }
                 studio.visual.cancel_drag();
-                let hit = visual_canvas_hit_test(&projection, projection.items.len(), &[], map, screen, 0.0);
+                let hit = visual_canvas_hit_test(&projection, projection.items.len(), &[], map, screen, 9.0);
+                if matches!(&hit, CanvasHit::Empty) {
+                    let map = minimap_mapping(bounds, visible, center, zoom);
+                    let Some(revision) = revision else { return; };
+                    if !map.contains_screen_point(screen) { return; }
+                    capture.set(true);
+                    let watch = capture.clone();
+                    let activation = cx.observe_window_activation(window, move |studio, window, cx| {
+                        if !window.is_window_active() && studio.visual.marquee.as_ref().is_some_and(|d| Rc::ptr_eq(&d.capture, &watch)) {
+                            studio.visual.marquee = None; cx.notify();
+                        }
+                    });
+                    let extend = event.modifiers.shift || if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control };
+                    studio.visual.marquee = Some(Marquee { capture: capture.clone(), mount: down_mount.clone(), identity: down_identity.clone(),
+                        revision, bounds, visible, mapping: map, projection: Arc::new(projection), initial: studio.visual.selected.clone(), initial_primary: studio.visual.primary,
+                        extend, start: screen, end: screen, moved: false, _activation: Some(activation) });
+                    cx.notify(); return;
+                }
                 studio.visual.properties = None;
                 if !event.modifiers.shift {
                     studio.visual.selected.clear();
@@ -1394,7 +1501,7 @@ impl DiagramStudio {
             tools = tools.child(Button::new(label).label(label).disabled(locked)
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx) { return; }
-                    if studio.visual.minimap.is_some() { return; }
+                    if studio.visual.minimap_active() { return; }
                     studio.visual.cancel_drag();
                     studio.visual.center.x += dx / studio.visual.zoom;
                     studio.visual.center.y += dy / studio.visual.zoom;
@@ -1620,7 +1727,7 @@ impl DiagramStudio {
         tools = tools.child(Button::new("diagram-visual-fit").label("Fit view").disabled(locked)
             .on_click(cx.listener(move |studio, _, window, cx| {
                 if !studio.visual_current(&fit_mount, &fit_identity, revision, window, cx) { return; }
-                if studio.visual.minimap.is_some() { return; }
+                if studio.visual.minimap_active() { return; }
                 let Some(bounds) = studio.visual.bounds.get() else { return; };
                 let Some(content) = studio.document.as_ref()
                     .and_then(DiagramDocumentController::visual_scene)
@@ -1667,6 +1774,59 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn marquee_uses_shared_geometry_threshold_extension_and_capture() {
+        let (document, connector) = route_test_document();
+        let projection = Arc::new(project_visual_scene(document.visual_scene().unwrap()).unwrap());
+        let rect = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 2000., y: 1200. } };
+        let map = CanvasMapping { viewport: rect, clip: rect, center: ScenePoint::default(), zoom: 1. };
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(2000.), px(1200.)));
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let identity = RenderDocumentIdentity::fresh();
+        let capture = Rc::new(Cell::new(true));
+        let item = &projection.items[0];
+        let id = item.object_id;
+        let start = map.world_to_screen(ScenePoint { x: item.bounds.min.x - 2., y: item.bounds.min.y - 2. });
+        let end = map.world_to_screen(ScenePoint { x: item.bounds.max.x + 2., y: item.bounds.max.y + 2. });
+        let initial = BTreeSet::from([connector]);
+        let mut drag = Marquee { capture: capture.clone(), mount: mount.clone(), identity: identity.clone(), revision: 1,
+            bounds, visible: bounds, mapping: map, projection: projection.clone(), initial: initial.clone(), initial_primary: Some(connector), extend: false,
+            start: end, end, moved: false, _activation: None };
+        assert!(marquee_selection_result(&drag).is_empty());
+        drag.extend = true;
+        drag.initial.insert(id);
+        drag.initial_primary = Some(id);
+        assert_ne!(drag.initial.last().copied(), drag.initial_primary);
+        assert_eq!(marquee_primary(&drag, &marquee_selection_result(&drag)), Some(id));
+        drag.start = ScenePoint { x: 0., y: 20. };
+        update_marquee(&mut drag, ScenePoint { x: -100., y: 20. });
+        assert!(!drag.moved);
+        assert_eq!(marquee_primary(&drag, &marquee_selection_result(&drag)), Some(id));
+        drag.extend = false;
+        drag.initial = initial.clone();
+        drag.initial_primary = Some(connector);
+        drag.start = end;
+        drag.end = end;
+        update_marquee(&mut drag, ScenePoint { x: end.x - 1., y: end.y });
+        assert!(!drag.moved);
+        update_marquee(&mut drag, start);
+        assert!(drag.moved);
+        assert!(marquee_selection_result(&drag).contains(&id));
+        drag.extend = true;
+        assert!(marquee_selection_result(&drag).contains(&connector));
+        assert_eq!(marquee_primary(&drag, &marquee_selection_result(&drag)), marquee_selection_result(&drag).last().copied());
+        assert!(captured_marquee_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds, &initial, Some(connector)));
+        assert!(!captured_marquee_current(Some(&drag), &Rc::new(Cell::new(true)), &mount, &identity, Some(1), bounds, bounds, &initial, Some(connector)));
+        assert!(!captured_marquee_current(Some(&drag), &capture, &mount, &identity, Some(2), bounds, bounds, &initial, Some(connector)));
+        assert!(!captured_marquee_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds, &BTreeSet::new(), Some(connector)));
+        assert!(!captured_marquee_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds, &initial, None));
+        update_marquee(&mut drag, ScenePoint { x: -100., y: 2000. });
+        assert_eq!(drag.end, ScenePoint { x: 0., y: 1200. });
+        owner.retire();
+        assert!(!captured_marquee_current(Some(&drag), &capture, &mount, &identity, Some(1), bounds, bounds, &initial, Some(connector)));
+    }
 
     #[::core::prelude::v1::test]
     fn template_admission_rejects_a_pointer_started_after_menu_paint() {

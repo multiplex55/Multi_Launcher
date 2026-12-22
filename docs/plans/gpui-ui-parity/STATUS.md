@@ -1,5 +1,9 @@
 # GPUI parity continuation status
 
+## Visual marquee and Gesture Clipboard Undo
+
+G17 marquee selection uses clipped drag thresholds and preserves the primary selection. It changes selection only. P0.18 Gesture Undo binds the exact shared Undo record revision and checks one-shot authority at the stamped writer. Stock Undo keeps Search and skips history. Focused verification passed 623/623 with fake clipboard effects. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)
+
 ## All-monitor Brightness and Dashboard Diagnostics
 
 G23 System Controls Brightness uses the shared all-target helper with cancellation, partial and unknown outcomes, and readback. Stale Manual state requires refresh. Diagnostics uses retained cache counts and measured GPUI card construction. FPS and presentation frame timing remain unavailable.

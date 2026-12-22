@@ -1,5 +1,13 @@
 # Validation log
 
+## Visual marquee and Gesture Clipboard Undo
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(clipboard_modify) | test(external_launch)'`
+
+Run `ba82c04b-0bb4-4b9a-8d40-361fa17e3d13` built in 24m59s and passed 623/623, with 11670 skipped. Tests took 51.647s, exit 0. Log `gpui-visual-marquee-gesture-clipboard-undo-verification.log`.
+
+Marquee uses the exact clipped threshold and preserves the primary selection without document mutation. Gesture Undo binds an opaque record revision under the shared commit lock and rechecks one-shot authority at the stamped writer. Fake clipboard tests cover newer same-text records, revocation after claim, preserved prior Undo and ordinary latest-record behavior. Stock Undo keeps Search and skips history. No real clipboard or native interaction was performed. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
 ## Recycle Clean and Now Playing
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(now_playing) | test(media_search) | test(checked_editor) | test(commands::bus) | test(external_launch) | test(dashboard) | test(recycle_clean) | test(recycle_bin)'`

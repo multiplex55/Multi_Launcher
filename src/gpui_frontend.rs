@@ -16090,7 +16090,9 @@ impl RootWindow {
             } else { query.clone() }
         } else { query.clone() };
         if result.action.action == "clipboard_modify:undo" {
-            if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
+            if !self.plugin_membership_uncertain
+                && self.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::ClipboardModify)
+                && matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
                 && clipboard_modify_view::current_undo_provider(&clipboard_provider_query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.start_clipboard_undo(result.action, query, source, window, cx);
             }

@@ -50,3 +50,7 @@ Query ExecuteFirst uses checked rank-zero Folder, Bookmark and Web source and se
 ## Gesture Clipboard Modify
 
 Complete ad hoc, named template and saved pipeline results use checked one-shot stamped writes. Superseded Gesture receipts cannot change terminal presentation. Focused verification passed with fake clipboard effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)
+
+## Gesture Clipboard Undo
+
+Query ExecuteFirst can restore the exact Undo record selected at admission. A newer record or superseded Gesture prevents the write. Success keeps Search state and follows stock Undo presentation without history. Focused verification used fake clipboard effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

@@ -64,3 +64,7 @@ The [stock Windows Uppercase scenario](../evidence/visual/clipboard-modify/READM
 # Layout preference evidence
 
 Fresh popouts use acknowledged dimensions under stock size preference rules. Retained geometry takes precedence. Native clipboard and visual acceptance remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
+
+## Gesture Undo
+
+Gesture Undo binds an opaque shared record revision. A newer commit invalidates the request even if the text is identical. The stamped writer checks one-shot authority before writing and consumes Undo only on success. Focused verification used fake clipboard effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

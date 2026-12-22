@@ -122,3 +122,7 @@ Query ExecuteFirst binds exact rank-zero Folder, Bookmark and Web results to che
 ## Gesture Clipboard Modify
 
 P0.18/P0.07 admits complete ad hoc, named template and saved pipeline results through the shared stamped writer. The original Gesture receipt guards one-shot write admission and terminal presentation. Rejected writes preserve prior Undo. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)
+
+## Gesture Clipboard Undo
+
+Rank-zero Undo binds the exact shared record revision and rechecks one-shot authority at the stamped writer. Superseded work preserves Undo and cannot change presentation. Stock Undo keeps Search and skips history. Focused fake-clipboard verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

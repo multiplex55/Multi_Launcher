@@ -129,3 +129,7 @@ The Visual minimap uses an independent clipped camera without changing document 
 ## Diagram authoring templates
 
 Save As binds exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)
+
+## Visual marquee selection
+
+Marquee uses the clipped drag threshold and preserves the primary selection. It updates selection only. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

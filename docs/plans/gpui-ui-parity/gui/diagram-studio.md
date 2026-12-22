@@ -64,3 +64,7 @@ Independent clipped minimap cameras leave document dirtiness and undo unchanged.
 ## Authoring template Save As
 
 Exact mode, mount, source and dirty draft guard linked Save As with active pointer and IME ownership. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)
+
+## Visual marquee selection
+
+The clipped drag threshold preserves the primary selection. Marquee changes selection without modifying the document or undo history. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

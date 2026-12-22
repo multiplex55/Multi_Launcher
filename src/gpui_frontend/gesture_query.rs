@@ -134,6 +134,8 @@ enum FirstRoute {
     Utility,
     Clipboard(multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String, ProviderSettingsWitness),
+    ClipboardUndo(multi_launcher::clipboard_modify::clipboard::UndoWitness,
+        Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
     Saved(ExternalCommand),
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     ProviderAssociation(ExternalCommand, external_launch::AssociationKind, super::search_providers::AssociationAuthority, ProviderSettingsWitness),
@@ -732,6 +734,22 @@ mod tests {
 }
 
 impl RootWindow {
+    pub(super) fn clipboard_undo_current(&self, query: &str, row: &LauncherSearchResult, generation: u64)
+        -> Option<Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>> {
+        if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
+            || self.plugin_membership_uncertain
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::ClipboardModify)
+            || self.launcher_results.actions.iter().filter(|candidate| *candidate == row).count() != 1
+        { return None; }
+        let (raw, effective, issued, catalog) = self.clipboard_modify_startup.published.as_ref()?;
+        if raw != query || *issued != generation || self.launcher_results.generation != generation
+            || *effective != multi_launcher::common::query::split_action_filters(query).0
+            || !search_providers::clipboard_catalog_is_current(&self.search_catalog.providers.clipboard_modify_catalog(), catalog)
+            || !super::clipboard_modify_view::current_undo_provider(effective, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        { return None; }
+        Some(catalog.clone())
+    }
+
     pub(super) fn clipboard_execution_current(&self, query: &str, row: &LauncherSearchResult, generation: u64)
         -> Option<(multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
             Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String)> {
@@ -795,6 +813,14 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if row.action.action == "clipboard_modify:undo" {
+                if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+                let catalog = self.clipboard_undo_current(&execution.query, &row, self.launcher_results.generation)?;
+                let witness = multi_launcher::clipboard_modify::runtime::clipboard_service().undo_witness()?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::ClipboardUndo(witness, catalog, settings)));
+            }
             if row.action.action == "clipboard_modify:execute" {
                 if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
                 let (intent, catalog, canonical) = self.clipboard_execution_current(&execution.query, &row, self.launcher_results.generation)?;
@@ -903,6 +929,18 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::ClipboardUndo(witness, catalog, settings) => {
+                if !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                    || multi_launcher::clipboard_modify::runtime::clipboard_service().undo_witness() != Some(witness)
+                    || !self.clipboard_undo_current(&query, &row, generation).is_some_and(|live| Arc::ptr_eq(&live, &catalog))
+                { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)) };
+                self.start_checked_gesture_clipboard_undo(row.action, query, source, witness, catalog, receipt, window, cx);
+            }
             FirstRoute::Clipboard(intent, catalog, canonical, settings) => {
                 if !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
                     || !self.clipboard_execution_current(&query, &row, generation).is_some_and(|(live, shared, command)|
@@ -1008,7 +1046,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

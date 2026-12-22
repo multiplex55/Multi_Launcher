@@ -955,7 +955,9 @@ pub(super) enum RunCommand {
     Calculator(super::calculator_search::ScalarResult),
     CalculatorHistory(super::calculator_search::HistoryResult),
     DashboardClipboardCopy { origin: super::dashboard::ClipboardHistoryCopyOrigin, guard: OmniGuard },
-    ClipboardUndo(Arc<dyn Fn() -> bool + Send + Sync>, Arc<std::sync::atomic::AtomicBool>),
+    ClipboardUndo(Arc<dyn Fn() -> bool + Send + Sync>, Arc<std::sync::atomic::AtomicBool>,
+        Option<(multi_launcher::clipboard_modify::clipboard::UndoWitness, super::gesture_query::GestureClipboardReceipt,
+            Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>)>),
     ClipboardExecute {
         intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
         catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>,
@@ -1571,7 +1573,7 @@ impl ExternalLaunch {
             keys_effect: matches!(&request.command, RunCommand::KeysSearch { .. }),
             media_effect: matches!(&request.command, RunCommand::MediaSearch { .. }), dashboard_media_effect: matches!(&request.command, RunCommand::DashboardMedia { .. }), task_manager_effect: matches!(&request.command, RunCommand::TaskManagerSearch { .. }), provider_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { .. }), timestamp_copy: matches!(&request.command, RunCommand::CheckedProviderCopy { provider: "timestamp", .. }),
             clipboard_effect: matches!(&request.command, RunCommand::CheckedProviderCopy { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }),
-            clipboard_lease: match &request.command { RunCommand::CheckedProviderCopy { guard, .. } => Some(guard.lease.clone()), RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
+            clipboard_lease: match &request.command { RunCommand::CheckedProviderCopy { guard, .. } => Some(guard.lease.clone()), RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), RunCommand::DashboardClipboardCopy { guard, .. } => Some(guard.lease.clone()), _ => None },
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
@@ -2873,8 +2875,11 @@ fn execute_request(
                 }, effect,
             )
         }
-        RunCommand::ClipboardUndo(current, _) => {
-            clipboard_undo_outcome(multi_launcher::clipboard_modify::runtime::clipboard_service().undo_checked(current.as_ref()))
+        RunCommand::ClipboardUndo(current, _, gesture) => {
+            clipboard_undo_outcome(multi_launcher::clipboard_modify::runtime::clipboard_service().undo_checked_with_claim(
+                current.as_ref(), gesture.as_ref().map(|(witness, _, _)| *witness),
+                &|| gesture.as_ref().is_none_or(|(_, receipt, _)| receipt.claim()),
+            ))
         }
         RunCommand::ClipboardExecute { intent, catalog, hide, current, gesture, .. } => {
             let result = multi_launcher::clipboard_modify::runtime::clipboard_service().execute_checked_with_claim(
@@ -4169,7 +4174,40 @@ impl RootWindow {
         let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
             && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity));
-        self.start_run(action, RunCommand::ClipboardUndo(current, lease), query, source, None, window, cx);
+        self.start_run(action, RunCommand::ClipboardUndo(current, lease, None), query, source, None, window, cx);
+    }
+    pub(super) fn start_checked_gesture_clipboard_undo(
+        &mut self, action: Action, query: String, source: ActivationSource,
+        witness: multi_launcher::clipboard_modify::clipboard::UndoWitness,
+        catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>,
+        gesture: super::gesture_query::GestureClipboardReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if source != ActivationSource::Gesture || !gesture.matches(&query, &action)
+            || self.clipboard_modify_startup.pending
+            || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || window.has_active_dialog(cx) || window.has_active_prompt() || !window.is_window_active()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || multi_launcher::clipboard_modify::runtime::clipboard_service().undo_witness() != Some(witness)
+        { return; }
+        let Some(native) = self.native_window else { return; };
+        if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let shared = self.search_catalog.providers.clipboard_modify_catalog();
+        if !shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog)) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_lease = lease.clone();
+        let authority = gesture.clone();
+        let expected_catalog = catalog.clone();
+        let current = Arc::new(move || worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+            && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
+            && current_foreground_identity() == Some(native.identity)
+            && shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &expected_catalog))
+            && authority.current());
+        self.start_run(action, RunCommand::ClipboardUndo(current, lease, Some((witness, gesture, catalog))), query, source, None, window, cx);
     }
     pub(super) fn external_owner_is_current(
         &self,
@@ -4737,6 +4775,7 @@ impl RootWindow {
         let search_focus_lease = match &request.command {
             RunCommand::GestureSaved { guard, .. } => Some(&guard.lease),
             RunCommand::ClipboardExecute { lease, gesture: Some(_), .. } => Some(lease),
+            RunCommand::ClipboardUndo(_, lease, Some(_)) => Some(lease),
             RunCommand::WindowClose(_, invocation) => invocation.focus_lease(),
             _ => None,
         };
@@ -5456,7 +5495,12 @@ impl RootWindow {
                 (checked.is_current)() && window.is_window_active()
                     && current_foreground_identity() == Some(initiating)
             }
-            RunCommand::ClipboardUndo(current, _) => current() && window.is_window_active(),
+            RunCommand::ClipboardUndo(current, _, Some((_, gesture, _))) => current()
+                && receipt.request.source == ActivationSource::Gesture
+                && gesture.matches(&receipt.request.query, &receipt.request.action)
+                && self.query.read(cx).value().as_str() == receipt.request.query
+                && !window.has_active_dialog(cx) && !window.has_active_prompt() && window.is_window_active(),
+            RunCommand::ClipboardUndo(current, _, None) => current() && window.is_window_active(),
             RunCommand::ClipboardExecute { current, gesture: Some(gesture), .. } => current()
                 && receipt.request.source == ActivationSource::Gesture
                 && gesture.matches(&receipt.request.query, &receipt.request.action)
@@ -5710,9 +5754,16 @@ impl RootWindow {
                                 revision, root, target, changed_query.as_deref().unwrap_or(&receipt.request.query),
                             );
                         }
-                    } else if let RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } = &receipt.request.command {
+                    } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
+                                RunCommand::ClipboardUndo(_, _, Some((_, gesture, catalog))) => {
+                                    let catalog = catalog.clone();
+                                    let gesture = gesture.clone();
+                                    let shared = self.search_catalog.providers.clipboard_modify_catalog();
+                                    Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))
+                                        && gesture.current()))
+                                }
                                 RunCommand::ClipboardExecute { catalog, gesture, .. } => {
                                     let catalog = catalog.clone();
                                     let gesture = gesture.clone();
@@ -6944,7 +6995,7 @@ mod tests {
         let request = Request {
             action: multi_launcher::plugins::clipboard_modify::bare_undo_action("cm undo").unwrap(),
             history_label: None,
-            command: RunCommand::ClipboardUndo(Arc::new(|| true), Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            command: RunCommand::ClipboardUndo(Arc::new(|| true), Arc::new(std::sync::atomic::AtomicBool::new(true)), None),
             query: "cm undo".into(), source: ActivationSource::Enter,
             settings: Settings { preserve_command: false, clear_query_after_run: true, hide_after_run: false, history_limit: 10, enable_toasts: true, show_error_toasts: true, show_inline_errors: true, toast_duration: 1.0, clipboard_modify_hide_after_apply: true },
         };
@@ -6963,7 +7014,7 @@ mod tests {
         let ticket = owner.begin(&admission, stamp, &request).unwrap();
         assert!(owner.clipboard_effect_pending());
         owner.retire_clipboard_effect();
-        let RunCommand::ClipboardUndo(_, lease) = &request.command else { unreachable!() };
+        let RunCommand::ClipboardUndo(_, lease, _) = &request.command else { unreachable!() };
         assert!(!lease.load(Ordering::Acquire));
         assert!(owner.finish(ticket + 1, request.clone(), WorkerResult { outcome: clipboard_undo_outcome(Ok(false)), history_error: None, usage_result: None }).is_none());
         assert!(owner.clipboard_effect_pending());
