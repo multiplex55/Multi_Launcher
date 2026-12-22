@@ -13349,7 +13349,8 @@ impl RootWindow {
                 } else if provider == "zip_extractor" {
                     zip_provider_is_current(provider, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "diff" {
-                    diff_view::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.diff_membership_enabled()
+                        && diff_view::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "batch_rename" {
                     batch_rename::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "search_replace" {
@@ -15737,7 +15738,8 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "diff") {
-            if diff_view::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+            if diff_view::provider_is_current(&query, &result.action, effective.as_deref(), self.enabled_capabilities.as_ref()) {
                 match parse_action(&result.action) {
                     Ok(Command::Diff(multi_launcher::commands::DiffCommand::Open(payload))) => self.open_diff_view(payload, window, cx),
                     _ if result.action.action == "error" => {

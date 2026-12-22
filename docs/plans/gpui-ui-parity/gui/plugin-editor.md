@@ -49,3 +49,7 @@ Network Enabled uses the exact retained provider and checked membership writer. 
 ## File Search membership
 
 The checked File Search Enabled control refuses changes while its utility or settings are live or dirty. Probe and popup authority retire across admission and settlement. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Diff membership
+
+The checked Diff Enabled control refuses changes while the workspace or its operations remain active. Effective membership gates the opener and radial publication. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

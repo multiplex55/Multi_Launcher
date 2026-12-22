@@ -193,3 +193,7 @@ Scratchpad now uses retained text drafts, exact storage-path and file-baseline C
 ## Processes widget checked Switch
 
 The Processes widget retains stock grouping, limits and refresh configuration using the shared process cache. Switch binds the exact projected process and current slot through checked settlement. Dashboard Kill remains disabled pending its checked receipt path. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Dashboard Process Kill
+
+The Processes widget binds Kill to the exact current projected process birth and shared checked native owner. Successful settlement records shared history. Focused tests use fake effects. Native termination and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

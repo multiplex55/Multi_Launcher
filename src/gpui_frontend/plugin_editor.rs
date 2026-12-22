@@ -781,6 +781,7 @@ impl PluginEditorView {
                         view.open || view.rehosting || view.host_effect_pending(cx)
                     })
                     || root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
+                PluginMembershipTarget::Diff => root.diff_membership_blocked(cx),
                 PluginMembershipTarget::Network => root.settings_network.as_ref()
                     .is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::BrowserTabs => root.dashboard_browser_tabs_busy()

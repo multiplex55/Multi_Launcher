@@ -306,7 +306,8 @@ fn publication_allowed(
             settings_navigation::current_provider(query, action, enabled, caps).is_some(),
         "settings" if action.action == "dashboard:settings" =>
             dashboard_editor::current_provider(query, action, enabled, caps),
-        "diff" => diff_view::provider_is_current(query, action, enabled, caps),
+        "diff" => root.diff_membership_enabled()
+            && diff_view::provider_is_current(query, action, enabled, caps),
         "batch_rename" => batch_rename::provider_is_current(query, action, enabled, caps),
         "search_replace" => search_replace::provider_is_current(query, action, enabled, caps),
         "explorer_tabs" => explorer_tabs::provider_is_current(query, action, enabled, caps),

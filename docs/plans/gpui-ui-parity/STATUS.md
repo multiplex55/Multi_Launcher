@@ -726,3 +726,9 @@ Browser Tabs Enabled uses checked membership persistence and retained Search own
 ## P0.14 Network membership and G23 Scratchpad
 
 Network Enabled uses the exact retained provider and checked membership writer. Pending exclusion retires sampling tickets, rows and timer authority while preserving the single watcher. Settings adoption is passive, and re-enable issues a fresh visible query ticket. Scratchpad now uses retained text drafts, checked storage-path and file-baseline CAS, one background lane, hidden debounced saves, IME-safe input, undo and checked copy. Failed or retired drafts remain available through exact retry, copy and reviewed discard recovery. Dashboard Editor exposes checked typed storage path, refresh mode, refresh and throttle interval, save debounce and Reset. Focused Nextest passed 570/570 after correcting a test-only NetUnit reference. Native, visual and formal acceptance remain pending with stable executable PID 28184 present. [Verification](VALIDATION_LOG.md#network-membership-and-scratchpad)
+
+## Diff membership and Dashboard Process Kill
+
+P0.14 Diff membership fences the opener and radial publication while retaining historical Activity folder navigation through its workspace receipt. Live or busy Diff surfaces block membership changes.
+
+G23 Dashboard Process Kill uses exact process birth and checked native owner gates, with shared successful history settlement. No native termination was exercised. Focused verification passed 957/957. Native PID28184 still holds the stable executable. Native and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

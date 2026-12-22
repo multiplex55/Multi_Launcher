@@ -6433,3 +6433,11 @@ Final run 22545655-66ca-4ae6-bb03-9feb999513ed passed 570/570, 11568 skipped. Bu
 Network Enabled uses the exact retained provider identity, implicit-all review and checked membership CAS. Pending exclusion and admission and settlement retirement fence sampling tickets, queued publication and timer authority while retaining the existing watcher. Settings adoption is passive; a fresh visible effective query admits work after re-enable. Dirty or busy Network Settings block conflicting membership edits. Shared NetUnit, Sysinfo and Virtual Desktop remain independent.
 
 Scratchpad uses exact storage-path and file-baseline CAS, a retained text draft and one background file lane. IME composition protects uncommitted text and edit identity, and caret insertion, undo, checked copy and hidden debounced saves use the retained draft. Newer edits rebase after accepted prior saves. Failed or retired drafts remain recoverable through exact retry, copy and reviewed discard, with stale receipt rejection. Dashboard Editor exposes typed checked storage path, refresh mode, refresh interval, conditional throttle, save debounce and reviewed Reset. This checkpoint supplies source and focused automated evidence. Native, visual and formal acceptance remain pending. Stable executable last observed as PID 28184.
+
+## Diff membership and Dashboard Process Kill
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(diff_view) | test(diff) | test(process_search) | test(processes) | test(process_list) | test(external_launch) | test(commands::bus) | test(dashboard)'`
+
+Run `6f33f44c-7ebf-4e6a-99ab-f83ee5a9a97f` built in 14m39s and passed 957/957, with 11191 skipped. Tests took 62.026s, exit 0. Log `gpui-diff-membership-process-kill-verification.log`.
+
+Diff opener membership uses checked settings persistence and preserves retained Activity folder navigation through the existing workspace receipt. Generic saved and pinned Diff routes remain unsupported. Dashboard Process Kill binds exact process birth and current authority through the shared native gate and records history on successful settlement. No native termination was exercised. Native PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.

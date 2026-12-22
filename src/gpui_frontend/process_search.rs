@@ -12,11 +12,13 @@ pub(super) struct KillAuthority {
     epoch: Arc<AtomicU64>,
     revision: u64,
     claimed: Arc<AtomicBool>,
+    snapshot: Option<SnapshotWitness>,
 }
 
 impl KillAuthority {
     pub(super) fn pid(&self) -> u32 { self.identity.pid() }
-    pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision }
+    pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision
+        && self.snapshot.as_ref().is_none_or(SnapshotWitness::current) }
     pub(super) fn execute(&self, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool) -> Result<(), String> {
         self.execute_with(current, |current| self.identity.terminate_checked(current, claim))
     }
@@ -54,6 +56,14 @@ impl DashboardProjection {
         { return None; }
         Some(Authority { identity, epoch: self.epoch.clone(), revision: self.revision,
             quick_snapshot: Some(self.stamp.clone()) })
+    }
+
+    pub(super) fn kill_authority(&self, action: &Action, identity: ProcessIdentity) -> Option<KillAuthority> {
+        if !self.current() || self.rows.iter().filter(|(row, id)| row == action && *id == Some(identity)).count() != 1
+            || !matches!(parse_action(action), Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessKill(pid))) if pid == identity.pid())
+        { return None; }
+        Some(KillAuthority { identity, epoch: self.epoch.clone(), revision: self.revision,
+            claimed: Arc::new(AtomicBool::new(false)), snapshot: Some(self.stamp.clone()) })
     }
 }
 
@@ -246,7 +256,7 @@ impl Owner {
         if matches.next().is_some() || !matches!(parse_action(row),
             Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessKill(pid))) if pid == identity.pid()) { return None; }
         Some(KillAuthority { identity, epoch: self.shutdown.epoch.clone(), revision: self.shutdown.epoch.load(Ordering::Acquire),
-            claimed: Arc::new(AtomicBool::new(false)) })
+            claimed: Arc::new(AtomicBool::new(false)), snapshot: None })
     }
 
     fn accepts_wake(&self, signal: &Arc<HashWakeSignal>, query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -312,6 +322,52 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_kill_requires_exact_fresh_typed_identity_and_single_use() {
+        use std::sync::atomic::AtomicUsize;
+        let kill = Action { label: "Kill sample.exe".into(), desc: "PID 42".into(),
+            action: "process:kill:42".into(), args: None };
+        let switch = Action { label: "Switch to sample.exe".into(), desc: "PID 42".into(),
+            action: "process:switch:42".into(), args: None };
+        let identity = ProcessIdentity::from_snapshot(42, 123).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(7));
+        let mut projection = DashboardProjection { rows: vec![(kill.clone(), Some(identity)), (switch.clone(), Some(identity))],
+            stamp: SnapshotWitness::Fixture(live.clone()), epoch: epoch.clone(), revision: 7 };
+        assert!(projection.kill_authority(&switch, identity).is_none());
+        assert!(projection.switch_authority(&kill, identity).is_none());
+        assert!(projection.kill_authority(&kill, ProcessIdentity::from_snapshot(42, 124).unwrap()).is_none());
+        let authority = projection.kill_authority(&kill, identity).unwrap();
+        let effects = AtomicUsize::new(0);
+        assert!(authority.execute_with(&|| false, |_| panic!("cancelled before claim")).is_err());
+        assert!(authority.execute_with(&|| true, |current| {
+            live.store(false, Ordering::Release);
+            if !current() { return Err("revoked before effect".into()); }
+            effects.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }).is_err());
+        live.store(true, Ordering::Release);
+        assert!(authority.execute_with(&|| true, |_| panic!("duplicate")).is_err());
+        let authority = projection.kill_authority(&kill, identity).unwrap();
+        assert!(authority.execute_with(&|| true, |current| {
+            assert!(current());
+            effects.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }).is_ok());
+        assert!(authority.execute_with(&|| true, |_| panic!("duplicate")).is_err());
+        assert_eq!(effects.load(Ordering::Acquire), 1);
+        projection.rows.push((kill.clone(), Some(identity)));
+        assert!(projection.kill_authority(&kill, identity).is_none());
+        projection.rows = vec![(kill.clone(), None)];
+        assert!(projection.kill_authority(&kill, identity).is_none());
+        projection.rows = vec![(kill.clone(), Some(identity))];
+        live.store(false, Ordering::Release);
+        assert!(projection.kill_authority(&kill, identity).is_none());
+        live.store(true, Ordering::Release);
+        epoch.store(8, Ordering::Release);
+        assert!(projection.kill_authority(&kill, identity).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn dashboard_switch_requires_unique_exact_fresh_process_identity() {

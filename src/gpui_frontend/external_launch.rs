@@ -874,7 +874,7 @@ pub(super) enum RunCommand {
     VirtualDesktop { authority: super::virtual_desktop_search::Authority, guard: OmniGuard, switched: Arc<AtomicBool> },
     ProcessSwitch { delivery: ProcessDelivery, guard: OmniGuard },
     SystemSearch { command: multi_launcher::commands::SystemCommand, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64> },
-    ProcessKill { authority: super::process_search::KillAuthority, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64> },
+    ProcessKill { authority: super::process_search::KillAuthority, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64>, dashboard: Option<super::dashboard::DashboardProcessOrigin> },
     GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
     GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
     TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
@@ -2005,17 +2005,18 @@ fn execute_request(
                 multi_launcher::commands::LauncherRunPreferences { clear_query_after_run: request.settings.clear_query_after_run,
                 hide_after_run: request.settings.hide_after_run, refocus: true }, effect)
         }
-        RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } => {
+        RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal, dashboard } => {
             use multi_launcher::commands::{Command, SystemCommand};
             if !matches!(multi_launcher::commands::parse_action(&request.action),
                 Ok(Command::System(SystemCommand::ProcessKill(pid))) if pid == authority.pid()) {
                 return Err(CommandError::new("processes", "Invalid process kill"));
             }
             let effect = authority.execute(&|| guard.current() && generation_signal.load(Ordering::Acquire) == *generation
-                && activation_signal.load(Ordering::Acquire) == *activation_epoch, &|| guard.effect_current());
+                && activation_signal.load(Ordering::Acquire) == *activation_epoch
+                && dashboard.as_ref().is_none_or(|origin| origin.current()), &|| guard.effect_current());
             CommandBus.complete_checked_process_kill(authority.pid(), &request.action, request.source,
                 multi_launcher::commands::LauncherRunPreferences {
-                    clear_query_after_run: request.settings.clear_query_after_run,
+                    clear_query_after_run: dashboard.is_none() && request.settings.clear_query_after_run,
                     hide_after_run: request.settings.hide_after_run, refocus: true,
                 }, effect.map_err(anyhow::Error::msg))
         }
@@ -2901,7 +2902,7 @@ impl RootWindow {
             revision, native, admission: self.restart_admission.clone() };
         let command = RunCommand::ProcessKill { authority, guard, generation: self.launcher_results.generation,
             generation_signal: self.launcher_results.generation_signal.clone(), activation_epoch,
-            activation_signal: self.search_command_epoch_signal.clone() };
+            activation_signal: self.search_command_epoch_signal.clone(), dashboard: None };
         self.start_run(action, command, query, source, None, window, cx);
     }
 
@@ -2911,6 +2912,33 @@ impl RootWindow {
     ) {
         self.start_process_switch(action, authority, query, source, None, window, cx);
     }
+
+    #[cfg(windows)]
+    pub(super) fn start_dashboard_process_kill(&mut self, origin: super::dashboard::DashboardProcessOrigin,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !origin.current_ui(self, window, cx) || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) { return; }
+        let Some(authority) = origin.kill_authority() else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() || !origin.claim() { return; }
+        let activation_epoch = self.claim_search_command_epoch();
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision, native, admission: self.restart_admission.clone() };
+        let action = origin.action();
+        let query = self.query.read(cx).value().to_string();
+        let command = RunCommand::ProcessKill { authority, guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), activation_epoch,
+            activation_signal: self.search_command_epoch_signal.clone(), dashboard: Some(origin) };
+        self.start_run(action, command, query, ActivationSource::Dashboard, None, window, cx);
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn start_dashboard_process_kill(&mut self, _: super::dashboard::DashboardProcessOrigin,
+        _: &mut Window, _: &mut Context<Self>) {}
 
     #[cfg(windows)]
     pub(super) fn start_gesture_process_switch(
@@ -4499,15 +4527,16 @@ impl RootWindow {
                                     && root.plugin_membership_pending.is_none() && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                     && !root.root_menu_or_dialog_open(&window.context_stack())
                                     && super::system_search::current_row(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()).as_ref() == Some(command),
-                                RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+                                RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal, dashboard } =>
                                     guard.current() && authority.live() && root.native_window == Some(guard.native)
                                     && generation_signal.load(Ordering::Acquire) == *generation
                                     && activation_signal.load(Ordering::Acquire) == *activation_epoch
                                     && root.plugin_membership_pending.is_none()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                     && !root.root_menu_or_dialog_open(&window.context_stack())
-                                    && root.search_catalog.providers.processes.kill_identity(&request.query, &request.action,
+                                    && dashboard.as_ref().map_or_else(|| root.search_catalog.providers.processes.kill_identity(&request.query, &request.action,
                                         root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()).is_some(),
+                                        |origin| origin.current_ui(root, window, cx)),
                                 RunCommand::VirtualDesktop { authority, guard, .. } => guard.current()
                                     && root.native_window == Some(guard.native) && authority.live()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
@@ -4894,9 +4923,10 @@ impl RootWindow {
                     && activation_signal.load(Ordering::Acquire) == *activation_epoch && self.plugin_membership_pending.is_none()
                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     && super::system_search::current_row(&receipt.request.query, &receipt.request.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()).as_ref() == Some(command),
-            RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal } =>
+            RunCommand::ProcessKill { authority, guard, generation, generation_signal, activation_epoch, activation_signal, dashboard } =>
                 authority.live() && guard.current() && generation_signal.load(Ordering::Acquire) == *generation
                     && activation_signal.load(Ordering::Acquire) == *activation_epoch
+                    && dashboard.as_ref().is_none_or(|origin| origin.current())
                     && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::VirtualDesktop { authority, guard, switched } => authority.live()
                 && (desktop_handoff || virtual_desktop_local_receipt_current(
@@ -5535,6 +5565,7 @@ fn bookkeep(
     let query = match &request.command {
         RunCommand::ClipboardExecute { canonical, .. } => canonical.clone(),
         RunCommand::SnippetRun { history_query, .. } => history_query.clone(),
+        RunCommand::ProcessKill { dashboard: Some(_), .. } => request.action.label.clone(),
         _ => request.dashboard_query_override().unwrap_or(&request.query).to_owned(),
     };
     let mut action = request.action.clone();

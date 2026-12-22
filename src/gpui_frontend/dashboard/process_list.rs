@@ -29,8 +29,11 @@ impl State {
 pub(in crate::gpui_frontend) struct Origin {
     source: Arc<Source>, slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
     projection: Arc<DashboardProjection>, lease: Arc<AtomicBool>, settlement: Arc<AtomicBool>,
-    claimed: Arc<AtomicBool>, action: Action, identity: ProcessIdentity,
+    claimed: Arc<AtomicBool>, action: Action, identity: ProcessIdentity, operation: Operation,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation { Switch, Kill }
 
 impl Origin {
     pub(in crate::gpui_frontend) fn action(&self) -> Action { self.action.clone() }
@@ -45,7 +48,10 @@ impl Origin {
             && self.source.claim(|snapshot| snapshot.generation == self.generation
                 && snapshot.slots.iter().any(|slot| &slot.identity == &self.slot
                     && matches!(&slot.widget, Widget::Processes { config, valid: true } if config.limit > 0)))
-            && self.projection.switch_authority(&self.action, self.identity).is_some()
+            && match self.operation {
+                Operation::Switch => self.projection.switch_authority(&self.action, self.identity).is_some(),
+                Operation::Kill => self.projection.kill_authority(&self.action, self.identity).is_some(),
+            }
     }
     pub(in crate::gpui_frontend) fn settlement_current(&self) -> bool {
         settlement_claim_current(&self.claimed, &self.settlement) && self.source_current()
@@ -58,7 +64,11 @@ impl Origin {
     }
 
     pub(in crate::gpui_frontend) fn authority(&self) -> Option<super::super::process_search::Authority> {
-        self.current().then(|| self.projection.switch_authority(&self.action, self.identity)).flatten()
+        (self.operation == Operation::Switch && self.current()).then(|| self.projection.switch_authority(&self.action, self.identity)).flatten()
+    }
+
+    pub(in crate::gpui_frontend) fn kill_authority(&self) -> Option<super::super::process_search::KillAuthority> {
+        (self.operation == Operation::Kill && self.current()).then(|| self.projection.kill_authority(&self.action, self.identity)).flatten()
     }
 }
 
@@ -91,8 +101,8 @@ fn settlement_claim_current(claimed: &AtomicBool, settlement: &AtomicBool) -> bo
     claimed.load(Ordering::Acquire) && settlement.load(Ordering::Acquire)
 }
 
-fn grouped(rows: &[(Action, Option<ProcessIdentity>)], limit: usize) -> Vec<(String, Option<(Action, Option<ProcessIdentity>)>, Option<Action>)> {
-    let mut groups: Vec<(String, Option<(Action, Option<ProcessIdentity>)>, Option<Action>)> = Vec::new();
+fn grouped(rows: &[(Action, Option<ProcessIdentity>)], limit: usize) -> Vec<(String, Option<(Action, Option<ProcessIdentity>)>, Option<(Action, Option<ProcessIdentity>)>)> {
+    let mut groups: Vec<(String, Option<(Action, Option<ProcessIdentity>)>, Option<(Action, Option<ProcessIdentity>)>)> = Vec::new();
     for (action, identity) in rows {
         let index = groups.iter().position(|(desc, _, _)| desc == &action.desc).unwrap_or_else(|| {
             groups.push((action.desc.clone(), None, None)); groups.len() - 1
@@ -100,7 +110,7 @@ fn grouped(rows: &[(Action, Option<ProcessIdentity>)], limit: usize) -> Vec<(Str
         let group = &mut groups[index];
         let label = action.label.to_lowercase();
         if label.starts_with("switch to") { group.1 = Some((action.clone(), *identity)); }
-        else if label.starts_with("kill") { group.2 = Some(action.clone()); }
+        else if label.starts_with("kill") { group.2 = Some((action.clone(), *identity)); }
         else if group.1.is_none() { group.1 = Some((action.clone(), *identity)); }
     }
     groups.sort_by_key(|(desc, _, _)| std::cmp::Reverse(desc.strip_prefix("PID ").and_then(|pid| pid.parse::<u32>().ok()).unwrap_or(0)));
@@ -192,7 +202,7 @@ impl RootWindow {
             if let Some((action, identity)) = switch {
                 let origin = identity.map(|identity| Origin { source: self.dashboard_source.clone(), slot: slot.identity.clone(),
                     generation, epoch, revision, projection: projection.clone(), lease: state.lease.clone(), settlement: state.settlement.clone(),
-                    claimed: Arc::new(AtomicBool::new(false)), action: action.clone(), identity });
+                    claimed: Arc::new(AtomicBool::new(false)), action: action.clone(), identity, operation: Operation::Switch });
                 row = row.child(Button::new("switch").small().label(action.label.clone()).disabled(origin.as_ref().is_none_or(|origin| !origin.current()))
                     .on_click(cx.listener(move |root, _, window, cx| {
                         if let Some(origin) = &origin && origin.current_ui(root, window, cx)
@@ -201,9 +211,17 @@ impl RootWindow {
                         }
                     })));
             }
-            if kill.is_some() {
-                row = row.child(Button::new("kill").small().label("Kill").disabled(true)
-                    .tooltip("Checked Dashboard process termination is unavailable."));
+            if let Some((action, identity)) = kill {
+                let origin = identity.map(|identity| Origin { source: self.dashboard_source.clone(), slot: slot.identity.clone(),
+                    generation, epoch, revision, projection: projection.clone(), lease: state.lease.clone(), settlement: state.settlement.clone(),
+                    claimed: Arc::new(AtomicBool::new(false)), action, identity, operation: Operation::Kill });
+                row = row.child(Button::new("kill").small().label("Kill").disabled(origin.as_ref().is_none_or(|origin| !origin.current()))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if let Some(origin) = &origin && origin.current_ui(root, window, cx)
+                            && !window.has_active_dialog(cx) && !window.has_active_prompt() {
+                            root.start_dashboard_process_kill(origin.clone(), window, cx);
+                        }
+                    })));
             }
             tile = tile.child(row.child(Label::new(desc).text_size(px(12.0))));
         }

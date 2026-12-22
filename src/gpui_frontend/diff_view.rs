@@ -491,6 +491,25 @@ mod tests {
     }
 
     #[test]
+    fn diff_membership_excludes_opener_without_changing_retained_workspace() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let provider = DiffOpener::default();
+        let action = provider.search("diff").pop().unwrap();
+        let enabled = HashSet::from(["diff".to_owned(), "tempfile".to_owned()]);
+        let mut workspace = DiffWorkspace::default();
+        let child = workspace.adopt_prepared_paths(super::PreparedPaths::from_folder_rescan(Default::default()));
+        let before = workspace.current_view.view.clone();
+        let pending = super::super::plugin_editor::effective_membership(
+            Some(&enabled), Some(PluginMembershipTarget::Diff),
+        ).unwrap();
+        assert!(!provider_is_current("diff", &action, Some(pending.as_ref()), None));
+        assert!(pending.contains("tempfile"));
+        assert!(provider_is_current("diff", &action, Some(&enabled), None));
+        assert_eq!(workspace.current_view.id, child);
+        assert_eq!(workspace.current_view.view, before);
+    }
+
+    #[test]
     fn diff_memory_search_revalidates_the_published_action() {
         let provider = DiffOpener::default();
         let action = provider.search("DIFF").pop().unwrap();
@@ -2205,6 +2224,19 @@ impl HostedUtility for DiffView {
 }
 
 impl RootWindow {
+    pub(super) fn diff_membership_enabled(&self) -> bool {
+        let effective = super::plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+        );
+        effective.as_deref().is_none_or(|plugins| plugins.contains("diff"))
+    }
+
+    pub(super) fn diff_membership_blocked(&self, cx: &App) -> bool {
+        self.diff_blocks_root_close(cx)
+            || self.diff_host.popup.is_some()
+            || self.diff_view.as_ref().is_some_and(|view| view.read(cx).open)
+    }
+
     pub(super) fn sync_diff_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
         let view = self.diff_view.as_ref()?.read(cx);
         if !view.open || view.popout { return None; }
@@ -2277,7 +2309,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced()
+        if !self.diff_membership_enabled() || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || self
                 .root_window

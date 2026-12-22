@@ -78,6 +78,7 @@ pub enum PluginMembershipTarget {
     BrowserTabs,
     Network,
     FileSearch,
+    Diff,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -102,6 +103,7 @@ impl PluginMembershipTarget {
             Self::BrowserTabs => <crate::plugins::browser_tabs::BrowserTabsPlugin as BuiltinIdentity>::ID,
             Self::Network => <crate::plugins::network::NetworkPlugin as BuiltinIdentity>::ID,
             Self::FileSearch => <crate::plugins::file_search::FileSearchPlugin as BuiltinIdentity>::ID,
+            Self::Diff => <crate::plugins::diff::DiffPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -121,6 +123,7 @@ impl PluginMembershipTarget {
         else if id == Self::BrowserTabs.id() { Some(Self::BrowserTabs) }
         else if id == Self::Network.id() { Some(Self::Network) }
         else if id == Self::FileSearch.id() { Some(Self::FileSearch) }
+        else if id == Self::Diff.id() { Some(Self::Diff) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -470,6 +473,7 @@ mod tests {
             (PluginMembershipTarget::BrowserTabs, "browser_tabs"),
             (PluginMembershipTarget::Network, "network"),
             (PluginMembershipTarget::FileSearch, "file_search"),
+            (PluginMembershipTarget::Diff, "diff"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());

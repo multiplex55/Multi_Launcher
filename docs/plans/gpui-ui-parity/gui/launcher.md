@@ -307,3 +307,7 @@ Effective pending and disabled Windows membership fences search request, wake an
 ## File Search membership fencing
 
 Effective membership gates File Search query, native and radial activation. Retired probe work drains without publishing stale results or reviving Quick Tools receipts. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Diff membership
+
+Effective membership gates the Diff opener and radial publication. Existing Activity folder navigation uses the retained workspace receipt. Generic saved and pinned Diff routes remain unsupported. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

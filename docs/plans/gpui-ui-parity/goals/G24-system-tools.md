@@ -112,3 +112,7 @@ Network membership gates current and pending sampling tickets, queued publicatio
 ## File Search membership and Processes Switch
 
 File Search uses effective membership at query, native activation and radial boundaries. Processes Dashboard Switch reuses the checked process identity and settlement path. Kill remains disabled for Dashboard rows. Native acceptance remains pending. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Diff membership and Process Kill
+
+Diff membership protects live and busy workspaces and preserves historical Activity folder navigation. Dashboard Process Kill shares checked process birth, authority and successful history settlement. Native termination and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

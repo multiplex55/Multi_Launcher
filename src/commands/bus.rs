@@ -53,7 +53,7 @@ impl CommandBus {
         preferences: LauncherRunPreferences, result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
         let command = Command::System(super::SystemCommand::ProcessKill(pid));
-        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter | ActivationSource::Dashboard)
             || super::parse_action(action).ok() != Some(command.clone()) {
             return Err(CommandError::new("processes", "Invalid checked Process Kill action"));
         }

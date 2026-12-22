@@ -27,3 +27,7 @@ Pending and disabled Processes membership fence the current Search projection, w
 ## GPUI Processes projection
 
 Stock grouping, limits and refresh modes use the shared process cache. Checked Switch requires the current slot, source and process birth identity. Settlement controls delivery. Kill is disabled pending a Dashboard-specific checked receipt. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Dashboard Process Kill
+
+Kill binds the current slot and exact process birth to the shared checked native owner. Successful settlement records history. Focused tests use fake effects. Native termination and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)

@@ -115,3 +115,7 @@ P0.14 Network Enabled uses the exact retained provider, implicit-all review and 
 ## File Search membership checkpoint
 
 P0.14 adds File Search to the checked membership writer. Live, rehosting and dirty settings surfaces block changes. Admission and settlement retire probe, popup and Quick Tools authority while preserving the active single-flight drain. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
+## Diff membership checkpoint
+
+P0.14 adds the exact installed Diff provider to checked membership persistence. Live or busy Diff surfaces block changes. The opener and radial projection honor effective membership while retained Activity navigation keeps its workspace receipt. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
