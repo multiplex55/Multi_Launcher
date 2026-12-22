@@ -1036,7 +1036,7 @@ impl RootWindow {
             return self.dispatch_radial_mention(&reveal.binding, &reveal.command, mention, reveal.current.clone(), window, cx);
         }
         if let Some(file) = &reveal.file_search {
-            anyhow::ensure!(super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search provider changed.");
+            anyhow::ensure!(self.file_search_membership_enabled(), "The radial File Search provider changed.");
             return self.open_radial_file_search(file.clone(), window, cx);
         }
         if let Some(snippet) = &reveal.snippet {
@@ -1327,7 +1327,7 @@ impl RootWindow {
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::Windows, turn, cx);
                                 continue;
                             }
-                            if super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && super::file_search::typed_query(query) {
+                            if self.file_search_membership_enabled() && super::file_search::typed_query(query) {
                                 let query = query.clone();
                                 self.start_radial_owner_query(envelope, query, RadialQueryOwner::File, turn, cx);
                                 continue;

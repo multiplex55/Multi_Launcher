@@ -77,6 +77,7 @@ pub enum PluginMembershipTarget {
     Windows,
     BrowserTabs,
     Network,
+    FileSearch,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -100,6 +101,7 @@ impl PluginMembershipTarget {
             Self::Windows => <crate::plugins::windows::WindowsPlugin as BuiltinIdentity>::ID,
             Self::BrowserTabs => <crate::plugins::browser_tabs::BrowserTabsPlugin as BuiltinIdentity>::ID,
             Self::Network => <crate::plugins::network::NetworkPlugin as BuiltinIdentity>::ID,
+            Self::FileSearch => <crate::plugins::file_search::FileSearchPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -118,6 +120,7 @@ impl PluginMembershipTarget {
         else if id == Self::Windows.id() { Some(Self::Windows) }
         else if id == Self::BrowserTabs.id() { Some(Self::BrowserTabs) }
         else if id == Self::Network.id() { Some(Self::Network) }
+        else if id == Self::FileSearch.id() { Some(Self::FileSearch) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }
@@ -466,6 +469,7 @@ mod tests {
             (PluginMembershipTarget::Windows, "windows"),
             (PluginMembershipTarget::BrowserTabs, "browser_tabs"),
             (PluginMembershipTarget::Network, "network"),
+            (PluginMembershipTarget::FileSearch, "file_search"),
         ] {
             assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
             assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
@@ -617,6 +621,34 @@ mod tests {
         let caps = settings.enabled_capabilities.unwrap();
         assert_eq!(caps.get("browser_tabs"), Some(&vec!["search".to_owned()]));
         assert_eq!(caps.get("windows"), Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn file_search_membership_preserves_settings_and_rejects_stale_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"enabled_plugins":["file_search","File_Search","tempfile","custom"],"plugin_settings":{"file_search":{"opaque":123456789012345678901}},"enabled_capabilities":{"file_search":["search"]}}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(PluginMembershipTarget::from_id("file_search"), Some(PluginMembershipTarget::FileSearch));
+        assert!(PluginMembershipTarget::from_id("File_Search").is_none());
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest {
+            plugin: PluginMembershipTarget::FileSearch,
+            enabled: false,
+            reviewed_all_to_explicit: false,
+        };
+        let token = SettingsBooleanSaveToken::new(22);
+        assert!(token.request_cancel());
+        assert_eq!(Settings::save_plugin_membership_cancellable(&path, &baseline, request, &token, || true), Err(PluginMembershipError::Canceled));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let disabled = Settings::save_plugin_membership_checked(&path, &baseline, request, || true).unwrap().snapshot;
+        assert_eq!(disabled.enabled, Some(HashSet::from(["File_Search".into(), "tempfile".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true), Err(PluginMembershipError::Conflict));
+        let restored = Settings::save_plugin_membership_checked(&path, &disabled, PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert_eq!(restored.snapshot.enabled, baseline.enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(settings.enabled_capabilities.unwrap().get("file_search"), Some(&vec!["search".to_owned()]));
     }
 
     #[test]

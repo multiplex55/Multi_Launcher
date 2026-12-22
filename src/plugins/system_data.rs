@@ -162,6 +162,12 @@ pub(crate) struct SystemDataCache {
 }
 
 impl SystemDataCache {
+    pub(crate) fn request_refresh(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.in_flight { state.fresh_until = None; }
+        }
+        let _ = self.snapshot_and_refresh();
+    }
     #[cfg(test)]
     pub(crate) fn from_snapshot(snapshot: SystemDataSnapshot) -> Self {
         let (wake, _receiver) = sync_channel(1);

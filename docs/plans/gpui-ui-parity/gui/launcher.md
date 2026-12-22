@@ -303,3 +303,7 @@ An external `actions.json` change reaches the same saved catalog publisher as a 
 ## Window Search membership checkpoint
 
 Effective pending and disabled Windows membership fences search request, wake and publication, Switch and Close, and action-sheet and radial Window Search routes. Admission and settlement retire exact Search authority. The shared discovery catalog and Virtual Desktop wake remain available to the other owners. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#window-search-membership-and-gesture-cheat-sheet-checkbox)
+
+## File Search membership fencing
+
+Effective membership gates File Search query, native and radial activation. Retired probe work drains without publishing stale results or reviving Quick Tools receipts. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)

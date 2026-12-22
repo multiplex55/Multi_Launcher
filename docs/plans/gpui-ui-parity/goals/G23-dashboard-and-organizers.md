@@ -189,3 +189,7 @@ Browser Tabs Dashboard caches and leases retire with checked membership while bu
 ## Scratchpad checkpoint
 
 Scratchpad now uses retained text drafts, exact storage-path and file-baseline CAS, a single background file lane and hidden debounced saves. IME-safe editing, undo, caret insertion and checked copy retain authority. Failed or retired drafts remain recoverable by exact retry, copy or reviewed discard. Dashboard Editor provides checked typed storage path, refresh mode, refresh and throttle intervals, save debounce and Reset. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)
+
+## Processes widget checked Switch
+
+The Processes widget retains stock grouping, limits and refresh configuration using the shared process cache. Switch binds the exact projected process and current slot through checked settlement. Dashboard Kill remains disabled pending its checked receipt path. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)

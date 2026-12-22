@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## File Search membership and Dashboard Processes
+
+P0.14 File Search membership fences probe, popup, radial and Quick Tools authority through checked persistence. Live or dirty File Search surfaces prevent membership changes. Retired probes drain before a fresh query can take ownership.
+
+G23 adds the stock Processes projection and checked Switch through the shared process cache and native identity owner. Exact settlement controls delivery. Kill remains disabled pending its Dashboard receipt path. The corrected focused run passed 1217/1217. Native PID28184 still holds the stable executable. Desktop and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
+
 ## Pinboard controls and Mouse Settings checkpoint
 
 G22 implements checked static pin controls with exact native mount identity and desired/acknowledged state and recovery. Copy and Save retain original pixels under a lease and recheck stale effects. PNG extension appending and no-clobber publication preserve explicit chooser semantics. Live pin evidence remains pending.

@@ -108,3 +108,7 @@ Window Search Enabled uses effective membership for query, wake, publication, no
 ## Network Enabled membership checkpoint
 
 Network membership gates current and pending sampling tickets, queued publication and timer wake. Admission and settlement retire the ticket while preserving the shared watcher. Settings adoption remains passive and re-enable needs a fresh visible effective query. Shared NetUnit, Sysinfo and Virtual Desktop remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)
+
+## File Search membership and Processes Switch
+
+File Search uses effective membership at query, native activation and radial boundaries. Processes Dashboard Switch reuses the checked process identity and settlement path. Kill remains disabled for Dashboard rows. Native acceptance remains pending. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)

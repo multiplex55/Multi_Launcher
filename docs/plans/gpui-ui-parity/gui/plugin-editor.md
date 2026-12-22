@@ -45,3 +45,7 @@ Browser Tabs Enabled uses the exact retained provider and checked membership wri
 ## Network Enabled membership checkpoint
 
 Network Enabled uses the exact retained provider and checked membership writer. Pending exclusion and admission and settlement retirement fence sampling, publication and timer authority while retaining the existing watcher. Dirty or busy Network Settings block conflicting membership edits. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#network-membership-and-scratchpad)
+
+## File Search membership
+
+The checked File Search Enabled control refuses changes while its utility or settings are live or dirty. Probe and popup authority retire across admission and settlement. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)

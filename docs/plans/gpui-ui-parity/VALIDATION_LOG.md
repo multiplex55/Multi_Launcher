@@ -1,5 +1,13 @@
 # Validation log
 
+## File Search membership and Dashboard Processes
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(file_search) | test(process_search) | test(processes) | test(process_list) | test(system_data) | test(dashboard) | test(external_launch) | test(radial_runtime) | test(radial_saved_actions)'`
+
+Initial run `b450c8dc-bf4b-47db-a42c-a9b22623c4be` built in 17m01s and passed 1216/1217, with 10929 skipped. Tests took 90.876s, exit 100. The Dashboard `source_reload_retains_bad_layout_and_publishes_recovery` fixture exposed a transient truncated-file read. The reviewed fixture now writes atomically and retains the assertions and production behavior. Log `gpui-file-membership-process-list-verification.log`.
+
+Final run `e16e995a-8dc7-4d4e-af64-90e248b41040` built in 1m22s and passed 1217/1217, with 10929 skipped. Tests took 86.980s, exit 0. Log `gpui-file-membership-process-list-reverification.log`. File Search retirement fences old probe and popup receipts while active work drains. Dashboard Switch uses checked process identity and exact settlement. Kill remains disabled pending its Dashboard receipt path. Native PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
 ## Todo membership and Timer Show
 
 Run 52347ce1-91a7-4c5e-9b0c-4d2b5214f4be exited 0 with 287 passed and 11430 skipped across three binaries. Build 5m28s, tests 18.747s. Log gpui-todo-membership-designer-timer-show-verification-final.log, VERIFY_EXIT 0.

@@ -36,6 +36,27 @@ pub(super) struct Authority {
     quick_snapshot: Option<SnapshotWitness>,
 }
 
+pub(super) struct DashboardProjection {
+    pub(super) rows: Vec<(Action, Option<ProcessIdentity>)>,
+    stamp: SnapshotWitness,
+    epoch: Arc<AtomicU64>,
+    revision: u64,
+}
+
+impl DashboardProjection {
+    pub(super) fn current(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.revision && self.stamp.current()
+    }
+
+    pub(super) fn switch_authority(&self, action: &Action, identity: ProcessIdentity) -> Option<Authority> {
+        if !self.current() || self.rows.iter().filter(|(row, id)| row == action && *id == Some(identity)).count() != 1
+            || !matches!(parse_action(action), Ok(Command::System(multi_launcher::commands::SystemCommand::ProcessSwitch(pid))) if pid == identity.pid())
+        { return None; }
+        Some(Authority { identity, epoch: self.epoch.clone(), revision: self.revision,
+            quick_snapshot: Some(self.stamp.clone()) })
+    }
+}
+
 impl Authority {
     pub(super) fn identity(&self) -> ProcessIdentity { self.identity }
     pub(super) fn live(&self) -> bool { self.epoch.load(Ordering::Acquire) == self.revision
@@ -153,6 +174,13 @@ pub(super) fn query_is_process(query: &str) -> bool {
 }
 
 impl Owner {
+    pub(super) fn dashboard_projection(&self, refresh: bool) -> Option<DashboardProjection> {
+        let provider = self.shutdown.provider.lock().ok()?;
+        let (rows, stamp) = provider.as_ref()?.dashboard_projection(refresh);
+        let projection = DashboardProjection { rows, stamp: SnapshotWitness::Live(stamp?), epoch: self.shutdown.epoch.clone(),
+            revision: self.shutdown.epoch.load(Ordering::Acquire) };
+        projection.current().then_some(projection)
+    }
     pub(super) fn shutdown_handle(&self) -> Shutdown { self.shutdown.clone() }
 
     /// Retire outstanding receipts when plugin membership or capabilities change.
@@ -267,6 +295,7 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             while signal.wait().await {
                 if root.update(cx, |root, cx| {
+                    root.drive_dashboard_processes(false, cx);
                     let query = root.query.read(cx).value().to_string();
                     let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
                     if root.search_catalog.providers.processes.accepts_wake(&signal, &query, enabled.as_deref(), root.enabled_capabilities.as_ref())
@@ -283,6 +312,31 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_switch_requires_unique_exact_fresh_process_identity() {
+        let row = Action { label: "Switch to sample.exe".into(), desc: "PID 42".into(),
+            action: "process:switch:42".into(), args: None };
+        let identity = ProcessIdentity::from_snapshot(42, 123).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(7));
+        let mut projection = DashboardProjection {
+            rows: vec![(row.clone(), Some(identity))],
+            stamp: SnapshotWitness::Fixture(live.clone()), epoch: epoch.clone(), revision: 7,
+        };
+        assert!(projection.switch_authority(&row, identity).is_some());
+        assert!(projection.switch_authority(&row, ProcessIdentity::from_snapshot(42, 124).unwrap()).is_none());
+        projection.rows.push((row.clone(), Some(identity)));
+        assert!(projection.switch_authority(&row, identity).is_none());
+        projection.rows = vec![(row.clone(), None)];
+        assert!(projection.switch_authority(&row, identity).is_none());
+        projection.rows = vec![(row.clone(), Some(identity))];
+        live.store(false, Ordering::Release);
+        assert!(projection.switch_authority(&row, identity).is_none());
+        live.store(true, Ordering::Release);
+        epoch.store(8, Ordering::Release);
+        assert!(projection.switch_authority(&row, identity).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn kill_requires_exact_known_identity_and_is_single_use() {

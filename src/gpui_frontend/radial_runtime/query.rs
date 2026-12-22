@@ -82,7 +82,7 @@ pub(super) fn pending_owner(
     if tempfile_search::enabled(effective, caps) && (tempfile_search::supported_query(query) || !search_providers::tempfile_rows(query, effective, caps).is_empty()) {
         return Some("Temporary files");
     }
-    if file_search::enabled(configured, caps) && file_search::typed_query(query) {
+    if file_search::enabled(effective, caps) && file_search::typed_query(query) {
         return Some("File Search");
     }
     if window_search::enabled(effective, caps) && window_search::query_is_windows(query) {

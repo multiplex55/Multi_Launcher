@@ -994,12 +994,15 @@ pub(super) struct ProcessDelivery {
     activation_epoch: u64,
     activation_signal: Arc<AtomicU64>,
     gesture: Option<(super::gesture_query::Request, super::invocation::Turn)>,
+    dashboard: Option<super::dashboard::DashboardProcessOrigin>,
     selected: Arc<Mutex<Option<multi_launcher::window_catalog::WindowSwitchIdentity>>>,
 }
 
 impl ProcessDelivery {
     fn live(&self, guard: &OmniGuard) -> bool {
         guard.receipt_current() && !guard.visibility.has_current_visibility_request() && self.authority.live()
+            && self.dashboard.as_ref().is_none_or(|origin| origin.current()
+                || self.dashboard_handoff_current(guard, current_foreground_identity()))
             && self.generation_signal.load(Ordering::Acquire) == self.generation
             && self.activation_signal.load(Ordering::Acquire) == self.activation_epoch
             && self.gesture.as_ref().is_none_or(|(request, turn)| request.owner.is_current(&request.release)
@@ -1010,6 +1013,17 @@ impl ProcessDelivery {
         self.live(guard) && self.authority.process_current() && self.live(guard)
     }
 
+    fn dashboard_handoff_current(&self, guard: &OmniGuard, foreground: Option<ForegroundIdentity>) -> bool {
+        process_dashboard_handoff_current(
+            guard.effect_gate.is_entered(), foreground, self.target(),
+            || guard.receipt_current() && !guard.visibility.has_current_visibility_request()
+                && self.authority.live()
+                && self.generation_signal.load(Ordering::Acquire) == self.generation
+                && self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            || self.dashboard.as_ref().is_some_and(|origin| origin.settlement_current()),
+        )
+    }
+
     fn target(&self) -> Option<ForegroundIdentity> {
         let selected = self.selected.lock().ok()?.clone()?;
         Some(ForegroundIdentity { hwnd: selected.native.hwnd, process_id: selected.native.pid, thread_id: selected.native.tid })
@@ -1018,6 +1032,13 @@ impl ProcessDelivery {
 
 fn process_focus_handoff(entered: bool, foreground: Option<ForegroundIdentity>, target: Option<ForegroundIdentity>) -> bool {
     entered && target.is_some() && foreground == target
+}
+
+fn process_dashboard_handoff_current(
+    entered: bool, foreground: Option<ForegroundIdentity>, target: Option<ForegroundIdentity>,
+    current: impl FnOnce() -> bool, settlement_current: impl FnOnce() -> bool,
+) -> bool {
+    process_focus_handoff(entered, foreground, target) && current() && settlement_current()
 }
 
 #[derive(Clone)]
@@ -1201,6 +1222,7 @@ struct Pending {
     permit: EffectPermit,
     window_catalog: bool,
     process_switch: bool,
+    dashboard_process_handoff: Option<(ProcessDelivery, OmniGuard)>,
     process_kill: bool,
     virtual_desktop_effect: bool,
     keys_effect: bool,
@@ -1232,6 +1254,11 @@ pub(super) struct ExternalLaunch {
 }
 
 impl ExternalLaunch {
+    pub(super) fn dashboard_process_handoff_current(&self) -> bool {
+        self.pending.as_ref().and_then(|pending| pending.dashboard_process_handoff.as_ref())
+            .is_some_and(|(delivery, guard)| delivery.dashboard_handoff_current(guard, current_foreground_identity()))
+    }
+
     pub(super) fn defer_notes_wake_for_omni(&mut self) -> bool {
         if self.pending.as_ref().is_some_and(|pending| pending.omni_lease.is_some() && !pending.query_retire_lease) {
             self.notes_wake_deferred = true;
@@ -1422,6 +1449,10 @@ impl ExternalLaunch {
             permit,
             window_catalog: matches!(&request.command, RunCommand::WindowSwitch(_) | RunCommand::WindowClose(..)),
             process_switch: matches!(&request.command, RunCommand::ProcessSwitch { .. }),
+            dashboard_process_handoff: match &request.command {
+                RunCommand::ProcessSwitch { delivery, guard } if delivery.dashboard.is_some() => Some((delivery.clone(), guard.clone())),
+                _ => None,
+            },
             process_kill: matches!(&request.command, RunCommand::ProcessKill { .. } | RunCommand::SystemSearch { .. }),
             virtual_desktop_effect: matches!(&request.command, RunCommand::VirtualDesktop { .. }),
             keys_effect: matches!(&request.command, RunCommand::KeysSearch { .. }),
@@ -2909,11 +2940,38 @@ impl RootWindow {
         let delivery = ProcessDelivery {
             authority, generation: self.launcher_results.generation,
             generation_signal: self.launcher_results.generation_signal.clone(),
-            activation_epoch, activation_signal: self.search_command_epoch_signal.clone(), gesture,
+            activation_epoch, activation_signal: self.search_command_epoch_signal.clone(), gesture, dashboard: None,
             selected: Arc::new(Mutex::new(None)),
         };
         self.start_run(action, RunCommand::ProcessSwitch { delivery, guard }, query, source, None, window, cx);
     }
+
+    #[cfg(windows)]
+    pub(super) fn start_dashboard_process_switch(&mut self, origin: super::dashboard::DashboardProcessOrigin,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !origin.current_ui(self, window, cx) || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
+        let Some(authority) = origin.authority() else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.root_visibility.is_current_visible_revision(revision, native) || self.root_visibility.has_current_visibility_request() { return; }
+        if !origin.claim() { return; }
+        let activation_epoch = self.claim_search_command_epoch();
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision, native,
+            admission: self.restart_admission.clone() };
+        let action = origin.action();
+        let query = action.label.clone();
+        let delivery = ProcessDelivery { authority, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), activation_epoch,
+            activation_signal: self.search_command_epoch_signal.clone(), gesture: None, dashboard: Some(origin),
+            selected: Arc::new(Mutex::new(None)) };
+        self.start_run(action, RunCommand::ProcessSwitch { delivery, guard }, query, ActivationSource::Dashboard, None, window, cx);
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn start_dashboard_process_switch(&mut self, _: super::dashboard::DashboardProcessOrigin,
+        _: &mut Window, _: &mut Context<Self>) {}
     pub(super) fn start_typed_timer(
         &mut self, action: Action, query: String, source: ActivationSource,
         window: &mut Window, cx: &mut Context<Self>,
@@ -4461,8 +4519,9 @@ impl RootWindow {
                                 RunCommand::ProcessSwitch { delivery, guard } => guard.current()
                                     && root.native_window == Some(guard.native) && delivery.live(guard)
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                                    && root.search_catalog.providers.processes.current(&request.query, &request.action,
-                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                    && delivery.dashboard.as_ref().map_or_else(|| root.search_catalog.providers.processes.current(
+                                        &request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                        |origin| origin.current_ui(root, window, cx)),
                                 RunCommand::BrowserSwitch { delivery, guard } => guard.current()
                                     && root.native_window == Some(guard.native)
                                     && delivery.current(root, &request, window, cx),
@@ -4847,8 +4906,12 @@ impl RootWindow {
                 && (receipt.result.outcome.is_err() || !guard.effect_gate.is_entered()
                     || !authority.requires_foreground_handoff() || switched.load(Ordering::Acquire)),
             RunCommand::ProcessSwitch { delivery, guard } => delivery.target().is_some_and(|target| {
-                switch_receipt_foreground_current(receipt.result.outcome.is_ok(), delivery.live(guard),
-                    current_foreground_identity(), guard.native.identity, target, window.is_window_active())
+                let foreground = current_foreground_identity();
+                let current = if receipt.result.outcome.is_ok() && delivery.dashboard.is_some() {
+                    delivery.dashboard_handoff_current(guard, foreground)
+                } else { delivery.live(guard) };
+                switch_receipt_foreground_current(receipt.result.outcome.is_ok(), current,
+                    foreground, guard.native.identity, target, window.is_window_active())
                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
             }),
             RunCommand::GestureSaved { guard, receipt, .. } => receipt.current(guard)
@@ -5577,6 +5640,22 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn dashboard_process_handoff_requires_live_settlement_even_after_exact_focus_transfer() {
+        let target = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let other = ForegroundIdentity { hwnd: 4, ..target };
+        let settlement = AtomicBool::new(true);
+        let handoff = |entered, foreground, current| process_dashboard_handoff_current(
+            entered, foreground, Some(target), || current, || settlement.load(Ordering::Acquire),
+        );
+        assert!(handoff(true, Some(target), true));
+        assert!(!handoff(false, Some(target), true));
+        assert!(!handoff(true, Some(other), true));
+        assert!(!handoff(true, Some(target), false));
+        settlement.store(false, Ordering::Release);
+        assert!(!handoff(true, Some(target), true));
+    }
+
+    #[::core::prelude::v1::test]
     fn media_modal_and_membership_revocation_prevent_effect() {
         let admission = Arc::new(RestartAdmission::default());
         let lease = Arc::new(AtomicBool::new(true));
@@ -5585,7 +5664,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "media".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: true, task_manager_effect: false, provider_copy: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: true, task_manager_effect: false, provider_copy: false,
             clipboard_effect: false, clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -5615,7 +5694,7 @@ mod tests {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "vd next".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: true,
-            process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false,
+            process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false,
             provider_copy: false, clipboard_effect: false, clipboard_lease: None, focus_guard: None,
             query_guard: None, snippet_effect: false, omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()),
             omni_category_effect: false, query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -5636,7 +5715,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "ps".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: true, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: true, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: false, history_effect: false,
@@ -5871,7 +5950,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
@@ -5895,7 +5974,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
@@ -5924,7 +6003,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: true, history_effect: false,
@@ -5956,7 +6035,7 @@ mod tests {
         let mut owner = ExternalLaunch::default();
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
             query_retire_lease: false, shell_handoff: true, history_effect: true,
@@ -5997,7 +6076,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
-            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
+            permit: admission.admit().unwrap(), window_catalog: false, virtual_desktop_effect: false, process_switch: false, dashboard_process_handoff: None, process_kill: false, keys_effect: false, media_effect: false, task_manager_effect: false, provider_copy: false, clipboard_effect: false,
             clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });

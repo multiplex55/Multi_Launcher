@@ -117,6 +117,11 @@ impl ProcessIdentity {
 }
 
 impl ProcessesPlugin {
+    /// Dashboard cards share the search worker and its immutable identity snapshot.
+    pub fn dashboard_projection(&self, refresh: bool) -> (Vec<(Action, Option<ProcessIdentity>)>, Option<ProcessProjectionStamp>) {
+        if refresh { self.cache.request_refresh(); }
+        self.search_identity_projection("ps")
+    }
     /// Starts the same bounded system-data worker with process identities enabled.
     pub fn with_identity_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let runtime = SystemDataRuntime::start_process_search(wake);

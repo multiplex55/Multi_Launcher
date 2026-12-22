@@ -265,7 +265,7 @@ impl RootWindow {
         current: Arc<dyn Fn() -> bool + Send + Sync>, permit: EffectPermit,
         foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>, config: multi_launcher::radial::model::ConfigRevision,
         window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        anyhow::ensure!(current() && super::file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), "The radial File Search request changed.");
+        anyhow::ensure!(current() && self.file_search_membership_enabled(), "The radial File Search request changed.");
         let receipt = super::file_search::checked_file_search_receipt(&binding, receipt, current.clone())?;
         let command = multi_launcher::commands::parse_action(receipt.action()).map_err(|error| anyhow::anyhow!(error.to_string()))?;
         anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))), "The radial File Search command changed.");

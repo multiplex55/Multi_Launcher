@@ -13183,7 +13183,7 @@ impl RootWindow {
             self.start_tempfile_search(query, raw_provider_actions, scroll_to_search, cx);
             return false;
         }
-        if file_search::typed_query(&query) && file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+        if file_search::typed_query(&query) && file_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) {
             self.start_file_search_probe(query, raw_provider_actions, scroll_to_search, cx);
             return false;
         }
@@ -14792,6 +14792,7 @@ impl RootWindow {
     }
 
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_search_membership_enabled() { return; }
         let Some(_permit) = self.restart_admission.admit() else { return; };
         if self.file_search_popup.is_some() { self.reveal_file_search_popup(None, cx); return; }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
@@ -15899,6 +15900,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "file_search") {
+            if !self.file_search_membership_enabled() { return; }
             if let Some(receipt) = self.file_search_probe.receipt(generation, &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.restart_admission.is_fenced()) {
                 self.open_typed_file_search(receipt, window, cx);
                 return;
@@ -24984,7 +24986,7 @@ pub(crate) fn run_foundation_window(
                             }); });
                         }
                     } else {
-                        root.invalidate_dashboard_actions();
+                        root.invalidate_dashboard_actions_on_deactivation();
                         root.recycle_clean.retire();
                         if let Ok(mut origin) = root.root_visibility.virtual_desktop_origin.lock() { *origin = None; }
                         root.search_catalog.providers.browser_tabs.revoke_review();
@@ -26282,7 +26284,7 @@ pub(crate) fn run_foundation_window(
                                 if (window_search::query_is_windows(&query)
                                     && root.window_search_membership_enabled())
                                     || (file_search::typed_query(&query)
-                                        && file_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))
+                                        && root.file_search_membership_enabled())
                                     || (tempfile_search::supported_query(&query)
                                         && tempfile_search::enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))
                                 {

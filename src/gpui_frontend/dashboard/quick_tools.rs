@@ -441,6 +441,7 @@ impl RootWindow {
 
     pub(in crate::gpui_frontend) fn deliver_quick_tool_file_publication(&mut self, request: PendingFile,
         window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_search_membership_enabled() { return; }
         if !request.delivery_current(self, window, cx) { return; }
         let query = &request.submission.query;
         let generation = request.submission.generation;

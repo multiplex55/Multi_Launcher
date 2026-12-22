@@ -3306,10 +3306,11 @@ impl RootWindow {
     }
 
     fn file_search_typed_receipt_current(&self, typed: &ScopedReceipt, cx: &App) -> bool {
+        if !self.file_search_membership_enabled() { return false; }
         if typed.radial_current.is_some() {
             return typed.current() && typed.matches(&typed.query, &typed.action)
                 && !self.restart_admission.is_fenced()
-                && enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
+                && self.file_search_membership_enabled();
         }
         self.query.read(cx).value().as_str() == typed.query && self.launcher_results.query == typed.query
             && self.launcher_results.generation == typed.generation
@@ -3324,6 +3325,7 @@ impl RootWindow {
     }
 
     pub(super) fn reveal_file_search_popup(&mut self, typed: Option<ScopedReceipt>, cx: &mut Context<Self>) -> bool {
+        if !self.file_search_membership_enabled() { return false; }
         let radial = typed.as_ref().is_some_and(|receipt| receipt.radial_current.is_some());
         let (Some(popup), Some(view), Some(root_native)) = (&self.file_search_popup, &self.file_search, self.native_window) else { return false; };
         let Some(native) = popup.native else { return !radial; };
@@ -3402,7 +3404,7 @@ impl RootWindow {
     fn open_file_search_result(&mut self, source: WeakEntity<FileSearchView>, launch: ResultLaunch,
         focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = source.upgrade() else { return; };
-        if window.has_active_dialog(cx) || window.has_active_prompt()
+        if !self.file_search_membership_enabled() || window.has_active_dialog(cx) || window.has_active_prompt()
             || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
         let source = view.read(cx);
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
@@ -3422,6 +3424,7 @@ impl RootWindow {
     }
 
     pub(super) fn start_file_search_probe(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
+        if !self.file_search_membership_enabled() { return; }
         self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         self.file_search_probe.pending = Some(ProbeRequest {
             query, generation: self.launcher_results.generation, revision: self.file_search_probe.revision, other,
@@ -3432,7 +3435,7 @@ impl RootWindow {
 
     fn launch_file_search_probe(&mut self, cx: &mut Context<Self>) {
         if self.file_search_probe.active.is_some() { return; }
-        if self.restart_admission.is_fenced() { self.retire_file_search_probe(); return; }
+        if self.restart_admission.is_fenced() || !self.file_search_membership_enabled() { self.retire_file_search_probe(); return; }
         let Some(request) = self.file_search_probe.pending.take() else { return; };
         let identity = self.file_search_probe.identity_for(&request);
         self.file_search_probe.active = Some(identity.clone());
@@ -3462,7 +3465,7 @@ impl RootWindow {
                     && root.root_visibility.active.load(Ordering::Acquire)
                     && root.root_visibility.visible.load(Ordering::Acquire)
                     && !root.restart_admission.is_fenced()
-                    && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref());
+                    && root.file_search_membership_enabled();
                 let mut claimed = None;
                 if current {
                     if let Some((action, intent)) = result {
@@ -3497,6 +3500,16 @@ impl RootWindow {
         }).detach();
     }
 
+    pub(super) fn file_search_membership_enabled(&self) -> bool {
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn retire_file_search_membership(&mut self) {
+        self.file_search_popup_intent.store(false, Ordering::Release);
+        self.retire_file_search_probe();
+    }
+
     pub(super) fn retire_file_search_probe(&mut self) {
         self.file_search_probe.retire();
         self.retire_dashboard_file_quick_tool();
@@ -3510,7 +3523,7 @@ impl RootWindow {
         let native = self.native_window.ok_or_else(|| anyhow::anyhow!("The launcher is unavailable."))?;
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         anyhow::ensure!(receipt.radial_current.is_some() && receipt.current()
-            && enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) && !self.restart_admission.is_fenced()
+            && self.file_search_membership_enabled() && !self.restart_admission.is_fenced()
             && self.root_window == Some(window.window_handle()) && checked_native_window(window) == Ok(Some(native))
             && json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity) && window.is_window_active()
@@ -3521,7 +3534,7 @@ impl RootWindow {
     }
 
     fn open_typed_file_search_checked(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !receipt.current() { return false; }
+        if !receipt.current() || !self.file_search_membership_enabled() { return false; }
         let radial = receipt.radial_current.is_some();
         let Some(_permit) = self.restart_admission.admit() else { return false; };
         if self.file_search_popup.is_some() { return self.reveal_file_search_popup(Some(receipt), cx); }
@@ -3869,6 +3882,33 @@ mod typed_tests {
         assert!(validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![expected.into()] }));
         assert!(!validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![PathBuf::from("replacement")] }));
         assert!(!validated_root_matches(Some(expected), &SearchScope::Roots { roots: vec![] }));
+    }
+
+    #[test]
+    fn file_search_membership_transition_retires_active_and_queued_probe_authority() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        let canonical = HashSet::from(["file_search".to_owned(), "tempfile".to_owned()]);
+        let pending = super::super::plugin_editor::effective_membership(
+            Some(&canonical), Some(PluginMembershipTarget::FileSearch),
+        ).unwrap();
+        assert!(!super::enabled(Some(pending.as_ref()), None));
+        assert!(pending.contains("tempfile"));
+
+        let mut owner = ProbeOwner::default();
+        let request = ProbeRequest {
+            query: "fs file fixture".into(), generation: 4, revision: owner.revision,
+            other: Vec::new(), enabled: Some(canonical.clone()), caps: None,
+        };
+        let active = owner.identity_for(&request);
+        owner.active = Some(active.clone());
+        owner.pending = Some(request);
+        owner.retire();
+        assert!(owner.pending.is_none());
+        assert!(!owner.identity_current(&active));
+        assert!(owner.active.is_some());
+        assert!(super::enabled(Some(&canonical), None));
+        assert!(!owner.identity_current(&active));
+        assert!(owner.finish_active(&active));
     }
 
     #[test]

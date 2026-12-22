@@ -23,3 +23,7 @@ The shared Process cache now supplies an exact fresh idle snapshot witness to th
 ## Processes membership checkpoint
 
 Pending and disabled Processes membership fence the current Search projection, wake and Quick Tools, with retirement at admission and settlement. Re-enabling retains the existing runtime and cannot revive the previous process birth and epoch authority. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#processes-membership-and-favorite-snippets)
+
+## GPUI Processes projection
+
+Stock grouping, limits and refresh modes use the shared process cache. Checked Switch requires the current slot, source and process birth identity. Settlement controls delivery. Kill is disabled pending a Dashboard-specific checked receipt. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#file-search-membership-and-dashboard-processes)
