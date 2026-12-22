@@ -6625,3 +6625,11 @@ Initial compile-only run exited 101 with E0599 for the missing PromptBroker ensu
 Final run `5b2bf6c8-2205-47f8-bef7-5f2611ae5751` built in 11m14s and passed 2022/2022, with 10256 skipped. Tests took 142.659s, exit 0. Log `gpui-mkmacro-membership-gesture-omni-children-reverification.log`.
 
 MkMacro reserves its existing macro-only poller, checks settings and route acknowledgement, restores the prior route and membership on definite failure, and fences uncertain outcomes. Cold enable initializes and verifies the retained runtime pair. Ordinary macro routes wait during any pending membership change. Gesture Omni Note and Calendar use checked typed delivery, current terminal settlement and rehost guards. Unsupported effects do not use generic fallback. Todo Done remains pending. Tests used fakes and disposable data. No real native hotkey, recording or other native effect was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending.
+
+## Missing membership and Gesture Omni Todo Done
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(plugin_membership) | test(plugin_editor) | test(missing_search) | test(radial_runtime) | test(radial_designer) | test(action_sheet) | test(context_authoring) | test(gesture_query) | test(omni_search) | test(todo_view) | test(external_launch)'`
+
+Run `88d9f451-975e-4fd8-872b-2df569b7f7ba` built in 11m30s and passed 357/357, with 11923 skipped. Tests took 25.242s, exit 0. Log `gpui-missing-membership-gesture-omni-todo-verification.log`.
+
+Missing membership revokes direct projection and wake authority and retires the old frontend through its existing shutdown and reaper. Independent radial and Designer scans carry the membership epoch. Stale rows and queued prefill cannot authorize Edit after a transition. Open authoring drafts remain independent and diagnostic rows cannot execute. Gesture Omni Todo Done binds the original rank-zero result, checked self-publication and terminal settlement, recording successful history. Tests used fakes and disposable data. No real user data or native effect was exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending.

@@ -251,7 +251,7 @@ fn saved_row_receipt(
     revision: u64,
 ) -> Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)> {
     let selected = results.actions.get(row)?;
-    if selected.origin != LauncherResultOrigin::Saved && !matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(_) }) {
+    if selected.origin != LauncherResultOrigin::Saved && !matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(_), .. }) {
         return None;
     }
     let mut matches = canonical
@@ -262,7 +262,7 @@ fn saved_row_receipt(
     if matches.next().is_some() {
         return None;
     }
-    if matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(issued) } if issued != index) { return None; }
+    if matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(issued), .. } if issued != index) { return None; }
     Some((
         revision,
         index,
@@ -431,8 +431,7 @@ impl RootWindow {
 
     fn sheet_missing_scan_current(&self, sheet: &Sheet) -> bool {
         match &sheet.result.origin {
-            LauncherResultOrigin::Missing { index: Some(index) } => self.missing_row_index(&sheet.query, &sheet.result.action) == Some(*index),
-            LauncherResultOrigin::Missing { index: None } => false,
+            LauncherResultOrigin::Missing { index, epoch } => self.missing_row_current(&sheet.query, &sheet.result.action, *index, *epoch),
             _ => true,
         }
     }
@@ -526,9 +525,9 @@ impl RootWindow {
         else {
             return;
         };
-        if let LauncherResultOrigin::Missing { index } = &action.origin {
+        if let LauncherResultOrigin::Missing { index, epoch } = &action.origin {
             if index.is_none() { return; }
-            if self.missing_row_index(&query, &action.action) != *index {
+            if !self.missing_row_current(&query, &action.action, *index, *epoch) {
                 self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
                 self.refresh_launcher_results_with_viewport(query, false, cx);
                 cx.notify();
@@ -1242,8 +1241,7 @@ impl RootWindow {
                         && root.search_catalog.canonical_revision == canonical_revision
                         && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
                         && match &sheet.result.origin {
-                            LauncherResultOrigin::Missing { index: Some(expected) } => root.missing_row_index(&sheet.query, &sheet.result.action) == Some(*expected),
-                            LauncherResultOrigin::Missing { .. } => false,
+                            LauncherResultOrigin::Missing { index, epoch } => root.missing_row_current(&sheet.query, &sheet.result.action, *index, *epoch),
                             _ => true,
                         }
                         && root.root_visibility.active.load(Ordering::Acquire)
@@ -1511,13 +1509,13 @@ mod tests {
     fn missing_app_sheet_requires_exact_unique_custom_ordinal_and_never_executes() {
         let action = Action { label: "Missing".into(), desc: "App".into(), action: "C:\\fixture\\gone.exe".into(), args: Some("--kept exactly".into()) };
         let mut results = LauncherSearchResults::default();
-        results.actions.push(LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0) }, display_label: None, hide_description: false });
+        results.actions.push(LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0), epoch: 0 }, display_label: None, hide_description: false });
         assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_some());
         assert!(!primary_allowed(&results.actions[0], &action, false, &[]));
         assert!(saved_row_receipt(&results, 0, &[action.clone(), action.clone()], 4).is_none());
-        results.actions[0].origin = LauncherResultOrigin::Missing { index: Some(1) };
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: Some(1), epoch: 0 };
         assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
-        results.actions[0].origin = LauncherResultOrigin::Missing { index: None };
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: None, epoch: 0 };
         assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
     }
 
@@ -1561,7 +1559,7 @@ mod tests {
         assert!(!saved_repair_matches(result, Some(&saved), 0, &a));
         assert!(!saved_repair_matches(result, Some(&saved), 1, &a));
         assert!(!saved_repair_matches(result, None, 1, &b));
-        result.origin = LauncherResultOrigin::Missing { index: Some(1) };
+        result.origin = LauncherResultOrigin::Missing { index: Some(1), epoch: 0 };
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
         result.origin = LauncherResultOrigin::Provider("foreign".into());
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));

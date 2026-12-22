@@ -94,6 +94,7 @@ pub enum PluginMembershipTarget {
     Layout,
     PasteSequences,
     MkMacro,
+    Missing,
 }
 
 impl From<StatelessPlugin> for PluginMembershipTarget {
@@ -134,6 +135,7 @@ impl PluginMembershipTarget {
             Self::Layout => <crate::plugins::layout::LayoutPlugin as BuiltinIdentity>::ID,
             Self::PasteSequences => <crate::plugins::paste_sequence::PasteSequencePlugin as BuiltinIdentity>::ID,
             Self::MkMacro => <crate::plugins::mkmacro::MkMacroPlugin as BuiltinIdentity>::ID,
+            Self::Missing => <crate::plugins::missing::MissingPlugin as BuiltinIdentity>::ID,
             Self::MultiManager => <crate::plugins::multi_manager::MultiManagerPlugin as BuiltinIdentity>::ID,
         }
     }
@@ -169,6 +171,7 @@ impl PluginMembershipTarget {
         else if id == Self::Layout.id() { Some(Self::Layout) }
         else if id == Self::PasteSequences.id() { Some(Self::PasteSequences) }
         else if id == Self::MkMacro.id() { Some(Self::MkMacro) }
+        else if id == Self::Missing.id() { Some(Self::Missing) }
         else if id == Self::MultiManager.id() { Some(Self::MultiManager) }
         else { StatelessPlugin::from_id(id).map(Self::Stateless) }
     }

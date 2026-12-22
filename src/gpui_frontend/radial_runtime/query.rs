@@ -209,7 +209,7 @@ impl QueryReceipt {
                 &multi_launcher::common::query::split_action_filters(query).0))
             && self.todos.as_ref().is_none_or(|todos| todos.current())
             && self.timer.as_ref().is_none_or(|timer| timer.root_current(root))
-            && self.missing.as_ref().is_none_or(|missing| missing.current())
+            && self.missing.as_ref().is_none_or(|missing| missing.query_current(root, query))
             && !root.restart_admission.is_fenced()
     }
 }

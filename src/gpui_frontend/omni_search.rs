@@ -276,8 +276,24 @@ impl Provider {
         match source {
             OmniSource::Note => self.settings().include_notes && issued.note_for(action).is_some(),
             OmniSource::Calendar => self.settings().include_calendar && issued.calendar_for(action).is_some(),
+            OmniSource::Todo => self.settings().include_todos && issued.todo_for(action).is_some(),
             _ => self.launch_projection_current(query, action, source, issued),
         }
+    }
+
+    // A successful toggle publishes a new snapshot. Only that exact acknowledged
+    // snapshot may replace the original Todo evidence for UI settlement.
+    pub(super) fn todo_settlement_current(&self, action: &Action, issued: &Arc<Projection>,
+        owner: &Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+        acknowledged: &Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>) -> bool {
+        self.settings().include_todos
+            && issued.settings_revision.0.load(Ordering::Acquire) == issued.settings_revision.1
+            && issued.source_for(action) == Some(OmniSource::Todo)
+            && issued.todos.as_ref().is_some_and(|(original, _)| Arc::ptr_eq(original, owner))
+            && self.todos.read().ok().and_then(|slot| slot.clone()).and_then(|slot| {
+                slot.lock().ok().and_then(|value| value.as_ref()?.as_ref().ok().cloned())
+            }).is_some_and(|current| Arc::ptr_eq(&current, owner))
+            && Arc::ptr_eq(&owner.snapshot(), acknowledged)
     }
     pub fn new(
         folders: Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
@@ -1248,7 +1264,16 @@ mod tests {
         assert!(projection.todo_for(&rows[0]).is_some());
         let enabled = HashSet::from(["omni_search".to_owned()]);
         assert_eq!(super::super::search_providers::search_routed([&provider as &dyn Plugin], "o Café", Some(&enabled), None).len(), 1);
+        let (_, receipt, _, _) = projection.todo_for(&rows[0]).unwrap();
+        let original = owner.snapshot();
+        let acknowledged = owner.toggle(&receipt, || true).unwrap();
+        assert!(!Arc::ptr_eq(&original, &acknowledged));
+        assert!(!provider.todo_settlement_current(&rows[0], &projection, &owner, &original));
+        assert!(provider.todo_settlement_current(&rows[0], &projection, &owner, &acknowledged));
+        assert!(projection.todo_for(&rows[0]).is_none());
+        assert!(owner.toggle(&receipt, || true).is_err());
         provider.configure(Some(&serde_json::json!({"include_todos": false})));
+        assert!(!provider.todo_settlement_current(&rows[0], &projection, &owner, &acknowledged));
         assert!(projection.todo_for(&rows[0]).is_none());
         assert!(provider.search("o Café").is_empty());
         owner.shutdown();

@@ -10,6 +10,7 @@ pub(super) struct Owner {
     wake: Arc<HashWakeSignal>,
     watching: bool,
     projection: Option<(String, u64, Arc<MissingProjection>)>,
+    epoch: Arc<AtomicU64>,
 }
 impl Drop for Owner { fn drop(&mut self) { self.wake.close(); } }
 
@@ -68,6 +69,23 @@ fn unique_custom_row(rows: &[multi_launcher::plugins::missing::MissingRow], acti
 }
 
 impl Owner {
+    pub(super) fn epoch(&self) -> u64 { self.epoch.load(Ordering::Acquire) }
+
+    pub(super) fn witness(&self) -> MembershipWitness {
+        MembershipWitness { owner: self.epoch.clone(), expected: self.epoch() }
+    }
+
+    /// Invalidate receipts before dropping the frontend. Its worker is canceled
+    /// and handed to the existing reaper by MissingPlugin's drop implementation.
+    pub(super) fn retire(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.projection = None;
+        self.wake.close();
+        self.wake = Arc::default();
+        self.watching = false;
+        self.frontend = None;
+    }
+
     pub(super) fn request(&mut self, root: &multi_launcher::platform::app_data::AppDataRoot, query: &str,
         revision: u64, actions: &[Action], plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Vec<(String, Action)> {
         self.projection = None;
@@ -100,6 +118,12 @@ impl Owner {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct MembershipWitness { owner: Arc<AtomicU64>, expected: u64 }
+impl MembershipWitness {
+    pub(super) fn current(&self) -> bool { self.owner.load(Ordering::Acquire) == self.expected }
+}
+
 /// An independent scan retains its own frontend and exact canonical input.
 pub(super) struct RadialProjection {
     frontend: Arc<MissingFrontend>,
@@ -108,6 +132,7 @@ pub(super) struct RadialProjection {
     revision: u64,
     actions: Arc<[Action]>,
     rows: Vec<(String, Action)>,
+    membership: MembershipWitness,
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +156,7 @@ impl RadialProjection {
     pub(super) async fn project<F: Future<Output = ()>>(
         root: multi_launcher::platform::app_data::AppDataRoot,
         query: String, revision: u64, actions: Arc<[Action]>,
-        plugins: Option<HashSet<String>>, caps: Option<HashMap<String, Vec<String>>>,
+        plugins: Option<HashSet<String>>, caps: Option<HashMap<String, Vec<String>>>, membership: MembershipWitness,
         current: impl Fn() -> bool, tick: impl Fn() -> F,
     ) -> Result<Self, String> {
         let wake = Arc::new(HashWakeSignal::default());
@@ -140,7 +165,7 @@ impl RadialProjection {
         let scan_actions = Arc::new(actions.to_vec());
         let effective = multi_launcher::common::query::split_action_filters(&query).0;
         loop {
-            if !current() { return Err("Missing request retired".into()); }
+            if !membership.current() || !current() { return Err("Missing request retired".into()); }
             let projection = frontend.request(&effective, scan_actions.clone())
                 .ok_or_else(|| "Missing request unavailable".to_owned())?;
             if projection.status != MissingStatus::Checking {
@@ -149,14 +174,15 @@ impl RadialProjection {
                 }
                 let rows = search_providers::search_routed(
                     [&Rows(&projection) as &dyn Plugin], &query, plugins.as_ref(), caps.as_ref());
-                return Ok(Self { frontend, projection, query, revision, actions, rows });
+                if !membership.current() || !current() { return Err("Missing request retired".into()); }
+                return Ok(Self { frontend, projection, query, revision, actions, rows, membership });
             }
             // A cancelled invocation must release the query slot even if a
             // filesystem scan has yet to publish its completion.
             let notification = wake.wait();
             let mut notification = std::pin::pin!(notification);
             loop {
-                if !current() { return Err("Missing request retired".into()); }
+                if !membership.current() || !current() { return Err("Missing request retired".into()); }
                 let timer = tick();
                 let mut timer = std::pin::pin!(timer);
                 let notified = std::future::poll_fn(|cx| {
@@ -178,7 +204,7 @@ impl RadialProjection {
     pub(super) fn rows(&self) -> Vec<(String, Action)> { self.rows.clone() }
 
     pub(super) fn current(&self) -> bool {
-        self.frontend.is_current(&self.projection, &self.actions)
+        self.membership.current() && self.frontend.is_current(&self.projection, &self.actions)
     }
 
     pub(super) fn completed_clean(&self) -> bool {
@@ -187,8 +213,7 @@ impl RadialProjection {
 
     pub(super) fn query_current(&self, root: &RootWindow, query: &str) -> bool {
         self.query == query && query_is_missing(query)
-            && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
-            && root.plugin_membership_pending.is_none_or(|p| p.id() != "missing")
+            && root.missing_search_enabled()
             && self.revision == root.search_catalog.canonical_revision
             && self.actions.as_ref() == root.search_catalog.canonical_saved.as_ref() && self.current()
     }
@@ -208,24 +233,33 @@ impl RadialProjection {
     pub(super) fn invalidate(&self) { self.frontend.invalidate(&self.projection); }
 
     pub(super) fn root_matches(&self, root: &RootWindow, action: &Action, index: usize) -> bool {
-        enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
-            && root.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "missing")
+        root.missing_search_enabled()
             && self.matches(&self.query, root.search_catalog.canonical_revision,
                 &root.search_catalog.canonical_saved, action, index)
     }
 }
 
 impl RootWindow {
+    pub(super) fn missing_search_enabled(&self) -> bool {
+        let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn missing_row_current(&self, query: &str, action: &Action, index: Option<usize>, epoch: u64) -> bool {
+        index.is_some() && self.missing_search.epoch() == epoch && self.missing_row_index(query, action) == index
+    }
+
     pub(super) fn start_missing_watch(&mut self, cx: &mut Context<Self>) {
         if self.missing_search.watching { return; }
         self.missing_search.watching = true;
-        let wake = self.missing_search.wake.clone(); let root = cx.entity().downgrade();
+        let wake = self.missing_search.wake.clone(); let membership = self.missing_search.witness();
+        let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while wake.wait().await {
                 if root.update(cx, |root, cx| {
                     let query = root.query.read(cx).value().to_string();
-                    if !root.restart_admission.is_fenced() && query_is_missing(&query)
-                        && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) {
+                    if membership.current() && !root.restart_admission.is_fenced() && query_is_missing(&query)
+                        && root.missing_search_enabled() {
                         root.refresh_launcher_results_with_viewport(query, false, cx); cx.notify();
                     }
                 }).is_err() { break; }
@@ -233,8 +267,7 @@ impl RootWindow {
         }).detach();
     }
     pub(super) fn missing_row_index(&self, query: &str, action: &Action) -> Option<usize> {
-        if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "missing")
-            || !enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) { return None; }
+        if !self.missing_search_enabled() { return None; }
         self.missing_search.row_index(query, self.search_catalog.canonical_revision, &self.search_catalog.canonical_saved, action)
     }
 }
@@ -243,6 +276,26 @@ impl RootWindow {
 mod tests {
     use super::*;
     use multi_launcher::plugins::missing::MissingRow;
+
+    #[::core::prelude::v1::test]
+    fn membership_retirement_invalidates_scan_and_wake_before_reenable() {
+        let mut owner = Owner::default();
+        let old = owner.witness();
+        let old_epoch = owner.epoch();
+        let wake = owner.wake.clone();
+        assert!(old.current());
+        owner.retire();
+        assert!(!old.current());
+        assert_ne!(old_epoch, owner.epoch());
+        assert!(wake.state.lock().unwrap().closed);
+        assert!(!Arc::ptr_eq(&wake, &owner.wake));
+        let renewed = owner.witness();
+        assert!(renewed.current());
+        owner.retire(); // acknowledgment or cancellation also revokes interim work
+        assert!(!renewed.current());
+        assert!(!old.current());
+        assert!(owner.witness().current());
+    }
 
     #[::core::prelude::v1::test]
     fn designer_empty_requires_completed_clean_scan() {

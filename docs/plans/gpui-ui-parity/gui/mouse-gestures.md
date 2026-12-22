@@ -38,3 +38,7 @@ Rank-zero App, Folder and Bookmark delivery uses guarded launch and terminal set
 ## Omni Note and Calendar
 
 Rank-zero Note and Calendar delivery uses typed receipts, current terminal settlement and rehost guards. Unsupported effects do not fall back to generic execution. Todo Done remains pending. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)
+
+## Omni Todo Done
+
+The original rank-zero Todo result uses checked self-publication and terminal settlement. Successful history is recorded. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)

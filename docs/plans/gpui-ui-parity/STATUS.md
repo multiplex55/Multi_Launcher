@@ -826,3 +826,9 @@ Gesture Omni Launch supports guarded rank-zero App, Folder and Bookmark delivery
 P0.14 MkMacro Enabled reserves the macro-only route and checks installation and settings acknowledgement. Definite failures restore the prior route and membership. Uncertain outcomes remain fenced. Cold enable initializes the exact retained runtime, and ordinary macro routes wait for any pending membership transaction.
 
 Gesture Omni Launch adds guarded Note and Calendar delivery through current terminal settlement and rehost checks. Todo Done remains pending. Focused verification passed 2022/2022 after compile corrections. No real native effects were exercised. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)
+
+## Missing membership and Gesture Omni Todo Done
+
+P0.14 checked Missing Enabled retires direct projection, wake and frontend authority on admission and settlement. Independent radial and Designer scans bind the same membership epoch. Old rows and queued prefill cannot revive after re-enable. Existing open drafts remain independent, and diagnostics cannot execute.
+
+P0.15 Gesture Omni Todo Done uses the original rank-zero result and checked self-publication and terminal settlement. Successful history is retained. Focused verification passed 357/357 using fakes and disposable data. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)

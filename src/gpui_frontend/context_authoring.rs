@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(direct_kind(&row, true, true), (false, true));
         row.origin = LauncherResultOrigin::Saved;
         assert_eq!(direct_kind(&row, true, true), (false, false));
-        row.origin = LauncherResultOrigin::Missing { index: Some(0) };
+        row.origin = LauncherResultOrigin::Missing { index: Some(0), epoch: 0 };
         assert_eq!(direct_kind(&row, true, true), (false, false));
     }
 

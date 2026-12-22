@@ -154,6 +154,12 @@ enum FirstRoute {
         scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
         projection: Arc<super::omni_search::Projection>,
     },
+    OmniTodo {
+        owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+        receipt: multi_launcher::plugins::todo::CheckedTodoReceipt,
+        scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
+        projection: Arc<super::omni_search::Projection>,
+    },
 }
 
 #[derive(Clone)]
@@ -175,13 +181,16 @@ pub(super) struct GestureOmniReceipt {
 }
 
 impl GestureOmniReceipt {
-    pub(super) fn identity_current(&self) -> bool {
+    pub(super) fn signals_current(&self) -> bool {
         gesture_omni_identity_current(
             self.generation_signal.load(Ordering::Acquire) == self.generation,
             self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
             self.request.owner.is_current(&self.request.release),
             self.turn.pending(), self.turn.help_pending(),
-        ) && self.provider.gesture_projection_current(&self.query, &self.action, &self.source, &self.projection)
+        )
+    }
+    pub(super) fn identity_current(&self) -> bool {
+        self.signals_current() && self.provider.gesture_projection_current(&self.query, &self.action, &self.source, &self.projection)
     }
 
     pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
@@ -681,6 +690,16 @@ impl RootWindow {
                 return Some((row, route));
             }
             if let LauncherResultOrigin::Omni(source) = &row.origin {
+                if *source == multi_launcher::plugins::omni_search::OmniSource::Todo {
+                    if self.plugin_membership_pending.is_some() || !self.omni_search_enabled() || !self.todo_membership_enabled()
+                        || !matches!(multi_launcher::commands::parse_action(&row.action),
+                            Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }))) { return None; }
+                    let projection = self.search_catalog.providers.omni.terminal_projection(&execution.query)?;
+                    if !self.search_catalog.providers.omni.gesture_projection_current(&execution.query, &row.action, source, &projection) { return None; }
+                    let (owner, receipt, scope, revision) = projection.todo_for(&row.action)?;
+                    let catalog = self.omni_search.current_authority()?;
+                    return Some((row, FirstRoute::OmniTodo { owner, receipt, scope, revision, catalog, projection }));
+                }
                 if *source == multi_launcher::plugins::omni_search::OmniSource::Calendar {
                     if self.plugin_membership_pending.is_some() || !self.omni_search_enabled() { return None; }
                     let projection = self.search_catalog.providers.omni.terminal_projection(&execution.query)?;
@@ -783,6 +802,17 @@ impl RootWindow {
                     _ => {}
                 }
             }
+            FirstRoute::OmniTodo { owner, receipt: todo, scope, revision, catalog, projection } => {
+                if !self.todo_membership_enabled() || !self.omni_search_enabled() { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = omni_child_receipt(self, request, turn, generation, activation_epoch,
+                    accepted_revision, query.clone(), row.clone(), multi_launcher::plugins::omni_search::OmniSource::Todo, projection);
+                if !receipt.presentation_current(self, window, cx) { return; }
+                let guard = external_launch::OmniGuard { catalog, lease: Arc::new(AtomicBool::new(true)),
+                    effect_gate: Arc::new(external_launch::EffectGate::default()), visibility: self.root_visibility.clone(),
+                    revision: accepted_revision, native: receipt.request.root, admission: self.restart_admission.clone() };
+                self.start_gesture_omni_todo(row.action, owner, todo, scope, revision, guard, receipt, query, source, window, cx);
+            }
             FirstRoute::Omni { source: child, projection, catalog, target, command } => {
                 if self.plugin_membership_pending.is_some() || !self.omni_search_enabled()
                     || !self.search_catalog.providers.omni.launch_projection_current(&query, &row.action, &child, &projection)
@@ -814,7 +844,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Process(_) | FirstRoute::Omni { .. }
-                    | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } => return,
+                    | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

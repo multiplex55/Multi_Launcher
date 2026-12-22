@@ -179,3 +179,7 @@ P0.14 controls the exact installed Paste Sequences provider through checked memb
 ## MkMacro membership
 
 P0.14 controls exact installed MkMacro membership through the checked writer and macro-only route reservation. Live work blocks changes. Definite failures restore the prior route and membership, and uncertain outcomes remain fenced. Cold enable initializes the retained runtime. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)
+
+## Missing Enabled membership
+
+P0.14 controls the exact installed Missing provider through the checked writer. Transitions retire direct projection and wake authority, preserving open drafts. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)

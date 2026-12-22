@@ -1253,6 +1253,7 @@ impl RootWindow {
         let actions = self.search_catalog.canonical_saved.clone();
         let plugins = self.enabled_plugins.clone();
         let caps = self.enabled_capabilities.clone();
+        let missing_membership = self.missing_search.witness();
         let live = receipt.live.clone();
         let worker_configuration = configuration.clone();
         let admission = self.restart_admission.clone();
@@ -1268,7 +1269,7 @@ impl RootWindow {
                 && visibility.request_revision.load(Ordering::Acquire) == visible_revision
                 && current_foreground_identity() == Some(native.identity) && native_window_is_valid(native);
             super::super::missing_search::RadialProjection::project(root_path, worker_query, revision,
-                actions, plugins, caps, &current, || executor.timer(std::time::Duration::from_millis(100)))
+                actions, plugins, caps, missing_membership, &current, || executor.timer(std::time::Duration::from_millis(100)))
                 .await.map(Arc::new)
         });
         let root = cx.entity().downgrade();
@@ -2232,8 +2233,7 @@ impl RootWindow {
                 return Ok(());
             }
             if super::super::missing_search::query_is_missing(query) {
-                if !super::super::missing_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-                    || self.plugin_membership_pending.is_some_and(|p| p.id() == "missing")
+                if !self.missing_search_enabled()
                 { return Err("Missing search is disabled.".into()); }
                 let permit = self.restart_admission.admit().ok_or("Restart is in progress.")?;
                 self.test_designer_missing_query(designer, designer_host, native, receipt.clone(), query.clone(),

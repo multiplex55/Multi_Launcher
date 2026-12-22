@@ -119,3 +119,7 @@ Cell media supports checked tooltip and icon inheritance, clearing and source se
 ## Temporary Files ExecuteFirst checkpoint
 
 Temporary Files New, Remove and Alias use checked storage effects with exact listed file identities for mutations, acknowledged visibility and native authority, one-shot worker admission and a separate checked effect claim. Stock Clear confirmation remains intact. Unrelated Process queries are proven empty using the stock grammar. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)
+
+## Missing membership
+
+Independent Missing scans retain the membership epoch through checked Edit admission. Transitions reject stale scans and queued prefill. Existing drafts remain independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)

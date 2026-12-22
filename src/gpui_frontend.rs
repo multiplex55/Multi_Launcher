@@ -372,7 +372,7 @@ pub(crate) struct LauncherSearchStartup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LauncherResultOrigin {
     Saved,
-    Missing { index: Option<usize> },
+    Missing { index: Option<usize>, epoch: u64 },
     History(Arc<history_search::Receipt>),
     Indexed { generation: u64, index: usize },
     Omni(multi_launcher::plugins::omni_search::OmniSource),
@@ -13317,7 +13317,7 @@ impl RootWindow {
                 } else if provider == "clipboard" {
                     clipboard_history::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "missing" {
-                    missing_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.missing_search_enabled()
                         && self.missing_search.contains(&query, self.search_catalog.canonical_revision, action)
                 } else if provider == "tempfile" {
                     tempfile_search::publication_allows(&query, action, self.tempfile_search.projected(&query, action),
@@ -13438,7 +13438,7 @@ impl RootWindow {
                 .compose_with_history(&query, provider_actions, raw_provider_results_empty, history_projection.as_deref());
         for result in &mut actions {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
-                result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action) };
+                result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action), epoch: self.missing_search.epoch() };
             } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
                 && let Some(row) = todo_links.iter().find(|row| row.action == result.action)
             {
@@ -15486,9 +15486,9 @@ impl RootWindow {
             self.present_search_todo(entry, generation, index, search_command_epoch, window, cx);
             return;
         }
-        if let LauncherResultOrigin::Missing { index } = &result.origin {
+        if let LauncherResultOrigin::Missing { index, epoch } = &result.origin {
             if index.is_none() { return; }
-            if self.missing_row_index(&query, &result.action) != *index {
+            if !self.missing_row_current(&query, &result.action, *index, *epoch) {
                 self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
                 self.refresh_launcher_results_with_viewport(query, false, cx);
             } else {

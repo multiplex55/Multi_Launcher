@@ -925,6 +925,7 @@ impl RootWindow {
         let missing_actions = self.search_catalog.canonical_saved.clone();
         let missing_enabled = enabled.clone();
         let missing_caps = caps.clone();
+        let missing_membership = self.missing_search.witness();
         let note_request = self.search_catalog.providers.radial_note_relationship_request(
             &multi_launcher::common::query::split_action_filters(&query).0, &self.todo_owner);
         let todo_request = if matches!(provider, RadialQueryOwner::Todos) {
@@ -952,7 +953,7 @@ impl RootWindow {
                 && !admission.is_fenced() && !cancellation.load(Ordering::Acquire);
             let missing = if matches!(provider, RadialQueryOwner::Missing) {
                 super::missing_search::RadialProjection::project(missing_root, worker_query.clone(), revision,
-                    missing_actions, missing_enabled, missing_caps, &current,
+                    missing_actions, missing_enabled, missing_caps, missing_membership, &current,
                     || executor.timer(std::time::Duration::from_millis(100))).await.map(Arc::new).map(Some)
             } else { Ok(None) };
             let tempfile = if matches!(provider, RadialQueryOwner::Tempfile) {

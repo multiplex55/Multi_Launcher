@@ -237,3 +237,7 @@ Contextual Test captures the foreground and pointer before opening, including th
 ## Designer Temporary Files ExecuteFirst
 
 Designer ExecuteFirst supports Temporary Files New, Remove and Alias through checked storage effects. Remove and Alias require exact listed identities. Acknowledged visibility and native authority protect one-shot worker admission and the separate checked effect claim. Stock Clear confirmation is preserved. Unrelated Process queries now return the proven empty projection from the stock grammar. Source review and focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diagram-resize-and-rotate-and-designer-temporary-files)
+
+## Missing membership fence
+
+P0.14/P0.15 independent Missing scans bind the membership epoch through radial and Designer admission. Retired rows and queued prefill cannot open an editor, while existing drafts remain independent. Diagnostic rows remain nonexecutable. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)

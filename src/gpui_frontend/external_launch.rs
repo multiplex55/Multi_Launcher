@@ -945,7 +945,7 @@ pub(super) enum RunCommand {
     },
     RecycleClean { delivery: super::recycle_clean::Delivery, guard: OmniGuard },
     BrowserSwitch { delivery: super::browser_tabs::Delivery, guard: OmniGuard },
-    Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, membership: Arc<dyn Fn() -> bool + Send + Sync> },
+    Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, membership: Arc<dyn Fn() -> bool + Send + Sync>, gesture: Option<GestureTodoCompletion> },
     CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
     Copy(String),
     WindowSwitch(multi_launcher::window_activation::CheckedWindowSwitch),
@@ -1088,6 +1088,23 @@ pub(super) enum OmniTarget {
     Tempfile(multi_launcher::actions::tempfiles::ListedTempFile),
     #[cfg(windows)]
     Gesture(Box<OmniTarget>, Box<super::gesture_query::GestureOmniReceipt>),
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTodoCompletion {
+    gesture: super::gesture_query::GestureOmniReceipt,
+    acknowledged: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>>>>,
+}
+
+impl GestureTodoCompletion {
+    fn current(&self, owner: &Arc<multi_launcher::plugins::todo::CheckedTodoOwner>) -> bool {
+        let acknowledged = self.acknowledged.lock().ok().and_then(|value| value.clone());
+        self.gesture.signals_current() && match acknowledged {
+            Some(snapshot) => self.gesture.provider.todo_settlement_current(
+                &self.gesture.action, &self.gesture.projection, owner, &snapshot),
+            None => self.gesture.identity_current(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2678,15 +2695,19 @@ fn execute_request(
                 effect,
             )
         }
-        RunCommand::Todo { owner, receipt, scope, revision, guard, membership } => {
+        RunCommand::Todo { owner, receipt, scope, revision, guard, membership, gesture } => {
             let command = multi_launcher::commands::parse_action(&request.action).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
             let checked = AtomicBool::new(false);
             let entered = AtomicBool::new(false);
-            owner.toggle(receipt, || {
+            let next = owner.toggle(receipt, || {
                 todo_effect_current(&checked, &entered,
-                    || membership() && scope.load(Ordering::Acquire) == *revision && guard.current(),
+                    || membership() && scope.load(Ordering::Acquire) == *revision && guard.current()
+                        && gesture.as_ref().is_none_or(|source| source.gesture.identity_current()),
                     || guard.effect_current())
             }).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
+            if let Some(gesture) = gesture {
+                *gesture.acknowledged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+            }
             let invocation = multi_launcher::commands::CommandInvocation { command, original_action: request.action.clone(), query_override: None, source: request.source };
             Ok(multi_launcher::commands::handlers::checked_todo_done_outcome(&invocation, &request.query))
         }
@@ -4613,7 +4634,17 @@ impl RootWindow {
     pub(super) fn start_omni_todo(&mut self, action: Action, owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         if !self.todo_membership_enabled() { return; }
         let membership = self.todo_membership_guard();
-        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard, membership }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard, membership, gesture: None }, query, source, None, window, cx);
+    }
+    pub(super) fn start_gesture_omni_todo(&mut self, action: Action,
+        owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt,
+        scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, gesture: super::gesture_query::GestureOmniReceipt,
+        query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.todo_membership_enabled() || !gesture.presentation_current(self, window, cx) { return; }
+        let membership = self.todo_membership_guard();
+        let gesture = Some(GestureTodoCompletion { gesture, acknowledged: Arc::new(std::sync::Mutex::new(None)) });
+        self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard, membership, gesture },
+            query, source, None, window, cx);
     }
     pub(super) fn start_calendar_jump(&mut self, action: Action, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         self.start_run(action, RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day }, query, source, None, window, cx);
@@ -5471,6 +5502,13 @@ impl RootWindow {
                     && self.native_window == Some(guard.native)
                     && gesture.settlement_current(guard),
             RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
+            RunCommand::Todo { owner, guard, scope, revision, membership, gesture: Some(gesture), .. } =>
+                receipt.request.source == ActivationSource::Gesture
+                    && receipt.request.action == gesture.gesture.action
+                    && receipt.request.query == gesture.gesture.query
+                    && self.native_window == Some(guard.native)
+                    && membership() && guard.current() && scope.load(Ordering::Acquire) == *revision
+                    && gesture.current(owner),
             RunCommand::Todo { guard, scope, revision, membership, .. } => membership() && guard.current() && scope.load(Ordering::Acquire) == *revision,
             RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,
             _ => true,
