@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Inline visual labels and Gesture Snippet Run
+
+G17 adds inline primitive label editing with focus, composition, document revision and selection guards. Connectors open Properties and the minimap retains double-click priority. G21 admits exact rank-zero named Snippet Run for plain text and supported automatic date, time and clipboard values. The checked writer and delayed dismissal retain the original Gesture authority through the owned query clear. Prompted and window-title snippets remain pending.
+
+Elevated process inspection confirms PID28184 still holds the stable executable. Paired Windows replay and the stable build remain pending, as do native, visual and formal acceptance. Focused verification passed 759/759 with elevated filesystem access after two sandbox filesystem failures. [Verification](VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)
+
 ## Visual marquee and Gesture Clipboard Undo
 
 G17 marquee selection uses clipped drag thresholds and preserves the primary selection. It changes selection only. P0.18 Gesture Undo binds the exact shared Undo record revision and checks one-shot authority at the stamped writer. Stock Undo keeps Search and skips history. Focused verification passed 623/623 with fake clipboard effects. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)

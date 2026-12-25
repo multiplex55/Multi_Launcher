@@ -36,6 +36,15 @@ impl RootWindow {
     }
 }
 
+pub(super) fn gesture_run_supported(entry: &SnippetEntry) -> bool {
+    use multi_launcher::snippet_prompt::PreparedInvocation;
+    match multi_launcher::snippet_prompt::prepare(entry) {
+        Ok(PreparedInvocation::Plain(_)) => true,
+        Ok(PreparedInvocation::Automatic(definition)) => !definition.uses_window_title(),
+        Ok(PreparedInvocation::Prompted(_)) | Err(_) => false,
+    }
+}
+
 fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
     let expected = epoch.load(Ordering::Acquire);
     Arc::new(move || enabled && epoch.load(Ordering::Acquire) == expected)
@@ -43,6 +52,22 @@ fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> boo
 
 #[cfg(test)]
 mod membership_tests {
+    #[::core::prelude::v1::test]
+    fn gesture_run_admits_only_nonprompted_supported_system_values() {
+        let mut entry = multi_launcher::plugins::snippets::SnippetEntry {
+            alias: "fixture".into(), text: "plain".into(), hide_contents: false,
+            prompt_for_fields: false, fields: Vec::new(), tags: Vec::new(),
+        };
+        assert!(super::gesture_run_supported(&entry));
+        entry.text = "{{sys.date}} {{sys.time}} {{sys.clipboard}}".into();
+        assert!(super::gesture_run_supported(&entry));
+        entry.text = "{{sys.window_title}}".into();
+        assert!(!super::gesture_run_supported(&entry));
+        entry.text = "{{name}}".into();
+        entry.prompt_for_fields = true;
+        assert!(!super::gesture_run_supported(&entry));
+    }
+
     #[test]
     fn membership_change_revokes_retained_snippet_effects() {
         use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -186,6 +211,28 @@ pub(super) fn exact_named_index(rows: &[SnippetEntry], expected: &[SnippetEntry]
     let mut matches = rows.iter().enumerate().filter(|(_, row)| row.alias == alias);
     let (index, _) = matches.next()?;
     matches.next().is_none().then_some(index)
+}
+
+impl RootWindow {
+    pub(super) fn named_snippet_run_current(
+        &self, query: &str, action: &Action, generation: u64,
+    ) -> Option<(SnippetEntry, snippets::SnippetSearchSnapshot, Arc<snippets::SnippetSearchOwner>)> {
+        if !self.snippets_membership_enabled() || self.plugin_membership_uncertain {
+            return None;
+        }
+        let (raw, effective, issued, snapshot) = self.snippets_search.published.as_ref()?;
+        let owner = self.search_catalog.providers.snippets_owner()?;
+        if raw != query || *issued != generation || generation != self.launcher_results.generation
+            || *effective != multi_launcher::common::query::split_action_filters(query).0
+            || !search_snapshot_current(&owner, snapshot)
+            || self.launcher_results.actions.iter().filter(|row| &row.action == action).count() != 1
+            || !named_row_is_current(query, action, snapshot, Some(&owner),
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        { return None; }
+        let Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(alias)) = parse_action(action).ok()? else { return None; };
+        let index = exact_named_index(&snapshot.entries, &snapshot.entries, &alias)?;
+        Some((snapshot.entries[index].clone(), snapshot.clone(), owner))
+    }
 }
 
 struct EditDraft {

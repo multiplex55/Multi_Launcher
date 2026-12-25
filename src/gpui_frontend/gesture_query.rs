@@ -136,6 +136,9 @@ enum FirstRoute {
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String, ProviderSettingsWitness),
     ClipboardUndo(multi_launcher::clipboard_modify::clipboard::UndoWitness,
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
+    Snippet(multi_launcher::plugins::snippets::SnippetEntry,
+        multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        Arc<multi_launcher::plugins::snippets::SnippetSearchOwner>, ProviderSettingsWitness),
     Saved(ExternalCommand),
     SavedAssociation(ExternalCommand, external_launch::AssociationKind),
     ProviderAssociation(ExternalCommand, external_launch::AssociationKind, super::search_providers::AssociationAuthority, ProviderSettingsWitness),
@@ -223,12 +226,22 @@ pub(super) struct GestureClipboardReceipt {
 }
 
 impl GestureClipboardReceipt {
-    pub(super) fn current(&self) -> bool {
+    fn current_at_generation(&self, generation: u64) -> bool {
         gesture_omni_identity_current(
-            self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.generation_signal.load(Ordering::Acquire) == generation,
             self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
             self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending(),
         ) && self.settings.current()
+    }
+    pub(super) fn current(&self) -> bool { self.current_at_generation(self.generation) }
+
+    /// Admit the one query replacement owned by a completed clipboard effect.
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str) -> Option<GestureClipboardSettlement> {
+        let generation = owned_query_change_generation(
+            self.generation, &self.query, previous, next,
+            self.claim.load(Ordering::Acquire), self.current(),
+        )?;
+        Some(GestureClipboardSettlement { receipt: self.clone(), generation })
     }
     pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
         self.query == query && self.action == *action && self.current()
@@ -236,6 +249,23 @@ impl GestureClipboardReceipt {
     pub(super) fn claim(&self) -> bool {
         self.current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureClipboardSettlement {
+    receipt: GestureClipboardReceipt,
+    generation: u64,
+}
+
+impl GestureClipboardSettlement {
+    pub(super) fn current(&self) -> bool {
+        self.receipt.current_at_generation(self.generation)
+    }
+}
+
+fn owned_query_change_generation(generation: u64, issued: &str, previous: &str, next: &str, claimed: bool, current: bool) -> Option<u64> {
+    (issued == previous && previous != next && claimed && current)
+        .then(|| generation.wrapping_add(1).max(1))
 }
 
 #[cfg(windows)]
@@ -480,6 +510,44 @@ mod tests {
         assert!(!current(true, false, true, false, false));
         assert!(!current(true, true, true, true, false));
         assert!(!current(true, true, true, false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn claimed_gesture_query_clear_allows_only_its_own_generation_for_hide() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let generation = AtomicU64::new(7);
+        let activation = AtomicU64::new(4);
+        let settings = AtomicU64::new(2);
+        let expected = super::owned_query_change_generation(7, "cs alias", "cs alias", "", true, true).unwrap();
+        assert_eq!(expected, 8);
+        assert_eq!(super::owned_query_change_generation(7, "cs alias", "other", "", true, true), None);
+        assert_eq!(super::owned_query_change_generation(7, "cs alias", "cs alias", "cs alias", true, true), None);
+        assert_eq!(super::owned_query_change_generation(7, "cs alias", "cs alias", "", false, true), None);
+        assert_eq!(super::owned_query_change_generation(7, "cs alias", "cs alias", "", true, false), None);
+
+        let current = |release, pending, help_pending| {
+            super::gesture_omni_identity_current(
+                generation.load(Ordering::Acquire) == expected,
+                activation.load(Ordering::Acquire) == 4,
+                release, pending, help_pending,
+            ) && settings.load(Ordering::Acquire) == 2
+        };
+        assert!(!current(true, false, false));
+        generation.store(8, Ordering::Release);
+        assert!(current(true, false, false));
+        assert!(!current(false, false, false));
+        assert!(!current(true, true, false));
+        assert!(!current(true, false, true));
+        generation.store(9, Ordering::Release);
+        assert!(!current(true, false, false));
+        generation.store(8, Ordering::Release);
+        activation.store(5, Ordering::Release);
+        assert!(!current(true, false, false));
+        activation.store(4, Ordering::Release);
+        settings.store(3, Ordering::Release);
+        assert!(!current(true, false, false));
+        assert_eq!(super::owned_query_change_generation(u64::MAX, "cs alias", "cs alias", "", true, true), Some(1));
     }
 
     #[::core::prelude::v1::test]
@@ -813,6 +881,16 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if row.action.action.starts_with("snippet:run:") {
+                if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+                    || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                { return None; }
+                let (entry, snapshot, owner) = self.named_snippet_run_current(&execution.query, &row.action, self.launcher_results.generation)?;
+                if !super::snippets::gesture_run_supported(&entry) { return None; }
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Snippet(entry, snapshot, owner, settings)));
+            }
             if row.action.action == "clipboard_modify:undo" {
                 if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
                 let catalog = self.clipboard_undo_current(&execution.query, &row, self.launcher_results.generation)?;
@@ -929,6 +1007,21 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::Snippet(entry, snapshot, owner, settings) => {
+                if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+                    || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                    || !super::snippets::gesture_run_supported(&entry)
+                    || !self.named_snippet_run_current(&query, &row.action, generation).is_some_and(|(live, published, live_owner)|
+                        live == entry && published.generation == snapshot.generation
+                        && Arc::ptr_eq(&published.entries, &snapshot.entries) && Arc::ptr_eq(&live_owner, &owner))
+                { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)) };
+                self.start_gesture_snippet_run(row.action, entry, snapshot, owner, query, source, receipt, window, cx);
+            }
             FirstRoute::ClipboardUndo(witness, catalog, settings) => {
                 if !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
                     || multi_launcher::clipboard_modify::runtime::clipboard_service().undo_witness() != Some(witness)
@@ -1046,7 +1139,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

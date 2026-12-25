@@ -68,3 +68,7 @@ Exact mode, mount, source and dirty draft guard linked Save As with active point
 ## Visual marquee selection
 
 The clipped drag threshold preserves the primary selection. Marquee changes selection without modifying the document or undo history. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)
+
+## Inline visual labels
+
+Double-click a primitive to edit its label in the canvas. Enter commits, Escape cancels and Shift+Enter inserts a newline. Editing shortcuts and IME remain with the field. Connectors open Properties. The minimap takes priority over artwork beneath it. Stale document or selection receipts prevent commit. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)

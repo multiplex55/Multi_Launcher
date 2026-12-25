@@ -126,3 +126,7 @@ P0.18/P0.07 admits complete ad hoc, named template and saved pipeline results th
 ## Gesture Clipboard Undo
 
 Rank-zero Undo binds the exact shared record revision and rechecks one-shot authority at the stamped writer. Superseded work preserves Undo and cannot change presentation. Stock Undo keeps Search and skips history. Focused fake-clipboard verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)
+
+## Gesture Snippet Run
+
+Rank-zero named Snippet Run admits plain text and automatic date, time and clipboard values. The shared invocation rereads the exact entry and claims the stamped writer once. Delayed dismissal checks the owned query clear and rejects superseding changes. Prompted and window-title snippets remain pending. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)

@@ -262,6 +262,7 @@ pub(super) struct CanvasState {
     drag: Option<Drag>,
     minimap: Option<EditorMinimap>,
     marquee: Option<Marquee>,
+    inline: Option<InlineLabel>,
     center: ScenePoint,
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
@@ -272,7 +273,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, center: ScenePoint::default(), zoom: 1.0,
+            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -390,6 +391,60 @@ struct Properties {
     revision: u64,
     fields: Vec<Entity<TextareaState>>,
     initial: Vec<String>,
+}
+
+struct InlineLabel {
+    token: Rc<()>, mount: utility_mount::MountReceipt, identity: RenderDocumentIdentity, revision: u64,
+    original: VisualObject, label: VisualOwnedLabel, field: Entity<TextareaState>, rect: Option<SceneRect>,
+    _blur: Option<Subscription>,
+}
+
+fn inline_label_rect(object: &VisualObject, map: CanvasMapping) -> Option<SceneRect> {
+    let center = map.world_to_screen(ScenePoint { x: object.transform.x, y: object.transform.y });
+    let width = (object.transform.width * map.zoom).clamp(120., 300.);
+    let height = (object.transform.height * map.zoom).clamp(48., 140.);
+    let rect = SceneRect { min: ScenePoint { x: (center.x - width / 2.).max(map.clip.min.x), y: (center.y - height / 2.).max(map.clip.min.y) },
+        max: ScenePoint { x: (center.x + width / 2.).min(map.clip.max.x), y: (center.y + height / 2.).min(map.clip.max.y) } };
+    (rect.width() > 0. && rect.height() > 0.).then_some(rect)
+}
+
+fn inline_source_current(expected_mount: &utility_mount::MountReceipt, expected_identity: &RenderDocumentIdentity,
+    expected_revision: u64, original: &VisualObject, mount: &utility_mount::MountReceipt,
+    identity: &RenderDocumentIdentity, revision: Option<u64>, selected: &BTreeSet<VisualObjectId>,
+    primary: Option<VisualObjectId>, scene: Option<&VisualScene>) -> bool {
+    expected_mount.is_current() && expected_mount.matches(mount) && expected_identity == identity
+        && revision == Some(expected_revision) && selected.len() == 1 && selected.contains(&original.id)
+        && primary == Some(original.id) && scene.is_some_and(|scene| scene.objects.iter().any(|o| o == original))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InlineTarget { Label, Properties, Unsupported }
+
+fn inline_target(object: &VisualObject) -> InlineTarget {
+    match &object.kind {
+        VisualObjectKind::Primitive { .. } => InlineTarget::Label,
+        VisualObjectKind::Connector { .. } => InlineTarget::Properties,
+        _ => InlineTarget::Unsupported,
+    }
+}
+
+fn inline_label_decision(key: &str, modified: bool, composing: bool) -> Option<bool> {
+    if composing {
+        return None;
+    }
+    match key {
+        "escape" => Some(true),
+        "enter" if !modified => Some(false),
+        _ => None,
+    }
+}
+
+fn inline_replacement(original: &VisualObject, label: &VisualOwnedLabel, text: &str) -> Result<Option<VisualObject>, &'static str> {
+    if text.len() > multi_launcher::diagram::MAX_VISUAL_TEXT_BYTES { return Err("The label exceeds the text byte limit."); }
+    if text == label.text { return Ok(None); }
+    let mut object = original.clone();
+    object.owned_label = Some(VisualOwnedLabel { text: text.to_owned(), style: label.style.clone() });
+    Ok(Some(object))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -632,7 +687,7 @@ impl CanvasState {
     }
     pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() || self.marquee.is_some() }
     pub(super) fn template_interaction_blocked(&self) -> bool {
-        self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some()
+        self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some() || self.inline.is_some()
     }
 
     pub(super) fn cancel_edit(&mut self) {
@@ -966,12 +1021,90 @@ impl DiagramStudio {
     }
 
     pub(super) fn settle_visual_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.visual.inline.is_some() {
+            self.message = Some("Finish or cancel the inline label first.".into());
+            cx.notify();
+            return false;
+        }
         if self.visual.properties.is_some() {
             self.message = Some("Apply or cancel object properties first.".into());
             cx.notify();
             return false;
         }
         true
+    }
+
+    fn open_inline_label(&mut self, object: VisualObject, map: CanvasMapping, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(revision) = self.document.as_ref().and_then(DiagramDocumentController::visual_revision) else { return; };
+        let Some(rect) = inline_label_rect(&object, map) else { return; };
+        let mut style = object.style.clone();
+        style.fill = VisualColor::rgba(0, 0, 0, 0);
+        style.border_width = 0.;
+        let label = object.owned_label.clone().unwrap_or(VisualOwnedLabel { text: String::new(), style });
+        let field = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+        field.update(cx, |field, cx| field.set_value(label.text.clone(), window, cx));
+        let focus = field.focus_handle(cx);
+        let token = Rc::new(());
+        let watch = token.clone();
+        let blur = cx.on_focus_out(&focus, window, move |studio, _, window, cx| {
+            if studio.visual.inline.as_ref().is_some_and(|d| Rc::ptr_eq(&d.token, &watch)) {
+                studio.finish_inline_label(false, window, cx);
+            }
+        });
+        self.visual.selected = BTreeSet::from([object.id]);
+        self.visual.primary = Some(object.id);
+        self.visual.inline = Some(InlineLabel { token, mount: self.mount.clone(), identity: self.identity.clone(),
+            revision, original: object, label, field, rect: Some(rect), _blur: Some(blur) });
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn inline_label_active(&self) -> bool { self.visual.inline.is_some() }
+
+    fn finish_inline_label(&mut self, cancel: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.visual.inline.as_ref() else { return; };
+        if !self.visual_current(&draft.mount, &draft.identity, Some(draft.revision), window, cx)
+            || !inline_source_current(&draft.mount, &draft.identity, draft.revision, &draft.original,
+                &self.mount, &self.identity, self.document.as_ref().and_then(DiagramDocumentController::visual_revision),
+                &self.visual.selected, self.visual.primary, self.document.as_ref().and_then(DiagramDocumentController::visual_scene)) { return; }
+        let field = draft.field.read(cx);
+        if field.has_active_composition() { return; }
+        let text = field.value().to_string();
+        if !cancel && inline_replacement(&draft.original, &draft.label, &text).is_err() {
+            self.message = Some("The label exceeds the text byte limit.".into());
+            draft.field.focus_handle(cx).focus(window, cx);
+            cx.notify(); return;
+        }
+        let draft = self.visual.inline.take().unwrap();
+        if !cancel && let Ok(Some(object)) = inline_replacement(&draft.original, &draft.label, &text) {
+            self.visual_apply(&[VisualOperation::ReplaceObject(object)], cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn inline_label_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.visual.inline.as_ref() else { return false; };
+        if !draft.field.focus_handle(cx).is_focused(window) { return false; }
+        let modifiers = event.keystroke.modifiers;
+        let modified = modifiers.shift || modifiers.control || modifiers.platform || modifiers.alt || modifiers.function;
+        if let Some(cancel) = inline_label_decision(&event.keystroke.key, modified, draft.field.read(cx).has_active_composition()) {
+            self.finish_inline_label(cancel, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        // Focused text input owns the remaining keys, including editing shortcuts and IME.
+        true
+    }
+
+    fn inline_label_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let draft = self.visual.inline.as_ref()?;
+        let rect = draft.rect?;
+        let bounds = self.visual.bounds.get()?;
+        let x = rect.min.x - f64::from(bounds.origin.x.as_f32());
+        let y = rect.min.y - f64::from(bounds.origin.y.as_f32());
+        let _ = cx;
+        Some(div().absolute().left(px(x as f32)).top(px(y as f32)).w(px(rect.width() as f32))
+            .h(px(rect.height() as f32)).child(Textarea::new(&draft.field).h_full()))
     }
 
     pub(super) fn rebind_visual_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1243,6 +1376,7 @@ impl DiagramStudio {
         let marquee_paint = self.visual.marquee.as_ref().filter(|d| d.moved).map(|d| (d.start, d.end));
         let images = self.visual.assets.images.clone();
         let drag_view = cx.weak_entity();
+        let inline_token = self.visual.inline.as_ref().map(|draft| draft.token.clone());
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
             let visible = bounds.intersect(&window.content_mask().bounds);
             paint_bounds.set(Some(bounds));
@@ -1257,6 +1391,10 @@ impl DiagramStudio {
                     }
                     if studio.visual.marquee.as_ref().is_some_and(|d| Rc::ptr_eq(&d.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
                         studio.visual.marquee = None; cx.notify();
+                    }
+                    if let Some(draft) = studio.visual.inline.as_mut().filter(|draft| inline_token.as_ref().is_some_and(|token| Rc::ptr_eq(&draft.token, token))) {
+                        let rect = inline_label_rect(&draft.original, minimap_mapping(bounds, visible, center, zoom));
+                        if draft.rect != rect { draft.rect = rect; cx.notify(); }
                     }
                 });
             });
@@ -1358,6 +1496,10 @@ impl DiagramStudio {
         let surface = div().id("diagram-visual-canvas").aria_label("Visual diagram canvas")
             .flex_1().min_h_0().w_full().child(canvas)
             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
+                if let Some(draft) = studio.visual.inline.as_ref() {
+                    if !draft.rect.is_some_and(|rect| rect.contains_point(point(event.position))) { studio.finish_inline_label(false, window, cx); }
+                    return;
+                }
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
                 if !studio.settle_visual_properties(cx) { return; }
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
@@ -1393,6 +1535,27 @@ impl DiagramStudio {
                 }
                 if studio.document.as_ref().and_then(DiagramDocumentController::visual_scene) != Some(scene) { return; }
                 if studio.visual.selected != down_selected { return; }
+                if event.click_count == 2 && !studio.visual.minimap_active() {
+                    let handles = visual_canvas_selection_handles(scene, &projection, &down_selected, projection.items.len(), map);
+                    if let CanvasHit::Object(id) = visual_canvas_hit_test(&projection, projection.items.len(), &handles, map, screen, 9.)
+                        && let Some(object) = scene.objects.iter().find(|object| object.id == id).cloned()
+                    {
+                        match inline_target(&object) {
+                            InlineTarget::Label => {
+                                studio.open_inline_label(object, minimap_mapping(bounds, visible, center, zoom), window, cx);
+                                return;
+                            }
+                            InlineTarget::Properties => {
+                                studio.visual.selected = BTreeSet::from([id]);
+                                studio.visual.primary = Some(id);
+                                studio.open_visual_properties(id, window, cx);
+                                cx.notify();
+                                return;
+                            }
+                            InlineTarget::Unsupported => {}
+                        }
+                    }
+                }
                 if studio.visual.selected == down_selected {
                     let handles = visual_canvas_selection_handles(scene, &projection, &down_selected, projection.items.len(), map);
                     let hit = visual_canvas_hit_test(&projection, projection.items.len(), &handles, map, screen, 8.0);
@@ -1482,6 +1645,7 @@ impl DiagramStudio {
                 }
                 cx.notify();
             }));
+        let surface = surface.relative().when_some(self.inline_label_view(cx), |surface, label| surface.child(label));
         let mut tools = div().flex().flex_wrap().gap_1();
         let image_mount = mount.clone();
         let image_identity = identity.clone();
@@ -1501,7 +1665,7 @@ impl DiagramStudio {
             tools = tools.child(Button::new(label).label(label).disabled(locked)
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx) { return; }
-                    if studio.visual.minimap_active() { return; }
+                    if studio.visual.minimap_active() || studio.visual.inline.is_some() { return; }
                     studio.visual.cancel_drag();
                     studio.visual.center.x += dx / studio.visual.zoom;
                     studio.visual.center.y += dy / studio.visual.zoom;
@@ -1727,7 +1891,7 @@ impl DiagramStudio {
         tools = tools.child(Button::new("diagram-visual-fit").label("Fit view").disabled(locked)
             .on_click(cx.listener(move |studio, _, window, cx| {
                 if !studio.visual_current(&fit_mount, &fit_identity, revision, window, cx) { return; }
-                if studio.visual.minimap_active() { return; }
+                if studio.visual.minimap_active() || studio.visual.inline.is_some() { return; }
                 let Some(bounds) = studio.visual.bounds.get() else { return; };
                 let Some(content) = studio.document.as_ref()
                     .and_then(DiagramDocumentController::visual_scene)
@@ -1774,6 +1938,81 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn inline_label_only_claims_commit_and_cancel_outside_composition() {
+        assert_eq!(inline_label_decision("enter", false, false), Some(false));
+        assert_eq!(inline_label_decision("escape", false, false), Some(true));
+        assert_eq!(inline_label_decision("enter", true, false), None);
+        assert_eq!(inline_label_decision("enter", false, true), None);
+        assert_eq!(inline_label_decision("escape", false, true), None);
+        assert_eq!(inline_label_decision("backspace", false, false), None);
+        for key in ["a", "c", "x", "v", "z", "y"] {
+            assert_eq!(inline_label_decision(key, true, false), None);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_label_rejects_stale_source_and_routes_connectors_to_properties() {
+        let (document, connector) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let original = scene.objects.iter().find(|o| matches!(o.kind, VisualObjectKind::Primitive { .. })).unwrap();
+        let connector = scene.objects.iter().find(|o| o.id == connector).unwrap();
+        assert_eq!(inline_target(original), InlineTarget::Label);
+        assert_eq!(inline_target(connector), InlineTarget::Properties);
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let identity = RenderDocumentIdentity::fresh();
+        let revision = document.visual_revision().unwrap();
+        let selected = BTreeSet::from([original.id]);
+        let current = |live_mount: &utility_mount::MountReceipt, live_identity: &RenderDocumentIdentity, live_revision, selection: &BTreeSet<_>, primary, live_scene: Option<&VisualScene>| {
+            inline_source_current(&mount, &identity, revision, original, live_mount, live_identity, live_revision, selection, primary, live_scene)
+        };
+        assert!(current(&mount, &identity, Some(revision), &selected, Some(original.id), Some(scene)));
+        assert!(!current(&mount, &RenderDocumentIdentity::fresh(), Some(revision), &selected, Some(original.id), Some(scene)));
+        assert!(!current(&mount, &identity, Some(revision.wrapping_add(1)), &selected, Some(original.id), Some(scene)));
+        assert!(!current(&mount, &identity, Some(revision), &BTreeSet::from([original.id, connector.id]), Some(original.id), Some(scene)));
+        assert!(!current(&mount, &identity, Some(revision), &selected, Some(connector.id), Some(scene)));
+        assert!(!current(&mount, &identity, Some(revision), &selected, Some(original.id), None));
+        let mut changed = scene.clone();
+        changed.objects.iter_mut().find(|o| o.id == original.id).unwrap().transform.x += 1.;
+        assert!(!current(&mount, &identity, Some(revision), &selected, Some(original.id), Some(&changed)));
+        let replacement = owner.attach();
+        assert!(!current(&replacement, &identity, Some(revision), &selected, Some(original.id), Some(scene)));
+        assert!(!current(&mount, &identity, Some(revision), &selected, Some(original.id), Some(scene)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_label_reclips_on_resize_without_changing_camera_origin() {
+        let (document, _) = route_test_document();
+        let object = document.visual_scene().unwrap().objects.iter().find(|o| matches!(o.kind, VisualObjectKind::Primitive { .. })).unwrap();
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(800.), px(600.)));
+        let center = ScenePoint { x: object.transform.x, y: object.transform.y };
+        let visible = gpui::Bounds::from_corners(gpui::point(px(400.), px(300.)), gpui::point(px(450.), px(320.)));
+        let rect = inline_label_rect(object, minimap_mapping(bounds, visible, center, 1.)).unwrap();
+        assert_eq!(rect.min, ScenePoint { x: 400., y: 300. });
+        assert_eq!(rect.max, ScenePoint { x: 450., y: 320. });
+        let offscreen = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(20.), px(20.)));
+        assert!(inline_label_rect(object, minimap_mapping(bounds, offscreen, center, 1.)).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_label_preserves_style_and_commits_only_valid_changes() {
+        let (mut document, _) = route_test_document();
+        let original = document.visual_scene().unwrap().objects.iter()
+            .find(|o| matches!(o.kind, VisualObjectKind::Primitive { .. })).unwrap().clone();
+        let mut style = original.style.clone();
+        style.fill = VisualColor::rgba(0, 0, 0, 0);
+        style.border_width = 0.;
+        let label = VisualOwnedLabel { text: String::new(), style: style.clone() };
+        assert!(inline_replacement(&original, &label, "").unwrap().is_none());
+        assert!(inline_replacement(&original, &label, &"界".repeat(multi_launcher::diagram::MAX_VISUAL_TEXT_BYTES)).is_err());
+        let replacement = inline_replacement(&original, &label, "日本語\nsecond line").unwrap().unwrap();
+        assert_eq!(replacement.owned_label.as_ref().unwrap().style, style);
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(replacement)]).unwrap();
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|o| o.id == original.id), Some(&original));
+    }
 
     #[::core::prelude::v1::test]
     fn marquee_uses_shared_geometry_threshold_extension_and_capture() {

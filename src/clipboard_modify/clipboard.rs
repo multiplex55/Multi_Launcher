@@ -118,6 +118,12 @@ pub trait ClipboardBackend: Send + Sync {
     ) -> Result<bool, ClipboardError> {
         Err(ClipboardError::Permanent("Acquired clipboard writer unavailable".into()))
     }
+    /// A copy which must not overwrite a clipboard changed during acquisition.
+    fn write_text_stamped_acquired_if(
+        &self, _text: &str, _current: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipboardError> {
+        Err(ClipboardError::Permanent("Stamped clipboard writer unavailable".into()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +191,16 @@ impl ClipboardBackend for ArboardClipboardBackend {
         let mut clipboard = arboard::Clipboard::new().map_err(classify_arboard)?;
         let writer = clipboard.set();
         if !current() { return Ok(false); }
+        writer.text(text).map_err(classify_arboard)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+        let stamp = current_clipboard_stamp()
+            .ok_or_else(|| ClipboardError::Permanent("Clipboard sequence unavailable".into()))?;
+        let mut clipboard = arboard::Clipboard::new().map_err(classify_arboard)?;
+        let writer = clipboard.set();
+        if current_clipboard_stamp() != Some(stamp) || !current() { return Ok(false); }
         writer.text(text).map_err(classify_arboard)?;
         Ok(true)
     }

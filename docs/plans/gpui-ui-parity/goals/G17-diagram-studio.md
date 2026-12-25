@@ -133,3 +133,7 @@ Save As binds exact mode, mount, source and dirty draft, including linked state 
 ## Visual marquee selection
 
 Marquee uses the clipped drag threshold and preserves the primary selection. It updates selection only. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)
+
+## Inline visual labels
+
+Primitive double-click opens a clipped inline text field. Enter commits, Escape cancels and Shift+Enter remains available for multiline input. Text editing and IME retain keyboard ownership. Connectors open Properties and minimap interaction takes priority over artwork. Commit checks the current mount, document revision, object and selection before a shared replacement transaction. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)

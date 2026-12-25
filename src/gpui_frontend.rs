@@ -16129,20 +16129,8 @@ impl RootWindow {
         }
         if result.action.action.starts_with("snippet:run:") {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "snippets") {
-                if let Some((raw, effective, generation, snapshot)) = &self.snippets_search.published {
-                    if raw == &query && *generation == self.launcher_results.generation
-                        && multi_launcher::common::query::split_action_filters(&query).0 == *effective
-                        && snippets::named_row_is_current(&query, &result.action, snapshot, self.search_catalog.providers.snippets_owner().as_deref(), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-                        && search_providers::snippets_named_rows(&query, &snapshot.entries, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()).contains(&result.action)
-                    {
-                        if let Ok(Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(alias))) = parse_action(&result.action) {
-                            if let Some(index) = snippets::exact_named_index(&snapshot.entries, &snapshot.entries, &alias) {
-                                let entry = snapshot.entries[index].clone();
-                                let snapshot = snapshot.clone();
-                                self.start_plain_snippet_run(result.action, entry, snapshot, query, source, window, cx);
-                            }
-                        }
-                    }
+                if let Some((entry, snapshot, _)) = self.named_snippet_run_current(&query, &result.action, self.launcher_results.generation) {
+                    self.start_plain_snippet_run(result.action, entry, snapshot, query, source, window, cx);
                 }
             }
             return;

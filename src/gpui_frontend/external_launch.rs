@@ -969,6 +969,7 @@ pub(super) enum RunCommand {
     },
     SnippetRun {
         radial: bool,
+        gesture: Option<super::gesture_query::GestureClipboardReceipt>,
         entry: multi_launcher::plugins::snippets::SnippetEntry,
         dashboard: Option<super::dashboard::DashboardSnippetOrigin>,
         path: std::path::PathBuf,
@@ -2888,10 +2889,11 @@ fn execute_request(
             );
             clipboard_execute_outcome(result, &request.action.label, *hide)
         }
-        RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, radial, .. } => {
+        RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, radial, gesture, .. } => {
             use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
             let definition = match multi_launcher::snippet_prompt::prepare(entry) {
-                Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition)) => definition,
+                Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition))
+                    if gesture.is_none() || !definition.uses_window_title() => definition,
                 _ => return Err(CommandError::new("snippet", "The snippet is unavailable. Refresh and try again.").with_gui_failure_policy()),
             };
             if !current() {
@@ -2915,7 +2917,11 @@ fn execute_request(
                 source: request.source, history_query: history_query.clone(),
                 root_policy: if *radial { RootLauncherPolicy::PreserveOrdinaryState } else { RootLauncherPolicy::Legacy },
             }).map_err(|_| CommandError::new("snippet", "The snippet could not be prepared.").with_gui_failure_policy())?;
-            let completion = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, current.as_ref())
+            let clipboard = &multi_launcher::clipboard_modify::ArboardClipboardBackend;
+            let completion = match gesture {
+                Some(receipt) => session.execute_checked_with_claim(clipboard, current.as_ref(), &|| receipt.claim()),
+                None => session.execute_checked(clipboard, current.as_ref()),
+            }
                 .map_err(|_| CommandError::new("snippet", "The snippet could not be copied. Refresh and try again.").with_gui_failure_policy())?;
             CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
                 clear_query_after_run: request.settings.clear_query_after_run,
@@ -3930,7 +3936,7 @@ impl RootWindow {
         snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
         query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_snippet_run(action, entry, snapshot, query.clone(), query, source, None, window, cx);
+        self.start_snippet_run(action, entry, snapshot, query.clone(), query, source, None, None, window, cx);
     }
 
     pub(super) fn start_radial_snippet_run(
@@ -3980,7 +3986,7 @@ impl RootWindow {
         let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
         let prompted = matches!(multi_launcher::snippet_prompt::prepare(&entry),
             Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_)));
-        let command = RunCommand::SnippetRun { radial: true, entry, dashboard: None, path,
+        let command = RunCommand::SnippetRun { radial: true, gesture: None, entry, dashboard: None, path,
             history_query: snippet.query.clone(), timestamp: chrono::Local::now().fixed_offset(),
             origin: snippet.origin.clone(), owner, snapshot, current, lease };
         let query = self.query.read(cx).value().to_string();
@@ -4003,7 +4009,23 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let current_query = self.query.read(cx).value().to_string();
-        self.start_snippet_run(action, entry, snapshot, current_query, query_override, ActivationSource::Dashboard, Some(origin), window, cx);
+        self.start_snippet_run(action, entry, snapshot, current_query, query_override, ActivationSource::Dashboard, Some(origin), None, window, cx);
+    }
+
+    pub(super) fn start_gesture_snippet_run(
+        &mut self, action: Action, entry: multi_launcher::plugins::snippets::SnippetEntry,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        owner: Arc<multi_launcher::plugins::snippets::SnippetSearchOwner>, query: String, source: ActivationSource,
+        gesture: super::gesture_query::GestureClipboardReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if source != ActivationSource::Gesture || !gesture.matches(&query, &action)
+            || !super::snippets::gesture_run_supported(&entry)
+            || !self.search_catalog.providers.snippets_owner().is_some_and(|live| Arc::ptr_eq(&live, &owner))
+            || !self.query.focus_handle(cx).is_focused(window) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack())
+        { return; }
+        let history_query = format!("cs {}", entry.alias);
+        self.start_snippet_run(action, entry, snapshot, query, history_query, source, None, Some(gesture), window, cx);
     }
 
     fn start_snippet_run(
@@ -4015,6 +4037,7 @@ impl RootWindow {
         history_query: String,
         source: ActivationSource,
         dashboard: Option<super::dashboard::DashboardSnippetOrigin>,
+        gesture: Option<super::gesture_query::GestureClipboardReceipt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4040,18 +4063,20 @@ impl RootWindow {
         let worker_owner = owner.clone();
         let worker_snapshot = snapshot.clone();
         let worker_dashboard = dashboard.clone();
+        let worker_gesture = gesture.clone();
         let membership = self.snippet_membership_guard();
         let current = Arc::new(move || membership() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
             && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
             && super::snippets::search_snapshot_current(&worker_owner, &worker_snapshot)
+            && worker_gesture.as_ref().is_none_or(|gesture| gesture.current())
             && worker_dashboard.as_ref().is_none_or(|origin| origin.layout_current()));
         #[cfg(windows)]
         let path = self.app_data_root.path().join(multi_launcher::plugins::snippets::SNIPPETS_FILE);
         #[cfg(not(windows))]
         let path = std::path::PathBuf::from(multi_launcher::plugins::snippets::SNIPPETS_FILE);
         let prompted = matches!(multi_launcher::snippet_prompt::prepare(&entry), Ok(multi_launcher::snippet_prompt::PreparedInvocation::Prompted(_)));
-        let command = RunCommand::SnippetRun { radial: false, entry, dashboard, path, history_query, timestamp: chrono::Local::now().fixed_offset(), origin, owner, snapshot, current, lease };
+        let command = RunCommand::SnippetRun { radial: false, gesture: gesture.clone(), entry, dashboard, path, history_query, timestamp: chrono::Local::now().fixed_offset(), origin, owner, snapshot, current, lease };
         if prompted {
             self.prepare_snippet_fill(action, command, query, source, window, cx);
         } else {
@@ -4921,6 +4946,15 @@ impl RootWindow {
                 lease.store(false, Ordering::Release);
             }
         }
+        if let RunCommand::SnippetRun { lease, gesture: Some(_), .. } = &request.command {
+            let lease = lease.clone();
+            let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.query_guard = Some(subscription);
+            }
+        }
         if let RunCommand::SnippetUpsert { lease, .. } = &request.command {
             let lease = lease.clone();
             let guard = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
@@ -5507,6 +5541,11 @@ impl RootWindow {
                 && self.query.read(cx).value().as_str() == receipt.request.query
                 && !window.has_active_dialog(cx) && !window.has_active_prompt() && window.is_window_active(),
             RunCommand::ClipboardExecute { current, .. } => current() && window.is_window_active(),
+            RunCommand::SnippetRun { current, gesture: Some(gesture), .. } => current()
+                && receipt.request.source == ActivationSource::Gesture
+                && gesture.matches(&receipt.request.query, &receipt.request.action)
+                && self.query.read(cx).value().as_str() == receipt.request.query
+                && !window.has_active_dialog(cx) && !window.has_active_prompt() && window.is_window_active(),
             RunCommand::SnippetRun { current, .. } => current() && window.is_window_active(),
             RunCommand::SnippetUpsert { owner, receipt_current, .. } => {
                 let snapshot = owner.snapshot();
@@ -5720,6 +5759,12 @@ impl RootWindow {
                 && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. } | RunCommand::CheckedProviderCopy { provider: "dashboard_favorite", .. }) => None,
             _ => receipt.request.dashboard_query_override(),
         };
+        let snippet_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::SnippetRun { gesture: Some(gesture), .. }, Some(query)) => {
+                gesture.acknowledge_query_change(&receipt.request.query, query)
+            }
+            _ => None,
+        };
         if let Some(query) = query_to_apply {
             changed_query = Some(query.to_owned());
             self.query_history.reset();
@@ -5771,12 +5816,20 @@ impl RootWindow {
                                     Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))
                                         && gesture.as_ref().is_none_or(|receipt| receipt.current())))
                                 }
-                                RunCommand::SnippetRun { owner, snapshot, dashboard, .. } => {
+                                RunCommand::SnippetRun { owner, snapshot, dashboard, gesture, .. } => {
                                     let owner = owner.clone();
                                     let snapshot = snapshot.clone();
                                     let dashboard = dashboard.clone();
+                                    let gesture = gesture.clone();
+                                    let settlement = snippet_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
                                     Some(Arc::new(move || super::snippets::search_snapshot_current(&owner, &snapshot)
-                                        && dashboard.as_ref().is_none_or(|origin| origin.layout_current())))
+                                        && dashboard.as_ref().is_none_or(|origin| origin.layout_current())
+                                        && gesture.as_ref().is_none_or(|gesture| if query_changed {
+                                            settlement.as_ref().is_some_and(|settlement| settlement.current())
+                                        } else {
+                                            gesture.current()
+                                        })))
                                 }
                                 _ => None,
                             };

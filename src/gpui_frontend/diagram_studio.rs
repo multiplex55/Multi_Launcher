@@ -375,7 +375,7 @@ impl DiagramStudio {
     }
 
     fn rehost(&mut self, target: bool, authorized: bool, cx: &mut Context<Self>) {
-        if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() {
+        if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() || self.inline_label_active() {
             return;
         }
         if self.visual_properties_dirty(cx) {
@@ -466,7 +466,7 @@ impl DiagramStudio {
             && (self.busy()
                 || self.pending()
                 || self.viewer.as_ref().is_some_and(|view| view.read(cx).transfer_pending())
-                || self.visual_properties_dirty(cx)
+                || self.visual_properties_dirty(cx) || self.inline_label_active()
                 || self.document.as_ref().is_some_and(|document| {
                     document.is_dirty()
                         || document.session().is_some_and(|session| {
@@ -606,6 +606,7 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inline_label_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) {
             return;
         }
@@ -794,7 +795,7 @@ fn run_file_action(
 }
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let locked = self.busy() || self.pending();
+        let locked = self.busy() || self.pending() || self.inline_label_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
             .document

@@ -54,3 +54,7 @@ Complete ad hoc, named template and saved pipeline results use checked one-shot 
 ## Gesture Clipboard Undo
 
 Query ExecuteFirst can restore the exact Undo record selected at admission. A newer record or superseded Gesture prevents the write. Success keeps Search state and follows stock Undo presentation without history. Focused verification used fake clipboard effects. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#visual-marquee-and-gesture-clipboard-undo)
+
+## Gesture Snippet Run
+
+Exact rank-zero named Snippet Run supports plain text and automatic date, time and clipboard values. A current source and one-shot stamped write guard delivery. Delayed dismissal accepts the owned query clear and rejects superseding changes. Prompted and window-title snippets remain pending. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)

@@ -209,6 +209,26 @@ impl PromptSession {
         clipboard: &dyn crate::clipboard_modify::clipboard::ClipboardBackend,
         current: &dyn Fn() -> bool,
     ) -> Result<PromptCompletion, PromptError> {
+        self.execute_checked_inner(clipboard, current, &|| true, false)
+    }
+
+    /// Claim only at the acquired writer, after the canonical entry is reread.
+    pub fn execute_checked_with_claim(
+        &mut self,
+        clipboard: &dyn crate::clipboard_modify::clipboard::ClipboardBackend,
+        current: &dyn Fn() -> bool,
+        claim: &dyn Fn() -> bool,
+    ) -> Result<PromptCompletion, PromptError> {
+        self.execute_checked_inner(clipboard, current, claim, true)
+    }
+
+    fn execute_checked_inner(
+        &mut self,
+        clipboard: &dyn crate::clipboard_modify::clipboard::ClipboardBackend,
+        current: &dyn Fn() -> bool,
+        claim: &dyn Fn() -> bool,
+        stamped: bool,
+    ) -> Result<PromptCompletion, PromptError> {
         use crate::common::persistence::LoadState;
         use std::cell::Cell;
         if self.completed { return Err(PromptError::AlreadyCompleted); }
@@ -231,12 +251,18 @@ impl PromptSession {
             if !exact_entry() { return Err(PromptError::StaleSnippet); }
             if !current() { return Err(PromptError::Superseded); }
             let refused = Cell::new(None);
-            let written = clipboard.write_text_acquired_if(&rendered, &|| {
+            let authorized = || {
                 if !current() { refused.set(Some(PromptError::Superseded)); return false; }
                 if !exact_entry() { refused.set(Some(PromptError::StaleSnippet)); return false; }
                 if !current() { refused.set(Some(PromptError::Superseded)); return false; }
+                if !claim() || !current() { refused.set(Some(PromptError::Superseded)); return false; }
                 true
-            }).map_err(|_| PromptError::ClipboardUnavailable)?;
+            };
+            let written = if stamped {
+                clipboard.write_text_stamped_acquired_if(&rendered, &authorized)
+            } else {
+                clipboard.write_text_acquired_if(&rendered, &authorized)
+            }.map_err(|_| PromptError::ClipboardUnavailable)?;
             if !written { return Err(refused.get().unwrap_or(PromptError::Superseded)); }
             Ok(())
         });
@@ -358,6 +384,9 @@ mod tests {
             if !current() { return Ok(false); }
             self.writes.lock().unwrap().push(text.to_owned());
             Ok(true)
+        }
+        fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+            self.write_text_acquired_if(text, current)
         }
     }
 
@@ -501,6 +530,35 @@ mod tests {
         let mut session = definition.begin_execution(&path, None, attribution()).unwrap();
         assert!(matches!(session.execute_checked(&clipboard, &|| true), Err(PromptError::StaleSnippet)));
         assert!(clipboard.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gesture_claim_is_one_shot_and_rechecked_before_copy() {
+        use std::cell::Cell;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let item = entry("original", false);
+        std::fs::write(&path, serde_json::to_vec(std::slice::from_ref(&item)).unwrap()).unwrap();
+        let PreparedInvocation::Plain(definition) = prepare(&item).unwrap() else { panic!("plain"); };
+        let clipboard = FakeClipboard::default();
+        let live = Cell::new(true);
+        let claims = Cell::new(0);
+        let claim = || {
+            claims.set(claims.get() + 1);
+            live.set(false);
+            true
+        };
+        let mut session = definition.clone().begin_execution(&path, None, attribution()).unwrap();
+        assert!(matches!(session.execute_checked_with_claim(&clipboard, &|| live.get(), &claim), Err(PromptError::Superseded)));
+        assert_eq!(claims.get(), 1);
+        assert!(clipboard.writes.lock().unwrap().is_empty());
+
+        let claimed = Cell::new(false);
+        let claim = || !claimed.replace(true);
+        let mut session = definition.begin_execution(&path, None, attribution()).unwrap();
+        assert!(session.execute_checked_with_claim(&clipboard, &|| true, &claim).is_ok());
+        assert!(matches!(session.execute_checked_with_claim(&clipboard, &|| true, &claim), Err(PromptError::AlreadyCompleted)));
+        assert_eq!(clipboard.writes.lock().unwrap().len(), 1);
     }
 
     #[test]

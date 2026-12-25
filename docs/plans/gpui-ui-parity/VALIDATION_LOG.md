@@ -1,5 +1,15 @@
 # Validation log
 
+## Inline visual labels and Gesture Snippet Run
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippet_prompt) | test(snippets) | test(clipboard_modify) | test(external_launch)'`
+
+Run `c94d5c81-4378-4850-aa92-56bda321e9b8` built in 25m43s and passed 757/759, with 11541 skipped. Tests took 60.369s, exit 100. Log `gpui-inline-visual-labels-gesture-snippets-verification.log`. Two checked factory-reset filesystem rename and preservation tests failed under the sandbox temporary directory. The same selection was rerun with elevated filesystem access.
+
+Elevated run `314c1c92-d75a-4e30-8a29-a980c8040af4` used the same command and passed 759/759, with 11541 skipped. Cached build took 2.03s and tests took 57.190s, exit 0. Log `gpui-inline-visual-labels-gesture-snippets-reverification.log`. Both factory-reset tests passed outside the sandbox.
+
+Primitive inline labels use the shared document replacement transaction with current mount, revision and selection guards. Editing shortcuts and IME retain focus, and minimap double-click takes priority. Gesture Snippet Run uses an exact named result, the shared checked writer and one-shot authority. The delayed hide accepts the owned query clear while rejecting supersession. Prompted and window-title snippets remain pending. Clipboard tests use fake effects. Native, visual and formal acceptance remain pending.
+
 ## Visual marquee and Gesture Clipboard Undo
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(clipboard_modify) | test(external_launch)'`
