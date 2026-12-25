@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual Object picker and prompted Gesture Snippet Run
+
+G17 adds a Visual Object picker for stable-ID selection of overlapping or off-screen objects. G21 extends named Gesture Snippet Run toward prompted and window-title templates. Title fallback and stale prompt feedback corrections passed source review. Focused verification passed 767/767. Native acceptance remains pending. [Verification](VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run) Elevated inspection confirms PID28184 still holds the stable executable.
+
 
 ## Inline visual labels and Gesture Snippet Run
 

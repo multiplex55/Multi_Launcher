@@ -1,5 +1,11 @@
 # Validation log
 
+## Visual Object picker and prompted Gesture Snippet Run
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippet_prompt) | test(snippets) | test(snippet_fill) | test(clipboard_modify) | test(external_launch)'`
+
+Two builds exited 101 before tests. E0425 at external_launch.rs:3818 required the gpui_kit::App type. E0502 at external_launch.rs:3837 required a shorter view read scope before mutably borrowing the context. The corrected source passed static review. Final elevated run `b35bf1a2-26de-4c9d-a6f6-ff1ce9da0d96` passed 767/767, with 11535 skipped and exit 0. Build took 8m43s and tests took 61.976s. Log `gpui-visual-object-picker-gesture-snippet-prompts-final-verification.log`.
+
 ## Inline visual labels and Gesture Snippet Run
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippet_prompt) | test(snippets) | test(clipboard_modify) | test(external_launch)'`

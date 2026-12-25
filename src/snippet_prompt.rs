@@ -562,6 +562,37 @@ mod tests {
     }
 
     #[test]
+    fn prompted_gesture_preserves_captured_title_and_claims_only_current_copy() {
+        use std::cell::Cell;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let item = entry("{{name}} in {{sys.window_title}}", true);
+        std::fs::write(&path, serde_json::to_vec(std::slice::from_ref(&item)).unwrap()).unwrap();
+        let PreparedInvocation::Prompted(definition) = prepare(&item).unwrap() else { panic!("prompted"); };
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05-05:00").unwrap();
+        let context = SnippetInvocationContext::new(timestamp, None, Some(7), Some("Original window".into()));
+        let mut session = definition.begin_execution(&path, Some(context), attribution()).unwrap();
+        assert!(session.set_value("name", "Ada".into()));
+        assert_eq!(session.preview().unwrap().text, "Ada in Original window");
+
+        let clipboard = FakeClipboard::default();
+        let live = Arc::new(AtomicBool::new(true));
+        let revoke = live.clone();
+        *clipboard.before_check.lock().unwrap() = Some(Box::new(move || revoke.store(false, Ordering::Release)));
+        let claimed = Cell::new(false);
+        let claim = || !claimed.replace(true);
+        assert!(matches!(session.execute_checked_with_claim(&clipboard, &|| live.load(Ordering::Acquire), &claim), Err(PromptError::Superseded)));
+        assert!(!claimed.get());
+        assert!(clipboard.writes.lock().unwrap().is_empty());
+        live.store(true, Ordering::Release);
+        assert!(session.execute_checked_with_claim(&clipboard, &|| live.load(Ordering::Acquire), &claim).is_ok());
+        assert!(matches!(session.execute_checked_with_claim(&clipboard, &|| true, &claim), Err(PromptError::AlreadyCompleted)));
+        assert_eq!(clipboard.writes.lock().unwrap().as_slice(), ["Ada in Original window"]);
+    }
+
+    #[test]
     fn duplicate_alias_refuses_checked_execution() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("snippets.json");

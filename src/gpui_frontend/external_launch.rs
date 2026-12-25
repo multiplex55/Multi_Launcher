@@ -2892,8 +2892,7 @@ fn execute_request(
         RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, radial, gesture, .. } => {
             use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
             let definition = match multi_launcher::snippet_prompt::prepare(entry) {
-                Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition))
-                    if gesture.is_none() || !definition.uses_window_title() => definition,
+                Ok(PreparedInvocation::Plain(definition) | PreparedInvocation::Automatic(definition)) => definition,
                 _ => return Err(CommandError::new("snippet", "The snippet is unavailable. Refresh and try again.").with_gui_failure_policy()),
             };
             if !current() {
@@ -2903,7 +2902,7 @@ fn execute_request(
                 multi_launcher::snippet_prompt::capture_protected_context_guarded(
                     *timestamp, definition.uses_clipboard(),
                     definition.uses_window_title(), current.clone(), || {
-                        if *radial { return origin.clone(); }
+                        if *radial || gesture.is_some() { return origin.clone(); }
                         multi_launcher::snippet_prompt::select_origin_window(
                             request.source, true, multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone(),
                         )
@@ -3754,7 +3753,7 @@ impl RootWindow {
         let worker_request = request.clone();
         let task = cx.background_executor().spawn(async move {
             use multi_launcher::snippet_prompt::{PreparedInvocation, PromptAttribution};
-            let RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, snapshot, radial, .. } = &worker_request.command else { return None; };
+            let RunCommand::SnippetRun { entry, path, history_query, timestamp, origin, current, snapshot, radial, gesture, .. } = &worker_request.command else { return None; };
             if !current() { return None; }
             let rows = match multi_launcher::plugins::snippets::load_snippets_for_reload(path) {
                 Ok(multi_launcher::common::persistence::LoadState::Loaded(rows)) => rows,
@@ -3765,7 +3764,7 @@ impl RootWindow {
             let Ok(PreparedInvocation::Prompted(definition)) = multi_launcher::snippet_prompt::prepare(entry) else { return None; };
             let context = definition.has_system_variables().then(|| {
                 multi_launcher::snippet_prompt::capture_protected_context_guarded(*timestamp, definition.uses_clipboard(), definition.uses_window_title(), current.clone(), || {
-                    if *radial { return origin.clone(); }
+                    if *radial || gesture.is_some() { return origin.clone(); }
                     multi_launcher::snippet_prompt::select_origin_window(worker_request.source, true,
                         multi_launcher::active_window::ForegroundWindowObservation::Launcher, origin.clone())
                 })
@@ -3787,6 +3786,7 @@ impl RootWindow {
                     let current = match &receipt.request.command { RunCommand::SnippetRun { current, .. } => current(), _ => false };
                     let eligible = current && !root.restart_admission.is_fenced() && window.is_window_active()
                         && !window.has_active_dialog(cx) && root.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx)
+                        && root.gesture_snippet_request_current(&receipt.request, cx)
                         && receipt.stamp.presentation_is_current(host.window_id(), root.launcher_results.generation, revision,
                             root.query.read(cx).value().as_str(), root.root_visibility.visible.load(Ordering::Acquire))
                         && native.is_some_and(|native| current_foreground_identity() == Some(native.identity));
@@ -3813,16 +3813,32 @@ impl RootWindow {
         }).detach();
     }
 
+    fn gesture_snippet_request_current(&self, request: &Request, cx: &gpui_kit::App) -> bool {
+        let RunCommand::SnippetRun { gesture: Some(gesture), entry, owner, snapshot, .. } = &request.command else { return true; };
+        request.source == ActivationSource::Gesture
+            && self.query.read(cx).value().as_str() == request.query
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && gesture.matches(&request.query, &request.action)
+            && self.named_snippet_run_current(&request.query, &request.action, self.launcher_results.generation)
+                .is_some_and(|(live, published, live_owner)| live == *entry
+                    && published.generation == snapshot.generation
+                    && Arc::ptr_eq(&published.entries, &snapshot.entries) && Arc::ptr_eq(&live_owner, owner))
+    }
+
     pub(super) fn submit_snippet_fill(&mut self, weak: WeakEntity<super::snippet_fill::SnippetFill>,
         mount: utility_mount::MountReceipt, issued_host: gpui_kit::AnyWindowHandle, issued_native: super::NativeWindow,
         issued_revision: u64, issued_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = weak.upgrade() else { return; };
-        let view_state = view.read(cx);
         let installed = self.snippet_fill.as_ref().is_some_and(|current| current.entity_id() == view.entity_id());
-        let issued_current = super::snippet_fill::issued_mount_is_current(&mount, &view_state.mount, installed, view_state.open, view_state.pending);
+        let (issued_current, prompt_focused) = {
+            let view_state = view.read(cx);
+            (super::snippet_fill::issued_mount_is_current(&mount, &view_state.mount, installed, view_state.open, view_state.pending),
+                view_state.contains_focus(window, cx))
+        };
         if self.clipboard_modify_startup.pending
             || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
             || !issued_current || window.has_active_dialog(cx) || !window.is_window_active()
+            || !prompt_focused
             || !self.external_owner_is_current(issued_focus.as_ref(), window, cx) { return; }
         let Some(host) = self.root_window else { return; };
         let Some(native) = self.native_window else { return; };
@@ -3830,6 +3846,10 @@ impl RootWindow {
             || native != issued_native || self.root_visibility.request_revision.load(Ordering::Acquire) != issued_revision
             || current_foreground_identity() != Some(native.identity) { return; }
         let Some(mut request) = view.read(cx).request.clone() else { return; };
+        if !self.gesture_snippet_request_current(&request, cx) {
+            view.update(cx, |view, cx| view.refuse_stale_source(&mount, cx));
+            return;
+        }
         let dashboard = match &request.command {
             RunCommand::SnippetRun { dashboard: Some(origin), owner, snapshot, history_query, .. } => {
                 if !origin.host_revision_current(issued_revision)
@@ -3856,10 +3876,15 @@ impl RootWindow {
             RunCommand::SnippetRun { radial: true, current, .. } => Some(current.clone()),
             _ => None,
         };
+        let gesture_current = match &request.command {
+            RunCommand::SnippetRun { gesture: Some(_), current, .. } => Some(current.clone()),
+            _ => None,
+        };
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_lease.load(Ordering::Acquire) && worker_mount.is_current()
             && !admission.is_fenced() && super::json_utility::native_host_current(&visibility, revision, Some(native), false)
             && current_foreground_identity() == Some(native.identity)
             && radial_current.as_ref().is_none_or(|current| current())
+            && gesture_current.as_ref().is_none_or(|current| current())
             && dashboard.as_ref().is_none_or(|(origin, owner, snapshot)| {
                 origin.layout_current() && super::snippets::search_snapshot_current(owner, snapshot)
             }));
@@ -3883,7 +3908,17 @@ impl RootWindow {
         }
         let worker_request = request.clone();
         let task = cx.background_executor().spawn(async move {
-            let copied = session.execute_checked(&multi_launcher::clipboard_modify::ArboardClipboardBackend, current.as_ref());
+            let gesture_source = match &worker_request.command {
+                RunCommand::SnippetRun { gesture: Some(gesture), owner, snapshot, .. } =>
+                    Some((gesture.clone(), owner.clone(), snapshot.clone())),
+                _ => None,
+            };
+            let clipboard = &multi_launcher::clipboard_modify::ArboardClipboardBackend;
+            let copied = match &worker_request.command {
+                RunCommand::SnippetRun { gesture: Some(gesture), .. } =>
+                    session.execute_checked_with_claim(clipboard, current.as_ref(), &|| gesture.claim()),
+                _ => session.execute_checked(clipboard, current.as_ref()),
+            };
             let (outcome, error, written) = match copied {
                 Ok(completion) => (CommandBus.complete_checked_snippet_run(completion, multi_launcher::commands::LauncherRunPreferences {
                         clear_query_after_run: worker_request.settings.clear_query_after_run,
@@ -3892,9 +3927,11 @@ impl RootWindow {
                 Err(error) => {
                     use multi_launcher::snippet_prompt::PromptError;
                     let error = if error == PromptError::Superseded
-                        && dashboard_copy_source.as_ref().is_some_and(|(origin, owner, snapshot)| {
+                        && (dashboard_copy_source.as_ref().is_some_and(|(origin, owner, snapshot)| {
                             !origin.layout_current() || !super::snippets::search_snapshot_current(owner, snapshot)
-                        })
+                        }) || gesture_source.as_ref().is_some_and(|(gesture, owner, snapshot)| {
+                            !gesture.current() || !super::snippets::search_snapshot_current(owner, snapshot)
+                        }))
                     {
                         PromptError::StaleSnippet
                     } else {
@@ -4055,9 +4092,12 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = self.restart_admission.clone();
-        let origin = visibility.snippet_origin.lock().ok().and_then(|origin| {
-            origin.as_ref().filter(|(issued, _)| *issued == revision).map(|(_, origin)| origin.clone())
-        });
+        let origin = match &gesture {
+            Some(gesture) => gesture.snippet_origin(),
+            None => visibility.snippet_origin.lock().ok().and_then(|origin| {
+                origin.as_ref().filter(|(issued, _)| *issued == revision).map(|(_, origin)| origin.clone())
+            }),
+        };
         let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_lease = lease.clone();
         let worker_owner = owner.clone();

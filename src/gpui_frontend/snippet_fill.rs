@@ -416,6 +416,7 @@ impl SnippetFill {
         self.open = false;
         self.pending = false;
         self.session = None;
+        self.request = None;
         self.fields.clear();
         self.subscriptions.clear();
         self.preview.clear();

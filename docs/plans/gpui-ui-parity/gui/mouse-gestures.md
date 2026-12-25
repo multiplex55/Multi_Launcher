@@ -58,3 +58,7 @@ Query ExecuteFirst can restore the exact Undo record selected at admission. A ne
 ## Gesture Snippet Run
 
 Exact rank-zero named Snippet Run supports plain text and automatic date, time and clipboard values. A current source and one-shot stamped write guard delivery. Delayed dismissal accepts the owned query clear and rejects superseding changes. Prompted and window-title snippets remain pending. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)
+
+## Prompted Gesture Snippet Run
+
+Named Gesture results can open the shared field prompt or use protected window-title context. Source review cleared the title fallback and stale prompt feedback corrections. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)

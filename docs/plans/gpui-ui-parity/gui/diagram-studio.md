@@ -72,3 +72,7 @@ The clipped drag threshold preserves the primary selection. Marquee changes sele
 ## Inline visual labels
 
 Double-click a primitive to edit its label in the canvas. Enter commits, Escape cancels and Shift+Enter inserts a newline. Editing shortcuts and IME remain with the field. Connectors open Properties. The minimap takes priority over artwork beneath it. Stale document or selection receipts prevent commit. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)
+
+## Visual Object picker
+
+Choose an object by its stable identity to select it when artwork overlaps or lies outside the viewport. Properties uses the existing checked document owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)

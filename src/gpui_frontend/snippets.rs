@@ -38,11 +38,8 @@ impl RootWindow {
 
 pub(super) fn gesture_run_supported(entry: &SnippetEntry) -> bool {
     use multi_launcher::snippet_prompt::PreparedInvocation;
-    match multi_launcher::snippet_prompt::prepare(entry) {
-        Ok(PreparedInvocation::Plain(_)) => true,
-        Ok(PreparedInvocation::Automatic(definition)) => !definition.uses_window_title(),
-        Ok(PreparedInvocation::Prompted(_)) | Err(_) => false,
-    }
+    matches!(multi_launcher::snippet_prompt::prepare(entry),
+        Ok(PreparedInvocation::Plain(_) | PreparedInvocation::Automatic(_) | PreparedInvocation::Prompted(_)))
 }
 
 fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
@@ -53,7 +50,7 @@ fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> boo
 #[cfg(test)]
 mod membership_tests {
     #[::core::prelude::v1::test]
-    fn gesture_run_admits_only_nonprompted_supported_system_values() {
+    fn gesture_run_admits_prepared_system_and_prompted_snippets() {
         let mut entry = multi_launcher::plugins::snippets::SnippetEntry {
             alias: "fixture".into(), text: "plain".into(), hide_contents: false,
             prompt_for_fields: false, fields: Vec::new(), tags: Vec::new(),
@@ -62,10 +59,10 @@ mod membership_tests {
         entry.text = "{{sys.date}} {{sys.time}} {{sys.clipboard}}".into();
         assert!(super::gesture_run_supported(&entry));
         entry.text = "{{sys.window_title}}".into();
-        assert!(!super::gesture_run_supported(&entry));
+        assert!(super::gesture_run_supported(&entry));
         entry.text = "{{name}}".into();
         entry.prompt_for_fields = true;
-        assert!(!super::gesture_run_supported(&entry));
+        assert!(super::gesture_run_supported(&entry));
     }
 
     #[test]

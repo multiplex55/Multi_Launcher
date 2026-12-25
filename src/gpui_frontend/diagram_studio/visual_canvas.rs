@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::diagram::{
     CanvasConnectorEnd, CanvasHandleKind, CanvasHit, CanvasMapping, ScenePoint, SceneRect, VisualObject, VisualObjectDraft,
     VisualLayerId, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
-    VisualStyle, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
+    VisualStyle, VisualSwimlaneOrientation, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test, visual_canvas_selection_handles,
     visual_canvas_connector_target_hit_test, visual_canvas_selection_bounds,
     VisualAnchor, VisualConnector, VisualConnectorDirection, VisualConnectorEndpoint,
@@ -425,6 +425,47 @@ fn inline_target(object: &VisualObject) -> InlineTarget {
         VisualObjectKind::Primitive { .. } => InlineTarget::Label,
         VisualObjectKind::Connector { .. } => InlineTarget::Properties,
         _ => InlineTarget::Unsupported,
+    }
+}
+
+fn object_picker_label(object: &VisualObject) -> String {
+    let (kind, text) = match &object.kind {
+        VisualObjectKind::Primitive { shape } => (
+            match shape {
+                VisualPrimitiveShape::Rectangle => "Rectangle",
+                VisualPrimitiveShape::RoundRect => "Rounded rectangle",
+                VisualPrimitiveShape::Diamond => "Diamond",
+                VisualPrimitiveShape::Circle => "Circle",
+                VisualPrimitiveShape::Ellipse => "Ellipse",
+                VisualPrimitiveShape::Cylinder => "Cylinder",
+                VisualPrimitiveShape::Parallelogram => "Parallelogram",
+                VisualPrimitiveShape::Triangle => "Triangle",
+            },
+            object.owned_label.as_ref().map(|label| label.text.as_str()),
+        ),
+        VisualObjectKind::Text { text } if object.id == TITLE_OBJECT_ID => ("Title", Some(text.as_str())),
+        VisualObjectKind::Text { text } => ("Text", Some(text.as_str())),
+        VisualObjectKind::PresetInstance { .. } => ("Preset instance", None),
+        VisualObjectKind::ImageReference { .. } => ("Image reference", None),
+        VisualObjectKind::Connector { .. } => ("Connector", None),
+        VisualObjectKind::Container { label } => ("Container", Some(label.as_str())),
+        VisualObjectKind::Swimlane { label, orientation } => (
+            match orientation {
+                VisualSwimlaneOrientation::Horizontal => "Horizontal lane",
+                VisualSwimlaneOrientation::Vertical => "Vertical lane",
+            },
+            Some(label.as_str()),
+        ),
+    };
+    let normalized = text.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let excerpt: String = chars.by_ref().take(32).collect();
+    let id = object.id.get();
+    if excerpt.is_empty() {
+        format!("{kind} #{id}")
+    } else {
+        let ellipsis = if chars.next().is_some() { "…" } else { "" };
+        format!("{kind} — {excerpt}{ellipsis} #{id}")
     }
 }
 
@@ -1211,6 +1252,54 @@ impl DiagramStudio {
         self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values });
     }
 
+    fn visual_object_picker(&self, locked: bool, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, cx: &Context<Self>) -> impl IntoElement {
+        let rows = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .map(|scene| scene.objects.iter().map(|object| (object.id, object_picker_label(object))).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let primary = self.visual.primary;
+        let selection = self.visual.selected.clone();
+        let label = primary.map_or_else(|| "Object: None".to_owned(), |id| format!("Object: #{}", id.get()));
+        let owner = cx.weak_entity();
+        let mount = mount.clone();
+        let identity = identity.clone();
+        Button::new("diagram-visual-object-select").label(label)
+            .disabled(locked || rows.is_empty() || self.visual.template_interaction_blocked())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, label) in &rows {
+                    let id = *id;
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    let identity = identity.clone();
+                    let selection = selection.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(primary == Some(id)).on_click(move |_, window, app| {
+                        let owner = owner.clone();
+                        let mount = mount.clone();
+                        let identity = identity.clone();
+                        let selection = selection.clone();
+                        window.defer(app, move |window, app| {
+                            let _ = owner.update(app, |studio, cx| {
+                                if window.has_active_prompt()
+                                    || !studio.visual_current(&mount, &identity, revision, window, cx)
+                                    || studio.visual.template_interaction_blocked()
+                                    || studio.visual.selected != selection || studio.visual.primary != primary
+                                {
+                                    return;
+                                }
+                                let exists = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                                    .is_some_and(|scene| scene.objects.iter().any(|object| object.id == id));
+                                if !exists { return; }
+                                studio.visual.selected = BTreeSet::from([id]);
+                                studio.visual.primary = Some(id);
+                                studio.open_visual_properties(id, window, cx);
+                                cx.notify();
+                            });
+                        });
+                    }));
+                }
+                menu
+            })
+    }
+
     fn apply_visual_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(properties) = self.visual.properties.as_ref() else { return; };
         if self.visual.selected.len() != 1 || !self.visual.selected.contains(&properties.id) { return; }
@@ -1712,6 +1801,7 @@ impl DiagramStudio {
                 cx.notify();
             })));
         }
+        tools = tools.child(self.visual_object_picker(locked, &mount, &identity, revision, cx));
         let presets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.presets.iter().map(|preset| (preset.id, preset.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
         let selected_preset = self.visual.selected_preset;
@@ -1938,6 +2028,23 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn visual_object_picker_disambiguates_duplicate_labels_by_stable_id() {
+        let (document, _) = route_test_document();
+        let mut objects = document.visual_scene().unwrap().objects.iter()
+            .filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).cloned();
+        let mut first = objects.next().unwrap();
+        let mut second = objects.next().unwrap();
+        let label = VisualOwnedLabel { text: "Same\n   name".into(), style: VisualStyle::default() };
+        first.owned_label = Some(label.clone());
+        second.owned_label = Some(label);
+        assert_eq!(object_picker_label(&first), format!("Rectangle — Same name #{}", first.id.get()));
+        assert_eq!(object_picker_label(&second), format!("Rectangle — Same name #{}", second.id.get()));
+        assert_ne!(object_picker_label(&first), object_picker_label(&second));
+        second.kind = VisualObjectKind::Primitive { shape: VisualPrimitiveShape::RoundRect };
+        assert_eq!(object_picker_label(&second), format!("Rounded rectangle — Same name #{}", second.id.get()));
+    }
 
     #[::core::prelude::v1::test]
     fn inline_label_only_claims_commit_and_cancel_outside_composition() {

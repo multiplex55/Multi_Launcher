@@ -130,3 +130,7 @@ Rank-zero Undo binds the exact shared record revision and rechecks one-shot auth
 ## Gesture Snippet Run
 
 Rank-zero named Snippet Run admits plain text and automatic date, time and clipboard values. The shared invocation rereads the exact entry and claims the stamped writer once. Delayed dismissal checks the owned query clear and rejects superseding changes. Prompted and window-title snippets remain pending. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)
+
+## Prompted Gesture Snippet Run
+
+The planned extension reuses the snippet field prompt and protected system context for exact named Gesture results. Title fallback and stale prompt feedback corrections remain under review. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)

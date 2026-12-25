@@ -26020,6 +26020,12 @@ pub(crate) fn run_foundation_window(
                     let quick_notes_template_prior_state = quick_notes_template_reveal
                         .as_ref()
                         .and_then(|_| gesture_query::prior_window_state(native_window));
+                    // Capture this gesture's exact foreground before activating the root.
+                    // Only the checked snippet route receives this observation.
+                    let gesture_snippet_origin = if desired_visible && !gesture_toggle
+                        && gesture_outcome.as_ref().is_some_and(|outcome| outcome.execute.is_some()) {
+                        gesture_request.as_ref().and_then(|request| gesture_query::GestureSnippetOrigin::capture(request, &visibility, revision))
+                    } else { None };
                     let (foreground, snippet_origin) = if let Some(reveal) = &radial_saved_reveal {
                         (Some(reveal.foreground), None)
                     } else if let Some(reveal) = &designer_reveal {
@@ -27127,7 +27133,7 @@ pub(crate) fn run_foundation_window(
                                     || !root.gesture_query_destination_available(window, cx) { return false; }
                                 let Some(outcome) = gesture_outcome.clone() else { return false; };
                                 let Some(permit) = root.restart_admission.admit() else { return false; };
-                                if let Err(error) = root.apply_gesture_query_outcome(outcome, request, revision, turn.clone(), permit, window, cx) {
+                                if let Err(error) = root.apply_gesture_query_outcome(outcome, request, gesture_snippet_origin.clone(), revision, turn.clone(), permit, window, cx) {
                                     root.launcher_search_error = Some(error);
                                     return false;
                                 }

@@ -137,3 +137,7 @@ Marquee uses the clipped drag threshold and preserves the primary selection. It 
 ## Inline visual labels
 
 Primitive double-click opens a clipped inline text field. Enter commits, Escape cancels and Shift+Enter remains available for multiline input. Text editing and IME retain keyboard ownership. Connectors open Properties and minimap interaction takes priority over artwork. Commit checks the current mount, document revision, object and selection before a shared replacement transaction. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#inline-visual-labels-and-gesture-snippet-run)
+
+## Visual Object picker
+
+The picker exposes stable object selection for overlapping and off-screen artwork through the existing selection and Properties owners. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)

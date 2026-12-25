@@ -223,6 +223,41 @@ pub(super) struct GestureClipboardReceipt {
     query: String,
     action: Action,
     claim: Arc<AtomicBool>,
+    snippet_origin: Option<GestureSnippetOrigin>,
+}
+
+/// The foreground observation belongs to this release and its root revision.
+#[derive(Clone)]
+pub(super) struct GestureSnippetOrigin {
+    origin: multi_launcher::active_window::ExternalForegroundWindow,
+    source: ForegroundIdentity,
+    root: NativeWindow,
+    revision: u64,
+}
+
+#[cfg(windows)]
+impl GestureSnippetOrigin {
+    pub(super) fn capture(request: &Request, visibility: &RootVisibility, revision: u64) -> Option<Self> {
+        let source = request.source();
+        let current = || request.owner.is_current(&request.release)
+            && current_foreground_identity() == Some(source)
+            && visibility.is_current(revision, true)
+            && !visibility.has_current_visibility_request();
+        if !current() { return None; }
+        let origin = if source == request.root.identity {
+            if visibility.current_visible_revision(request.root) != Some(revision) { return None; }
+            let saved = visibility.snippet_origin.lock().ok()?;
+            saved.as_ref().filter(|(issued, _)| *issued == request.revision)?.1.clone()
+        } else {
+            capture_snippet_origin(Some(source))?
+        };
+        current().then_some(Self { origin, source, root: request.root, revision: request.revision })
+    }
+
+    fn for_request(&self, request: &Request) -> Option<multi_launcher::active_window::ExternalForegroundWindow> {
+        (self.source == request.source() && self.root == request.root && self.revision == request.revision)
+            .then(|| self.origin.clone())
+    }
 }
 
 impl GestureClipboardReceipt {
@@ -234,6 +269,13 @@ impl GestureClipboardReceipt {
         ) && self.settings.current()
     }
     pub(super) fn current(&self) -> bool { self.current_at_generation(self.generation) }
+
+    pub(super) fn snippet_origin(&self) -> Option<multi_launcher::active_window::ExternalForegroundWindow> {
+        #[cfg(windows)]
+        { self.snippet_origin.as_ref()?.for_request(&self.request) }
+        #[cfg(not(windows))]
+        { None }
+    }
 
     /// Admit the one query replacement owned by a completed clipboard effect.
     pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str) -> Option<GestureClipboardSettlement> {
@@ -418,6 +460,7 @@ pub(super) struct PendingExecution {
     query: String,
     source: ActivationSource,
     turn: invocation::Turn,
+    snippet_origin: Option<GestureSnippetOrigin>,
 }
 
 /// Owned once by the deferred dispatch for a specific terminal publication.
@@ -849,6 +892,7 @@ impl RootWindow {
         &mut self,
         outcome: QueryOutcome,
         request: &Request,
+        snippet_origin: Option<GestureSnippetOrigin>,
         accepted_revision: u64,
         turn: invocation::Turn,
         permit: EffectPermit,
@@ -858,7 +902,7 @@ impl RootWindow {
         let query = query_set_outcome_text(&outcome.set).ok_or("Unsupported Mouse Gestures query outcome.")?;
         let pending = outcome.execute.map(|source| PendingExecution {
             request: request.clone(), accepted_revision, activation_epoch: self.search_command_epoch,
-            generation_before_change: self.launcher_results.generation, query: query.to_owned(), source, turn,
+            generation_before_change: self.launcher_results.generation, query: query.to_owned(), source, turn, snippet_origin,
         });
         // Kit emits Change for replace_all, including an identical single-line value.
         // Install only after the accepted replacement, before its queued event runs.
@@ -986,7 +1030,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let FirstResult { execution, generation, row, route } = result;
-        let PendingExecution { request, accepted_revision, activation_epoch, query, source, turn, .. } = execution;
+        let PendingExecution { request, accepted_revision, activation_epoch, query, source, turn, snippet_origin, .. } = execution;
         let origin = LauncherResultActivationOrigin::DeferredGesture;
         if source != ActivationSource::Gesture
             || self.search_command_epoch != activation_epoch
@@ -1019,7 +1063,7 @@ impl RootWindow {
                 let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
                     generation_signal: self.launcher_results.generation_signal.clone(),
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
-                    claim: Arc::new(AtomicBool::new(false)) };
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin };
                 self.start_gesture_snippet_run(row.action, entry, snapshot, owner, query, source, receipt, window, cx);
             }
             FirstRoute::ClipboardUndo(witness, catalog, settings) => {
@@ -1031,7 +1075,7 @@ impl RootWindow {
                 let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
                     generation_signal: self.launcher_results.generation_signal.clone(),
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
-                    claim: Arc::new(AtomicBool::new(false)) };
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_checked_gesture_clipboard_undo(row.action, query, source, witness, catalog, receipt, window, cx);
             }
             FirstRoute::Clipboard(intent, catalog, canonical, settings) => {
@@ -1042,7 +1086,7 @@ impl RootWindow {
                 let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
                     generation_signal: self.launcher_results.generation_signal.clone(),
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
-                    claim: Arc::new(AtomicBool::new(false)) };
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_clipboard_execute(row.action, intent, catalog, canonical, query, source, Some(receipt), window, cx);
             }
             FirstRoute::Process(authority) => {
