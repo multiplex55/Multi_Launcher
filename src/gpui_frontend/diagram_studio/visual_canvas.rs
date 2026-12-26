@@ -394,7 +394,41 @@ struct Properties {
     fields: Vec<Entity<TextareaState>>,
     initial: Vec<String>,
     orientation: Option<SwimlaneOrientationDraft>,
+    endpoints: Option<ConnectorEndpointDraft>,
 }
+
+#[derive(Clone, Copy)]
+struct ConnectorEndpointDraft {
+    initial: [VisualConnectorEndpoint; 2],
+    current: [VisualConnectorEndpoint; 2],
+}
+
+impl ConnectorEndpointDraft {
+    fn is_dirty(self) -> bool { self.current != self.initial }
+
+    fn apply(self, connector: &mut VisualConnector, scene: &VisualScene) -> bool {
+        if self.initial != [connector.from, connector.to]
+            || !self.current.iter().all(|endpoint| connector_endpoint_target_exists(scene, endpoint.object_id))
+        {
+            return false;
+        }
+        let [from, to] = self.current;
+        connector.from = from;
+        connector.to = to;
+        true
+    }
+}
+
+fn connector_endpoint_target_exists(scene: &VisualScene, id: VisualObjectId) -> bool {
+    scene.objects.iter().any(|object| object.id == id && !matches!(object.kind, VisualObjectKind::Connector { .. }))
+}
+
+const CONNECTOR_ANCHORS: [(VisualAnchor, &str); 8] = [
+    (VisualAnchor::North, "North"), (VisualAnchor::NorthEast, "North east"),
+    (VisualAnchor::East, "East"), (VisualAnchor::SouthEast, "South east"),
+    (VisualAnchor::South, "South"), (VisualAnchor::SouthWest, "South west"),
+    (VisualAnchor::West, "West"), (VisualAnchor::NorthWest, "North west"),
+];
 
 #[derive(Clone, Copy)]
 struct SwimlaneOrientationDraft {
@@ -1115,6 +1149,7 @@ impl DiagramStudio {
     pub(super) fn visual_properties_dirty(&self, cx: &App) -> bool {
         self.visual.properties.as_ref().is_some_and(|properties| {
             properties.orientation.is_some_and(SwimlaneOrientationDraft::is_dirty)
+                || properties.endpoints.is_some_and(ConnectorEndpointDraft::is_dirty)
                 || properties.fields.iter().zip(&properties.initial).any(|(field, initial)| {
                 let field = field.read(cx);
                 property_changed(field.value().as_str(), initial, field.has_active_composition())
@@ -1215,11 +1250,13 @@ impl DiagramStudio {
         let revision = properties.revision;
         let initial = properties.initial.clone();
         let orientation = properties.orientation;
+        let endpoints = properties.endpoints;
         let values: Vec<_> = properties.fields.iter().map(|field| field.read(cx).value()).collect();
         self.open_visual_properties(id, window, cx);
         if let Some(properties) = self.visual.properties.as_mut().filter(|p| p.id == id && p.revision == revision) {
             properties.initial = initial;
             properties.orientation = orientation;
+            properties.endpoints = endpoints;
             for (field, value) in properties.fields.iter().zip(values) {
                 field.update(cx, |field, cx| field.set_value(value, window, cx));
             }
@@ -1231,6 +1268,83 @@ impl DiagramStudio {
         self.visual.properties.as_ref().is_some_and(|properties| {
             properties.fields.iter().any(|field| field.focus_handle(cx).is_focused(window))
         })
+    }
+
+    fn connector_endpoint_controls(&self, properties: &Properties, endpoints: ConnectorEndpointDraft, locked: bool, cx: &Context<Self>) -> impl IntoElement {
+        let targets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .map(|scene| scene.objects.iter().filter(|object| !matches!(object.kind, VisualObjectKind::Connector { .. }))
+                .map(|object| (object.id, object_picker_label(object))).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut controls = div().flex().flex_wrap().gap_1();
+        for (index, end, object_menu, anchor_menu) in [
+            (0, "From", "diagram-visual-connector-from-object", "diagram-visual-connector-from-anchor"),
+            (1, "To", "diagram-visual-connector-to-object", "diagram-visual-connector-to-anchor"),
+        ] {
+            let endpoint = endpoints.current[index];
+            let object_rows = targets.iter().map(|(id, label)| {
+                (VisualConnectorEndpoint { object_id: *id, ..endpoint }, label.clone())
+            }).collect();
+            let anchor_rows = CONNECTOR_ANCHORS.iter().map(|(anchor, label)| {
+                (VisualConnectorEndpoint { anchor: *anchor, ..endpoint }, (*label).to_owned())
+            }).collect();
+            let caption = targets.iter().find(|(id, _)| *id == endpoint.object_id)
+                .map_or_else(|| format!("Missing #{}", endpoint.object_id.get()), |(_, label)| label.clone());
+            let object_label = format!("{end} object: {caption}");
+            let anchor = CONNECTOR_ANCHORS.iter().find(|(anchor, _)| *anchor == endpoint.anchor)
+                .map_or("Unknown", |(_, label)| *label);
+            let anchor_label = format!("{end} anchor: {anchor}");
+            for (id, label, rows) in [(object_menu, object_label, object_rows), (anchor_menu, anchor_label, anchor_rows)] {
+                controls = controls.child(self.connector_endpoint_picker(properties, index, endpoint, id, label, rows, locked, cx));
+            }
+        }
+        controls
+    }
+
+    fn connector_endpoint_picker(&self, properties: &Properties, index: usize, expected: VisualConnectorEndpoint,
+        id: &'static str, label: String, rows: Vec<(VisualConnectorEndpoint, String)>, locked: bool, cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let identity = self.identity.clone();
+        let token = properties.token.clone();
+        let revision = properties.revision;
+        let object = properties.id;
+        Button::new(id).label(label.clone()).tooltip(label).disabled(locked || rows.is_empty())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (choice, label) in &rows {
+                    let choice = *choice;
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    let identity = identity.clone();
+                    let token = token.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(expected == choice)
+                        .on_click(move |_, window, app| {
+                            let owner = owner.clone();
+                            let mount = mount.clone();
+                            let identity = identity.clone();
+                            let token = token.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = owner.update(app, |studio, cx| {
+                                    if window.has_active_prompt()
+                                        || !studio.visual_current(&mount, &identity, Some(revision), window, cx)
+                                        || !studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                                            .is_some_and(|scene| connector_endpoint_target_exists(scene, choice.object_id))
+                                    {
+                                        return;
+                                    }
+                                    let Some(draft) = studio.visual.properties.as_mut().filter(|draft| {
+                                        draft.id == object && draft.revision == revision && Rc::ptr_eq(&draft.token, &token)
+                                    }).and_then(|draft| draft.endpoints.as_mut()) else { return; };
+                                    if draft.current[index] == expected && expected != choice {
+                                        draft.current[index] = choice;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }));
+                }
+                menu
+            })
     }
 
     fn visual_properties_view(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1246,6 +1360,9 @@ impl DiagramStudio {
         let cancel_token = token.clone();
         let mount = self.mount.clone();
         let identity = self.identity.clone();
+        if let Some(endpoints) = properties.endpoints {
+            form = form.child(self.connector_endpoint_controls(properties, endpoints, locked, cx));
+        }
         if let Some(orientation) = properties.orientation {
             let owner = cx.weak_entity();
             let menu_mount = mount.clone();
@@ -1327,6 +1444,13 @@ impl DiagramStudio {
             VisualObjectKind::Swimlane { orientation, .. } => Some(SwimlaneOrientationDraft { initial: *orientation, current: *orientation }),
             _ => None,
         };
+        let endpoints = match &object.kind {
+            VisualObjectKind::Connector { connector } => {
+                let pair = [connector.from, connector.to];
+                Some(ConnectorEndpointDraft { initial: pair, current: pair })
+            }
+            _ => None,
+        };
         let label = match &object.kind {
             VisualObjectKind::Text { text } => text.clone(),
             VisualObjectKind::Container { label } | VisualObjectKind::Swimlane { label, .. } => label.clone(),
@@ -1353,7 +1477,7 @@ impl DiagramStudio {
             field.update(cx, |field, cx| field.set_value(value.clone(), window, cx));
             field
         }).collect();
-        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values, orientation });
+        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values, orientation, endpoints });
     }
 
     fn current_frame_operation(&self, request: &FrameMembershipRequest, window: &mut Window, cx: &mut Context<Self>) -> Option<VisualOperation> {
@@ -1530,6 +1654,8 @@ impl DiagramStudio {
                 *label = values[7].clone();
             }
             VisualObjectKind::Connector { connector } => {
+                let Some(scene) = document.visual_scene() else { return; };
+                if !properties.endpoints.is_some_and(|draft| draft.apply(connector, scene)) { return; }
                 let route = match values[10].trim().to_ascii_lowercase().as_str() {
                     "straight" => VisualConnectorRoute::Straight, "elbow" => VisualConnectorRoute::Elbow,
                     "curved" => VisualConnectorRoute::Curved,
@@ -2247,6 +2373,38 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn connector_property_endpoint_draft_edits_exact_pair_with_one_undo() {
+        let (mut document, id) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let original = scene.objects.iter().find(|object| object.id == id).unwrap().clone();
+        let mut replacement = original.clone();
+        let VisualObjectKind::Connector { connector } = &mut replacement.kind else { panic!("Expected connector") };
+        let initial = [connector.from, connector.to];
+        let mut draft = ConnectorEndpointDraft { initial, current: initial };
+        assert!(!draft.is_dirty());
+        draft.current[0].object_id = id;
+        assert!(!draft.apply(connector, scene));
+        let mut missing_scene = scene.clone();
+        missing_scene.objects.retain(|object| object.id != initial[0].object_id);
+        draft.current = initial;
+        assert!(!draft.apply(connector, &missing_scene));
+        draft.current = [
+            VisualConnectorEndpoint { object_id: initial[1].object_id, anchor: VisualAnchor::North },
+            VisualConnectorEndpoint { object_id: initial[0].object_id, anchor: VisualAnchor::SouthWest },
+        ];
+        assert!(draft.is_dirty());
+        assert!(draft.apply(connector, scene));
+        assert_eq!([connector.from, connector.to], draft.current);
+        assert!(!draft.apply(connector, scene));
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(replacement.clone())]).unwrap();
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&replacement));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&original));
+        assert!(document.redo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&replacement));
+    }
 
     #[::core::prelude::v1::test]
     fn swimlane_orientation_draft_reverts_and_applies_in_one_undoable_edit() {

@@ -136,6 +136,7 @@ enum FirstRoute {
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, String, ProviderSettingsWitness),
     ClipboardUndo(multi_launcher::clipboard_modify::clipboard::UndoWitness,
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
+    ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -1020,6 +1021,13 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::ClipboardUndo(witness, catalog, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify") {
+                if let Some(section) = self.clipboard_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) {
+                    let signal = self.favorite_effect_settings_epoch.clone();
+                    let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                    return Some((row, FirstRoute::ClipboardOpen(section, settings)));
+                }
+            }
             if row.action.action == "clipboard_modify:execute" {
                 if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
                 let (intent, catalog, canonical) = self.clipboard_execution_current(&execution.query, &row, self.launcher_results.generation)?;
@@ -1166,6 +1174,16 @@ impl RootWindow {
                     claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_checked_gesture_clipboard_undo(row.action, query, source, witness, catalog, receipt, window, cx);
             }
+            FirstRoute::ClipboardOpen(section, settings) => {
+                if !settings.current() || self.clipboard_gesture_open_current(&query, &row.action, generation, cx) != Some(section)
+                    || self.external_launch.operation_pending() { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
+                self.open_gesture_clipboard_modify(section, row.action, query, receipt, accepted_revision, window, cx);
+            }
             FirstRoute::Clipboard(intent, catalog, canonical, settings) => {
                 if !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
                     || !self.clipboard_execution_current(&query, &row, generation).is_some_and(|(live, shared, command)|
@@ -1306,7 +1324,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

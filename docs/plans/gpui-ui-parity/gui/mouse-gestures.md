@@ -74,3 +74,7 @@ Gesture Timestamp Copy uses the shared stamped acquired writer with checked auth
 ## Gesture IP Copy
 
 Gesture IP Copy uses checked stamped clipboard authority. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)
+
+## Gesture Clipboard Modify Open
+
+Gesture Clipboard Modify Open uses guarded prompt and cold provisional rollback handling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)

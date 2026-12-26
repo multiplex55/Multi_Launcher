@@ -1,5 +1,15 @@
 # Validation log
 
+## Connector endpoints and Gesture Clipboard Modify Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(clipboard_modify) | test(utility_host) | test(external_launch)'`
+
+Elevated run `4a67be96-d485-42a0-8232-ec1ea2464eb2` passed 654/654, with 11666 skipped, exit 0. Build took 3m41s and tests took 51.457s. Log `gpui-connector-endpoints-gesture-clipboard-open-verification.log`.
+
+Connector endpoints use Properties. Gesture Clipboard Modify Open guards prompt authority and cold provisional rollback. Native, visual and formal acceptance remain pending.
+
+
+
 ## Lane orientation and Gesture IP Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(ip_search) | test(timestamp_search) | test(external_launch) | test(clipboard_modify)'`

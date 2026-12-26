@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Connector Properties endpoints and Gesture Clipboard Modify Open
+
+G17 Connector Properties endpoint editing and G21 Gesture Clipboard Modify Open are implemented. Focused verification passed 654/654. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)
+
 ## Lane orientation and Gesture IP Copy
 
 G17 lane orientation and G21 Gesture IP Copy are implemented. Focused verification passed 649/649 with fake network and clipboard effects. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)

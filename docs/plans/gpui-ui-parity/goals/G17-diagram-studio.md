@@ -153,3 +153,7 @@ Standalone containers and horizontal and vertical swimlanes use the shared visua
 ## Lane orientation
 
 Lane orientation is implemented. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)
+
+## Connector Properties endpoints
+
+Connector Properties supports endpoint editing. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)

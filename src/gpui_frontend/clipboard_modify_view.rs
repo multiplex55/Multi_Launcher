@@ -300,6 +300,92 @@ pub(super) fn current_provider(
             Ok(Command::ClipboardModify(multi_launcher::commands::ClipboardModifyCommand::Open { section: multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::Modify | multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::Templates | multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::SavedPipelines | multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::ManageTemplates | multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::ManagePipelines | multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload::Help }))
         )
 }
+
+/// Admit only a stock section opener from the actual first published result.
+fn gesture_open_section(
+    query: &str, row: &LauncherSearchResult, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<Section> {
+    if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
+        || !current_provider(query, &row.action, enabled, caps) { return None; }
+    match parse_action(&row.action).ok()? {
+        Command::ClipboardModify(multi_launcher::commands::ClipboardModifyCommand::Open { section }) => Some(section),
+        _ => None,
+    }
+}
+
+fn gesture_open_published_section(
+    results: &LauncherSearchResults, query: &str, effective: &str, action: &Action, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<Section> {
+    let row = results.resolve_result(generation, 0, query)?;
+    if row.action != *action { return None; }
+    gesture_open_section(effective, &row, enabled, caps)
+}
+
+fn gesture_popup_target_current(
+    issued: &utility_mount::MountReceipt, mounted: &utility_mount::MountReceipt,
+    activation_current: bool, target: ForegroundIdentity, foreground: Option<ForegroundIdentity>, active: bool, modal: bool, prompt: bool,
+) -> bool {
+    issued.is_current() && issued.matches(mounted) && activation_current
+        && foreground == Some(target) && active && !modal && !prompt
+}
+
+fn provisional_reopen_can_restore<T: PartialEq>(issued: T, current: Option<T>, popup_present: bool, retired_mount: bool) -> bool {
+    current == Some(issued) && !popup_present && retired_mount
+}
+
+#[derive(Clone)]
+struct GestureOpen {
+    receipt: gesture_query::GestureClipboardReceipt,
+    native: NativeWindow,
+    revision: u64,
+    section: Section,
+    query: String,
+    action: Action,
+}
+
+struct ProvisionalGestureOpen {
+    owner: EntityId,
+    previous: Option<Entity<ClipboardModifyView>>,
+    origin: GestureOpen,
+    host: AnyWindowHandle,
+    focus: FocusHandle,
+}
+
+impl GestureOpen {
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.receipt.current() && root.native_window == Some(self.native)
+            && !root.restart_admission.is_fenced() && root.root_visibility.is_current(self.revision, true)
+            && root.query.read(cx).value().as_str() == self.query
+            && root.clipboard_gesture_open_current(&self.query, &self.action, root.launcher_results.generation, cx) == Some(self.section)
+            && {
+                #[cfg(windows)]
+                { !root.root_visibility.has_current_visibility_request() }
+                #[cfg(not(windows))]
+                { false }
+            }
+    }
+}
+
+impl RootWindow {
+    pub(super) fn clipboard_gesture_open_current(
+        &self, query: &str, action: &Action, generation: u64, cx: &App,
+    ) -> Option<Section> {
+        if self.plugin_membership_uncertain
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::ClipboardModify)
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+        let effective = if self.clipboard_modify_startup.runtime.is_some() {
+            let (raw, effective, issued, catalog) = self.clipboard_modify_startup.published.as_ref()?;
+            if raw != query || *issued != generation || !search_providers::clipboard_catalog_is_current(
+                &self.search_catalog.providers.clipboard_modify_catalog(), catalog,
+            ) { return None; }
+            effective.as_str()
+        } else { query };
+        gesture_open_published_section(&self.launcher_results, query, effective, action, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 pub(super) fn current_undo_provider(
     query: &str,
     action: &Action,
@@ -367,6 +453,8 @@ pub(super) struct ClipboardModifyView {
     pub(super) popout: bool,
     pub(super) rehosting: bool,
     settings_transfer: Option<SettingsTransfer>,
+    gesture_open: Option<GestureOpen>,
+    provisional_gesture_open: Option<ProvisionalGestureOpen>,
     floating_dock_staged: bool,
     rehost_readonly: bool,
     pending_dock_reveal: Option<utility_mount::MountReceipt>,
@@ -522,17 +610,86 @@ impl ClipboardModifyView {
     pub(super) fn settings_origin(&self) -> Option<&settings_actions::ClipboardOpenOrigin> {
         self.settings_transfer.as_ref().map(|transfer| &transfer.origin)
     }
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.provisional_gesture_open.as_ref().is_none_or(|provisional|
+            root.clipboard_modify_view.as_ref().is_some_and(|view| view.entity_id() == provisional.owner))
+            && self.gesture_open.as_ref().is_none_or(|origin| origin.current(root, cx))
+    }
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+    pub(super) fn gesture_open_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && (!self.has_gesture_open()
+            || (!modal && self.rehosting && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())))
+    }
     pub(super) fn set_hosted_rehosting(&mut self, value: bool) {
         self.rehosting = value;
         if !value {
             self.settings_transfer = None;
+            if !self.popout {
+                if self.gesture_open.is_some() { self.queued_read = None; }
+                self.gesture_open = None;
+            }
             self.floating_dock_staged = false;
             if self.pending_editor_transfer.is_none() {
                 self.transition_focus_hint = None;
             }
         }
     }
+    fn adopt_provisional_as_docked(&mut self, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provisional_gesture_open.is_none() || !self.rehosting
+            || !self.is_mounted_in(window.window_handle().window_id(), false) { return; }
+        // A newer open owns the docked view. Revoke the old native handoff's mount.
+        self.replace_mount(window.window_handle(), native, window, cx);
+        self.provisional_gesture_open = None;
+        self.gesture_open = None;
+        self.set_hosted_rehosting(false);
+        self.rehost_readonly = false;
+        self.sync_editor_readonly(cx);
+    }
+    pub(super) fn settle_provisional_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(provisional) = self.provisional_gesture_open.take() else { return; };
+        if self.popout { return; }
+        // A cold gesture uses a separate view until the native handoff succeeds.
+        // Retire only that candidate and restore the previous closed view if still owned.
+        self.shutdown_host();
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if !provisional_reopen_can_restore(provisional.owner,
+                    root.clipboard_modify_view.as_ref().map(|view| view.entity_id()),
+                    root.clipboard_modify_popup.is_some(),
+                    root.clipboard_modify_view.as_ref().is_some_and(|view| {
+                        let view = view.read(cx);
+                        !view.open && !retired.is_current() && retired.matches(&view.mount)
+                    })) { return; }
+                root.clipboard_modify_view = provisional.previous;
+                if provisional.origin.current(root, cx)
+                    && root.root_window.is_some_and(|host| host.window_id() == provisional.host.window_id())
+                    && root.native_window == Some(provisional.origin.native)
+                    && current_foreground_identity() == Some(provisional.origin.native.identity)
+                {
+                    let _ = provisional.host.update(cx, |_, window, app| {
+                        if window.is_window_active() && !window.has_active_dialog(app) && !window.has_active_prompt()
+                            && provisional.focus.is_focused(window)
+                            && root.external_owner_is_current(Some(&provisional.focus), window, app) {
+                            root.query.focus_handle(app).focus(window, app);
+                        }
+                    });
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || !self.mount.is_current() { return; }
+        if !self.rehosting && self.popout && self.gesture_open.is_some() {
+            if !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+                || host::HostAuthority::capture(self, window, cx).is_none() { return; }
+            let Some(origin) = self.gesture_open.take() else { return; };
+            if !self.root.upgrade().is_some_and(|root| origin.current(root.read(cx), cx)) { return; }
+            self.select_section(origin.section, window, cx);
+            self.wake_pending_read(window, cx);
+        }
         self.sync_editor_readonly(cx);
         if self.pipelines.review.is_some() {
             self.post_transition_focus = None;
@@ -783,6 +940,7 @@ impl ClipboardModifyView {
     pub(super) fn shutdown_host(&mut self) {
         self.open = false;
         self.settings_transfer = None;
+        self.gesture_open = None;
         self.pending_editor_transfer = None;
         self.lost_source_recovery_failed = false;
         self.transition_focus_hint = None;
@@ -858,7 +1016,7 @@ impl ClipboardModifyView {
         manage::remount(self, window, cx);
         pipelines::remount(self, window, cx);
         self.sync_editor_readonly(cx);
-        self.focus.focus(window, cx);
+        if self.provisional_gesture_open.is_none() { self.focus.focus(window, cx); }
         if was_pumping { self.pump(cx); }
         cx.notify();
     }
@@ -1439,6 +1597,8 @@ impl ClipboardModifyView {
             popout: false,
             rehosting: false,
             settings_transfer: None,
+            gesture_open: None,
+            provisional_gesture_open: None,
             floating_dock_staged: false,
             rehost_readonly: false,
             pending_dock_reveal: None,
@@ -2236,6 +2396,7 @@ impl ClipboardModifyView {
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         let owns_focus = self.contains_focus(window, cx);
         self.open = false;
+        self.gesture_open = None;
         self.initial_read_started = false;
         self.owner.retire();
         self.read_revision = self.read_revision.wrapping_add(1);
@@ -3562,7 +3723,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_clipboard_modify_with_origin(section, None, window, cx);
+        self.open_clipboard_modify_with_origin(section, None, None, window, cx);
     }
 
     pub(super) fn open_clipboard_modify_from_settings(
@@ -3576,18 +3737,51 @@ impl RootWindow {
             || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
             || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).rehosting)
         { return; }
-        self.open_clipboard_modify_with_origin(Section::Modify, Some(origin), window, cx);
+        self.open_clipboard_modify_with_origin(Section::Modify, Some(origin), None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_clipboard_modify(
+        &mut self, section: Section, action: Action, query: String,
+        receipt: gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(native) = self.native_window else { return; };
+        if self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.query.read(cx).value().as_str() != query || !receipt.matches(&query, &action)
+            || self.clipboard_gesture_open_current(&query, &action, self.launcher_results.generation, cx) != Some(section)
+        { return; }
+        if let Some(view) = &self.clipboard_modify_view {
+            let view = view.read(cx);
+            if view.open && (view.blocked() || match &self.clipboard_modify_popup {
+                Some(popup) => !view.is_mounted_in(popup.window.window_id(), true)
+                    || popup.native.is_none_or(|native| !checked_hash_popup_visible(native)),
+                None => !view.is_mounted_in(window.window_handle().window_id(), false),
+            }) { return; }
+        } else if self.clipboard_modify_popup.is_some() { return; }
+        // The claim and visibility publication share the queue lock. No
+        // visibility check runs inside this closure.
+        if self.root_visibility.claim_without_visibility_request(|| receipt.claim()) != Some(true) { return; }
+        let gesture = GestureOpen { receipt, native, revision, section, query, action };
+        self.open_clipboard_modify_with_origin(section, None, Some(gesture), window, cx);
     }
 
     fn open_clipboard_modify_with_origin(
         &mut self,
         section: Section,
         origin: Option<settings_actions::ClipboardOpenOrigin>,
+        gesture: Option<GestureOpen>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.restart_admission.is_fenced()
             || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "clipboard_modify")
+            || gesture.as_ref().is_some_and(|gesture| !gesture.current(self, cx))
         {
             return;
         }
@@ -3633,9 +3827,15 @@ impl RootWindow {
                     &|| receipt.is_current() && origin.current(self, cx),
                 )
             { return; }
+            if let Some(gesture) = &gesture
+                && !activate_for_secondary_window_if(
+                    &guard, revision, native, Some(source.identity),
+                    &|| receipt.is_current() && gesture.current(self, cx),
+                )
+            { return; }
             cx.spawn(async move |root, cx| {
                 let _permit = permit;
-                if origin.is_none() {
+                if origin.is_none() && gesture.is_none() {
                     cx.background_executor().spawn(async move {
                         activate_for_secondary_window_if(
                             &worker, revision, native, Some(source.identity), &|| {
@@ -3652,11 +3852,19 @@ impl RootWindow {
                     || current_foreground_identity() != Some(native.identity)
                     || origin.as_ref().is_some_and(|origin|
                         !root.update(cx, |root, cx| origin.retained(root, cx)).unwrap_or(false))
+                    || gesture.as_ref().is_some_and(|gesture| !root.update(cx, |root, cx| {
+                        gesture.current(root, cx) && root.clipboard_modify_popup.as_ref().is_some_and(|popup|
+                            popup.window.window_id() == popup_window.window_id() && popup.native == Some(native))
+                            && root.clipboard_modify_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    }).unwrap_or(false))
                 {
                     return;
                 }
                 let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if view.is_mounted_in(window.window_handle().window_id(), true) && !view.rehosting {
+                    if view.is_mounted_in(window.window_handle().window_id(), true) && !view.rehosting
+                        && (gesture.is_none() || gesture_popup_target_current(&receipt, &view.mount,
+                            guard.load(Ordering::Acquire) == revision, native.identity, current_foreground_identity(),
+                            window.is_window_active(), window.has_active_dialog(cx), window.has_active_prompt())) {
                         view.select_section(section, window, cx);
                         view.after_host(window, cx);
                     }
@@ -3664,20 +3872,30 @@ impl RootWindow {
             }).detach();
             return;
         }
+        // A later open can adopt the still-docked candidate before the native
+        // handoff finishes. Its new mount prevents the old handoff rolling it back.
+        if self.clipboard_modify_popup.is_none() && let Some(view) = self.clipboard_modify_view.clone() {
+            let native = self.native_window;
+            view.update(cx, |view, cx| view.adopt_provisional_as_docked(native, window, cx));
+        }
         let root = cx.entity().downgrade();
         let native = self.native_window;
         let admission = self.restart_admission.clone();
-        let view = self
-            .clipboard_modify_view
-            .clone()
-            .unwrap_or_else(|| cx.new(|cx| ClipboardModifyView::new(window, cx, root, native, admission)));
-        let was_open = view.read(cx).open;
+        let previous = self.clipboard_modify_view.clone();
+        let was_open = previous.as_ref().is_some_and(|view| view.read(cx).open);
         let remembered_popout = (!was_open || origin.is_some())
             && multi_launcher::settings::UtilityToolKey::parse("clipboard-modify")
                 .ok()
                 .is_some_and(|key| self.utility_presentations.preference(key)
                     == Some(multi_launcher::settings::RememberedPresentation::Popout));
         let plan = clipboard_open_plan(was_open, origin.as_ref().map(|origin| origin.shell().presentation), remembered_popout);
+        let gesture_popout = gesture.is_some() && plan.popout;
+        let provisional = gesture_popout && !was_open;
+        let view = if provisional {
+            cx.new(|cx| ClipboardModifyView::new(window, cx, root.clone(), native, admission.clone()))
+        } else {
+            previous.clone().unwrap_or_else(|| cx.new(|cx| ClipboardModifyView::new(window, cx, root, native, admission)))
+        };
         if origin.is_some() && was_open {
             let current = view.read(cx);
             if !current.is_mounted_in(window.window_handle().window_id(), false)
@@ -3685,7 +3903,7 @@ impl RootWindow {
                     || current.blocked()))
             { return; }
         }
-        if !was_open {
+        if !was_open && !provisional {
             self.floating_workspace
                 .retire(view.read(cx).floating_workspace_key());
         }
@@ -3697,14 +3915,53 @@ impl RootWindow {
             if let Some(runtime) = ready {
                 view.install_startup(runtime, diagnostic, window, cx);
             }
-            view.reopen(window, cx);
-            view.select_section(section, window, cx);
+            if provisional {
+                if let Some(origin) = gesture.as_ref() {
+                    view.provisional_gesture_open = Some(ProvisionalGestureOpen {
+                        owner: cx.entity().entity_id(), previous: previous.clone(), origin: origin.clone(),
+                        host: window.window_handle(), focus: view.focus.clone(),
+                    });
+                }
+                view.open = true;
+                view.sync_editor_readonly(cx);
+            } else {
+                view.reopen(window, cx);
+            }
+            if !gesture_popout { view.select_section(section, window, cx); }
             plan.settle_read(&mut view.queued_read, InitialReadPoint::Open);
             if !was_open && waiting && view.runtime.is_none() {
                 view.feedback = Some("Loading Clipboard Modify settings…".into());
             }
         });
         self.clipboard_modify_view = Some(view.clone());
+        if let Some(gesture) = gesture && plan.popout {
+            let native = gesture.native;
+            let revision = gesture.revision;
+            let staged = view.update(cx, |view, cx| {
+                if view.reading || view.pumping || view.preview.is_active() || view.blocked() { return None; }
+                if let Err(error) = transfer::source_eligibility(view, cx) {
+                    view.feedback = Some(error);
+                    cx.notify();
+                    return None;
+                }
+                view.gesture_open = Some(gesture);
+                view.stage_rehost(window, cx);
+                Some((view.mount.clone(), view.focus.clone()))
+            });
+            if let Some((mount, focus)) = staged {
+                let origin = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus, revision };
+                self.start_hosted_rehost::<ClipboardModifyView>(true, None, mount, None, Some(origin), cx);
+                if provisional {
+                    view.update(cx, |view, cx| {
+                        if !view.rehosting && !view.popout { view.settle_provisional_gesture_open(cx); }
+                    });
+                }
+            } else if provisional {
+                view.update(cx, |view, cx| view.settle_provisional_gesture_open(cx));
+            }
+            cx.notify();
+            return;
+        }
         if let Some(origin) = origin
             && plan.popout
         {
@@ -3785,6 +4042,73 @@ mod tests {
         current_undo_provider, held_activation, pump_is_current, read_result_current,
         redacted_read_error,
     };
+    #[test]
+    fn gesture_open_accepts_only_exact_first_stock_section_rows() {
+        use super::{Section, gesture_open_published_section};
+        use super::super::{LauncherResultOrigin, LauncherSearchResults};
+        use multi_launcher::plugins::clipboard_modify::bare_modify_opener;
+        use std::collections::{HashMap, HashSet};
+        let enabled = HashSet::from(["clipboard_modify".to_owned()]);
+        let denied = HashMap::from([("clipboard_modify".to_owned(), Vec::new())]);
+        for (query, section) in [
+            ("cm", Section::Modify), ("cm modify", Section::Modify),
+            ("cm template", Section::Templates), ("cm apply", Section::SavedPipelines),
+            ("cm manage-templates", Section::ManageTemplates), ("cm manage-pipelines", Section::ManagePipelines),
+            ("cm help", Section::Help),
+        ] {
+            let action = bare_modify_opener(query).unwrap();
+            let mut results = LauncherSearchResults::default();
+            results.replace_test_actions(query.into(), vec![action.clone(), action.clone()], Default::default(), 10);
+            results.actions[0].origin = LauncherResultOrigin::Provider("clipboard_modify".into());
+            results.actions[1].origin = LauncherResultOrigin::Provider("clipboard_modify".into());
+            let generation = results.generation;
+            let check = |results: &LauncherSearchResults, action: &super::Action, generation,
+                enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+                gesture_open_published_section(results, query, query, action, generation, enabled, caps)
+            };
+            assert_eq!(check(&results, &action, generation, Some(&enabled), None), Some(section));
+            assert_eq!(check(&results, &action, generation, Some(&HashSet::new()), None), None);
+            assert_eq!(check(&results, &action, generation, Some(&enabled), Some(&denied)), None);
+            let mut forged = action.clone(); forged.args = Some("forged".into());
+            assert_eq!(check(&results, &forged, generation, Some(&enabled), None), None);
+            results.actions[0].origin = LauncherResultOrigin::Provider("other".into());
+            assert_eq!(check(&results, &action, generation, Some(&enabled), None), None);
+            results.actions.swap(0, 1);
+            assert_eq!(check(&results, &action, generation, Some(&enabled), None), Some(section));
+            results.replace_test_actions(query.into(), vec![action.clone()], Default::default(), 10);
+            assert_eq!(check(&results, &action, generation, Some(&enabled), None), None);
+        }
+        for query in ["cm undo", "cm apply example", "cm template extra", "cm modify extra"] {
+            assert!(bare_modify_opener(query).is_none());
+        }
+    }
+    #[test]
+    fn gesture_popup_delivery_requires_the_same_mount_and_native_target() {
+        use super::{ForegroundIdentity, gesture_popup_target_current};
+        let owner = MountOwner::default();
+        let issued = owner.attach();
+        let target = ForegroundIdentity { hwnd: 10, process_id: 20, thread_id: 30 };
+        let other = ForegroundIdentity { hwnd: 11, ..target };
+        assert!(gesture_popup_target_current(&issued, &issued, true, target, Some(target), true, false, false));
+        assert!(!gesture_popup_target_current(&issued, &issued, false, target, Some(target), true, false, false));
+        assert!(!gesture_popup_target_current(&issued, &issued, true, target, Some(other), true, false, false));
+        assert!(!gesture_popup_target_current(&issued, &issued, true, target, Some(target), false, false, false));
+        assert!(!gesture_popup_target_current(&issued, &issued, true, target, Some(target), true, true, false));
+        assert!(!gesture_popup_target_current(&issued, &issued, true, target, Some(target), true, false, true));
+        let replacement = owner.attach();
+        assert!(!gesture_popup_target_current(&issued, &replacement, true, target, Some(target), true, false, false));
+    }
+    #[test]
+    fn cold_gesture_rollback_restores_only_its_own_unpublished_view() {
+        use super::provisional_reopen_can_restore;
+        assert!(provisional_reopen_can_restore(1, Some(1), false, true));
+        assert!(!provisional_reopen_can_restore(1, None, false, true));
+        assert!(!provisional_reopen_can_restore(1, Some(2), false, true));
+        // A newly installed popup may use the same view. Its live mode and anchor survive.
+        assert!(!provisional_reopen_can_restore(1, Some(1), true, true));
+        // A newer docked mount can also reuse the same view after cancellation.
+        assert!(!provisional_reopen_can_restore(1, Some(1), false, false));
+    }
     #[test]
     fn clipboard_open_promotes_a_live_editor_without_a_second_initial_read() {
         use super::{InitialReadPoint::*, clipboard_open_plan, settings_editor::SettingsPresentation::*};

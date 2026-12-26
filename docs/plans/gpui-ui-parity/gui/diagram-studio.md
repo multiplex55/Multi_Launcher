@@ -88,3 +88,7 @@ Standalone containers and horizontal and vertical swimlanes can be authored in t
 ## Lane orientation
 
 Horizontal and vertical lane orientation is available. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)
+
+## Connector Properties endpoints
+
+Edit connector endpoints through Properties. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)

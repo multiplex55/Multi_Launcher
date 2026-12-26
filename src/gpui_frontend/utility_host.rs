@@ -724,18 +724,19 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
         Some((root.root_window?, false))
     }
     fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
-        self.settings_origin().is_none_or(|origin| {
+        self.gesture_open_source_current(root, window, cx, modal || (self.has_gesture_open() && window.has_active_prompt())) && self.settings_origin().is_none_or(|origin| {
             !modal && self.rehosting && origin.shell().window == window.window_handle().window_id()
                 && origin.current(root, cx)
         })
     }
-    fn transfer_requires_activation(&self) -> bool { self.settings_origin().is_some() }
+    fn transfer_requires_activation(&self) -> bool { self.settings_origin().is_some() || self.has_gesture_open() }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
-        self.settings_origin().is_none_or(|origin| {
+        self.gesture_open_current(root, cx) && self.settings_origin().is_none_or(|origin| {
             origin.retained(root, cx)
                 && Self::popup(root).is_some_and(|popup| self.is_mounted_in(popup.window.window_id(), true)
                     && popup.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)))
-        })
+        }) && (!self.has_gesture_open() || Self::popup(root).is_some_and(|popup| self.is_mounted_in(popup.window.window_id(), true)
+            && popup.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))))
     }
     fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { super::clipboard_modify_view::ClipboardModifyView::begin_editor_transfer(self, source, target_popout) }
     fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
@@ -762,7 +763,10 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.set_hosted_popout(value); }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.set_hosted_rehosting(value); }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.set_hosted_rehosting(value);
+        if !value { self.settle_provisional_gesture_open(cx); }
+    }
     fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.after_host(window, cx); }
