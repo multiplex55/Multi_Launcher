@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Diagram Recents and Gesture XML Toolkit Open
+
+Diagram Recents load/filter/record/open and Gesture XML Toolkit Open are implemented. Focused verification passed 342/342. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)
+
 ## Legacy Mermaid Preview recovery and Gesture Regex Tester Open
 
 Legacy Mermaid Preview recovery and Gesture Regex Tester Open are implemented. Focused verification passed 529/529 after fixture correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)

@@ -1,5 +1,15 @@
 # Validation log
 
+## Diagram Recents and Gesture XML Toolkit Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::recents) | test(diagram::document) | test(gesture_query) | test(xml_host) | test(xml_utility)'`
+
+Elevated run `0111353d-a631-447d-a8ae-3f750bbeca9a` passed 342/342, with 12105 skipped, exit 0. Build took 15m08s and tests took 26.967s. Log `gpui-diagram-recents-gesture-xml-verification.log`.
+
+Recents records Open after accepted mount. Durable saves remain independent, with all subscribers and path IDs retained. XML Toolkit Open used no file, schema or clipboard effects. Native, visual and formal acceptance remain pending.
+
+
+
 ## Legacy Mermaid Preview recovery and Gesture Regex Tester Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(preview_recovery) | test(diagram::codec) | test(diagram::session) | test(gesture_query) | test(regex_tester) | test(utility_host)'`

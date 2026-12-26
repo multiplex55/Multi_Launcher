@@ -32,6 +32,49 @@ pub(super) fn provider_is_current(
     .iter()
     .any(|(name, row)| name == "xml_toolkit" && row == action)
 }
+
+fn gesture_xml_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "xml_toolkit")
+        && row.action.action == "xml:open" && row.action.args.is_none()
+        && provider_is_current(&effective, &row.action, enabled, caps)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+struct GestureXmlOpen {
+    receipt: gesture_query::GestureXmlOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalXmlOpen {
+    owner: EntityId,
+    retained: bool,
+    mount: utility_mount::MountReceipt,
+}
+
+fn xml_gesture_popup_allowed(mounted: bool, native: bool, idle: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && idle && !modal && !prompt && !menu
+}
+
+fn xml_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
+fn xml_gesture_popup_current(view: &XmlWorkspace, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<XmlWorkspace>) -> bool {
+    let contexts = window.context_stack();
+    xml_gesture_popup_allowed(mount.is_current() && mount.matches(&view.mount) && !view.rehosting
+        && view.is_mounted_in(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native),
+        view.transfer_effects_idle(), window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog")
+            || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
+}
 fn clipboard_receipt_current(
     mount: &utility_mount::MountReceipt,
     current: u64,
@@ -196,6 +239,8 @@ pub(super) struct XmlWorkspace {
     source: String,
     owner: utility_mount::MountOwner,
     transfer: Option<transfer::XmlTransfer>,
+    gesture_open: Option<GestureXmlOpen>,
+    provisional_open: Option<ProvisionalXmlOpen>,
     pub(super) mount: utility_mount::MountReceipt,
     epoch: Arc<AtomicU64>,
     output_epoch: Arc<AtomicU64>,
@@ -327,6 +372,8 @@ impl XmlWorkspace {
             source: String::new(),
             owner,
             transfer: None,
+            gesture_open: None,
+            provisional_open: None,
             mount,
             epoch: Arc::new(AtomicU64::new(1)),
             output_epoch: Arc::new(AtomicU64::new(1)),
@@ -398,6 +445,62 @@ impl XmlWorkspace {
         self.mount_xpath_editors(window, cx);
     }
     pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool { self.focus.is_focused(window) || self.focus.contains_focused(window, cx) }
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount)
+                && root.xml_view.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+    pub(super) fn gesture_origin(&self) -> Option<(utility_host::ColdUtilityOrigin, gesture_query::GestureXmlOpenReceipt)> {
+        self.gesture_open.as_ref().map(|open| (open.source.clone(), open.receipt.clone()))
+    }
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+    pub(super) fn gesture_source_lease_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.rehosting && self.transfer_effects_idle() && self.gesture_open_current(root, cx)
+            && self.gesture_open.as_ref().is_none_or(|open| open.focus_lease.load(Ordering::Acquire))
+    }
+    pub(super) fn gesture_target_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.gesture_open.as_ref() else { return true; };
+        self.native.is_some_and(|native| self.gesture_destination_unblocked(window, cx, native, true))
+            && self.root.upgrade().is_some_and(|root| root.update(cx, |root, cx|
+                self.gesture_open_current(root, cx) && root.xml_gesture_source_current(&open.source, false, cx)))
+    }
+    pub(super) fn gesture_destination_unblocked(&self, window: &mut Window, cx: &mut Context<Self>,
+        native: NativeWindow, require_active: bool) -> bool {
+        let contexts = window.context_stack();
+        self.rehosting && self.popout && self.is_mounted_in(window.window_handle().window_id(), true)
+            && self.transfer_effects_idle() && (!require_active || window.is_window_active())
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+            && !context_stack_has_primary(&contexts, "AlertDialog")
+            && self.native == Some(native) && checked_native_window(window).ok().flatten() == Some(native)
+            && (!require_active || current_foreground_identity() == Some(native.identity))
+    }
+    pub(super) fn accept_gesture_open(&mut self, cx: &mut Context<Self>) {
+        if self.gesture_open.take().is_some() {
+            self.provisional_open = None;
+            self.start(cx);
+        }
+    }
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) { return; }
+        self.shutdown(cx);
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.xml_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount)
+                });
+                if !xml_gesture_restore_current(open.owner, root.xml_view.as_ref().map(|view| view.entity_id()), owns) { return; }
+                if !open.retained { root.xml_view = None; }
+                root.floating_workspace.unmount(KEY);
+                panel_stack::retire(&mut root.panel_stack, Panel::XmlToolkitDialog);
+                cx.notify();
+            });
+        }).detach();
+    }
     pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rehosting {
             self.focus.focus(window, cx);
@@ -610,6 +713,8 @@ impl XmlWorkspace {
     }
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.retire_jump(cx);
+        self.gesture_open = None;
+        self.provisional_open = None;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.open = false;
         self.save_review = None;
@@ -1879,6 +1984,7 @@ impl XmlWorkspace {
     }
     pub(super) fn finish_rehost(&mut self, cx: &mut Context<Self>) {
         self.rehosting = false;
+        if !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
         if !std::mem::take(&mut self.review_transfer) { return; }
         let Some((id, _)) = self.save_review.as_ref() else { return; };
         let id = *id;
@@ -2763,6 +2869,134 @@ impl Render for XmlWorkspace {
     }
 }
 impl RootWindow {
+    pub(super) fn gesture_xml_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "xml_toolkit")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_xml_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    pub(super) fn xml_gesture_source_current(&self, source: &utility_host::ColdUtilityOrigin, require_active: bool,
+        cx: &mut Context<Self>) -> bool {
+        source.host.update(cx, |_, window, app| self.xml_gesture_source_in_window(source, require_active, window, app)).unwrap_or(false)
+    }
+
+    fn xml_gesture_source_in_window(&self, source: &utility_host::ColdUtilityOrigin, require_active: bool,
+        window: &mut Window, app: &mut App) -> bool {
+        self.native_window == Some(source.native)
+            && self.root_window.is_some_and(|host| host.window_id() == source.host.window_id())
+            && window.window_handle().window_id() == source.host.window_id()
+            && json_utility::native_host_current(&self.root_visibility, source.revision, Some(source.native), false)
+            && (!require_active || current_foreground_identity() == Some(source.native.identity))
+            && (!require_active || window.is_window_active()) && !window.has_active_dialog(app) && !window.has_active_prompt()
+            && !self.root_menu_or_dialog_open(&window.context_stack())
+            && checked_native_window(window).ok().flatten() == Some(source.native)
+            && window.focused(app).as_ref() == Some(&source.focus)
+            && self.external_owner_is_current(Some(&source.focus), window, app)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_xml(&mut self, receipt: gesture_query::GestureXmlOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        if !receipt.current(self, cx) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.xml_gesture_source_in_window(&source, true, window, cx) { return; }
+        let existing = self.xml_view.clone();
+        if let Some(popup) = &self.xml_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || !state.transfer_effects_idle() || !state.is_mounted_in(popup.window.window_id(), true) { return; }
+            let mount = state.mount_receipt();
+            let activation = state.activation_revision.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                xml_gesture_popup_current(view, &mount, target, window, cx)
+            }).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx) || !self.xml_gesture_source_in_window(&source, true, window, cx)
+                || !self.xml_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.xml_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || checked_native_window(window).ok().flatten() != Some(native) || !focus.is_focused(window) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.xml_gesture_source_current(&source, false, cx)
+                    && root.xml_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.xml_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
+                    || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if xml_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { view.reopen(window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.has_gesture_open() || !view.transfer_effects_idle()
+                || (view.open && !view.is_mounted_in(window.window_handle().window_id(), false))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        if let Some(view) = existing.as_ref().filter(|view| view.read(cx).open) {
+            view.update(cx, |view, cx| view.reopen(window, cx));
+            self.raise_attached_xml(view, window, cx);
+            panel_stack::promote(&mut self.panel_stack, Panel::XmlToolkitDialog);
+            cx.notify();
+            return;
+        }
+        let popout = multi_launcher::settings::UtilityToolKey::parse("xml-toolkit").ok()
+            .and_then(|key| self.utility_presentations.preference(key)).unwrap_or(RememberedPresentation::Popout)
+            == RememberedPresentation::Popout;
+        let Some(root_window) = self.root_window else { return; };
+        let retained = existing.is_some();
+        let view = if let Some(view) = existing { view } else {
+            let root = cx.entity().downgrade();
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let activity = self.activity_center.clone();
+            let jump = self.search_jump_mode.fresh();
+            cx.new(|cx| XmlWorkspace::new(window, cx, root, root_window, Some(native), visibility, admission, activity, jump))
+        };
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |view, cx| {
+            if retained { view.replace_mount(root_window, Some(native), window, cx); }
+            view.popout = false;
+            view.return_focus = Some(focus);
+            if !popout { view.reopen(window, cx); return view.mount.clone(); }
+            view.open = true;
+            view.rehosting = true;
+            view.activation_revision.fetch_add(1, Ordering::AcqRel);
+            view.provisional_open = Some(ProvisionalXmlOpen { owner: cx.entity().entity_id(), retained, mount: view.mount.clone() });
+            view.gesture_open = Some(GestureXmlOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            view.mount.clone()
+        });
+        self.xml_view = Some(view.clone());
+        panel_stack::promote(&mut self.panel_stack, Panel::XmlToolkitDialog);
+        if popout { self.start_xml_rehost(true, None, mount, cx); drop(permit); }
+        else { self.raise_attached_xml(&view, window, cx); }
+        cx.notify();
+    }
+
     pub(super) fn mount_pinned_xml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.xml_view.is_some() { return; }
         let Some(root_window) = self.root_window else { return; };
@@ -2864,6 +3098,52 @@ mod tests {
     };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
+
+    #[test]
+    fn gesture_xml_requires_exact_first_stock_row_and_routed_membership() {
+        use super::{gesture_xml_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use std::collections::{HashMap, HashSet};
+        for query in ["xml", "XML", "  XmL\t", "kind:xml xml"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: XmlToolkitPlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("xml_toolkit".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_xml_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_xml_row_current(&results, query, &row, 2, None, None));
+            assert!(!gesture_xml_row_current(&results, "xml extra", &row, 3, None, None));
+            assert!(!gesture_xml_row_current(&results, query, &row, 3, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("xml_toolkit".into(), Vec::new())]);
+            assert!(!gesture_xml_row_current(&results, query, &row, 3, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_xml_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_xml_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.action.action = "xml:save".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_xml_row_current(&results, query, &forged, 3, None, None));
+        }
+    }
+
+    #[test]
+    fn gesture_xml_popup_and_rollback_require_current_unblocked_mount() {
+        use super::{xml_gesture_popup_allowed, xml_gesture_restore_current};
+        assert!(xml_gesture_popup_allowed(true, true, true, false, false, false));
+        for flags in [(false, true, true, false, false, false), (true, false, true, false, false, false),
+            (true, true, false, false, false, false), (true, true, true, true, false, false),
+            (true, true, true, false, true, false), (true, true, true, false, false, true)] {
+            assert!(!xml_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4, flags.5));
+        }
+        assert!(xml_gesture_restore_current(1, Some(1), true));
+        assert!(!xml_gesture_restore_current(1, Some(2), true));
+        assert!(!xml_gesture_restore_current(1, Some(1), false));
+    }
     #[test]
     fn adding_namespace_reapplies_aggregate_byte_limit() {
         use multi_launcher::xml_toolkit_engine::MAX_XPATH_NAMESPACE_BYTES;

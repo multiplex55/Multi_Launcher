@@ -249,3 +249,7 @@ Mermaid Templates use the shared document owner. Native, visual and formal accep
 ## Legacy Mermaid Preview recovery
 
 Legacy Mermaid Preview recovery uses the checked codec state. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)
+
+## Diagram Recents
+
+Diagram Recents record Open after accepted mount, with independent durable saves and shared subscribers and path IDs. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)

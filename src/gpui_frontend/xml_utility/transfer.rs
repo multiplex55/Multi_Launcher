@@ -63,6 +63,7 @@ impl XmlWorkspace {
         let prepared = prepare_editors(&previous, &self.host, cx);
         match prepared {
             Ok(_) => {
+                if let Some(open) = self.provisional_open.as_mut() { open.mount = receipt.clone(); }
                 self.transfer = Some(XmlTransfer {
                     source_host: previous,
                     source_owner: std::mem::replace(&mut self.owner, owner),
@@ -118,6 +119,7 @@ impl XmlWorkspace {
         self.owner.retire();
         self.owner = transfer.source_owner;
         self.mount = transfer.source_receipt;
+        if let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.clone(); }
         self.host = transfer.source_host;
         self.popout = transfer.source_popout;
         true

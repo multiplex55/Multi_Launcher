@@ -69,8 +69,9 @@ impl RootWindow {
         } else {
             let root = cx.weak_entity();
             let admission = self.restart_admission.clone();
+            let recent_index_path = self.app_data_root.path().join("diagram-recents.json");
             let view =
-                cx.new(|cx| DiagramStudio::new(root, admission, Some(origin.native), window, cx));
+                cx.new(|cx| DiagramStudio::new(root, admission, Some(origin.native), recent_index_path, window, cx));
             let result = view.update(cx, |studio, cx| {
                 studio.request_markdown_copy(origin.clone(), window, cx)
             });

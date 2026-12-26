@@ -128,7 +128,7 @@ pub(crate) use persistence::{
     read_drawio_xml_source,
 };
 pub use persistence::{VisualCopyDestination, DrawioExportDestination, DrawioImportSource, PublishedDrawioFile, StagedDrawioExport};
-pub(crate) use recents::RecentDiagramIndex;
+pub use recents::RecentDiagramIndex;
 pub use rendering::{
     DiagramFamily, DiagramRenderError, DiagramRenderOutput, RasterImage, RasterSize,
     RenderDocumentIdentity, RenderKey, RenderOptions, RenderTheme, generic_preview_family, render_mermaid_preview,

@@ -168,20 +168,27 @@ impl RootWindow {
         let Some(workspace) = self.xml_view.clone() else {
             return;
         };
+        let cold_gesture = workspace.read(cx).gesture_origin();
         if !source.is_current()
             || !source.matches(&workspace.read(cx).mount_receipt())
             || !workspace.read(cx).rehosting
             || workspace.read(cx).popout == popout
         {
-            workspace.update(cx, |view, cx| view.finish_rehost(cx));
+            workspace.update(cx, |view, cx| {
+                if source.is_current() && source.matches(&view.mount_receipt()) { view.finish_rehost(cx); }
+            });
             return;
         }
         let Some(permit) = self.restart_admission.admit() else {
-            workspace.update(cx, |view, cx| view.finish_rehost(cx));
+            workspace.update(cx, |view, cx| {
+                if source.is_current() && source.matches(&view.mount_receipt()) { view.finish_rehost(cx); }
+            });
             return;
         };
         let Some(root_window) = self.root_window else {
-            workspace.update(cx, |view, cx| view.finish_rehost(cx));
+            workspace.update(cx, |view, cx| {
+                if source.is_current() && source.matches(&view.mount_receipt()) { view.finish_rehost(cx); }
+            });
             return;
         };
         let root = cx.entity().downgrade();
@@ -207,6 +214,16 @@ impl RootWindow {
         }
         cx.spawn(async move |_, cx| {
             let _permit = permit;
+            if let Some((origin, _)) = cold_gesture.as_ref() {
+                let current = root.update(cx, |root, cx| workspace.read(cx).gesture_source_lease_current(root, cx)
+                    && root.xml_gesture_source_current(origin, true, cx)).unwrap_or(false);
+                if !current {
+                    let _ = workspace.update(cx, |view, cx| {
+                        if source.is_current() && source.matches(&view.mount_receipt()) { view.finish_rehost(cx); }
+                    });
+                    return;
+                }
+            }
             if popout {
                 let shell_workspace = workspace.clone();
                 let opened = cx.update(|app| {
@@ -307,9 +324,11 @@ impl RootWindow {
                     Ok(opened) => opened,
                     Err(error) => {
                         let _ = workspace.update(cx, |view, cx| {
-                            view.finish_rehost(cx);
-                            view.feedback = Some(format!("Could not open XML window: {error}"));
-                            cx.notify();
+                            if source.is_current() && source.matches(&view.mount_receipt()) {
+                                view.finish_rehost(cx);
+                                if view.open { view.feedback = Some(format!("Could not open XML window: {error}")); }
+                                cx.notify();
+                            }
                         });
                         return;
                     }
@@ -341,9 +360,11 @@ impl RootWindow {
                             .ok()
                             .flatten();
                         let _ = workspace.update(cx, |view, cx| {
-                            view.finish_rehost(cx);
-                            view.feedback = Some(message);
-                            cx.notify();
+                            if source.is_current() && source.matches(&view.mount_receipt()) {
+                                view.finish_rehost(cx);
+                                if view.open { view.feedback = Some(message); }
+                                cx.notify();
+                            }
                         });
                         retire_failed_utility_candidate(
                             &root,
@@ -386,6 +407,7 @@ impl RootWindow {
                                 .is_some_and(|view| view.entity_id() == workspace.entity_id())
                             || !mounted_receipt.is_current()
                             || root.restart_admission.is_fenced()
+                            || (cold_gesture.is_some() && !workspace.read(cx).gesture_open_current(root, cx))
                         {
                             return false;
                         }
@@ -443,10 +465,18 @@ impl RootWindow {
                         true
                     })
                     .unwrap_or(false);
+                let cold_ready = |cx: &mut AsyncApp, target: NativeWindow| -> bool {
+                    cold_gesture.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
+                        workspace.read(cx).gesture_source_lease_current(root, cx)
+                            && root.xml_gesture_source_current(origin, true, cx)).unwrap_or(false)
+                        && update_kit_window_content(window, &workspace, cx, |view, window, cx|
+                            view.gesture_destination_unblocked(window, cx, target, false)).unwrap_or(false))
+                };
                 let adopted = native
                     .filter(|native| {
                         installed
                             && mounted_receipt.is_current()
+                            && cold_ready(cx, *native)
                             && gesture.is_none_or(|gesture| {
                                 xml_rehost_source_current(gesture, &visibility, false)
                             })
@@ -456,17 +486,23 @@ impl RootWindow {
                                     && activate_native_window(*native).is_ok()
                                     && current_foreground_identity() == Some(native.identity)
                             })
+                            && (cold_gesture.is_none() || (cold_ready(cx, *native)
+                                && activate_native_window(*native).is_ok()
+                                && current_foreground_identity() == Some(native.identity)))
                     })
                     .is_some_and(|native| {
                         update_kit_window_content(window, &workspace, cx, |view, window, cx| {
                             if checked_native_window(window).ok().flatten() != Some(native)
+                                || !view.gesture_target_current(window, cx)
                                 || (gesture.is_some()
                                     && (current_foreground_identity() != Some(native.identity)
                                         || !view.transfer_anchor_is_focused(window)))
                             {
                                 return false;
                             }
-                            view.commit_rehost(&mounted_receipt, window, cx).is_ok()
+                            if view.commit_rehost(&mounted_receipt, window, cx).is_err() { return false; }
+                            view.accept_gesture_open(cx);
+                            true
                         })
                         .unwrap_or(false)
                     });
@@ -502,9 +538,20 @@ impl RootWindow {
                     });
                     let _ =
                         update_kit_window_content(window, &workspace, cx, |view, window, cx| {
+                            let cold_current = cold_gesture.as_ref().is_none_or(|(origin, receipt)| {
+                                let contexts = window.context_stack();
+                                window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !context_stack_has_primary(&contexts, "PopupMenu")
+                                    && !context_stack_has_primary(&contexts, "Dialog")
+                                    && !context_stack_has_primary(&contexts, "AlertDialog")
+                                    && native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                                    && root.update(cx, |root, cx| receipt.current(root, cx)
+                                        && root.xml_gesture_source_current(origin, false, cx)).unwrap_or(false)
+                            });
                             if mounted_receipt.is_current()
                                 && view.is_mounted_in(window.window_handle().window_id(), true)
-                                && view.transfer_anchor_is_focused(window)
+                                && (view.transfer_anchor_is_focused(window) || cold_gesture.is_some())
+                                && cold_current
                             {
                                 view.focus_editor(window, cx);
                             }

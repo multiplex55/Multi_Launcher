@@ -242,3 +242,7 @@ Gesture Diff Open uses checked editor admission. Native, visual and formal accep
 ## Gesture Regex Tester Open
 
 Gesture Regex Tester Open uses checked editor admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)
+
+## Gesture XML Toolkit Open
+
+Gesture XML Toolkit Open uses checked admission without file, schema or clipboard effects. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)

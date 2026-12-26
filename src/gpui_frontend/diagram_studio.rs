@@ -7,6 +7,7 @@ use multi_launcher::diagram::{
     MermaidFile, PreparedMermaidImport, PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
 };
 use preview::{Preview, PreviewKey, Request};
+use std::path::Path;
 
 mod floating;
 mod document_templates;
@@ -16,6 +17,7 @@ mod mermaid_graph;
 mod preview;
 mod preview_camera;
 mod preview_recovery;
+mod recents;
 mod source_assistance;
 mod source_colors;
 mod viewer;
@@ -80,6 +82,7 @@ pub(super) struct DiagramStudio {
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
+    recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
@@ -176,6 +179,7 @@ impl DiagramStudio {
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
         native: Option<NativeWindow>,
+        recent_index_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -185,6 +189,7 @@ impl DiagramStudio {
             source.update(cx, |input, cx| input.set_value(session.draft(), window, cx));
         }
         let source_subscription = Self::observe_source(&source, cx);
+        let recents = recents::RecentDiagrams::new(recent_index_path, window, cx);
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
         let mut studio = Self {
@@ -212,6 +217,7 @@ impl DiagramStudio {
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
+            recents,
             open: true,
             popout: false,
             rehosting: false,
@@ -342,6 +348,7 @@ impl DiagramStudio {
         self.rebind_visual_export(window, cx);
         self.rebind_mermaid_colors(window, cx);
         self.rebind_mermaid_graph(window, cx);
+        self.rebind_recent_search(window, cx);
         self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
@@ -399,7 +406,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn diagram_editor_rehost_ready(&self, cx: &App) -> bool {
-        self.mermaid_colors_rehost_ready(cx) && self.mermaid_graph_rehost_ready(cx)
+        self.mermaid_colors_rehost_ready(cx) && self.mermaid_graph_rehost_ready(cx) && self.recent_search_rehost_ready(cx)
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -799,7 +806,13 @@ impl DiagramStudio {
     }
 
     fn file_action_with_reviewed_copy(&mut self, action: FileAction, selected: Option<PublishedDrawioFile>, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_action_with_target(action, selected, None, window, cx);
+    }
+
+    fn file_action_with_target(&mut self, action: FileAction, selected: Option<PublishedDrawioFile>, indexed: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.input_owner_current(window, cx) || !self.settle_visual_properties(cx)
+            || indexed.is_some() && (action != FileAction::Open || self.pending() || window.has_active_prompt()
+                || self.source.read(cx).has_active_composition() || self.visual.template_interaction_blocked())
             || matches!(action, FileAction::ImportMermaid | FileAction::ConvertMermaidCopy) && (self.pending() || window.has_active_prompt()
                 || self.source.read(cx).has_active_composition() || self.visual.template_interaction_blocked())
             || !self.sync_source(cx)
@@ -828,7 +841,8 @@ impl DiagramStudio {
         let worker_mount = mount.clone();
         let admission = self.admission.clone();
         let host = self.host;
-        let choose = selected.is_none() && (matches!(
+        let recents = self.recent_service();
+        let choose = selected.is_none() && indexed.is_none() && (matches!(
             action,
             FileAction::Open | FileAction::SaveAs | FileAction::ResolveSaveAs
         ) || action == FileAction::Save && document.path().is_none());
@@ -850,27 +864,46 @@ impl DiagramStudio {
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let valid = || worker_mount.is_current() && native_window_is_valid(native) && !admission.is_fenced();
+            let previous_path = document.path().map(Path::to_path_buf);
+            let was_dirty = document.is_dirty();
+            let pending = document.pending_transition().cloned();
+            let mut selected_save_path = None;
             let outcome = if valid() {
                 if let Some(copy) = selected {
                     document.request_open_reviewed_copy(copy)
+                } else if let Some(path) = indexed {
+                    document.request_open(path)
                 } else {
-                    run_file_action(&mut document, action, picker, native, valid)
+                    run_file_action(&mut document, action, picker, native, valid, &mut selected_save_path)
                 }
             } else {
                 Ok(TransitionOutcome::Cancelled)
             };
-            (document, outcome)
+            let mut effects = recents::accepted_effects(action, pending.as_ref(), previous_path.as_deref(), was_dirty,
+                selected_save_path.as_deref(), &document, &outcome);
+            let recent_error = if let Some(saved) = effects.saved.take() {
+                recents.record_paths(vec![saved]);
+                recents.error()
+            } else { None };
+            (document, outcome, effects, recent_error)
         });
         cx.spawn(async move |view, cx| {
-            let (document, outcome) = task.await;
+            let (document, outcome, effects, recent_error) = task.await;
             let _ = host.update(cx, |_, window, app| {
                 let _ = view.update(app, |studio, cx| {
-                    if !studio.open || !studio.mount.matches(&mount) {
+                    let accepted = studio.open && mount.is_current() && studio.mount.matches(&mount)
+                        && studio.host.window_id() == window.window_handle().window_id()
+                        && studio.native == Some(native) && studio.document.is_none();
+                    let opened = effects.accepted_open(accepted);
+                    if !accepted {
                         return;
                     }
                     let empty = !document.has_active_document();
                     studio.links.reconcile(&document);
                     studio.document = Some(document);
+                    if let Some(path) = opened {
+                        studio.record_accepted_recent_open(path, cx);
+                    }
                     match outcome {
                         Ok(TransitionOutcome::Applied) if empty => studio.finish_close(window, cx),
                         Ok(TransitionOutcome::Applied) => {
@@ -885,6 +918,10 @@ impl DiagramStudio {
                         }
                         Err(error) => studio.message = Some(error.to_string()),
                         Ok(_) => {}
+                    }
+                    if let Some(error) = recent_error {
+                        let notice = format!("The document action succeeded in part, but recents could not be saved: {error}");
+                        studio.message = Some(studio.message.take().map_or_else(|| notice.clone(), |message| format!("{message}\n{notice}")));
                     }
                     studio.publish_viewer(cx);
                     cx.notify();
@@ -904,6 +941,7 @@ fn run_file_action(
     picker: Option<rfd::FileDialog>,
     native: NativeWindow,
     current: impl Fn() -> bool,
+    selected_save_path: &mut Option<PathBuf>,
 ) -> Result<TransitionOutcome, DiagramDocumentError> {
     if let Some(picker) = picker {
         if current_foreground_identity() != Some(native.identity) {
@@ -922,6 +960,7 @@ fn run_file_action(
         }
         let path =
             multi_launcher::notes_markdown::publication::ensure_extension(path, NATIVE_EXTENSION);
+        *selected_save_path = Some(path.clone());
         if action == FileAction::ResolveSaveAs {
             return document.resolve_pending_save_as(path);
         }
@@ -1025,6 +1064,7 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
+            .child(self.recent_diagrams_toggle(locked, cx))
             .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
             .when_some(self.mermaid_preview_recovery_control(locked, cx), |row, control| row.child(control))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
@@ -1190,6 +1230,7 @@ impl Render for DiagramStudio {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::document_shortcut))
             .child(toolbar)
+            .when_some(self.recent_diagrams_panel(locked, cx), |panel, recents| panel.child(recents))
             .when_some(self.drawio_export_panel(locked, cx), |panel, review| panel.child(review))
             .when_some(self.mermaid_graph_panel(locked, cx), |panel, properties| panel.child(properties))
             .when(self.pending(), |panel| {
@@ -1313,7 +1354,8 @@ impl RootWindow {
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
         let native = self.native_window;
-        let view = cx.new(|cx| DiagramStudio::new(root, admission, native, window, cx));
+        let recent_index_path = self.app_data_root.path().join("diagram-recents.json");
+        let view = cx.new(|cx| DiagramStudio::new(root, admission, native, recent_index_path, window, cx));
         self.diagram_studio = Some(view.clone());
         self.raise_diagram_studio_workspace(window, cx);
         let remembered = multi_launcher::settings::UtilityToolKey::parse(KEY)
